@@ -34,6 +34,7 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | How many of the bot's fixes into `unstable` can be open at once. Defaults to 3. While that many are open, a sweep's CI failures wait. |
 | `AGENT_FIX_REVIEWED_THROUGH` | A pull request number: the bot's pull requests for labelled issues up to it no longer count towards its pause. |
+| `CI_HEALTH_PAGES` | Set to `true` to publish the CI health dashboard to GitHub Pages, once Pages is enabled for this repository with GitHub Actions as its source. |
 
 ### The model
 
