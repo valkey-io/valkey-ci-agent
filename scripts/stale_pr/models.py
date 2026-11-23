@@ -83,3 +83,42 @@ class ConflictEvidence:
 
     clean: bool
     files: tuple[ConflictFile, ...]
+
+
+@dataclass(frozen=True)
+class NameUse:
+    """Where a name the PR introduces appears on the base branch."""
+
+    name: str
+    occurrences: int
+    # Up to a few of the files it appears in.
+    files: tuple[str, ...]
+    # Every occurrence is in a header: the name may only be declared, not used.
+    headers_only: bool
+
+
+@dataclass(frozen=True)
+class RelatedChange:
+    """A base-branch change since the PR branched off that may cover the same ground."""
+
+    sha: str
+    subject: str
+    pr_number: int | None
+    # The PR's files this change also touched.
+    files: tuple[str, ...]
+    # The commit message mentions this PR by number.
+    mentions_pr: bool
+
+
+@dataclass(frozen=True)
+class CodeEvidence:
+    """What the base branch already has of the names and files the PR adds."""
+
+    # Names the PR's added lines introduce that did not exist where it branched off,
+    # and how they appear on the base branch today. Absent names are not listed.
+    names_on_base: tuple[NameUse, ...]
+    names_checked: int
+    names_missing: tuple[str, ...]
+    # Files the PR creates that the base branch now has.
+    added_files_on_base: tuple[str, ...]
+    related_changes: tuple[RelatedChange, ...]
