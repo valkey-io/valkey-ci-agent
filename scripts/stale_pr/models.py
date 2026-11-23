@@ -63,3 +63,23 @@ class LandingEvidence:
     # the PR has more hunks than the check is allowed to try.
     hunks_total: int
     hunks_present: int | None
+
+
+@dataclass(frozen=True)
+class ConflictFile:
+    """One file that does not merge cleanly into the base branch."""
+
+    path: str
+    # Conflict regions in the merged file and the lines inside them. Both are
+    # None when the file has no conflict markers, such as a file one side
+    # deleted and the other changed.
+    regions: int | None
+    lines: int | None
+
+
+@dataclass(frozen=True)
+class ConflictEvidence:
+    """What a rebase of the PR onto the base branch would run into."""
+
+    clean: bool
+    files: tuple[ConflictFile, ...]
