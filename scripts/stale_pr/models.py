@@ -122,3 +122,67 @@ class CodeEvidence:
     # Files the PR creates that the base branch now has.
     added_files_on_base: tuple[str, ...]
     related_changes: tuple[RelatedChange, ...]
+
+
+@dataclass(frozen=True)
+class Comment:
+    """One comment or review on the PR, written by a person."""
+
+    url: str
+    author: str
+    # GitHub's author_association: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...
+    association: str
+    created_at: datetime
+    kind: str  # "comment", "review" or "review-comment"
+    body: str
+    # For reviews: APPROVED, CHANGES_REQUESTED, COMMENTED or DISMISSED.
+    review_state: str = ""
+
+
+@dataclass(frozen=True)
+class LinkedIssue:
+    """An issue the PR says it closes, and other open PRs that also point at it."""
+
+    number: int
+    title: str
+    state: str
+    other_open_prs: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class CrossReference:
+    """Another issue or PR that mentions this PR."""
+
+    number: int
+    title: str
+    is_pr: bool
+    state: str
+    merged: bool
+
+
+@dataclass(frozen=True)
+class PRFacts:
+    """Everything the job reads about one PR from GitHub."""
+
+    number: int
+    url: str
+    title: str
+    body: str
+    author: str
+    draft: bool
+    labels: tuple[str, ...]
+    created_at: datetime
+    base_ref: str
+    head_sha: str
+    activity: PRActivity
+    # Logins whose comments GitHub marks as OWNER, MEMBER or COLLABORATOR.
+    maintainers: tuple[str, ...]
+    comments: tuple[Comment, ...]
+    # Reviewers whose latest review still requests changes.
+    changes_requested_by: tuple[str, ...]
+    linked_issues: tuple[LinkedIssue, ...]
+    cross_references: tuple[CrossReference, ...]
+    # The author or a maintainer commented ``/keep``.
+    keep_requested: bool
+    # The job already posted its comment on this PR.
+    job_comment_url: str | None
