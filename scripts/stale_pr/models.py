@@ -39,3 +39,27 @@ class CandidateDecision:
     reason: str
     # The newer of the PR's last code and last comment; candidates are reviewed oldest first.
     last_activity_at: datetime
+
+
+@dataclass(frozen=True)
+class LandingEvidence:
+    """How much of a PR's change is already on the base branch.
+
+    All of it is worked out with git alone, comparing text; the PR's code is
+    never built or run.
+    """
+
+    base_sha: str
+    head_sha: str
+    # Where the PR branched off the base branch.
+    merge_base: str
+    # Base-branch commits that make exactly the same change as the whole PR,
+    # for example a squash merge or a cherry-pick of it.
+    same_change_commits: tuple[str, ...]
+    # Whether the PR's whole diff can be undone on the base branch, meaning
+    # every change it makes is already there. None if the PR changes nothing.
+    fully_present: bool | None
+    # Each hunk checked on its own, so a partly landed PR shows up. None when
+    # the PR has more hunks than the check is allowed to try.
+    hunks_total: int
+    hunks_present: int | None
