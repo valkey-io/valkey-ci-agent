@@ -408,6 +408,10 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             assert publish_step["env"]["TARGET_TOKEN"] == (
                 "${{ steps.ci-token.outputs.token || steps.target-token.outputs.token }}"
             )
+            # And the cap on open pull requests, which a variable changes without a change to the code.
+            assert publish_step["env"]["AGENT_FIX_UPSTREAM_MAX_OPEN_PRS"] == (
+                "${{ vars.AGENT_FIX_UPSTREAM_MAX_OPEN_PRS }}"
+            )
         assert jobs[job_id]["permissions"] == {
             **({"actions": "read"} if job_id == "plan" else {}), "contents": "read",
         }, job_id

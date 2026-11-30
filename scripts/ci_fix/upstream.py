@@ -8,7 +8,8 @@ it cannot host a fix), makes the same fix for it
 into the default branch. The sweep PR is told to backport it
 once it merges. There is one such pull request a failing test, whichever
 release branches fail it, and at most ``MAX_OPEN`` of the bot's pull requests
-into the default branch are open at once. A fix for a test the default
+into the default branch are open at once (``MAX_OPEN_ENV`` sets another
+number). A fix for a test the default
 branch does not have, or that the agent finds the default branch does not
 need, is the release branch's own, and goes to its CI-sweep PR as before.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from dataclasses import replace
 from itertools import islice
 from typing import Any
@@ -44,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 BRANCH_PREFIX = "agent/ci-fix/upstream/"
 MAX_OPEN = 3
+# The repository variable that sets another number, without a change here.
+MAX_OPEN_ENV = "AGENT_FIX_UPSTREAM_MAX_OPEN_PRS"
 # Whose pull requests into the default branch count against ``MAX_OPEN``.
 BOT_LOGIN = f"{APP_LOGIN}[bot]"
 
@@ -71,8 +75,16 @@ def open_count(gh: Any, repo_full_name: str, branch: str) -> int:
     ))
 
 
+def max_open() -> int:
+    """The most of the bot's pull requests into the default branch that are open at once."""
+    value = os.environ.get(MAX_OPEN_ENV, "").strip()
+    if value and not value.isdigit():
+        raise ValueError(f"{MAX_OPEN_ENV} must be a number, not {value!r}")
+    return int(value) if value else MAX_OPEN
+
+
 def cap_reached(gh: Any, repo_full_name: str, branch: str) -> bool:
-    return open_count(gh, repo_full_name, branch) >= MAX_OPEN
+    return open_count(gh, repo_full_name, branch) >= max_open()
 
 
 # --- the open pull requests a fix is shown ----------------------------------
@@ -152,9 +164,9 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
         )
         if earlier:
             return _earlier(task, candidate, earlier[0])
-        if open_count(gh, failure.repo_full_name, branch) >= MAX_OPEN:
+        if cap_reached(gh, failure.repo_full_name, branch):
             return FixResult(kind=ResultKind.FAILED, task=task, candidate=candidate, summary=(
-                f"{MAX_OPEN} of the bot's pull requests into {branch} are open: the fix waits for one of them."
+                f"{max_open()} of the bot's pull requests into {branch} are open: the fix waits for one of them."
             ))
         _delete_branch(repo, head)
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures

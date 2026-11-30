@@ -353,6 +353,16 @@ def test_a_fix_made_for_unstables_code_is_the_one_pushed_there(monkeypatch) -> N
     assert "<details><summary>The fix made on <code>8.0</code></summary>" in body and "diff --git a/x b/x" in body
 
 
+def test_the_cap_is_a_repository_variable(monkeypatch) -> None:
+    gh, _repo = _gh(open_count=upstream.MAX_OPEN)
+    assert upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
+    monkeypatch.setenv(upstream.MAX_OPEN_ENV, " 4 ")
+    assert not upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
+    monkeypatch.setenv(upstream.MAX_OPEN_ENV, "many")
+    with pytest.raises(ValueError, match="AGENT_FIX_UPSTREAM_MAX_OPEN_PRS must be a number, not 'many'"):
+        upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
+
+
 def test_at_the_cap_the_fix_waits(monkeypatch) -> None:
     gh, _repo = _gh(open_count=upstream.MAX_OPEN)
     push = MagicMock()

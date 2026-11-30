@@ -339,6 +339,7 @@ behaviour can be adjusted with these repository variables:
 | `CI_FIX_ISSUES_AUTO_DISPATCH` | unset | Set to `false` to stop the hourly dispatcher from starting fixes for detector issues. |
 | `CI_FIX_ISSUES_MAX_RUNS` | `2` | How many detector issue fixes can run at once. |
 | `CI_FIX_ISSUES_PUBLISH` | `comment` | `comment` posts the patch on the issue; `draft-pr` opens a draft PR. |
+| `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | `3` | How many of the bot's fixes into `unstable` can be open at once. While that many are open, a sweep's CI failures wait. |
 | `CI_AGENT_CLAUDE_MODEL` | unset | Use a different model, for example `opus`. |
 
 `CI_FIX_AGENT_USER` names the separate account; `scripts/ci_fix/job.sh`
