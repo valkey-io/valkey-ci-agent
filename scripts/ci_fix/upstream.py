@@ -46,7 +46,6 @@ logger = logging.getLogger(__name__)
 
 BRANCH_PREFIX = "agent/ci-fix/upstream/"
 MAX_OPEN = 3
-# The repository variable that sets another number, without a change here.
 MAX_OPEN_ENV = "AGENT_FIX_UPSTREAM_MAX_OPEN_PRS"
 # Whose pull requests into the default branch count against ``MAX_OPEN``.
 BOT_LOGIN = f"{APP_LOGIN}[bot]"

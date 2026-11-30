@@ -113,8 +113,6 @@ jobs:
           FRONT_DOOR: ${{ inputs.front_door }}
           REQUEST: ${{ inputs.request }}
           KEY: ${{ inputs.key }}
-          # How many of the bot's fixes into the default branch may be open
-          # at once (3 unless set): a sweep's failure waits while they are.
           AGENT_FIX_UPSTREAM_MAX_OPEN_PRS: ${{ vars.AGENT_FIX_UPSTREAM_MAX_OPEN_PRS }}
         run: |
           python -m scripts.ci_fix.run plan --front-door "${FRONT_DOOR}" \
@@ -337,11 +335,10 @@ jobs:
         shell: bash
         env:
           TARGET_TOKEN: ${{ steps.ci-token.outputs.token || steps.target-token.outputs.token }}
+          AGENT_FIX_UPSTREAM_MAX_OPEN_PRS: ${{ vars.AGENT_FIX_UPSTREAM_MAX_OPEN_PRS }}
           # A detector issue's fix: a patch commented on the issue (the
           # default), or 'draft-pr' (scripts/ci_fix/models.py IssuePublication).
           CI_FIX_ISSUES_PUBLISH: ${{ vars.CI_FIX_ISSUES_PUBLISH }}
-          # Publishing checks the cap on open fixes into the default branch again.
-          AGENT_FIX_UPSTREAM_MAX_OPEN_PRS: ${{ vars.AGENT_FIX_UPSTREAM_MAX_OPEN_PRS }}
         run: |
           set -euo pipefail
           python -m scripts.ci_fix.run publish --plan ci-fix-plan --outcome ci-fix-result
