@@ -1,0 +1,206 @@
+{
+ "pr": {
+  "base": {
+   "ref": "unstable"
+  },
+  "body": "Pull request description.",
+  "created_at": "2024-12-10T14:33:26Z",
+  "draft": false,
+  "head": {
+   "sha": "0000000000000000000000000000000000000001"
+  },
+  "html_url": "https://github.com/valkey-io/valkey/pull/1000",
+  "labels": [
+   {
+    "name": "major-decision-pending"
+   }
+  ],
+  "number": 1000,
+  "title": "Add a new subcommand",
+  "user": {
+   "login": "pr-author",
+   "type": "User"
+  }
+ },
+ "review_comments": [
+  {
+   "author_association": "MEMBER",
+   "body": "Comment text.",
+   "created_at": "2024-12-17T18:34:57Z",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#discussion_r2000",
+   "id": 2000,
+   "user": {
+    "login": "maintainer-1",
+    "type": "User"
+   }
+  },
+  {
+   "author_association": "CONTRIBUTOR",
+   "body": "Comment text.",
+   "created_at": "2024-12-19T02:56:20Z",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#discussion_r2001",
+   "id": 2001,
+   "in_reply_to_id": 2000,
+   "user": {
+    "login": "pr-author",
+    "type": "User"
+   }
+  },
+  {
+   "author_association": "MEMBER",
+   "body": "Comment text.",
+   "created_at": "2024-12-20T22:34:37Z",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#discussion_r2002",
+   "id": 2002,
+   "in_reply_to_id": 2000,
+   "user": {
+    "login": "maintainer-1",
+    "type": "User"
+   }
+  }
+ ],
+ "timeline": [
+  {
+   "committer": {
+    "date": "2024-12-10T14:24:11Z"
+   },
+   "event": "committed",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000"
+  },
+  {
+   "actor": {
+    "login": "codecov[bot]",
+    "type": "Bot"
+   },
+   "author_association": "NONE",
+   "body": "Comment text.",
+   "created_at": "2024-12-10T14:48:22Z",
+   "event": "commented",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#issuecomment-2003",
+   "user": {
+    "login": "codecov[bot]",
+    "type": "Bot"
+   }
+  },
+  {
+   "actor": {
+    "login": "maintainer-1",
+    "type": "User"
+   },
+   "created_at": "2024-12-17T18:34:22Z",
+   "event": "labeled"
+  },
+  {
+   "author_association": "MEMBER",
+   "body": null,
+   "event": "reviewed",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#pullrequestreview-2004",
+   "state": "commented",
+   "submitted_at": "2024-12-17T18:34:57Z",
+   "user": {
+    "login": "maintainer-1",
+    "type": "User"
+   }
+  },
+  {
+   "actor": {
+    "login": "other-user",
+    "type": "User"
+   },
+   "created_at": "2024-12-19T11:34:36Z",
+   "event": "unsubscribed"
+  },
+  {
+   "actor": {
+    "login": "maintainer-2",
+    "type": "User"
+   },
+   "author_association": "MEMBER",
+   "body": "Comment text.",
+   "created_at": "2025-02-02T13:15:38Z",
+   "event": "commented",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#issuecomment-2005",
+   "user": {
+    "login": "maintainer-2",
+    "type": "User"
+   }
+  },
+  {
+   "actor": {
+    "login": "pr-author",
+    "type": "User"
+   },
+   "created_at": "2025-02-02T13:15:39Z",
+   "event": "mentioned"
+  },
+  {
+   "actor": {
+    "login": "pr-author",
+    "type": "User"
+   },
+   "created_at": "2025-02-02T13:15:39Z",
+   "event": "subscribed"
+  },
+  {
+   "actor": {
+    "login": "pr-author",
+    "type": "User"
+   },
+   "author_association": "CONTRIBUTOR",
+   "body": "Comment text.",
+   "created_at": "2025-02-06T09:47:41Z",
+   "event": "commented",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#issuecomment-2006",
+   "user": {
+    "login": "pr-author",
+    "type": "User"
+   }
+  },
+  {
+   "actor": {
+    "login": "pr-author",
+    "type": "User"
+   },
+   "created_at": "2025-02-06T09:47:43Z",
+   "event": "mentioned"
+  },
+  {
+   "actor": {
+    "login": "pr-author",
+    "type": "User"
+   },
+   "created_at": "2025-02-06T09:47:43Z",
+   "event": "subscribed"
+  },
+  {
+   "actor": {
+    "login": "maintainer-2",
+    "type": "User"
+   },
+   "author_association": "MEMBER",
+   "body": "Comment text.",
+   "created_at": "2025-02-07T10:36:24Z",
+   "event": "commented",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#issuecomment-2007",
+   "user": {
+    "login": "maintainer-2",
+    "type": "User"
+   }
+  },
+  {
+   "actor": {
+    "login": "pr-author",
+    "type": "User"
+   },
+   "author_association": "CONTRIBUTOR",
+   "body": "Comment text.",
+   "created_at": "2025-02-10T01:56:00Z",
+   "event": "commented",
+   "html_url": "https://github.com/valkey-io/valkey/pull/1000#issuecomment-2008",
+   "user": {
+    "login": "pr-author",
+    "type": "User"
+   }
+  }
+ ]
+}

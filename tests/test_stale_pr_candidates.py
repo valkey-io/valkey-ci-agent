@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from scripts.stale_pr.candidates import decide, pick_candidates
 from scripts.stale_pr.models import CandidatePolicy, PRActivity
 
@@ -90,14 +92,14 @@ def test_skip_labels_can_be_replaced() -> None:
     assert not _decide(old, labels=["keep"], policy=policy).due
 
 
-def test_keep_request_wins_over_age() -> None:
-    decision = _decide(_activity(code=900, author=900), keep_requested=True)
+def test_pr_the_job_kept_open_is_skipped() -> None:
+    decision = _decide(_activity(code=900, author=900), labels=["AI-Triage:Still-Relevant"])
     assert not decision.due
-    assert decision.reason == "someone asked to keep it open"
+    assert decision.reason == "the job already reviewed it and kept it open"
 
 
 def test_pr_already_waiting_for_a_reply_is_skipped() -> None:
-    decision = _decide(_activity(code=900, author=900), awaiting_reply=True)
+    decision = _decide(_activity(code=900, author=900), labels=["to-be-closed"], job_commented=True)
     assert not decision.due
     assert decision.reason == "already waiting for a reply"
 
@@ -126,3 +128,11 @@ def test_pick_candidates_oldest_first_and_capped() -> None:
 def test_pick_candidates_breaks_ties_by_pr_number() -> None:
     decisions = [_decide(_activity(code=500, author=500), number=n) for n in (9, 3, 5)]
     assert [d.number for d in pick_candidates(decisions, POLICY)] == [3, 5, 9]
+
+
+@pytest.mark.parametrize(("labels", "job_commented"), [
+    pytest.param([], True, id="waiting label removed after the job commented"),
+    pytest.param(["to-be-closed"], False, id="waiting label added by hand"),
+])
+def test_pr_without_both_waiting_label_and_job_comment_is_due(labels: list[str], job_commented: bool) -> None:
+    assert _decide(_activity(code=900, author=900), labels=labels, job_commented=job_commented).due

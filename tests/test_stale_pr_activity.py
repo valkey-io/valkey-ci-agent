@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from scripts.stale_pr.activity import compute_activity
 
 AUTHOR = "contributor"
-MAINTAINERS = {"maintainer", "other-maintainer"}
+# The role GitHub reports for each commenter (author_association).
+ROLES = {"maintainer": "MEMBER", "other-maintainer": "COLLABORATOR", AUTHOR: "CONTRIBUTOR"}
 
 
 def _at(day: str) -> datetime:
@@ -28,7 +29,8 @@ def _commit(day: str, *, parents: int = 1, author_day: str | None = None) -> dic
 
 
 def _comment(day: str, login: str, kind: str = "User") -> dict:
-    return {"event": "commented", "user": _user(login, kind), "created_at": f"{day}T00:00:00Z"}
+    return {"event": "commented", "user": _user(login, kind), "created_at": f"{day}T00:00:00Z",
+            "author_association": ROLES.get(login, "NONE")}
 
 
 def _review(day: str | None, login: str) -> dict:
@@ -36,12 +38,18 @@ def _review(day: str | None, login: str) -> dict:
         "event": "reviewed",
         "user": _user(login),
         "state": "changes_requested",
+        "author_association": ROLES.get(login, "NONE"),
         "submitted_at": f"{day}T00:00:00Z" if day else None,
     }
 
 
+def _review_comment(day: str, login: str) -> dict:
+    return {"id": hash((day, login)), "user": _user(login), "created_at": f"{day}T00:00:00Z",
+            "author_association": ROLES.get(login, "NONE")}
+
+
 def _activity(events: list[dict], **kwargs):
-    return compute_activity(events, author=AUTHOR, is_maintainer=MAINTAINERS.__contains__, **kwargs)
+    return compute_activity(events, author=AUTHOR, **kwargs)
 
 
 def test_dates_split_by_kind() -> None:
@@ -86,9 +94,9 @@ def test_force_push_counts_as_code() -> None:
     assert activity.last_code_at == _at("2023-09-01")
 
 
-def test_merge_from_base_branch_is_not_code() -> None:
+def test_merge_commit_counts_as_code() -> None:
     activity = _activity([_commit("2023-01-01"), _commit("2024-01-01", parents=2)])
-    assert activity.last_code_at == _at("2023-01-01")
+    assert activity.last_code_at == _at("2024-01-01")
 
 
 def test_bot_comments_are_ignored() -> None:
@@ -102,11 +110,6 @@ def test_bot_comments_are_ignored() -> None:
     assert activity.last_author_at is None
 
 
-def test_ignored_logins_are_skipped() -> None:
-    activity = _activity([_comment("2024-01-01", "maintainer")], ignored_logins=["Maintainer"])
-    assert activity.last_maintainer_at is None
-
-
 def test_non_maintainer_comments_do_not_count() -> None:
     activity = _activity([_comment("2024-01-01", "passer-by")])
     assert activity.last_author_at is None
@@ -115,7 +118,7 @@ def test_non_maintainer_comments_do_not_count() -> None:
 
 def test_author_who_is_maintainer_counts_as_author() -> None:
     events = [_comment("2024-01-01", "maintainer")]
-    activity = compute_activity(events, author="maintainer", is_maintainer=MAINTAINERS.__contains__)
+    activity = compute_activity(events, author="maintainer")
     assert activity.last_author_at == _at("2024-01-01")
     assert activity.last_maintainer_at is None
 
@@ -131,13 +134,8 @@ def test_pending_review_is_ignored() -> None:
 
 
 def test_inline_review_comments_count() -> None:
-    activity = _activity([{
-        "event": "line-commented",
-        "comments": [
-            {"user": _user("maintainer"), "created_at": "2023-01-01T00:00:00Z"},
-            {"user": _user(AUTHOR), "created_at": "2023-02-01T00:00:00Z"},
-        ],
-    }])
+    activity = _activity([], review_comments=[_review_comment("2023-01-01", "maintainer"),
+                                              _review_comment("2023-02-01", AUTHOR)])
     assert activity.last_maintainer_at == _at("2023-01-01")
     assert activity.last_author_at == _at("2023-02-01")
 
@@ -166,3 +164,21 @@ def test_dates_are_timezone_aware() -> None:
     activity = _activity([_commit("2023-01-01")])
     assert activity.last_code_at is not None
     assert activity.last_code_at.tzinfo == timezone.utc
+
+
+def test_review_thread_replies_read_separately_count() -> None:
+    activity = _activity(
+        [_comment("2023-01-01", "maintainer")],
+        review_comments=[_review_comment("2024-03-01", AUTHOR), _review_comment("2024-04-01", "other-maintainer")],
+    )
+    assert activity.last_author_at == _at("2024-03-01")
+    assert activity.last_maintainer_at == _at("2024-04-01")
+
+
+def test_maintainer_comes_from_author_association() -> None:
+    events = [
+        {"event": "commented", "user": _user("owner"), "created_at": "2024-01-01T00:00:00Z", "author_association": "owner"},
+        {"event": "commented", "user": _user("contrib"), "created_at": "2024-02-01T00:00:00Z", "author_association": "CONTRIBUTOR"},
+        {"event": "commented", "user": _user("unknown"), "created_at": "2024-03-01T00:00:00Z"},
+    ]
+    assert _activity(events).last_maintainer_at == _at("2024-01-01")

@@ -100,11 +100,17 @@ def test_linked_pull_request_is_not_an_issue() -> None:
     assert build_facts(_pr(), TIMELINE, repo=REPO, issues=issues).linked_issues == ()
 
 
-def test_keep_counts_only_from_author_or_maintainer() -> None:
-    assert not build_facts(_pr(), [*TIMELINE, _commented("2024-07-01", "passer-by", "/keep")], repo=REPO).keep_requested
-    assert build_facts(_pr(), [*TIMELINE, _commented("2024-07-01", "maintainer", "/keep", "MEMBER")], repo=REPO).keep_requested
-    assert build_facts(_pr(), [*TIMELINE, _commented("2024-07-01", "contributor", "thanks\n/keep")], repo=REPO).keep_requested
-    assert not build_facts(_pr(), [*TIMELINE, _commented("2024-07-01", "contributor", "no /keep here")], repo=REPO).keep_requested
+def test_review_thread_replies_are_read_separately() -> None:
+    review_comments = [
+        {"id": 1, "user": _user("maintainer"), "created_at": "2024-08-01T00:00:00Z", "author_association": "MEMBER",
+         "body": "nit", "html_url": "https://github.com/r/1"},
+        {"id": 2, "user": _user("contributor"), "created_at": "2024-09-01T00:00:00Z",
+         "author_association": "CONTRIBUTOR", "body": "fixed", "html_url": "https://github.com/r/2"},
+    ]
+    facts = build_facts(_pr(), TIMELINE, repo=REPO, review_comments=review_comments)
+    assert facts.activity.last_author_at == datetime(2024, 9, 1, tzinfo=timezone.utc)
+    assert facts.activity.last_maintainer_at == datetime(2024, 8, 1, tzinfo=timezone.utc)
+    assert [c.url for c in facts.comments if c.kind == "review-comment"] == ["https://github.com/r/1", "https://github.com/r/2"]
 
 
 def test_job_comment_found_by_marker_from_agent_only() -> None:
@@ -136,7 +142,7 @@ def test_fetch_facts_reads_pr_timeline_and_linked_issue() -> None:
     timelines = {42: TIMELINE, 10: [_xref(99, pr=True, state="open")]}
     gh_repo = SimpleNamespace(
         full_name=REPO,
-        get_pull=lambda n: SimpleNamespace(raw_data=_pr()),
+        get_pull=lambda n: SimpleNamespace(raw_data=_pr(), get_review_comments=lambda: []),
         get_issue=lambda n: SimpleNamespace(
             raw_data={"number": n, "title": "Need stats", "state": "open"},
             get_timeline=lambda: [event(e) for e in timelines[n]],
@@ -145,3 +151,23 @@ def test_fetch_facts_reads_pr_timeline_and_linked_issue() -> None:
     facts = fetch_facts(gh_repo, 42)
     assert facts.maintainers == ("maintainer",)
     assert facts.linked_issues[0].other_open_prs == (99,)
+
+
+def test_recorded_responses_of_a_real_pr() -> None:
+    """A real PR's responses, with names and text replaced: its review comments are missing from the timeline."""
+    import json
+    from pathlib import Path
+
+    data = json.loads((Path(__file__).parent / "fixtures" / "stale_pr" / "recorded_pr.json").read_text())
+    without = build_facts(data["pr"], data["timeline"], repo=REPO)
+    assert [c for c in without.comments if c.kind == "review-comment"] == []
+
+    facts = build_facts(data["pr"], data["timeline"], repo=REPO, review_comments=data["review_comments"])
+    assert facts.author == "pr-author"
+    assert facts.maintainers == ("maintainer-1", "maintainer-2")
+    assert [(c.author, c.created_at.date().isoformat()) for c in facts.comments if c.kind == "review-comment"] == [
+        ("maintainer-1", "2024-12-17"), ("pr-author", "2024-12-19"), ("maintainer-1", "2024-12-20"),
+    ]
+    assert facts.activity.last_code_at == datetime(2024, 12, 10, 14, 24, 11, tzinfo=timezone.utc)
+    assert facts.activity.last_author_at == datetime(2025, 2, 10, 1, 56, tzinfo=timezone.utc)
+    assert facts.activity.last_maintainer_at == datetime(2025, 2, 7, 10, 36, 24, tzinfo=timezone.utc)

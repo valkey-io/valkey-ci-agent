@@ -5,10 +5,10 @@ A pull request is a candidate when it has had no new code for a long time
 maintainer for a shorter time (six months by default). A PR that never had
 a commit or comment of that kind is measured from when it was opened.
 
-A PR is skipped, whatever its age, when it has a skip label, when someone
-asked to keep it open, or when the job is already waiting on it: it asked
-the author and the 30-day notice is running, or it asked a maintainer to
-decide. Those PRs are followed up separately, not reviewed again.
+A PR is skipped, whatever its age, when it has a skip label (a maintainer's
+way to keep it open), when the job already reviewed it and kept it open, or
+when the job is already waiting on it: it commented and the PR still has the
+waiting label. Those PRs are followed up separately, not reviewed again.
 
 These are pure rules over facts the caller has already fetched; nothing here
 calls GitHub.
@@ -30,8 +30,7 @@ def decide(
     labels: Iterable[str],
     now: datetime,
     policy: CandidatePolicy,
-    keep_requested: bool = False,
-    awaiting_reply: bool = False,
+    job_commented: bool = False,
 ) -> CandidateDecision:
     """Return whether PR *number* is due for review under *policy*."""
     last_code = activity.last_code_at or opened_at
@@ -45,9 +44,9 @@ def decide(
     matched = sorted(label for label in labels if label.casefold() in skip)
     if matched:
         return result(False, f"has skip label {', '.join(matched)}")
-    if keep_requested:
-        return result(False, "someone asked to keep it open")
-    if awaiting_reply:
+    if _has_label(labels, policy.kept_label):
+        return result(False, "the job already reviewed it and kept it open")
+    if job_commented and _has_label(labels, policy.waiting_label):
         return result(False, "already waiting for a reply")
 
     code_days = (now - last_code).days
@@ -63,6 +62,10 @@ def pick_candidates(decisions: Iterable[CandidateDecision], policy: CandidatePol
     """The due PRs, oldest activity first, at most ``policy.max_per_run`` of them."""
     due = sorted((d for d in decisions if d.due), key=lambda d: (d.last_activity_at, d.number))
     return due[: policy.max_per_run]
+
+
+def _has_label(labels: Iterable[str], name: str) -> bool:
+    return bool(name) and any(label.casefold() == name.casefold() for label in labels)
 
 
 def _newest(*dates: datetime | None) -> datetime | None:

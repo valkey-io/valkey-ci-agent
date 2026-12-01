@@ -20,6 +20,18 @@ class PRActivity:
 
 
 @dataclass(frozen=True)
+class CommentActivity:
+    """One comment or review, with what is needed to tell whose activity it is."""
+
+    login: str
+    # GitHub's user type, "Bot" for bots.
+    user_type: str
+    # GitHub's author_association: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...
+    association: str
+    at: datetime
+
+
+@dataclass(frozen=True)
 class CandidatePolicy:
     """Per-repository settings for picking candidates."""
 
@@ -27,6 +39,10 @@ class CandidatePolicy:
     days_without_comments: int = 180
     # Labels that tell the job to leave a PR alone, compared case-insensitively.
     skip_labels: frozenset[str] = frozenset({"do-not-close", "to-be-merged"})
+    # The label the job adds to a PR it reviewed and kept open so same PRs won't be picked again.
+    kept_label: str = "ai-triage:still-relevant"
+    # The label the job adds while it waits for the author to answer its comment.
+    waiting_label: str = "to-be-closed"
     max_per_run: int = 10
 
 
@@ -182,7 +198,5 @@ class PRFacts:
     changes_requested_by: tuple[str, ...]
     linked_issues: tuple[LinkedIssue, ...]
     cross_references: tuple[CrossReference, ...]
-    # The author or a maintainer commented ``/keep``.
-    keep_requested: bool
     # The job already posted its comment on this PR.
     job_comment_url: str | None
