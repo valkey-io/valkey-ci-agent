@@ -673,7 +673,8 @@ def test_cleanly_added_test_is_ported_to_branch_native_test(tmp_path: Path) -> N
     assert _git(tmp_path, "log", "-1", "--format=%s") == (
         "Adapt tests for target branch"
     )
-    assert "Signed-off-by:" not in _git(
+    # The agent's own commit is signed off as its committer (the App, in a sweep).
+    assert "Signed-off-by: Test <test@example.com>" in _git(
         tmp_path,
         "log",
         "-1",
@@ -1013,7 +1014,8 @@ def test_validation_repair_retains_commit_when_only_unmapped_test_remains(
     assert [resolution.path for resolution in outcome.resolutions] == [
         "src/networking.c"
     ]
-    assert "Signed-off-by:" not in _git(
+    # The agent's own commit is signed off as its committer (the App, in a sweep).
+    assert "Signed-off-by: Test <test@example.com>" in _git(
         tmp_path,
         "log",
         "-1",

@@ -20,11 +20,10 @@ from scripts.common.git_clone import shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging
 from scripts.common.proc import (
-    BOT_EMAIL,
-    BOT_NAME,
     build_approved_patch,
     git_output,
     run_git,
+    set_commit_identity,
     worktree_changed_paths,
 )
 from scripts.release_notes.review import (
@@ -208,8 +207,7 @@ def publish_patch(
         if git_output(str(repo_dir), "diff", "--cached", "--summary", "HEAD").strip():
             raise ReviewRefused("approved patch changed a file mode")
 
-        run_git(str(repo_dir), "config", "user.name", BOT_NAME)
-        run_git(str(repo_dir), "config", "user.email", BOT_EMAIL)
+        set_commit_identity(str(repo_dir))
         run_git(
             str(repo_dir),
             "commit",

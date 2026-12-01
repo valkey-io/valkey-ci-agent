@@ -59,6 +59,7 @@ from scripts.backport.sweep_validation import (
     validate_backport_branch,
 )
 from scripts.common.git_auth import GitAuth
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
 
 
@@ -71,8 +72,9 @@ def _candidate_apply_process(fake_run):
             ["git", "ls-files", "--others", "--exclude-standard", "-z"],
         ):
             return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
-        if cmd[:6] == [
-            "git", "-c", "core.editor=true", "commit", "--amend", "--no-edit",
+        if cmd[:8] == [
+            "git", "-c", "core.editor=true", "-c", "trailer.ifexists=addIfDifferent",
+            "commit", "--amend", "--no-edit",
         ]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return fake_run(cmd, **kwargs)
@@ -1726,10 +1728,36 @@ def test_clone_target_branch_invokes_git_clone_without_destination_cwd(
         },
     )
     assert "cwd" not in calls[0][1]
-    assert [cmd for cmd, _ in calls[1:]] == [
-        ["git", "config", "user.name", sweep_git.BOT_NAME],
-        ["git", "config", "user.email", sweep_git.BOT_EMAIL],
+    # The App is the author and committer of what is committed there.
+    assert [cmd[-3:] for cmd, _ in calls[1:]] == [
+        ["config", "user.name", COMMIT_NAME],
+        ["config", "user.email", COMMIT_EMAIL],
     ]
+
+
+def test_a_sweep_branch_from_before_sign_offs_is_signed_off_once(tmp_path):
+    """Only a branch with an unsigned commit is rebased with --signoff, which rewrites every commit."""
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q", "-b", "8.1")
+    sweep_git.set_commit_identity(str(tmp_path))
+    git("commit", "-q", "--allow-empty", "-m", "release")
+    git("checkout", "-q", "-b", "agent/backport/sweep/8.1")
+    git("commit", "-q", "--allow-empty", "-m", f"New backport (#2)\n\nBackport-Source-PR: 2\n{SIGN_OFF}")
+    assert not sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
+
+    git("commit", "-q", "--allow-empty", "-m", "Old backport (#1)\n\nSigned-off-by: A <a@x>\nBackport-Source-PR: 1")
+    assert sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
+
+    git("rebase", "-q", "--signoff", "--keep-empty", "8.1")
+    assert not sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
+    # Each commit has the sign-off once, and still names its source PR.
+    assert git("log", "--format=%B", "8.1..HEAD").count(SIGN_OFF) == 2
+    messages = git("log", "--format=%B%x00", "8.1..HEAD").split("\0")
+    assert sweep_git.pr_numbers_from_commit_messages(messages) == {1, 2}
 
 
 @pytest.mark.parametrize(
@@ -3868,6 +3896,7 @@ def test_repair_validation_failure_invokes_edit_only_agent(monkeypatch):
     assert ("add", "src/a.c") in git_calls
     assert (
         "commit",
+        "-s",
         "-m",
         "Repair backport validation failure",
     ) in git_calls

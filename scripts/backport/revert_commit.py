@@ -54,7 +54,7 @@ def revert_commit(
 
         subject = _git(repo_dir, "log", "-1", "--format=%s", commit_sha)
         revert = subprocess.run(
-            ["git", "revert", "--no-edit", commit_sha],
+            ["git", "revert", "--no-edit", "-s", commit_sha],
             cwd=repo_dir, capture_output=True, text=True, env=env,
         )
         if revert.returncode != 0:

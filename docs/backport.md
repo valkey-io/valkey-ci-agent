@@ -37,8 +37,14 @@ The agent then pushes the branch and opens a pull request into the release
 branch, or updates the one that is already open. The PR description lists
 what was applied and has a "Needs attention" section explaining anything that
 was skipped or failed. When Claude resolved a conflict, the PR gets the
-`ai-resolved-conflicts` label so reviewers know to look closely. Backport
-commits carry a DCO sign-off.
+`ai-resolved-conflicts` label so reviewers know to look closely.
+
+Every commit the agent makes, here and in its other pull requests, is
+committed and signed off by `valkeyrie-ops[bot]`, the GitHub App it runs as. A
+backport keeps its upstream author and any sign-off it had, and gets the
+App's as well, so the DCO check passes whatever the upstream commit carried.
+An open sweep branch from before this is signed off the next time it is
+rebased.
 
 Once a maintainer merges the PR, the work is done. Within the hour, another
 job notices that the commits are now on the release branch and moves their
@@ -113,8 +119,8 @@ Every hour it waits until all the CI runs on a PR's latest commit have
 finished, then picks one failed job it hasn't tried yet and hands it to the
 [CI fix bot](ci-fix.md). On any PR but a sweep PR, the fix is pushed as a new
 commit on top, and the PR's CI runs again. The bot never rewrites that
-branch, and doesn't add a DCO sign-off to its commits, so a maintainer
-certifies the change when they merge it.
+branch. Its commit carries the App's DCO sign-off, and a maintainer adds
+their own when they merge it.
 
 A sweep PR carries only backports, and its failures are fixed on unstable
 first when they can be. When a PR into unstable already fixes the failure, the
@@ -128,7 +134,9 @@ with its setup and build, or the bot's runner when that job cannot host a fix
 applies and passes, or else the agent's own version of it for unstable's code,
 which is checked and reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
-and is opened as a PR into unstable from `agent/ci-fix/upstream/<test>`. The sweep PR is told to backport it once
+and is opened as a PR into unstable from `agent/ci-fix/upstream/<test>`. Its
+commit carries the App's DCO sign-off, and a maintainer adds their own before
+it merges. The sweep PR is told to backport it once
 it merges, and the job is left alone until then. When the agent finds that
 unstable needs no fix, because its code differs, the fix is the release
 branch's own and goes to the CI-sweep PR, which says why. When no fix for

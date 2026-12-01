@@ -265,7 +265,7 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
         "---",
         "",
         "<sub>Prepared by the CI-fix bot, which never merges. This PR's CI and a maintainer's review decide. "
-        "Its commit has no DCO sign-off: whoever takes the change over signs it off.</sub>",
+        "Its commit carries the bot's DCO sign-off: a maintainer adds their own before it merges.</sub>",
     ]
     return "\n".join(lines)
 

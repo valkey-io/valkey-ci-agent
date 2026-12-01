@@ -110,6 +110,18 @@ def test_git_failure_message_carries_stderr_and_subcommand(tmp_path):
     assert "no-such-ref" in message or "not a git repository" in message
 
 
+def test_the_app_authors_and_signs_off_a_commit(tmp_path):
+    """``commit -s`` under the commit identity writes exactly ``SIGN_OFF``, which sweeps look for."""
+    from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
+
+    run_git(str(tmp_path), "init", "-q")
+    proc.set_commit_identity(str(tmp_path))
+    run_git(str(tmp_path), "commit", "-q", "--allow-empty", "-s", "-m", "a fix")
+
+    assert git_output(str(tmp_path), "log", "-1", "--format=%an <%ae>").strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
+    assert git_output(str(tmp_path), "log", "-1", "--format=%B").strip() == f"a fix\n\n{SIGN_OFF}"
+
+
 def test_git_subcommand_skips_config_flags():
     from scripts.common.proc import git_subcommand
 

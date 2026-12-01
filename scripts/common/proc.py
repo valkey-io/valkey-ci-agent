@@ -7,7 +7,7 @@ import subprocess
 from typing import NoReturn
 
 # Re-exported for existing importers; canonical definition lives in identity.py.
-from scripts.common.identity import BOT_EMAIL, BOT_NAME  # noqa: F401
+from scripts.common.identity import BOT_NAME, COMMIT_EMAIL, COMMIT_NAME  # noqa: F401
 
 
 class GitCommandError(subprocess.CalledProcessError):
@@ -138,6 +138,16 @@ def run_git(
     if result.returncode != 0:
         _raise_git_failure(result)
     return result
+
+
+def set_commit_identity(repo_dir: str) -> None:
+    """Make the App the author and committer of the commits made in ``repo_dir``.
+
+    Each of them is also signed off as the App: ``commit -s`` and its like for
+    a new commit, ``identity.SIGN_OFF`` as a trailer for an amended one.
+    """
+    run_git(repo_dir, "config", "user.name", COMMIT_NAME)
+    run_git(repo_dir, "config", "user.email", COMMIT_EMAIL)
 
 
 # Disable repo-controlled code execution paths. The working tree is untrusted

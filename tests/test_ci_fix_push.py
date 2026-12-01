@@ -14,6 +14,7 @@ from scripts.ci_fix.models import (
     TargetKind,
 )
 from scripts.ci_fix.push import PushFailed, PushRefused, commit_message, fit_subject, push_candidate
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -174,7 +175,9 @@ def test_patch_is_committed_to_the_existing_branch_with_an_exact_parent(
     assert _git(remote, "rev-parse", "agent/backport/sweep/9.0").strip() == pushed
     assert _git(remote, "rev-parse", f"{pushed}^").strip() == head_sha
     assert _git(remote, "show", f"{pushed}:fix.txt") == "the fix\n"
-    assert "Signed-off-by:" not in _git(remote, "log", "-1", "--format=%B", pushed)
+    # The App is the author of the bot's fix, and signs it off.
+    assert _git(remote, "log", "-1", "--format=%an <%ae>", pushed).strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
+    assert _git(remote, "log", "-1", "--format=%B", pushed).rstrip().endswith(SIGN_OFF)
 
 
 def test_a_suggestion_target_is_never_pushed() -> None:
@@ -338,6 +341,9 @@ def test_port_preserves_the_merged_commit_author(
     body = _git(remote, "log", "-1", "--format=%B", pushed)
     assert "Signed-off-by: Real Author" in body
     assert "cherry picked from commit" in body
+    # The App commits the cherry-pick, and the DCO check takes its sign-off.
+    assert _git(remote, "log", "-1", "--format=%cn <%ce>", pushed).strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
+    assert body.rstrip().endswith(SIGN_OFF)
 
 
 def test_port_must_be_merged_on_the_default_branch(
@@ -579,7 +585,9 @@ def test_a_later_fix_goes_on_top_of_the_ci_sweep_fixes_rebuilt_on_the_sweeps_hea
     first = push_candidate(
         _candidate(_patch_for(tmp_path, head_sha, remote)), _sweep_target(head_sha), git_env={}, trailers=_TRAILERS,
     )
-    assert _git(remote, "log", "-1", "--format=%B", first).rstrip().endswith("\n\n" + "\n".join(_TRAILERS))
+    # The fix's trailers, then the App's sign-off.
+    message = _git(remote, "log", "-1", "--format=%B", first).rstrip()
+    assert message.endswith("\n\n" + "\n".join((*_TRAILERS, SIGN_OFF)))
     newer = _advance(tmp_path, remote, "agent/backport/sweep/9.0", "backport.txt", "a backport\n")
     patch = _patch_for(tmp_path, newer, remote, path="other.txt")
 

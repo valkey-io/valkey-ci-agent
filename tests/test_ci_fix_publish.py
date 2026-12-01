@@ -603,8 +603,11 @@ def test_a_daily_draft_closes_its_issue():
 
     failure = Failure("o/r", 1, "a" * 40, 2, "job", base_branch="unstable", issue_number=9, source=Source.DAILY)
     target = FixTarget(TargetKind.DRAFT_PR, "o/r", branch="agent/ci-fix/x")
-    body = publish_mod._draft_body(FixTask(failure, target, FixPolicy.GENERAL), None)
+    task = FixTask(failure, target, FixPolicy.GENERAL)
+    body = publish_mod._draft_body(task, None)
     assert body.startswith("Fixes #9\n\n") and "[See the run](https://github.com/o/r/actions/runs/1)" in body
+    signed = "carries the bot's DCO sign-off: a maintainer adds their own before it merges."
+    assert signed not in body and signed in publish_mod._draft_body(task, _candidate())
 
 
 def test_a_draft_closes_only_its_own_issue_and_mentions_the_ones_it_touched():

@@ -424,6 +424,7 @@ def repair_validation_failure_with_claude(
         run_git(
             repo_dir,
             "commit",
+            "-s",
             "-m",
             "Repair backport validation failure",
         )
@@ -495,6 +496,7 @@ def repair_validation_failure_with_claude(
                 run_git(
                     repo_dir,
                     "commit",
+                    "-s",
                     "-m",
                     "Repair backport validation failure",
                 )
@@ -677,6 +679,7 @@ def adapt_added_tests_for_target(
         run_git(
             repo_dir,
             "commit",
+            "-s",
             "-m",
             "Adapt tests for target branch",
         )

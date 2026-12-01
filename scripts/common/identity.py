@@ -3,10 +3,10 @@
 Two GitHub accounts drive the agent and both are defined here so no workflow
 hardcodes its own copy:
 
-- ``valkeyrie-bot``: the manual-dispatch bot. Its ``[bot]`` login and noreply
-  email author every agent-made commit.
+- ``valkeyrie-bot``: the manual-dispatch bot.
 - ``valkeyrie-ops``: the GitHub App that opens PRs (sweeps, release cuts) and
-  drives the comment poller.
+  drives the comment poller. Every commit the agent makes is its commit, with
+  its DCO sign-off.
 """
 
 from __future__ import annotations
@@ -15,6 +15,12 @@ from __future__ import annotations
 BOT_LOGIN = "valkeyrie-bot"
 APP_LOGIN = "valkeyrie-ops"
 
-# Commit author identity for agent-authored commits.
 BOT_NAME = f"{BOT_LOGIN}[bot]"
-BOT_EMAIL = f"3692572+{BOT_LOGIN}[bot]@users.noreply.github.com"
+
+# Commit identity (``proc.set_commit_identity``): the App is the author of a
+# commit the agent writes and the committer of one it cherry-picks, reverts
+# or rebases, and signs each of them off. The DCO check takes a sign-off from
+# a commit's author or its committer.
+COMMIT_NAME = f"{APP_LOGIN}[bot]"
+COMMIT_EMAIL = f"284117741+{APP_LOGIN}[bot]@users.noreply.github.com"
+SIGN_OFF = f"Signed-off-by: {COMMIT_NAME} <{COMMIT_EMAIL}>"

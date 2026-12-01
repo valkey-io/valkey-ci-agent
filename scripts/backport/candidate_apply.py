@@ -44,6 +44,7 @@ from scripts.backport.sweep_git import (
     untracked_paths,
 )
 from scripts.backport.validation import select_validation_commands
+from scripts.common.identity import SIGN_OFF
 from scripts.common.logging_utils import compact_log_value, log_highlight
 
 logger = logging.getLogger(__name__)
@@ -787,17 +788,25 @@ def _add_source_pr_trailer(
     *,
     run_process: RunProcess = subprocess.run,
 ) -> str:
-    """Persist source-PR identity independently of repository merge style."""
+    """Persist source-PR identity independently of repository merge style.
+
+    The same amend signs the backport off as the App, last. Neither trailer
+    is added to a message that already has it.
+    """
     result = run_process(
         [
             "git",
             "-c",
             "core.editor=true",
+            "-c",
+            "trailer.ifexists=addIfDifferent",
             "commit",
             "--amend",
             "--no-edit",
             "--trailer",
             f"Backport-Source-PR: {source_pr_number}",
+            "--trailer",
+            SIGN_OFF,
         ],
         cwd=repo_dir,
         capture_output=True,

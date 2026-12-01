@@ -310,6 +310,7 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
     body = kwargs["body"]
     assert "`Replica keeps its shard_id` failed in `test-ubuntu-jemalloc` on `8.0`" in body
     assert "It passed 40 loops there." in body
+    assert "carries the bot's DCO sign-off: a maintainer adds their own before it merges." in body
 
 
 def test_the_agents_notes_are_shown_as_the_release_branchs(monkeypatch) -> None:
