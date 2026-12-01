@@ -16,6 +16,7 @@ from github import GithubException
 from scripts.agent_fix import run
 from scripts.agent_fix.change import UnexpectedCrash
 from scripts.agent_fix.ci_job import JOB_MINUTES, JobCommands, JobSpec, setup_script
+from scripts.agent_fix.comment import render_result
 from scripts.agent_fix.models import (
     CandidateAction,
     FailedTest,
@@ -156,6 +157,41 @@ def test_a_failure_its_job_cannot_host_is_fixed_on_the_bots_runner(front_door, w
     assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": "", "push_repo": ""}
     assert (tmp_path / run.PLAN_FILE).exists()
     assert not (tmp_path / run.JOB_FILE).exists()
+
+
+def test_a_job_that_failed_in_its_setup_is_refused_at_the_plan_not_replayed(front_door, workflows, tmp_path):
+    """Weekly ran unstable's test-ubuntu-system-jemalloc-tls-no-tls on 7.2, whose Makefile has no system-jemalloc:
+    its `check allocator` step failed before any test, and the replay would fail the same way every hour."""
+    plan = _pr_plan("test-ubuntu-jemalloc")
+    failure = replace(plan.task.failure, source=Source.DAILY, workflow="weekly", workflow_sha="f" * 40,
+                      failed_step="Install gtest")
+    front_door.planned = replace(plan, task=replace(plan.task, failure=failure))
+
+    outputs = _plan(tmp_path, front_door.planned)
+
+    # Reported through the front door, like a fix the engine declines: its comment retires the job.
+    assert outputs == {"mode": "done", "action": "refused"}
+    (result,) = front_door.reported
+    assert result.kind is ResultKind.REFUSED and result.task == front_door.planned.task
+    assert render_result(result) == (
+        "No fix for `test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)). "
+        "The job failed in its setup step `Install gtest`, before its tests. "
+        "That step is the workflow's or the branch's to fix, not a test failure the bot fixes."
+    )
+    # Nothing for a fix job to run; the plan stays as the attempt's record.
+    assert not (tmp_path / run.JOB_FILE).exists() and not (tmp_path / run.SETUP_FILE).exists()
+    assert (tmp_path / run.PLAN_FILE).exists()
+
+
+def test_a_job_that_failed_in_its_build_or_tests_is_fixed_as_before(front_door, workflows, tmp_path):
+    for failed_step in ("make", "test"):
+        plan = _pr_plan("test-ubuntu-jemalloc")
+        failure = replace(plan.task.failure, source=Source.DAILY, workflow="weekly", workflow_sha="f" * 40,
+                          failed_step=failed_step)
+        front_door.planned = replace(plan, task=replace(plan.task, failure=failure))
+
+        assert _plan(tmp_path, front_door.planned)["mode"] == "job"
+        assert front_door.reported == []
 
 
 def test_a_workflow_that_cannot_be_read_falls_back_to_the_bots_runner(front_door, monkeypatch, tmp_path):

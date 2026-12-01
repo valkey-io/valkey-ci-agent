@@ -10,16 +10,16 @@ from pathlib import Path
 import pytest
 
 from scripts.agent_fix import ci_job
-from scripts.agent_fix.ci_job import Checkout, JobCommands, JobSpec, Step, Unsupported
+from scripts.agent_fix.ci_job import Checkout, JobCommands, JobSpec, SetupFailure, Step, Unsupported
 
 # Valkey's own workflows, as of unstable 0704408 (2026-10).
 FIXTURES = Path(__file__).parent / "fixtures" / "valkey_workflows"
 SHA = "f" * 40
 
 
-def _resolve(source: str, name: str, *, scheduled: bool = True) -> JobSpec:
+def _resolve(source: str, name: str, *, scheduled: bool = True, failed_step: str = "") -> JobSpec:
     return ci_job.resolve(source, name, scheduled=scheduled, repository="valkey-io/valkey", sha=SHA,
-                          ref="refs/heads/unstable")
+                          ref="refs/heads/unstable", failed_step=failed_step)
 
 
 # --- expressions --------------------------------------------------------------
@@ -180,6 +180,37 @@ def test_a_name_no_job_runs_as_is_unsupported():
     with pytest.raises(Unsupported):  # two jobs run as it
         _resolve(DAILY.replace("  notify-about-job-results:\n", "  other:\n    name: test-ubuntu-jemalloc\n"),
                  "test-ubuntu-jemalloc")
+
+
+# 7.2's weekly run of unstable's daily.yml: a check between the build and the tests.
+_CHECKED = DAILY.replace(
+    "      - name: make\n        run: make\n",
+    "      - name: make\n        run: make MALLOC=system-jemalloc\n"
+    "      - name: check allocator\n        run: |\n          ldd src/valkey-server | grep libjemalloc\n",
+)
+
+
+def test_a_job_that_failed_in_a_setup_step_before_its_tests_is_a_setup_failure():
+    with pytest.raises(SetupFailure, match="setup step `check allocator`, before its tests") as raised:
+        _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step="check allocator")
+    assert not isinstance(raised.value, Unsupported)  # the bot's runner is no fallback
+    # A step without a name, as GitHub names it in the run's jobs.
+    with pytest.raises(SetupFailure):
+        _resolve(_CHECKED, "test-ubuntu-jemalloc",
+                 failed_step="Run cd libbacktrace && ./configure && make && sudo make install")
+
+
+@pytest.mark.parametrize("failed_step", [
+    "make",  # a build break is what the fix is for
+    "test",  # the tests: the failure is in the job log
+    "backward compatibility tests with OSS Redis 7.0",
+    "Upload test failures",  # after the tests, never replayed
+    "",  # the front door does not know the step
+])
+def test_a_failure_anywhere_but_a_setup_step_resolves_as_before(failed_step):
+    assert _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=failed_step).commands.build == (
+        "make MALLOC=system-jemalloc"
+    )
 
 
 _MATRIX = DAILY.replace(

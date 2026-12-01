@@ -19,6 +19,8 @@ runs repeat. Anything this module does not follow exactly (a step of another kin
 reads secrets or another step's outputs, a matrix it cannot enumerate) raises
 :class:`Unsupported`: then no job can host the fix, which is prepared on the
 bot's own runner instead. A job is never run in a way GitHub would not run it.
+A job whose own failure was in one of those setup steps has no test failure
+to fix (:class:`SetupFailure`): the fix is refused instead.
 """
 
 from __future__ import annotations
@@ -39,6 +41,14 @@ JOB_MINUTES = 350
 
 class Unsupported(ValueError):
     """The workflow does something a fix job cannot repeat exactly."""
+
+
+class SetupFailure(ValueError):
+    """The job failed in one of its setup steps, before its tests: there is no test failure to fix.
+
+    Not :class:`Unsupported`: the bot's own runner could not fix it either,
+    and replaying the setup would only fail the same step again.
+    """
 
 
 @dataclass(frozen=True)
@@ -97,13 +107,22 @@ def workflow_source(gh: Any, repository: str, workflow: str, ref: str) -> str:
     return str(contents.decoded_content.decode("utf-8"))
 
 
-def resolve(source: str, job_name: str, *, scheduled: bool, repository: str, sha: str, ref: str) -> JobSpec:
+def resolve(
+    source: str, job_name: str, *, scheduled: bool, repository: str, sha: str, ref: str, failed_step: str = "",
+) -> JobSpec:
     """The job instance of workflow ``source`` that ran as ``job_name``.
 
     The run was a scheduled one or a pull request's, in ``repository`` at
     ``sha`` and ``ref``: that is the ``github`` context its expressions read.
     Dispatch inputs are empty, as in both runs. Any other ``github`` property
     is unknown, and reading it is :class:`Unsupported`.
+
+    ``failed_step`` is the job's first failed step, as GitHub names it, when
+    the run's jobs snapshot told it. One of the setup steps the fix job
+    replays, other than ``make``, is :class:`SetupFailure`: a build break is
+    what the fix is for, and a test failure is found in the job log, but a
+    failed install or check before the tests is the workflow's or the
+    branch's, and the replay would stop at the same step.
     """
 
     def github(job_id: str) -> dict[str, Any]:
@@ -145,7 +164,16 @@ def resolve(source: str, job_name: str, *, scheduled: bool, repository: str, sha
     job_id, job, entry = found[0]
     context = {"github": github(job_id), "inputs": {}, "matrix": entry}
     workflow_env = _env(workflow.get("env"), context)
-    return _spec(job_id, job_name, job, {**context, "env": workflow_env})
+    spec = _spec(job_id, job_name, job, {**context, "env": workflow_env})
+    # GitHub names a step without a name "Run <its first line>"; _label leaves "Run " out.
+    if failed_step and any(
+        failed_step in (step.name, f"Run {step.name}") for step in spec.steps if step.name != "make"
+    ):
+        raise SetupFailure(
+            f"the job failed in its setup step `{failed_step}`, before its tests. That step is the "
+            "workflow's or the branch's to fix, not a test failure the bot fixes"
+        )
+    return spec
 
 
 # --- the matrix, and the job's display name -----------------------------------

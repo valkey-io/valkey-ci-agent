@@ -727,6 +727,20 @@ def test_the_plan_for_a_weekly_failure_replays_the_scheduled_job_on_the_sweep_he
     assert task.target.branch == "agent/backport/sweep/9.0" and task.target.expected_sha == _HEAD
 
 
+def test_the_plan_carries_the_jobs_failed_step_for_the_resolver_to_refuse_a_setup_failure(monkeypatch) -> None:
+    """7.2's test-ubuntu-system-jemalloc-tls-no-tls failed in `check allocator`, before its tests (run 46738403527)."""
+    job = FailedJob("run-daily-for-release-branches (9.0) / test-ubuntu-system-jemalloc-tls-no-tls", id=75,
+                    failed_step="check allocator")
+    target = replace(_target(_pr(), job=job), run=_weekly_run(), release_run=True)
+
+    task = _plan(monkeypatch, target).task
+
+    assert task.failure.job_name == "test-ubuntu-system-jemalloc-tls-no-tls"
+    assert task.failure.failed_step == "check allocator"
+    # A job the snapshot said nothing about leaves it empty, and the plan unchanged.
+    assert _plan(monkeypatch, _target(_pr())).task.failure.failed_step == ""
+
+
 def test_the_pull_requests_own_failure_comes_before_the_release_branchs(monkeypatch) -> None:
     target, reason, gh = _select_weekly(monkeypatch, runs=[_run()])
 

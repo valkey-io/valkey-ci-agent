@@ -127,6 +127,30 @@ def test_failed_jobs_are_a_thin_filter_over_the_raw_snapshot(monkeypatch):
     )
 
 
+def test_a_failed_job_names_its_first_failed_step_when_the_snapshot_has_steps():
+    """Weekly's test-ubuntu-system-jemalloc-tls-no-tls on 7.2 failed in `check allocator`, before its tests."""
+    steps = [
+        SimpleNamespace(name="make", conclusion="success"),
+        SimpleNamespace(name="check allocator", conclusion="failure"),
+        SimpleNamespace(name="testprep", conclusion="skipped"),
+        SimpleNamespace(name="test", conclusion="skipped"),
+    ]
+    jobs = [
+        SimpleNamespace(id=1, name="test-ubuntu-system-jemalloc-tls-no-tls", conclusion="failure", steps=steps),
+        SimpleNamespace(id=2, name="timed out", conclusion="timed_out",
+                        steps=[SimpleNamespace(name="test", conclusion="timed_out")]),
+        SimpleNamespace(id=3, name="no steps", conclusion="failure"),
+        SimpleNamespace(id=4, name="steps unread", conclusion="failure", steps=None),
+    ]
+
+    assert github_runs.failed_jobs(jobs) == [
+        FailedJob("test-ubuntu-system-jemalloc-tls-no-tls", 1, failed_step="check allocator"),
+        FailedJob("timed out", 2, failed_step="test"),
+        FailedJob("no steps", 3),
+        FailedJob("steps unread", 4),
+    ]
+
+
 def test_current_head_loader_filters_locally_and_collapses_old_runs():
     old = SimpleNamespace(
         id=10,

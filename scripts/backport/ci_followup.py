@@ -405,6 +405,7 @@ def plan_request(
         # Those jobs are the ones of the commit the run was started on, the
         # default branch's: a release branch's own workflow may lack them.
         workflow_sha=str(getattr(target.run, "head_sha", "") or "") if target.release_run else "",
+        failed_step=selected_job.failed_step,
     )
     task = FixTask(
         failure=failure,

@@ -51,7 +51,7 @@ from github import Auth, Github, GithubException
 from scripts.agent_fix import comment, issue_dispatch, issues, labelled, review, upkeep, upstream
 from scripts.agent_fix import main as pr_command
 from scripts.agent_fix.change import UnexpectedCrash, prepare_change, prepare_own_fix, prepare_review
-from scripts.agent_fix.ci_job import JobSpec, Unsupported, resolve, setup_script, workflow_source
+from scripts.agent_fix.ci_job import JobSpec, SetupFailure, Unsupported, resolve, setup_script, workflow_source
 from scripts.agent_fix.engine import (
     failed_tests,
     prepare_fix,
@@ -128,7 +128,8 @@ def plan(
     timeout and checkouts follow, and its spec and setup script are written
     next to the plan), ``local`` (it cannot), or ``done`` (the front door's
     result was final: a skip, or a refusal it already reported, with its
-    ``action``).
+    ``action``; or the job failed in its setup, before its tests, which is
+    refused and reported here).
     """
     planner, reporter = _FRONT_DOORS[front_door]
     planner_options: dict[str, Any] = {"bot_login": bot_login}
@@ -144,6 +145,14 @@ def plan(
     save(out / PLAN_FILE, planned)
     try:
         return _plan_job(gh, artifact_client, planned, out)
+    except SetupFailure as exc:
+        # The job failed before its tests: nothing for the fix engine, and
+        # replaying the job would stop at the same step. Refused like a fix
+        # the engine declines, so that the front door retires the job.
+        logger.info("%s is not fixed: %s", planned.task.failure.job_name, exc)
+        result = FixResult(kind=ResultKind.REFUSED, summary=str(exc), task=planned.task)
+        print(json.dumps(reporter(gh, planned, result), indent=2))
+        return {"mode": "done", "action": ResultKind.REFUSED.value}
     except Exception as exc:  # noqa: BLE001 - a planned request always gets a reported result
         logger.exception("Planning the fix failed")
         # The publish job does not run without a plan: report here, so the
@@ -306,8 +315,9 @@ def job_for(gh: Any, task: FixTask) -> JobSpec | None:
     try:
         sha = checked_out(task)
         source = workflow_source(gh, failure.repo_full_name, workflow, failure.workflow_sha or sha)
+        # A SetupFailure is not caught: the bot's runner cannot fix it either (plan refuses it).
         return resolve(source, failure.job_name, scheduled=failure.scheduled,
-                       repository=failure.repo_full_name, sha=sha, ref=ref)
+                       repository=failure.repo_full_name, sha=sha, ref=ref, failed_step=failure.failed_step)
     except (Unsupported, GithubException) as exc:
         logger.info("%s cannot host the fix, which is prepared on the bot's runner: %s", failure.job_name, exc)
         return None
