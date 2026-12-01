@@ -28,8 +28,6 @@ from scripts.ci_fix.policy import (
 from scripts.common.git_auth import github_https_url
 from scripts.common.git_clone import REPO_RE, is_full_sha
 from scripts.common.proc import (
-    BOT_EMAIL,
-    BOT_NAME,
     default_branch_ref,
     git_output,
     git_paths,
@@ -68,8 +66,9 @@ def push_candidate(
     remote ref not exist. With ``target.fix_branch``, a patch goes to that
     branch instead: on top of its fixes, rebuilt on ``expected_sha``, when it
     is at ``onto``, or as its first commit when ``onto`` is empty, and
-    ``trailers`` end its commit message. A change under ``.github/`` is
-    refused unless ``allow_ci_changes`` (``policy.allows_ci_changes``).
+    ``trailers`` end its commit message, before the sign-off every commit
+    here carries. A change under ``.github/`` is refused unless
+    ``allow_ci_changes`` (``policy.allows_ci_changes``).
     Returns the new commit SHA.
     """
     _validate_target(target)
@@ -129,9 +128,8 @@ def _push_patch(
                     "Refusing to push: the patch staged unexpected paths "
                     f"{staged!r} (expected {expected!r})."
                 )
-            _set_identity(repo_dir)
             message = commit_message(candidate) + ("\n\n" + "\n".join(trailers) if trailers else "")
-            run_git(str(repo_dir), "commit", "-m", message)
+            run_git(str(repo_dir), "commit", "-s", "-m", message)
             _push(
                 repo_dir,
                 target,
@@ -165,9 +163,8 @@ def _push_port(
         try:
             run_git(str(repo_dir), "checkout", "--detach", target.expected_sha)
             check_port(repo_dir, commit, target.expected_sha)
-            _set_identity(repo_dir)
             try:
-                run_git(str(repo_dir), "cherry-pick", "-x", commit)
+                run_git(str(repo_dir), "cherry-pick", "-x", "-s", commit)
             except subprocess.CalledProcessError as exc:
                 reason = cherry_pick_refusal(repo_dir, commit)
                 if reason:
@@ -221,11 +218,6 @@ def _clone(repo_full_name: str, destination: Path) -> None:
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         raise PushFailed(f"CI-fix clone failed: {exc}") from exc
-
-
-def _set_identity(repo_dir: Path) -> None:
-    run_git(str(repo_dir), "config", "user.name", BOT_NAME)
-    run_git(str(repo_dir), "config", "user.email", BOT_EMAIL)
 
 
 def _apply_patch(repo_dir: str, patch: str) -> None:

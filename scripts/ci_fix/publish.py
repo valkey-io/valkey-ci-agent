@@ -758,9 +758,9 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
     if candidate is None:
         sign_off = "An earlier attempt prepared this branch: review its commit before merging."
     elif candidate.action is CandidateAction.PORT:
-        sign_off = "The cherry-pick keeps the upstream commit message and its sign-off."
+        sign_off = "The cherry-pick keeps the upstream commit message, with the bot's DCO sign-off added."
     else:
-        sign_off = "Its commit has no DCO sign-off: whoever takes the change over signs it off."
+        sign_off = "Its commit carries the bot's DCO sign-off: a maintainer adds their own before it merges."
     lines += [
         "---",
         "",

@@ -19,6 +19,7 @@ from scripts.backport.models import (
 )
 from scripts.backport.source_plan import SourceChangePlan
 from scripts.backport.sweep_git import list_applied_prs_on_branch
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
 
 
@@ -436,10 +437,12 @@ def test_automatic_resolution_is_not_reported_as_ai(tmp_path: Path) -> None:
             "--continue",
         ]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[:6] == [
+        if cmd[:8] == [
             "git",
             "-c",
             "core.editor=true",
+            "-c",
+            "trailer.ifexists=addIfDifferent",
             "commit",
             "--amend",
             "--no-edit",
@@ -612,7 +615,10 @@ def test_preexisting_untracked_file_is_not_allowed_or_committed(
     assert "validation-output.txt" not in _git(
         repo, "show", "--pretty=", "--name-only", "HEAD"
     ).splitlines()
-    assert "Backport-Source-PR: 42" in _git(repo, "log", "-1", "--format=%B")
+    # The backport is signed off as the App, after its source PR.
+    assert _git(repo, "log", "-1", "--format=%B").rstrip().endswith(f"Backport-Source-PR: 42\n{SIGN_OFF}")
+    # The App is its committer, not the identity the checkout's config has.
+    assert _git(repo, "log", "-1", "--format=%cn <%ce>").strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
 
 
 def test_failed_resolution_removes_only_candidate_created_untracked_files(

@@ -40,7 +40,7 @@ from scripts.backport.validation import changed_paths_since_base, select_validat
 from scripts.common.build_validator import run_build_commands
 from scripts.common.git_auth import GitAuth, github_https_url
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import BOT_EMAIL, BOT_NAME
+from scripts.common.identity import BOT_NAME
 from scripts.common.job_summary import emit_job_summary
 from scripts.common.logging_utils import configure_logging, log_outcome
 
@@ -608,15 +608,6 @@ def _clone_repo(
         capture_output=True,
         text=True,
         env=git_env,
-    )
-    # Configure git identity for cherry-pick commits
-    subprocess.run(
-        ["git", "config", "user.name", BOT_NAME],
-        cwd=dest_dir, check=True, capture_output=True, text=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.email", BOT_EMAIL],
-        cwd=dest_dir, check=True, capture_output=True, text=True,
     )
     # Fetch all branches so cherry-pick can reference any commit
     subprocess.run(

@@ -6,6 +6,7 @@ import pytest
 
 from scripts.backport import revert_commit as rc
 from scripts.backport import sweep_git
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
 
 
 def _git(cwd, *args):
@@ -62,6 +63,10 @@ def test_reverts_agent_commit(fork):
     subjects = _git(work, "log", "--format=%s", "origin/agent/backport/sweep/8.0").splitlines()
     assert subjects[0] == 'Revert "backported feature"'
     assert "backported feature" in subjects
+    # The revert is the App's commit, with its sign-off.
+    head = "origin/agent/backport/sweep/8.0"
+    assert _git(work, "log", "-1", "--format=%an <%ae>", head) == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
+    assert _git(work, "log", "-1", "--format=%B", head).endswith(SIGN_OFF)
 
 
 def test_refuses_base_branch_commit(fork):

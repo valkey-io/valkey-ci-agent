@@ -43,6 +43,11 @@ new commit. A sweep PR carries only backports, so its fix goes to unstable
 first when unstable has the failing test, or else to its CI-sweep PR
 ([Backports](backport.md#when-a-backport-prs-own-ci-fails)).
 
+Every commit the bot writes is committed and signed off by
+`valkeyrie-ops[bot]`, the GitHub App it runs as, so the DCO check passes. A
+maintainer adds their own sign-off before the PR merges. A fix written before
+this keeps its unsigned commit.
+
 ## Other ways a fix starts
 
 The bot also starts without being asked in two situations.

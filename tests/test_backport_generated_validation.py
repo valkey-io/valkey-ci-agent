@@ -20,6 +20,7 @@ from scripts.backport.sweep_validation import (
     validate_branch_with_optional_repair,
 )
 from scripts.backport.validation import UNMAPPED_TEST_PATHS_PREFIX
+from scripts.common.identity import SIGN_OFF
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -673,7 +674,8 @@ def test_cleanly_added_test_is_ported_to_branch_native_test(tmp_path: Path) -> N
     assert _git(tmp_path, "log", "-1", "--format=%s") == (
         "Adapt tests for target branch"
     )
-    assert "Signed-off-by:" not in _git(
+    # The agent's own commit is signed off as the App, not as the checkout's config has it.
+    assert SIGN_OFF in _git(
         tmp_path,
         "log",
         "-1",
@@ -1013,7 +1015,8 @@ def test_validation_repair_retains_commit_when_only_unmapped_test_remains(
     assert [resolution.path for resolution in outcome.resolutions] == [
         "src/networking.c"
     ]
-    assert "Signed-off-by:" not in _git(
+    # The agent's own commit is signed off as the App, not as the checkout's config has it.
+    assert SIGN_OFF in _git(
         tmp_path,
         "log",
         "-1",
