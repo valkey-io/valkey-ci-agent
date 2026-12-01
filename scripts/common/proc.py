@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Mapping
 from typing import NoReturn
 
 # Re-exported for existing importers; canonical definition lives in identity.py.
@@ -132,7 +133,7 @@ def run_git(
         capture_output=True,
         text=True,
         input=input,
-        env=env if env is not None else filter_env(_GIT_SAFE_ENV),
+        env=env if env is not None else commit_env(filter_env(_GIT_SAFE_ENV)),
         timeout=timeout,
     )
     if result.returncode != 0:
@@ -140,14 +141,22 @@ def run_git(
     return result
 
 
-def set_commit_identity(repo_dir: str) -> None:
-    """Make the App the author and committer of the commits made in ``repo_dir``.
+def commit_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``env`` (this process's, by default) with the App as git's author and committer.
 
-    Each of them is also signed off as the App: ``commit -s`` and its like for
-    a new commit, ``identity.SIGN_OFF`` as a trailer for an amended one.
+    A git command that commits runs with it. The checkout's own config may have
+    been rewritten by the code a validation ran, so it does not decide whose
+    commit and sign-off it is. A cherry-pick, a rebase and an amend still keep
+    the commit's author. The sign-off is ``commit -s`` and its like for a new
+    commit, ``identity.SIGN_OFF`` as a trailer for an amended one.
     """
-    run_git(repo_dir, "config", "user.name", COMMIT_NAME)
-    run_git(repo_dir, "config", "user.email", COMMIT_EMAIL)
+    return {
+        **(os.environ if env is None else env),
+        "GIT_AUTHOR_NAME": COMMIT_NAME,
+        "GIT_AUTHOR_EMAIL": COMMIT_EMAIL,
+        "GIT_COMMITTER_NAME": COMMIT_NAME,
+        "GIT_COMMITTER_EMAIL": COMMIT_EMAIL,
+    }
 
 
 # Disable repo-controlled code execution paths. The working tree is untrusted

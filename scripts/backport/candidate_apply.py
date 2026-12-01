@@ -46,6 +46,7 @@ from scripts.backport.sweep_git import (
 from scripts.backport.validation import select_validation_commands
 from scripts.common.identity import SIGN_OFF
 from scripts.common.logging_utils import compact_log_value, log_highlight
+from scripts.common.proc import commit_env
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +288,7 @@ def _apply_plan(
             cwd=repo_dir,
             capture_output=True,
             text=True,
+            env=commit_env(),
         )
         if result.returncode == 0:
             state.applied_commits.append(sha)
@@ -609,6 +611,7 @@ def _apply_plan(
             cwd=repo_dir,
             capture_output=True,
             text=True,
+            env=commit_env(),
         )
         if commit_result.returncode != 0:
             output = f"{commit_result.stdout}\n{commit_result.stderr}"
@@ -811,6 +814,7 @@ def _add_source_pr_trailer(
         cwd=repo_dir,
         capture_output=True,
         text=True,
+        env=commit_env(),
     )
     if result.returncode != 0:
         raise RuntimeError(

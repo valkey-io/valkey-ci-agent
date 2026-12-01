@@ -23,7 +23,6 @@ from scripts.common.proc import (
     build_approved_patch,
     git_output,
     run_git,
-    set_commit_identity,
     worktree_changed_paths,
 )
 from scripts.release_notes.review import (
@@ -207,7 +206,6 @@ def publish_patch(
         if git_output(str(repo_dir), "diff", "--cached", "--summary", "HEAD").strip():
             raise ReviewRefused("approved patch changed a file mode")
 
-        set_commit_identity(str(repo_dir))
         run_git(
             str(repo_dir),
             "commit",

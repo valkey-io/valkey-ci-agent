@@ -7,7 +7,7 @@ import subprocess
 from collections.abc import Mapping
 from typing import Callable
 
-from scripts.common.proc import GitCommandError, git_subcommand
+from scripts.common.proc import GitCommandError, commit_env, git_subcommand
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ def run_git(
         cwd=repo_dir,
         capture_output=True,
         text=True,
-        env=env,
+        env=env if env is not None else commit_env(),
     )
     if result.returncode == 0:
         return

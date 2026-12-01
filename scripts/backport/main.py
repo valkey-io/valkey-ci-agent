@@ -43,7 +43,6 @@ from scripts.common.github_client import retry_github_call
 from scripts.common.identity import BOT_NAME
 from scripts.common.job_summary import emit_job_summary
 from scripts.common.logging_utils import configure_logging, log_outcome
-from scripts.common.proc import set_commit_identity
 
 logger = logging.getLogger(__name__)
 
@@ -610,8 +609,6 @@ def _clone_repo(
         text=True,
         env=git_env,
     )
-    # Configure git identity for cherry-pick commits
-    set_commit_identity(dest_dir)
     # Fetch all branches so cherry-pick can reference any commit
     subprocess.run(
         ["git", "fetch", "--all"],

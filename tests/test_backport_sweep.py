@@ -59,8 +59,9 @@ from scripts.backport.sweep_validation import (
     validate_backport_branch,
 )
 from scripts.common.git_auth import GitAuth
-from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
+from scripts.common.identity import SIGN_OFF
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
+from scripts.common.proc import commit_env
 
 
 def _candidate_apply_process(fake_run):
@@ -1728,22 +1729,18 @@ def test_clone_target_branch_invokes_git_clone_without_destination_cwd(
         },
     )
     assert "cwd" not in calls[0][1]
-    # The App is the author and committer of what is committed there.
-    assert [cmd[-3:] for cmd, _ in calls[1:]] == [
-        ["config", "user.name", COMMIT_NAME],
-        ["config", "user.email", COMMIT_EMAIL],
-    ]
+    # The clone's config is not given an identity: each commit is (proc.commit_env).
+    assert len(calls) == 1
 
 
 def test_a_sweep_branch_from_before_sign_offs_is_signed_off_once(tmp_path):
     """Only a branch with an unsigned commit is rebased with --signoff, which rewrites every commit."""
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True,
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, env=commit_env(),
         ).stdout.strip()
 
     git("init", "-q", "-b", "8.1")
-    sweep_git.set_commit_identity(str(tmp_path))
     git("commit", "-q", "--allow-empty", "-m", "release")
     git("checkout", "-q", "-b", "agent/backport/sweep/8.1")
     git("commit", "-q", "--allow-empty", "-m", f"New backport (#2)\n\nBackport-Source-PR: 2\n{SIGN_OFF}")

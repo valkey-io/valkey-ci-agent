@@ -21,7 +21,7 @@ from typing import Any, Optional, Sequence
 from scripts.common.git_auth import github_https_url
 from scripts.common.job_summary import write_outputs
 from scripts.common.logging_utils import log_outcome
-from scripts.common.proc import git_output, run_git, set_commit_identity
+from scripts.common.proc import git_output, run_git
 from scripts.release_notes import consolidate as consolidate_mod
 from scripts.release_notes import contributors as gc
 from scripts.release_notes import pipeline as pipeline_mod
@@ -1149,7 +1149,6 @@ def _commit_push_release_pr(
     banner. On re-dispatch, the draft state is reconciled to this cut's decision,
     so clearing the flagged items and re-cutting flips a held PR ready on its own.
     """
-    set_commit_identity(dest_dir)
     run_git(dest_dir, "add", profile.notes_file, profile.bumper.version_file)
     run_git(dest_dir, "commit", "-s", "-m",
             commit_title(version, plan.stage, profile.display_name))

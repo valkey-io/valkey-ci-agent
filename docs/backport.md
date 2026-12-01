@@ -44,7 +44,8 @@ committed and signed off by `valkeyrie-ops[bot]`, the GitHub App it runs as. A
 backport keeps its upstream author and any sign-off it had, and gets the
 App's as well, so the DCO check passes whatever the upstream commit carried.
 An open sweep branch from before this is signed off the next time it is
-rebased.
+rebased. A CI fix from before this is not: it keeps its unsigned commit when
+its CI-sweep branch is rebuilt.
 
 Once a maintainer merges the PR, the work is done. Within the hour, another
 job notices that the commits are now on the release branch and moves their

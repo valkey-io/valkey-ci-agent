@@ -15,6 +15,7 @@ from scripts.backport.sweep_git import BRANCH_PREFIX, clone_target_branch
 from scripts.backport.sweep_prs import find_existing_pr
 from scripts.common.git_auth import GitAuth
 from scripts.common.logging_utils import configure_logging, log_outcome
+from scripts.common.proc import commit_env
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ def revert_commit(
         subject = _git(repo_dir, "log", "-1", "--format=%s", commit_sha)
         revert = subprocess.run(
             ["git", "revert", "--no-edit", "-s", commit_sha],
-            cwd=repo_dir, capture_output=True, text=True, env=env,
+            cwd=repo_dir, capture_output=True, text=True, env=commit_env(env),
         )
         if revert.returncode != 0:
             conflicts = _git(repo_dir, "diff", "--name-only", "--diff-filter=U")

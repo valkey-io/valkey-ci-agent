@@ -33,7 +33,6 @@ from scripts.common.proc import (
     git_paths,
     is_ancestor,
     run_git,
-    set_commit_identity,
 )
 
 PrePushCheck = Callable[[], str]
@@ -129,7 +128,6 @@ def _push_patch(
                     "Refusing to push: the patch staged unexpected paths "
                     f"{staged!r} (expected {expected!r})."
                 )
-            set_commit_identity(str(repo_dir))
             message = commit_message(candidate) + ("\n\n" + "\n".join(trailers) if trailers else "")
             run_git(str(repo_dir), "commit", "-s", "-m", message)
             _push(
@@ -165,7 +163,6 @@ def _push_port(
         try:
             run_git(str(repo_dir), "checkout", "--detach", target.expected_sha)
             check_port(repo_dir, commit, target.expected_sha)
-            set_commit_identity(str(repo_dir))
             try:
                 run_git(str(repo_dir), "cherry-pick", "-x", "-s", commit)
             except subprocess.CalledProcessError as exc:

@@ -17,7 +17,7 @@ APP_LOGIN = "valkeyrie-ops"
 
 BOT_NAME = f"{BOT_LOGIN}[bot]"
 
-# Commit identity (``proc.set_commit_identity``): the App is the author of a
+# Commit identity (``proc.commit_env``): the App is the author of a
 # commit the agent writes and the committer of one it cherry-picks, reverts
 # or rebases, and signs each of them off. The DCO check takes a sign-off from
 # a commit's author or its committer.

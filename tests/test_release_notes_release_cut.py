@@ -598,7 +598,6 @@ class TestCutOrchestration:
             return MagicMock()
 
         monkeypatch.setattr(rc, "run_git", _fake_git)
-        monkeypatch.setattr(rc, "set_commit_identity", lambda repo_dir: _fake_git(repo_dir, "config"))
         # cut() reads the OID it creates the release line at (git rev-parse
         # origin/<base>^{commit}) so a rollback can lease-guard its delete. The
         # fixture clone has no such ref, so stub it to a deterministic OID.

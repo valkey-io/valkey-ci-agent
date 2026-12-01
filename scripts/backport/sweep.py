@@ -69,6 +69,7 @@ from scripts.common.logging_utils import (
     log_group,
     log_highlight,
 )
+from scripts.common.proc import commit_env
 
 if TYPE_CHECKING:
     from scripts.backport.registry import BranchEntry, RepoEntry  # noqa: F401
@@ -485,6 +486,7 @@ def _prepare_branch(
                     cwd=tmpdir,
                     capture_output=True,
                     text=True,
+                    env=commit_env(),
                 )
                 if rebase_result.returncode != 0:
                     _run_git(tmpdir, "rebase", "--abort")
