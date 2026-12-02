@@ -66,11 +66,16 @@ def run_claude_code(
     confined: bool = False,
     extra_dirs: tuple[str, ...] = (),
     run_as: str = "",
+    quiet: bool = False,
 ) -> tuple[str, str, int]:
     """Run claude CLI and return (stdout, stderr, exit_code).
 
     Requires ``claude`` on PATH and Bedrock credentials in the
     environment (CLAUDE_CODE_USE_BEDROCK=1 + AWS creds).
+
+    ``quiet`` keeps what the session writes out of the log: its messages,
+    what it passes its tools and its result's text. The log still shows
+    which tools it used and how the session ended.
 
     ``confined`` keeps the CLI's own working-directory boundary instead of
     bypassing all permission checks: tools may read (and, under
@@ -143,10 +148,10 @@ def run_claude_code(
                 invocation = as_user(run_as, env, cmd, home=home, cwd=cwd)
                 stdout, stderr, returncode = _run_streaming(
                     list(invocation.argv), prompt, cwd=None, env=invocation.env, timeout=timeout,
-                    run_as=run_as,
+                    run_as=run_as, quiet=quiet,
                 )
         else:
-            stdout, stderr, returncode = _run_streaming(cmd, prompt, cwd=cwd, env=env, timeout=timeout)
+            stdout, stderr, returncode = _run_streaming(cmd, prompt, cwd=cwd, env=env, timeout=timeout, quiet=quiet)
     elapsed = time.monotonic() - started
     if stderr.startswith("timeout"):
         logger.error("Claude Code timed out after %ds.", timeout)
@@ -161,7 +166,7 @@ def run_claude_code(
 
 def _run_streaming(
     cmd: list[str], prompt: str, *, cwd: str | None, env: dict[str, str], timeout: int,
-    run_as: str = "",
+    run_as: str = "", quiet: bool = False,
 ) -> tuple[str, str, int]:
     stdout_parts: list[str] = []
     process = None
@@ -185,7 +190,7 @@ def _run_streaming(
                 return
             for line in process.stdout:
                 stdout_parts.append(line)
-                _log_stream_event(line)
+                _log_stream_event(line, quiet)
 
         def _write_stdin() -> None:
             # A prompt larger than the pipe buffer blocks until the CLI reads
@@ -316,24 +321,24 @@ def _default_disallowed_tools(allowed_tools: str) -> str:
     return ",".join(tool for tool in ("Bash", "Write") if tool not in allowed)
 
 
-def _log_stream_event(raw_line: str) -> None:
+def _log_stream_event(raw_line: str, quiet: bool = False) -> None:
     raw_line = raw_line.strip()
     if not raw_line:
         return
     try:
         event = json.loads(raw_line)
     except json.JSONDecodeError:
-        logger.info("Claude stream: %s", _truncate(raw_line, 500))
+        logger.log(logging.DEBUG if quiet else logging.INFO, "Claude stream: %s", _truncate(raw_line, 500))
         return
 
-    summary = _summarize_stream_event(event)
+    summary = _summarize_stream_event(event, quiet)
     if summary:
         logger.info("Claude stream: %s", summary)
     else:
         logger.debug("Claude stream event: %s", _truncate(raw_line, 1000))
 
 
-def _summarize_stream_event(event: dict[str, Any]) -> str:
+def _summarize_stream_event(event: dict[str, Any], quiet: bool = False) -> str:
     event_type = str(event.get("type") or event.get("event") or "")
     subtype = str(event.get("subtype") or "")
 
@@ -366,10 +371,11 @@ def _summarize_stream_event(event: dict[str, Any]) -> str:
                 if block_type == "text":
                     text = str(block.get("text") or "").strip()
                     if text:
-                        summaries.append(f"text={_truncate(text, 240)}")
+                        summaries.append("text" if quiet else f"text={_truncate(text, 240)}")
                 elif block_type == "tool_use":
                     name = str(block.get("name") or "tool")
-                    summaries.append(f"tool={name} {_summarize_tool_input(block.get('input'))}")
+                    tool_input = "" if quiet else f" {_summarize_tool_input(block.get('input'))}"
+                    summaries.append(f"tool={name}{tool_input}")
         return "assistant " + "; ".join(summaries) if summaries else "assistant event"
 
     if event_type == "user":
@@ -400,7 +406,7 @@ def _summarize_stream_event(event: dict[str, Any]) -> str:
             parts.append(f"duration_ms={duration}")
         if cost is not None:
             parts.append(f"cost_usd={cost}")
-        if result:
+        if result and not quiet:
             parts.append(f"text={_truncate(result, 300)}")
         return " ".join(parts)
 

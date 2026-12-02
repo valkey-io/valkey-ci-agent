@@ -104,6 +104,28 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
     )
 
 
+def test_a_quiet_session_logs_what_it_did_and_nothing_it_wrote(monkeypatch, caplog):
+    stream = (
+        '{"type":"system","subtype":"init","session_id":"abc","model":"fable","cwd":"/tmp/checkout"}\n'
+        '{"type":"assistant","message":{"content":[{"type":"text","text":"DEBUG RELOAD crashes the server"},'
+        '{"type":"tool_use","name":"Write","input":{"file_path":"tests/unit/crash.tcl","content":"r debug reload"}}]}}\n'
+        'a line that is not an event: r debug reload\n'
+        '{"type":"result","subtype":"success","num_turns":2,"duration_ms":123,"result":"The server crashes."}\n'
+    )
+    monkeypatch.setattr(claude_code.subprocess, "Popen", lambda cmd, **kwargs: _FakeProcess(cmd, stdout_text=stream, **kwargs))
+
+    with caplog.at_level(logging.INFO, logger="scripts.ai.claude_code"):
+        stdout, _stderr, _rc = claude_code.run_claude_code("write the test", cwd="/tmp/checkout", quiet=True)
+
+    # The caller still gets all of it.
+    assert stdout == stream
+    assert "Claude stream: system init model=fable session=abc cwd=/tmp/checkout" in caplog.text
+    assert "Claude stream: assistant text; tool=Write" in caplog.text
+    assert "Claude stream: result success turns=2 duration_ms=123" in caplog.text
+    for written in ("crashes", "crash.tcl", "debug reload"):
+        assert written not in caplog.text
+
+
 def test_run_claude_code_preserves_existing_region_and_model(monkeypatch):
     captured = {}
 
@@ -267,11 +289,11 @@ def test_an_isolated_cli_that_times_out_is_stopped_through_its_account(monkeypat
     monkeypatch.setattr(claude_code, "kill_all", killed.append)
 
     stdout, stderr, rc = claude_code._run_streaming(
-        ["sudo"], "prompt", cwd=None, env={}, timeout=3, run_as="ci-fix-agent",
+        ["sudo"], "prompt", cwd=None, env={}, timeout=3, run_as="agent-fix",
     )
 
     assert (stderr, rc) == ("timeout after 3s", 1)
-    assert killed == ["ci-fix-agent"]
+    assert killed == ["agent-fix"]
 
 
 def test_a_process_that_may_not_be_signalled_does_not_turn_a_timeout_into_a_crash(monkeypatch):
@@ -372,7 +394,7 @@ def test_unconfined_runs_keep_their_existing_flags(monkeypatch):
 
 
 def test_an_uncapped_run_passes_no_turn_limit(monkeypatch):
-    """A CI-fix profile has no turn cap: the CLI is given no --max-turns at all."""
+    """An agent-fix profile has no turn cap: the CLI is given no --max-turns at all."""
     captured = {}
     stream = '{"type":"result","subtype":"success","num_turns":1,"result":"done"}\n'
 

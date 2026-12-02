@@ -190,7 +190,7 @@ _GIT_SAFE_ENV = PROCESS_BASICS
 def git_safe_env() -> dict[str, str]:
     """The scrubbed git environment, also ignoring user and system config.
 
-    For the CI fix's ``strict`` reads of a checkout an agent edited: a global
+    For the fix engine's ``strict`` reads of a checkout an agent edited: a global
     ``~/.gitconfig`` is writable by the same user that runs untrusted tests and
     edit agents, so it must not be able to add hooks or commands.
     """
@@ -267,7 +267,9 @@ class EmptyPatch(Exception):
     """Raised when the approved paths produce no patch content."""
 
 
-def build_approved_patch(repo_dir: str, changed_paths: tuple[str, ...], *, strict: bool = False) -> str:
+def build_approved_patch(
+    repo_dir: str, changed_paths: tuple[str, ...], *, strict: bool = False, base: str = "HEAD",
+) -> str:
     """Return the exact patch for ``changed_paths`` that a push would apply.
 
     Includes untracked approved files (staged with ``--intent-to-add`` so they
@@ -282,11 +284,12 @@ def build_approved_patch(repo_dir: str, changed_paths: tuple[str, ...], *, stric
 
     ``strict``, for a checkout an agent with Bash edited, reads it as
     ``git_paths`` does and builds the patch from the bytes, without renames.
+    ``base`` is the commit the patch is on, when that is not the checkout's.
     """
     if not changed_paths:
         raise EmptyPatch("no approved paths to build a patch from")
     if strict:
-        return _strict_patch(repo_dir, changed_paths)
+        return _strict_patch(repo_dir, changed_paths, base)
     untracked = tuple(
         p
         for p in run_git(
@@ -296,13 +299,13 @@ def build_approved_patch(repo_dir: str, changed_paths: tuple[str, ...], *, stric
     )
     if untracked:
         run_git(repo_dir, "add", "--intent-to-add", "--", *untracked)
-    patch = git_output(repo_dir, "diff", "--no-ext-diff", "--binary", "HEAD", "--", *changed_paths)
+    patch = git_output(repo_dir, "diff", "--no-ext-diff", "--binary", base, "--", *changed_paths)
     if not patch.strip():
         raise EmptyPatch("approved paths produced an empty patch")
     return patch
 
 
-def _strict_patch(repo_dir: str, changed_paths: tuple[str, ...]) -> str:
+def _strict_patch(repo_dir: str, changed_paths: tuple[str, ...], base: str) -> str:
     untracked = git_paths(repo_dir, "ls-files", "--others", "--exclude-standard", "-z", "--", *changed_paths)
     if untracked:
         run_git(repo_dir, *_FSMONITOR_OFF, "add", "--intent-to-add", "--", *untracked, env=git_safe_env())
@@ -311,7 +314,7 @@ def _strict_patch(repo_dir: str, changed_paths: tuple[str, ...]) -> str:
     # textconv driver is a command.
     patch = run_git(
         repo_dir, *_FSMONITOR_OFF, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary",
-        "HEAD", "--", *changed_paths, env=git_safe_env(),
+        base, "--", *changed_paths, env=git_safe_env(),
     ).stdout
     if not patch.strip():
         raise EmptyPatch("approved paths produced an empty patch")

@@ -135,7 +135,7 @@ with its setup and build, or the bot's runner when that job cannot host a fix
 applies and passes, or else the agent's own version of it for unstable's code,
 which is checked and reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
-and is opened as a PR into unstable from `agent/ci-fix/upstream/<test>`. Its
+and is opened as a PR into unstable from `agent/fix/upstream/<test>`. Its
 commit carries the App's DCO sign-off, and a maintainer adds their own before
 it merges. The sweep PR is told to backport it once
 it merges, and the job is left alone until then. When the agent finds that
@@ -144,8 +144,10 @@ branch's own and goes to the CI-sweep PR, which says why. When no fix for
 unstable can be made, nothing is published, and the sweep PR says why.
 
 There is one such PR per failing test, whichever release branches fail it,
-and the bot has at most three PRs into unstable open at once. While it has
-three, the sweep PRs' failures wait.
+and the bot has at most three of these PRs into unstable open at once, or the
+number in the `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` repository variable. While it
+has that many, the sweep PRs' failures wait. Its pull requests for labelled
+issues are not counted.
 
 A fix for a test unstable doesn't have is the release branch's own. It is
 prepared and tested on the sweep PR's latest commit like any other, then goes
