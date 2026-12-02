@@ -364,6 +364,13 @@ def test_the_fix_job_prepares_from_the_plan_alone_with_the_jobs_own_commands(mon
     assert seen == {"task": _pr_plan().task, "log": "the log", "repo_dir": "/job", "job": commands}
     assert load(tmp_path / "out" / run.OUTCOME_FILE, FixOutcome) == outcome
     assert outcome == FixOutcome(candidate=_CANDIDATE, started=True)
+    # A CI fix on the bot's pull request for a labelled issue is made as that unreviewed change was.
+    own = _pr_plan().task
+    save(tmp_path / run.PLAN_FILE, replace(_pr_plan(), task=replace(own, target=replace(own.target, branch="agent/fix/issue-7-500"))))
+    monkeypatch.setattr(run, "prepare_fix", lambda *_a, **_k: pytest.fail("this head is the bot's own change"))
+    monkeypatch.setattr(run, "prepare_own_fix", prepare_fix)
+    run.fix(tmp_path, tmp_path / "out", repo_dir="/job")
+    assert seen["task"].target.branch == "agent/fix/issue-7-500"
 
 
 def test_the_fix_job_records_what_its_own_sessions_cost_and_publish_carries_it(front_door, monkeypatch, tmp_path):
@@ -794,9 +801,11 @@ def test_the_change_is_made_on_the_targets_code_whichever_fork_its_branch_goes_t
 def test_the_head_of_the_bots_own_change_pr_is_never_built_by_a_jobs_setup(workflows):
     """A job's setup and build run as the workflow user; that head is a change nobody has reviewed."""
     head = replace(_label_plan(kind=TargetKind.UPDATE_PR).task, request=None)
+    made_again = _label_plan(kind=TargetKind.UPDATE_PR, replaces="c" * 40).task
 
     assert run.job_for(MagicMock(), head) is None
-    # The issue's own change is made on the base branch's tip, which is trusted.
+    # The change made again is made on the base branch's tip, which is trusted.
+    assert run.job_for(MagicMock(), made_again).name == "test-ubuntu-latest"
     assert run.job_for(MagicMock(), _label_plan().task).name == "test-ubuntu-latest"
     # A detector issue's fix shares the prefix, not the rule: its failed job is replayed as before.
     detector = replace(head, target=replace(head.target, branch="agent/fix/ci-issue-7-100"))
@@ -897,6 +906,33 @@ def test_how_a_labelled_issues_change_is_published_is_its_own_variables_choice(m
     monkeypatch.setattr(run.labelled, "hold_reason", lambda _repo, _bot: "5 are open")
     _publish(tmp_path, tmp_path)
     assert seen["mode"] is IssuePublication.COMMENT
+
+
+def test_looking_after_a_pull_request_counts_its_failed_attempts_from_earlier_plans(monkeypatch, tmp_path):
+    planner = MagicMock(return_value={"action": "skipped"})
+    monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.UPKEEP, (planner, MagicMock()))
+    earlier = (replace(_pr_plan(), front_door=FrontDoor.UPKEEP),)
+
+    run.plan(
+        MagicMock(), None, FrontDoor.UPKEEP, {"repo": "valkey-io/valkey"}, bot_login="bot", out=tmp_path,
+        prior_plans=earlier,
+    )
+
+    assert planner.call_args.kwargs["prior_plans"] == earlier
+
+
+def test_a_pull_request_a_committer_took_over_during_the_run_is_not_pushed_to(monkeypatch, tmp_path):
+    plan = _pr_plan()
+    save(tmp_path / run.PLAN_FILE, replace(plan, front_door=FrontDoor.UPKEEP))
+    save(tmp_path / run.OUTCOME_FILE, FixOutcome(candidate=_CANDIDATE))
+    reported = []
+    monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.UPKEEP, (MagicMock(), lambda _gh, _plan, result: reported.append(result)))
+    monkeypatch.setattr(run.upkeep, "taken_over_since", lambda _gh, _plan: "A committer has reviewed this pull request.")
+    monkeypatch.setattr(run, "publish_candidate", lambda *_a, **_k: pytest.fail("nothing is pushed"))
+
+    _publish(tmp_path, tmp_path)
+
+    assert reported[0].kind is ResultKind.REFUSED and "A committer has reviewed" in reported[0].summary
 
 
 @pytest.mark.parametrize(("pushed_to", "token"), [("valkeyrie/valkey", "fork-token"), ("valkey-io/valkey", "token")])

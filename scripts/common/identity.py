@@ -24,3 +24,7 @@ BOT_NAME = f"{BOT_LOGIN}[bot]"
 COMMIT_NAME = f"{APP_LOGIN}[bot]"
 COMMIT_EMAIL = f"284117741+{APP_LOGIN}[bot]@users.noreply.github.com"
 SIGN_OFF = f"Signed-off-by: {COMMIT_NAME} <{COMMIT_EMAIL}>"
+
+# The committer of everything the agent pushed before #180: still the bot's own
+# commits while those pull requests are open. Remove once none is, 2027-03-01 at the latest.
+LEGACY_COMMIT_EMAIL = f"3692572+{BOT_NAME}@users.noreply.github.com"

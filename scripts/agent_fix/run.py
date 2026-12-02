@@ -3,8 +3,9 @@
 Every front door runs its fix the same way, through ``agent-fix-run.yml``:
 a Test Failure Detector issue (:mod:`scripts.agent_fix.issues`), a maintainer's
 command on a pull request (:mod:`scripts.agent_fix.main`), a bot-owned pull
-request's red head (:mod:`scripts.backport.ci_followup`), and an issue a
-committer labelled for a change (:mod:`scripts.agent_fix.labelled`).
+request's red head (:mod:`scripts.backport.ci_followup`), an issue a
+committer labelled for a change (:mod:`scripts.agent_fix.labelled`), and the
+pull request the bot opened for one (:mod:`scripts.agent_fix.upkeep`).
 
 1. ``plan``: the front door validates its request and binds one exact failed
    job (a :class:`FixPlan`); this module resolves that job from the workflow
@@ -44,9 +45,9 @@ from typing import Any, Callable
 
 from github import Auth, Github, GithubException
 
-from scripts.agent_fix import comment, issue_dispatch, issues, labelled, upstream
+from scripts.agent_fix import comment, issue_dispatch, issues, labelled, upkeep, upstream
 from scripts.agent_fix import main as pr_command
-from scripts.agent_fix.change import UnexpectedCrash, prepare_change
+from scripts.agent_fix.change import UnexpectedCrash, prepare_change, prepare_own_fix
 from scripts.agent_fix.ci_job import JobSpec, Unsupported, resolve, setup_script, workflow_source
 from scripts.agent_fix.engine import (
     failed_tests,
@@ -100,7 +101,10 @@ _FRONT_DOORS: dict[FrontDoor, tuple[Planner, Reporter]] = {
     FrontDoor.PR: (pr_command.plan_request, pr_command.report_result),
     FrontDoor.FOLLOW_UP: (ci_followup.plan_request, ci_followup.report_result),
     FrontDoor.LABEL: (labelled.plan_request, labelled.report_result),
+    FrontDoor.UPKEEP: (upkeep.plan_request, upkeep.report_result),
 }
+# The front doors that count their failed attempts from earlier runs' plans.
+_COUNTS_ATTEMPTS = (FrontDoor.FOLLOW_UP, FrontDoor.UPKEEP)
 
 
 def plan(
@@ -123,7 +127,7 @@ def plan(
     """
     planner, reporter = _FRONT_DOORS[front_door]
     planner_options: dict[str, Any] = {"bot_login": bot_login}
-    if front_door is FrontDoor.FOLLOW_UP:
+    if front_door in _COUNTS_ATTEMPTS:
         planner_options["prior_plans"] = prior_plans
     planned = planner(gh, artifact_client, request, **planner_options)
     if not isinstance(planned, FixPlan):
@@ -271,7 +275,10 @@ def job_for(gh: Any, task: FixTask) -> JobSpec | None:
     workflow = failure.source.value if failure.source else failure.workflow
     if task.target.kind is TargetKind.SUGGEST or not workflow:
         return None
-    if task.target.kind is TargetKind.UPDATE_PR and labelled.is_change_branch(task.target.branch):
+    if (
+        task.target.kind is TargetKind.UPDATE_PR and labelled.is_change_branch(task.target.branch)
+        and not task.target.replaces
+    ):
         return None
     if failure.scheduled or not failure.pr_number:
         ref = f"refs/heads/{failure.base_branch}"
@@ -305,7 +312,8 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
         elif fix_plan.task.request is not None:
             candidate = prepare_change(fix_plan.task, repo_dir=repo_dir, job=job)
         else:
-            candidate = prepare_fix(fix_plan.task, fix_plan.job_log, repo_dir=repo_dir, job=job)
+            own = labelled.is_change_branch(fix_plan.task.target.branch)
+            candidate = (prepare_own_fix if own else prepare_fix)(fix_plan.task, fix_plan.job_log, repo_dir=repo_dir, job=job)
         outcome = FixOutcome(candidate=candidate, started=True)
     except UnexpectedCrash as exc:
         # Ended by a rule, not failed: publish answers the request, and says no more than this.
@@ -384,6 +392,10 @@ def _published(gh: Any, fix_plan: FixPlan, candidate: FixCandidate, *, git_env: 
             if held:
                 logger.info("No pull request is opened: %s", held)
                 mode = IssuePublication.COMMENT
+    if fix_plan.front_door is FrontDoor.UPKEEP and candidate.action is not CandidateAction.REFUSE:
+        taken = upkeep.taken_over_since(gh, fix_plan)
+        if taken:
+            return FixResult(kind=ResultKind.REFUSED, summary=taken, task=task)
     return publish_candidate(gh, task, candidate, git_env=git_env, issue_publication=mode)
 
 
@@ -497,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
                 _write_outputs({"mode": "done", "action": "skipped"})
                 return 0
         if (
-            FrontDoor(args.front_door) is FrontDoor.FOLLOW_UP
+            FrontDoor(args.front_door) in _COUNTS_ATTEMPTS
             and args.key
             and agent_token
             and agent_repo

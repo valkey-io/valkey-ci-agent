@@ -36,7 +36,7 @@ from scripts.agent_fix.models import (
     FixTask,
     TargetKind,
 )
-from scripts.agent_fix.policy import can_update_branch, is_backport_branch
+from scripts.agent_fix.policy import can_update_branch, is_backport_branch, is_own_repo
 from scripts.backport import ci_sweep
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN, BOT_LOGIN
@@ -309,7 +309,7 @@ def build_fix_task(
             f"The run tested branch {run_branch}, not the current PR branch {head_branch}."
         )
 
-    same_repo = head_repo == pr_repo_full_name
+    same_repo = is_own_repo(head_repo, pr_repo_full_name)
     bot_owned = can_update_branch(
         same_repo=same_repo,
         branch=head_branch,

@@ -29,7 +29,7 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.verification import LOOPS, TestRun, VerifyPlan
 from tests.git_helpers import git
-from tests.test_agent_fix_engine import _install_clone, _source_repo, _value_agent
+from tests.test_agent_fix_engine import _LOG, _install_clone, _source_repo, _task, _value_agent, _with_plan
 
 
 @pytest.fixture(autouse=True)
@@ -1377,3 +1377,55 @@ def test_a_neighbour_that_fails_in_the_whole_file_is_said_to_fail(tmp_path):
 
     assert failed.startswith("Every test file the change touches has to pass in full, and `true && true` does not.")
     assert "a neighbour" in failed
+
+
+def test_a_ci_fix_on_the_bots_own_pull_request_leaves_its_tests_as_they_are(tmp_path, monkeypatch):
+    """Its tests are what the change was made from: only a committer's review changes them."""
+    source, base = _source_repo(tmp_path)
+    git(source, "branch", "upstream", base)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n}}\n', encoding="utf-8")
+    (source / "value.txt").write_text("nearly\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request")
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    author = _value_agent("right", "right")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if feedback:
+            git(Path(repo_dir), "checkout", "--", _TEST_FILE)
+        else:
+            (Path(repo_dir) / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n    skip\n}}\n', encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=("value.txt",) if feedback else (_TEST_FILE, "value.txt"))
+
+    candidate = change_mod.prepare_own_fix(
+        _task(git(source, "rev-parse", "HEAD")), _LOG, agent_func=agent, review_func=_approves,
+        test_func=engine_mod.run_test_command,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and candidate.changed_paths == ("value.txt",)
+    assert author.feedback[1].startswith("The change rewrites the test that code saw fail before it, in `tests/unit/value.tcl`.")
+
+
+@pytest.mark.parametrize(("own", "how"), [(False, {}), (True, {"offline": True})])
+def test_a_ci_fix_on_the_bots_own_pull_request_runs_off_the_network(tmp_path, monkeypatch, own, how):
+    """Its head is a change nobody has reviewed, made from an issue anyone can write."""
+    source, head = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    seen = []
+
+    def run_test_command(_repo, _command, _timeout, **kwargs):
+        seen.append(kwargs)
+        return TestRun(True, "")
+
+    monkeypatch.setattr(engine_mod, "run_test_command", run_test_command)
+    monkeypatch.setattr(change_mod, "run_test_command", run_test_command)
+
+    prepare = change_mod.prepare_own_fix if own else engine_mod.prepare_fix
+    candidate = prepare(_task(head), _LOG, agent_func=_value_agent("right"), review_func=_approves)
+
+    assert candidate.action is CandidateAction.PATCH
+    assert seen and all(kwargs == how for kwargs in seen)

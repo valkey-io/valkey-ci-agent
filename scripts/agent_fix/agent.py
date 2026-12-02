@@ -598,7 +598,17 @@ def _issue_prompt(request: IssueRequest | None, directory: Path) -> str:
         + (f"\n# What committers said on the issue\n\n{said}" if said else ""),
         encoding="utf-8",
     )
-    return f"Issue #{request.number} is at:\n{issue}\n\n{_UNTRUSTED_ISSUE}\n"
+    lines = [f"Issue #{request.number} is at:\n{issue}\n", _UNTRUSTED_ISSUE, ""]
+    if request.earlier:
+        earlier = directory / "pull-request.diff"
+        earlier.write_text(request.earlier, encoding="utf-8")
+        lines += [
+            f"The bot's pull request for the issue, #{request.pr_number}, made the change in {earlier} on an "
+            "older commit, and it now conflicts with the branch. Make the same change on this commit: the same "
+            "test and the same fix, written for the code as it is now.",
+            "",
+        ]
+    return "\n".join(lines)
 
 
 def write_failing_test(
