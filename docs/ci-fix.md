@@ -306,7 +306,9 @@ have the final say. The bot's comment lists everything it checked, including the
 search and the verification.
 
 Each Claude session's full event stream is saved in the fix run's
-`agent-fix-result` artifact, next to the outcome, so what the agent read and
+`agent-fix-result` artifact, next to the outcome (whose `cost_usd` is what
+the fix job's sessions cost, as Claude Code reported it; the run's page and
+the publish job's result record show it too), so what the agent read and
 concluded can be looked at after the job's log is gone.
 
 ## Running it by hand

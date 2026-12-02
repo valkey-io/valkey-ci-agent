@@ -227,11 +227,20 @@ class IssueRequest:
     label_event: int = 0
     # What committers said on the issue, ``login: text``, oldest first.
     comments: tuple[str, ...] = ()
-    # A crash report: the server crashing is the failure its test shows.
-    # Anywhere else a crash stops the run, and nothing is published about it.
+    # A crash report, by its title: the server crashing is the failure its
+    # test shows. Anywhere else a crash stops the run, and nothing is
+    # published about it, unless the issue's text says the server crashes.
     crash_report: bool = False
+    # The issue's text says the server crashes (``labelled.reports_crash``):
+    # the reporter disclosed it, so a test that crashes the unchanged code
+    # shows what they reported, and the run goes on as a crash report's from
+    # there (``change.prepare_change``).
+    reports_crash: bool = False
     # A replay of a closed issue on the commit before its fix: nothing is published.
     replay: bool = False
+    # A committer put ``major-decision-approved`` on the issue: the project
+    # decided to do what it asks for, so a new command it asks for may be added.
+    decision_approved: bool = False
 
 
 @dataclass(frozen=True)
@@ -385,6 +394,8 @@ class FixContext:
     evidence_detail: str = ""
     # The last commits to the files a change touches, for its reviewer.
     past_changes: str = ""
+    # The earlier rounds' review verdicts, for the next round's reviewer: the author followed them.
+    past_reviews: str = ""
 
 
 @dataclass(frozen=True)
@@ -479,3 +490,5 @@ class FixOutcome:
     # The engine ended the attempt (``ResultKind.ENDED``). Never set by the
     # job's own steps: a job that was stopped or timed out is a failure.
     ended: bool = False
+    # What the fix job's agent sessions cost, in dollars, as the CLI reported it (``runtime.spent_usd``).
+    cost_usd: float = 0.0

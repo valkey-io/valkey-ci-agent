@@ -7,6 +7,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "PyGithub>=2.6.0",
     "PyYAML>=6.0",
+    "requests>=2.14.0",
 ]
 
 [build-system]

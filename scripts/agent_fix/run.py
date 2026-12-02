@@ -44,7 +44,7 @@ from typing import Any, Callable
 
 from github import Auth, Github, GithubException
 
-from scripts.agent_fix import issue_dispatch, issues, labelled, upstream
+from scripts.agent_fix import comment, issue_dispatch, issues, labelled, upstream
 from scripts.agent_fix import main as pr_command
 from scripts.agent_fix.change import UnexpectedCrash, prepare_change
 from scripts.agent_fix.ci_job import JobSpec, Unsupported, resolve, setup_script, workflow_source
@@ -69,6 +69,7 @@ from scripts.agent_fix.models import (
 from scripts.agent_fix.policy import allows_ci_changes, number_from_env, push_repo
 from scripts.agent_fix.publish import publish_candidate
 from scripts.agent_fix.state import decode, load, save
+from scripts.ai.runtime import spent_usd
 from scripts.backport import ci_followup
 from scripts.common.git_auth import GitAuth
 from scripts.common.identity import APP_LOGIN
@@ -292,6 +293,7 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
     In the job, it is built and tested with the job's own commands.
     """
     fix_plan = load(plan_dir / PLAN_FILE, FixPlan)
+    spent = spent_usd()
     # What a job that is stopped mid-fix leaves behind: an attempt that started.
     save(out / OUTCOME_FILE, FixOutcome(error="the fix job stopped before the fix finished", started=True))
     try:
@@ -312,6 +314,10 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
     except Exception as exc:  # noqa: BLE001 - the publish job reports every outcome
         logger.exception("Agent-fix failed")
         outcome = FixOutcome(error=str(exc) or type(exc).__name__, started=True)
+    # What the sessions cost goes with every outcome, a refusal's and an ended attempt's too: the number is the
+    # run's, not the change's, and says nothing about the issue.
+    outcome = replace(outcome, cost_usd=round(spent_usd() - spent, 4))
+    logger.info("Agent-fix sessions cost $%.2f", outcome.cost_usd)
     save(out / OUTCOME_FILE, outcome)
     return outcome
 
@@ -357,7 +363,10 @@ def publish_and_report(
             logger.exception("Agent-fix publication failed")
             result = FixResult(kind=ResultKind.FAILED, summary=f"The agent-fix attempt failed: {exc}",
                                task=fix_plan.task, candidate=outcome.candidate)
-    return reporter(gh, fix_plan, result)
+    record = reporter(gh, fix_plan, result)
+    # The run's cost rides on its record, whatever the front door: the trials tallied it by hand from the logs.
+    # Absent when no session reported one, as for a fix job that died before its first.
+    return {**record, "cost_usd": outcome.cost_usd} if outcome.cost_usd else record
 
 
 def _published(gh: Any, fix_plan: FixPlan, candidate: FixCandidate, *, git_env: dict[str, str]) -> FixResult:
@@ -511,10 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         _write_outputs(plan_upstream(gh, args.plan, args.outcome, args.out, args.result))
         return 0
 
-    run_url = "{}/{}/actions/runs/{}".format(
-        os.environ.get("GITHUB_SERVER_URL", "https://github.com"),
-        os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_RUN_ID", ""),
-    )
+    run_url = comment.run_url()
     # A labelled issue's branch may live in the bot's own fork, which has a token of its own.
     push_token = os.environ.get("PUSH_TOKEN", "")
     if push_token and load(args.plan / PLAN_FILE, FixPlan).task.target.repo_full_name != push_repo():
@@ -539,6 +545,9 @@ def write_summary(result: dict[str, Any]) -> None:
     lines = [f"### Agent fix: **{action}**{' (a fix was published)' if published else ' (no fix published)'}", ""]
     if summary:
         lines += [summary, ""]
+    cost = result.get("cost_usd")
+    if isinstance(cost, (int, float)) and cost > 0:
+        lines += [f"The agent sessions cost ${cost:.2f}.", ""]
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
 

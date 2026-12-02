@@ -52,6 +52,7 @@ from scripts.agent_fix.engine import (
     TestFunc,
     _changes_test,
     _digest,
+    _earlier_diagnosis,
     _fix_loop,
     _hunk_lines,
     _ignore_generated_copies,
@@ -85,6 +86,7 @@ from scripts.agent_fix.verification import (
     JobCommands,
     TestRun,
     VerifyPlan,
+    crash_named,
     default_commands,
     plan_for,
     shows_failure_of,
@@ -128,13 +130,16 @@ _TIDY_TIMEOUT_S = 5 * 60
 
 
 class UnexpectedCrash(Exception):
-    """A server crashed on unchanged code, in a run for an issue that reports no crash.
+    """A server crashed on unchanged code, in a run for an issue that says nothing of a crash.
 
     It may be a vulnerability, which is reported in private: the attempt
     ends, and nothing about it is published or logged. The request is
     answered all the same (``ResultKind.ENDED``): the issue gets a comment
     that says the attempt ended without a result, and loses its label. The
     exception carries nothing: its message is what the outcome records.
+    An issue whose text does say the server crashes has disclosed it, and a
+    test that crashes the unchanged code in a function it names shows what
+    it reports: the run then goes on as a crash report's (:func:`prepare_change`).
     """
 
     def __init__(self) -> None:
@@ -154,6 +159,8 @@ class _Evidence:
     output: str
     # What code saw, for the report.
     check: str
+    # The tests failed by the server crashing.
+    crashed: bool
     # The session's own reading of the issue: a feature or a bug, and its acceptance criteria.
     written: FixCandidate
 
@@ -179,20 +186,34 @@ def prepare_change(
     :func:`_counterexample_review`). The candidate's patch is the test and
     the change together, on the base commit.
 
-    A server that crashes on the unchanged code, where the issue reports no
-    crash, ends the attempt with nothing said about the crash
+    A server that crashes on the unchanged code, where the issue says nothing
+    of a crash, ends the attempt with nothing said about the crash
     (:class:`UnexpectedCrash`, which the caller answers the request with).
+    Where the issue's text does say the server crashes
+    (``IssueRequest.reports_crash``), the reporter disclosed it, and a test
+    that crashes the unchanged code in a function the issue names, or
+    anywhere when the issue names none (``crash_named``), shows what they
+    reported: from there the run is a crash report's, as a ``[CRASH]``
+    title's is from the start. A crash in code the issue does not name,
+    where it names some, ends the attempt as above. Nothing the bot posts
+    carries the crash report, the stack trace or a sanitizer's output
+    (:func:`verification.without_crash_lines`); the test is in the change.
     """
     with checkout(task, repo_dir) as (repo_dir, base), _ending_at_a_crash():
         deadline = time.monotonic() + PREPARE_BUDGET_S
+        request = _request(task)
         run_test, stopping_at_crash = _runners(task, test_func)
         guide = _change_guide(task, repo_dir)
         evidence = _establish_evidence(
-            task, repo_dir, base, guide,
-            evidence_func=evidence_func, run_test=stopping_at_crash, deadline=deadline, job=job,
+            task, repo_dir, base, guide, evidence_func=evidence_func,
+            run_test=_runners(task, test_func, reported=True)[1] if request.reports_crash else stopping_at_crash,
+            deadline=deadline, job=job,
         )
         if isinstance(evidence, FixCandidate):
             return evidence
+        if evidence.crashed and not request.crash_report:
+            task = replace(task, request=replace(request, crash_report=True))
+            run_test, stopping_at_crash = _runners(task, test_func)
         made = _make_change(
             task, repo_dir, guide, evidence, agent_func=agent_func, review_func=review_func,
             run_test=run_test, stopping_at_crash=stopping_at_crash, deadline=deadline, job=job,
@@ -257,7 +278,10 @@ def _make_change(
     def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
         if candidate.action is CandidateAction.PORT:
             return "A labelled issue's change is written here: choose `patch` or `refuse`."
-        return change_rejection(repo_dir, changed_paths, patch, evidence.patch, evidence.tests)
+        return change_rejection(
+            repo_dir, changed_paths, patch, evidence.patch, evidence.tests,
+            decision_approved=_request(task).decision_approved,
+        )
 
     def checks(candidate: FixCandidate, found: list[str]) -> str:
         return _fails_as_it_was(candidate, repo_dir, plan, run_test, deadline) or _change_checks(
@@ -267,8 +291,8 @@ def _make_change(
 
     made = _fix_loop(
         task, repo_dir, head, evidence.output, context, plan,
-        agent_func=_tidied(agent_func, run_test),
-        review=review_func or _counterexample_review(task, stopping_at_crash, deadline, sanitized),
+        agent_func=_tidied(agent_func, run_test, deadline),
+        review=review_func or _counterexample_review(task, run_test, stopping_at_crash, deadline, sanitized),
         run_test=run_test, deadline=deadline, job=job, min_loops=CHANGE_MIN_LOOPS, reject=reject, also=checks,
     )
     return replace(
@@ -276,17 +300,23 @@ def _make_change(
     )
 
 
-def _runners(task: FixTask, test_func: TestFunc | None) -> tuple[TestFunc, TestFunc]:
+def _runners(task: FixTask, test_func: TestFunc | None, *, reported: bool = False) -> tuple[TestFunc, TestFunc]:
     """How a labelled issue's commands run, both off the network: (run a check of the change, run and stop at a crash).
 
-    The second is for any run whose crash cannot be pinned on the bot's
-    change: the test's first runs, on unchanged code, and a reviewer's test
-    for a case nobody has tried. A server that crashes there, where the
-    issue reports no crash, may be a vulnerability, and the attempt ends
-    before anything about the run is logged. A crash in the change's own
-    checks is that change failing them, and goes back to its author.
+    The second is for a run on the unchanged code: the test's first runs,
+    unless the issue says the server crashes (:func:`prepare_change`), and a
+    reviewer's test run once more without the change to see whose crash it
+    is (:func:`_reviewers_run`). A server that crashes there, where the issue
+    reports no crash, may be a vulnerability, and the attempt ends before
+    anything about the run is logged. A crash in the change's own checks is
+    that change failing them, and goes back to its author. With
+    ``reported``, for the test's first runs on an issue whose text says the
+    server crashes, a crash in a function the issue names, or any crash when
+    the issue names none, is the reported one (``crash_named``), and the run
+    goes on.
     """
     request = _request(task)
+    text = f"{request.title}\n{request.body}"
     run = test_func or partial(run_test_command, offline=True, quiet=True)
 
     def checking(repo_dir: str, command: str, timeout: int) -> TestRun:
@@ -296,7 +326,9 @@ def _runners(task: FixTask, test_func: TestFunc | None) -> tuple[TestFunc, TestF
 
     def stopping_at_crash(repo_dir: str, command: str, timeout: int) -> TestRun:
         result = run(repo_dir, command, timeout)
-        if result.crashed and not request.crash_report:
+        # ``crash_named`` reads the output's excerpt (``engine._excerpt``): a trace past its end names no function,
+        # and the attempt ends, which is the safe side.
+        if result.crashed and not request.crash_report and not (reported and crash_named(result.output, text)):
             raise UnexpectedCrash
         _log_run(command, result)
         return result
@@ -344,7 +376,6 @@ def _establish_evidence(
     does not settle, an issue that is not a bug), or code's after
     ``EVIDENCE_ATTEMPTS`` tests that did not qualify.
     """
-    request = _request(task)
     context = FixContext(guide=guide)
     until = min(deadline, time.monotonic() + _EVIDENCE_BUDGET_S)
     feedback, last = "", "no test was written"
@@ -370,9 +401,7 @@ def _establish_evidence(
             return _refusal(_COMMITTED)
         if written.action is CandidateAction.REFUSE:
             return replace(written, patch="", changed_paths=(), port_commit="", agent_refused=True)
-        evidence, problem = _evidence_of(
-            request, repo_dir, base, written, run_test=run_test, deadline=deadline, job=job,
-        )
+        evidence, problem = _evidence_of(repo_dir, base, written, run_test=run_test, deadline=deadline, job=job)
         if evidence is not None:
             return evidence
         last = problem.splitlines()[0]
@@ -386,7 +415,6 @@ def _establish_evidence(
 
 
 def _evidence_of(
-    request: IssueRequest,
     repo_dir: str,
     base: str,
     written: FixCandidate,
@@ -399,8 +427,9 @@ def _evidence_of(
 
     Only test files may have changed, and the test has to fail every run,
     on its own assertion: a build that breaks, a command that is missing or
-    a server that does not start shows nothing about the issue. A crash
-    report's test may fail by the server crashing.
+    a server that does not start shows nothing about the issue. A test may
+    fail by the server crashing: the issue reports the crash, or the run
+    would have stopped at it (:func:`_runners`).
     """
     paths = worktree_changed_paths(repo_dir, strict=True)
     product = [path for path in paths if not is_test_path(path)]
@@ -448,8 +477,8 @@ def _evidence_of(
     if not built.passed:
         return None, f"With your test, `{plan.build}` does not build.\n\nIts output:\n{built.output}"
     # To the end, not to the first failure: every test has to be seen failing.
-    plan, runs = _runs_before(to_the_end(plan, repo_dir), request, repo_dir, run_test, deadline)
-    problem = _not_failing(plan, runs, request)
+    plan, runs = _runs_before(to_the_end(plan, repo_dir), repo_dir, run_test, deadline)
+    problem = _not_failing(plan, runs, patch)
     if problem:
         return None, problem
     if tree_patch(repo_dir) != patch:
@@ -459,37 +488,38 @@ def _evidence_of(
         repo_dir, "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify",
         "-m", "Add the test that shows the issue",
     )
-    crashed = " with the server crashing, as the issue reports" if any(run.crashed for run in runs) else ""
+    crashed = any(run.crashed for run in runs)
     command = plan.quoted(1)
     return _Evidence(
-        tests=tests, plan=plan, patch=patch, paths=paths, output=runs[0].output, written=written,
-        check=f"Before any change, on `{base[:12]}`, `{command}` failed {EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs{crashed}.",
+        tests=tests, plan=plan, patch=patch, paths=paths, output=runs[0].output, written=written, crashed=crashed,
+        check=f"Before any change, on `{base[:12]}`, `{command}` failed {EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs"
+        + (" with the server crashing, as the issue reports." if crashed else "."),
     ), ""
 
 
-def _not_failing(plan: VerifyPlan, runs: list[TestRun], request: IssueRequest) -> str:
+def _not_failing(plan: VerifyPlan, runs: list[TestRun], patch: str) -> str:
     """The agent's feedback for runs that are not evidence, or "" when every test failed every run.
 
     ``runs`` is :func:`_runs_before`'s: one run when it did not show the
-    tests failing.
+    tests failing. ``patch`` is the test's.
     """
     command, first = plan.quoted(1), runs[0]
     if first.passed and plan.ran(first):
         return (
-            f"Your test passes on the unchanged code (`{command}`), so it does not show the issue.\n\n"
-            f"Its output:\n{first.output}"
+            f"Your test passes on the unchanged code (`{command}`), so it does not show the issue.{_how_it_ran(plan)}"
+            f"\n\nIts output:\n{first.output}"
         )
     if first.passed:
         return (
             f"`{command}` passed without running your test: its name has to be one the command can select.\n\n"
             f"Its output:\n{first.output}"
         )
-    if not _shows_failure(plan, first, request):
+    if not _shows_failure(plan, first):
         return (
             f"`{command}` failed, but not on your test's own assertion. A build that breaks, a missing command, "
-            f"or a server that does not start is not the issue.\n\nIts output:\n{first.output}"
+            f"or a server that does not start is not the issue.{_how_it_ran(plan)}\n\nIts output:\n{first.output}"
         )
-    failed = sum(_shows_failure(plan, run, request) for run in runs)
+    failed = sum(_shows_failure(plan, run) for run in runs)
     if failed < EVIDENCE_RUNS:
         return (
             f"Your test failed {failed} of {EVIDENCE_RUNS} runs of `{command}` on the unchanged code. It has to "
@@ -505,11 +535,58 @@ def _not_failing(plan: VerifyPlan, runs: list[TestRun], request: IssueRequest) -
             + ", ".join(f"`{test.name}`" for test in passing) + f" did not, in every run of `{command}`. "
             f"A test that passes already shows nothing about the issue: drop it.\n\nIts output:\n{first.output}"
         )
+    dropped = _dropped_client(first.output)
+    if dropped and not first.crashed and not _asserts_on_the_log(patch):
+        return (
+            f"`{command}` failed {EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs, but the server log in its output says the "
+            f"server dropped a client:\n{dropped}\nAn assertion that then sees the connection go fails on the drop, "
+            "not on what the issue reports, and a change that passes it need not fix the issue. Assert what the "
+            "issue reports; if the server drops the client before that can be seen, refuse and say so.\n\n"
+            f"Its output:\n{first.output}"
+        )
     return ""
 
 
+def _how_it_ran(plan: VerifyPlan) -> str:
+    """How a fallback ran the test, for an agent that reads the command alone; "" for the plan code made first.
+
+    A fallback runs other tests too (``attributed``), and its last note says
+    why and how: in its own top-level block of the file, or the whole file.
+    """
+    return f" {plan.notes[-1]}" if plan.attributed and plan.notes else ""
+
+
+# What the server logs when it drops a client: a replica that replied (the
+# reply guard in networking.c), a protocol error, a client over a buffer
+# limit, a replica that timed out. Fork issue 655's test asserted an error
+# reply over a replica link, which the guard drops before any reply is read:
+# it failed every run, and showed nothing about the issue.
+_DROPPED_CLIENT_RE = re.compile(
+    r"disconnecting it: |Protocol error \(.*\) from client: |Closing client that reached max query buffer length|"
+    r"scheduled to be closed ASAP for overcoming of output buffer limits|Disconnecting timedout replica"
+)
+_MAX_LOG_LINE_CHARS = 200
+
+
+def _dropped_client(output: str) -> str:
+    """The first server log line in ``output`` that says the server dropped a client, or ""."""
+    for line in output.splitlines():
+        if _DROPPED_CLIENT_RE.search(line):
+            return line.strip()[:_MAX_LOG_LINE_CHARS]
+    return ""
+
+
+# The test framework's assertions on the server log.
+_LOG_ASSERTION_RE = re.compile(r"wait_for_log_messages|verify_log_message")
+
+
+def _asserts_on_the_log(patch: str) -> bool:
+    """Whether a line ``patch`` adds asserts on the server log: a test about a drop, which a drop is then evidence for."""
+    return any(sign == "+" and _LOG_ASSERTION_RE.search(line) for _path, sign, line in _changes(patch))
+
+
 def _runs_before(
-    plan: VerifyPlan, request: IssueRequest, repo_dir: str, run_test: TestFunc, deadline: float,
+    plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float,
 ) -> tuple[VerifyPlan, list[TestRun]]:
     """Run ``plan``'s tests on code that should fail them: the plan that reached them, and its runs.
 
@@ -519,17 +596,22 @@ def _runs_before(
     """
     while True:
         first = _run(run_test, repo_dir, plan.command(1), deadline)
-        if _shows_failure(plan, first, request) or (first.passed and plan.ran(first)) or plan.fallback is None:
+        if _shows_failure(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
             break
         plan = plan.fallback
-    if not _shows_failure(plan, first, request):
+    if not _shows_failure(plan, first):
         return plan, [first]
     return plan, [first, *(_run(run_test, repo_dir, plan.command(1), deadline) for _ in range(EVIDENCE_RUNS - 1))]
 
 
-def _shows_failure(plan: VerifyPlan, run: TestRun, request: IssueRequest) -> bool:
-    """Whether ``run`` failed on the planned tests themselves or, for a crash report, by the server crashing."""
-    return not run.passed and (plan.failed(run) or (request.crash_report and run.crashed))
+def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
+    """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
+
+    A crash is the failure a crash report's test shows. Anywhere else, one on
+    the unchanged code has stopped the run before this is asked
+    (:func:`_runners`), and one with the change in the tree is the change's.
+    """
+    return not run.passed and (plan.failed(run) or run.crashed)
 
 
 def _change_checks(
@@ -613,7 +695,7 @@ def _with_sanitizer(job: JobCommands | None) -> JobCommands:
     )
 
 
-def _tidied(agent_func: AgentFunc, run_test: TestFunc) -> AgentFunc:
+def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> AgentFunc:
     """``agent_func``, with what it changed formatted and its generated files regenerated.
 
     What failed is the issue, when the agent does not say: the job named in
@@ -624,9 +706,42 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc) -> AgentFunc:
         candidate = agent_func(task, repo_dir, job_log, **options)
         if candidate.action is CandidateAction.PATCH:
             _tidy(repo_dir, run_test)
+            checked = tree_patch(repo_dir)
+            too_large = _too_large(checked)
+            if too_large:
+                # The author has no shell to count with (fork issue 674's tallied by hand, and lost two rounds to the
+                # cap): code tells it the number once, in the same round, before change_rejection costs it the round.
+                logger.info("Agent-fix correction: %s", too_large.splitlines()[0])
+                try:
+                    candidate = agent_func(task, repo_dir, job_log, **{
+                        **options,
+                        "feedback": "\n\n".join(part for part in (too_large, _earlier_diagnosis(candidate), _KEPT_TREE) if part),
+                        "timeout": _trim_timeout(options.get("timeout"), deadline),
+                    })
+                except AgentTimeout:
+                    # The trim ran out: the change goes back as it was, and the rule costs the round as before.
+                    logger.info("Agent-fix correction: the session ran out; the change goes back as it is")
+                    _reset_to(repo_dir, checked)
+                else:
+                    if candidate.action is CandidateAction.PATCH:
+                        _tidy(repo_dir, run_test)
         return candidate if candidate.failing_check else replace(candidate, failing_check=f"issue #{_request(task).number}")
 
     return author
+
+
+# What trimming a change to the cap may take: a session that starts from a change made, not from the issue.
+_TRIM_S = 30 * 60
+
+
+def _trim_timeout(timeout: object, deadline: float) -> int:
+    """The correction session's budget: within the round's, ``_TRIM_S``, and half of what is left before ``deadline``.
+
+    The round's session may have used its whole budget, and verification
+    still needs its reserve after the correction.
+    """
+    rounds = int(timeout) if isinstance(timeout, int) else _TRIM_S
+    return max(60, min(rounds, _TRIM_S, int(deadline - time.monotonic()) // 2))
 
 
 def _tidy(repo_dir: str, run_test: TestFunc) -> None:
@@ -674,6 +789,7 @@ def _ranges(lines: set[int]) -> list[tuple[int, int]]:
 def _counterexample_review(
     task: FixTask,
     run_test: TestFunc,
+    stopping_at_crash: TestFunc,
     deadline: float,
     job: JobCommands,
     reviewer: Callable[..., Review] = find_counterexample,
@@ -682,18 +798,31 @@ def _counterexample_review(
 
     The reviewer may write that case as a test, which code runs with the
     change (in ``job``'s build, the one the checks left). A test that fails
-    stays in the tree and sends the change back with its output. One that
-    passes showed nothing wrong and is dropped, as are edits that are not a
-    test. A case without a test that fails is a note in what the bot checked.
+    stays in the tree and sends the change back with its output; a server
+    that crashes with the change in the tree is the change failing it, once
+    the unchanged code has been seen not to crash (:func:`_reviewers_run`).
+    A test that passes showed nothing wrong and is dropped, as are edits
+    that are not a test. A case without a test that fails is a note in what
+    the bot checked.
     A rejection stands on the reviewer's word only for what no test shows, a
     weakened test or a symptom fixed in place of its cause, which it has to
     name in ``grounds`` (``REJECT_GROUNDS``); it then stands whether or not
     the reviewer also wrote a test. A rejection on any other grounds is a
     note like a case without a test, however the reviewer argues it.
+    Each round's reviewer is a new session, shown the earlier rounds'
+    verdicts: the author was sent back with them, and followed them.
     """
-    request = _request(task)
+    verdicts: list[str] = []
 
     def review(
+        candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
+    ) -> tuple[bool, str]:
+        context = replace(context, past_reviews="\n\n".join(verdicts))
+        approved, reasoning = judge(candidate, repo_dir, job_log, context=context, timeout=timeout)
+        verdicts.append(f"## Review {len(verdicts) + 1}: {'approved' if approved else 'sent back'}\n\n{reasoning}")
+        return approved, reasoning
+
+    def judge(
         candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
     ) -> tuple[bool, str]:
         checked = tree_patch(repo_dir)
@@ -719,8 +848,8 @@ def _counterexample_review(
                 note = " The reviewer's edits were not a test that code could run, and were dropped."
             else:
                 plan = to_the_end(replace(plan, single_run=True), repo_dir)
-                result = _run(run_test, repo_dir, plan.command(1), deadline)
-                if _shows_failure(plan, result, request):
+                result = _reviewers_run(plan, repo_dir, checked, wrote, run_test, stopping_at_crash, deadline)
+                if _shows_failure(plan, result):
                     return False, (
                         f"A reviewer wrote a test for a case the change gets wrong, and it fails: {found.reasoning}\n\n"
                         "The test is in the working tree, in " + ", ".join(f"`{path}`" for path in wrote) + ". Make "
@@ -743,6 +872,60 @@ def _counterexample_review(
         return True, f"A reviewer named a case and no test that fails on the change, so it is a note: {found.reasoning}{note}"
 
     return review
+
+
+def _reviewers_run(
+    plan: VerifyPlan,
+    repo_dir: str,
+    checked: str,
+    wrote: list[str],
+    run_test: TestFunc,
+    stopping_at_crash: TestFunc,
+    deadline: float,
+) -> TestRun:
+    """Run the reviewer's test once with the change; a crash is the change's, or ends the attempt.
+
+    The reviewer's case is one nobody has tried, so a server that crashes on
+    it with the change in the tree (``checked``) may be crashing the
+    unchanged code too. The test is run once more with the change taken
+    out and the reviewer's files (``wrote``) kept: a crash there, where the
+    issue reports none, ends the attempt with nothing logged, as the test's
+    first runs would (``stopping_at_crash``). None there pins the crash on
+    the change, which is put back and run again, logged this time, so that
+    its output goes back to the change's author.
+    """
+    command = plan.command(1)
+    try:
+        return _run(stopping_at_crash, repo_dir, command, deadline)
+    except UnexpectedCrash:
+        pass
+    kept = {path: _contents(repo_dir, path) for path in wrote}
+    _reset_to(repo_dir, "")
+    _write_contents(repo_dir, kept)
+    try:
+        _run(stopping_at_crash, repo_dir, command, deadline)
+    finally:
+        _reset_to(repo_dir, checked)
+        _write_contents(repo_dir, kept)
+    logger.info("Counterexample review: the server crashed with the change and not without it")
+    return _run(run_test, repo_dir, command, deadline)
+
+
+def _contents(repo_dir: str, path: str) -> bytes | None:
+    """``path``'s bytes in the working tree, or None where there is no such file."""
+    file = Path(repo_dir, path)
+    return file.read_bytes() if file.is_file() else None
+
+
+def _write_contents(repo_dir: str, contents: dict[str, bytes | None]) -> None:
+    """Put each path of ``contents`` back as it was: its bytes, or gone."""
+    for path, data in contents.items():
+        file = Path(repo_dir, path)
+        if data is None:
+            file.unlink(missing_ok=True)
+        else:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
 
 
 def _reset_to(repo_dir: str, patch: str) -> None:
@@ -792,18 +975,21 @@ def change_rejection(
     patch: str,
     frozen_patch: str = "",
     frozen_tests: tuple[FailedTest, ...] = (),
+    *,
+    decision_approved: bool = False,
 ) -> str:
     """Why a labelled issue's change cannot be published as it is, or "".
 
     What a committer would send back before reading the change: CI
     configuration or vendored code, a file git shows no lines of, a new
-    command (the project's own decision), the test that code saw fail
-    rewritten, more product source than one sitting reviews, and a test
-    that sleeps for a fixed time. The test is rewritten by removing a line
-    that ``frozen_patch`` added, or by any change inside a test of
-    ``frozen_tests``: a line added there can make it pass without the issue
-    being fixed. The rest of its file is the change's to edit, as an older
-    test of the behaviour may have to be.
+    command (the project's own decision, unless it made it:
+    ``decision_approved``, the issue's ``major-decision-approved`` label),
+    the test that code saw fail rewritten, more product source than one
+    sitting reviews, and a test that sleeps for a fixed time. The test is
+    rewritten by removing a line that ``frozen_patch`` added, or by any
+    change inside a test of ``frozen_tests``: a line added there can make it
+    pass without the issue being fixed. The rest of its file is the change's
+    to edit, as an older test of the behaviour may have to be.
     """
 
     def named(paths: list[str]) -> str:
@@ -822,7 +1008,7 @@ def change_rejection(
         path for path in changed_paths
         if fnmatch.fnmatch(path, "src/commands/*.json") and not _in_head(repo_dir, path)
     ]
-    if commands:
+    if commands and not decision_approved:
         return (
             f"The change adds a command ({named(commands)}). A new command is the project's to decide: refuse, "
             "and say what the issue needs."
@@ -848,13 +1034,9 @@ def change_rejection(
             f"The change rewrites the test that code saw fail before it, in {named(rewritten)}. You may add tests "
             "to that file, and change its other tests. That test stays as it is."
         )
-    product = sum(1 for path, _sign, _line in lines if not is_test_path(path))
-    if product > MAX_PRODUCT_LINES:
-        return (
-            f"The change adds and removes {product} lines of product source, and more than {MAX_PRODUCT_LINES} is "
-            "more than a reviewer reads in one sitting. Make the smallest change that makes the test pass, or "
-            "refuse and say what a person should do."
-        )
+    too_large = _too_large(patch)
+    if too_large:
+        return too_large
     sleeps = [
         f"- `{path}`: `{line.strip()}`" for path, sign, line in lines
         if sign == "+" and fnmatch.fnmatch(path, "tests/*.tcl") and _FIXED_SLEEP_RE.match(line)
@@ -865,6 +1047,18 @@ def change_rejection(
             "`wait_for_condition` or a `wait_for_*` helper:\n" + "\n".join(sleeps[:_MAX_SLEEPS_SHOWN])
         )
     return ""
+
+
+def _too_large(patch: str) -> str:
+    """Why ``patch`` changes more product source than one sitting reviews, with code's count of it, or ""."""
+    product = sum(1 for path, _sign, _line in _changes(patch) if not is_test_path(path))
+    if product <= MAX_PRODUCT_LINES:
+        return ""
+    return (
+        f"The change adds and removes {product} lines of product source, by code's count of its diff, and more than "
+        f"{MAX_PRODUCT_LINES} is more than a reviewer reads in one sitting. Make the smallest change that makes the "
+        "test pass, or refuse and say what a person should do."
+    )
 
 
 def _in_head(repo_dir: str, path: str) -> bool:

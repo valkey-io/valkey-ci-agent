@@ -13,6 +13,8 @@ from scripts.test_failure_detector.issue_renderer import MARKER_NAMESPACE
 
 # The label a committer puts on an issue to have the bot make its change (scripts/agent_fix/labelled.py).
 AGENT_LABEL = "needs-agent-fix"
+# Valkey's label for an issue the project has decided to do: a new command it asks for may then be added.
+DECISION_LABEL = "major-decision-approved"
 # How a rejection says an open pull request already links the issue: a
 # publication that finds one checks whether it is its own (scripts/agent_fix/publish.py).
 LINKED_PR = "already has an open linked pull request"
@@ -52,8 +54,8 @@ def has_open_linked_pr(issue: Any) -> bool:
     return bool(open_linked_prs(issue))
 
 
-def open_linked_prs(issue: Any) -> list[int]:
-    """The open pull requests that say they close ``issue`` (:func:`has_open_linked_pr`)."""
+def open_linked_prs(issue: Any, *, by: str = "") -> list[int]:
+    """The open pull requests that say they close ``issue`` (:func:`has_open_linked_pr`); ``by``'s alone when given."""
     timeline = retry_github_call(
         lambda: list(issue.get_timeline()),
         retries=2,
@@ -69,6 +71,7 @@ def open_linked_prs(issue: Any) -> list[int]:
             source is not None
             and getattr(source, "pull_request", None) is not None
             and str(getattr(source, "state", "") or "") == "open"
+            and (not by or str(getattr(getattr(source, "user", None), "login", "") or "") == by)
             and closes.search(f"{getattr(source, 'title', '') or ''}\n{getattr(source, 'body', '') or ''}")
         ):
             linked.append(int(source.number))
@@ -89,9 +92,9 @@ class Labelling:
     at: datetime
 
 
-def labelling(issue: Any) -> Labelling | None:
-    """The labelling that stands on ``issue``: the newest time the label was applied, if it is still there."""
-    if AGENT_LABEL not in labels_of(issue):
+def labelling(issue: Any, label: str = AGENT_LABEL) -> Labelling | None:
+    """The labelling that stands on ``issue``: the newest time ``label`` was applied, if it is still there."""
+    if label not in labels_of(issue):
         return None
     events = retry_github_call(
         lambda: list(issue.get_events()), retries=2, description=f"read issue #{issue.number} events",
@@ -99,7 +102,7 @@ def labelling(issue: Any) -> Labelling | None:
     applied = [
         event for event in events
         if str(getattr(event, "event", "") or "") == "labeled"
-        and str(getattr(getattr(event, "label", None), "name", "") or "") == AGENT_LABEL
+        and str(getattr(getattr(event, "label", None), "name", "") or "") == label
     ]
     if not applied:
         return None

@@ -3,7 +3,9 @@ name: Agent Fix Labelled Dispatch
 # Starts agent-fix-labelled.yml once per Valkey issue that carries
 # `needs-agent-fix` and waits for an answer, bugs first, keeping at most
 # max_runs of those runs active at once (scripts/agent_fix/issue_dispatch.py).
-# It only reads valkey-io/valkey; each dispatched run answers one issue.
+# Each dispatched run answers one issue. The dispatcher itself writes to
+# valkey-io/valkey once: an issue whose runs all failed, the last without
+# answering it, gets its answer and loses its label.
 #
 # The schedule runs only while the AGENT_FIX_DISPATCH repository variable is
 # "true": that is the switch that turns the label on and off. A change is
@@ -64,8 +66,9 @@ jobs:
           owner: valkey-io
           repositories: valkey
           # Read issues, their events and comments, and the bot's pull
-          # requests; nothing is written.
-          permission-issues: read
+          # requests; answer an issue whose attempts are used up, and take
+          # its label off.
+          permission-issues: write
           permission-pull-requests: read
           permission-metadata: read
 

@@ -24,6 +24,7 @@ from scripts.agent_fix.policy import (
     WRITABLE_BRANCH_PREFIXES,
     is_writable_branch,
 )
+from scripts.agent_fix.verification import without_crash_lines
 from scripts.backport import ci_sweep
 from scripts.common.git_auth import github_https_url
 from scripts.common.git_clone import REPO_RE, is_full_sha
@@ -467,9 +468,12 @@ def _is_stale_lease(exc: subprocess.CalledProcessError) -> bool:
 
 def commit_message(candidate: FixCandidate) -> str:
     """Return a concise bot-authored commit message for an authored patch."""
-    # The agent wrote these: "fixes #N" in a commit message closes that issue when it merges.
+    # The agent wrote these: "fixes #N" in a commit message closes that issue when it merges, and a line of
+    # the server's crash report is not published (without_crash_lines).
     subject = fit_subject(defused(candidate.title or f"Fix {candidate.failing_check or 'CI failure'}"))
-    paragraphs = [defused(candidate.root_cause.strip()), defused(candidate.reasoning.strip())]
+    paragraphs = [
+        defused(without_crash_lines(text).strip()) for text in (candidate.root_cause, candidate.reasoning)
+    ]
     body = "\n\n".join(
         textwrap.fill(
             paragraph,

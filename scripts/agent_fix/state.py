@@ -57,6 +57,11 @@ def decode(kind: Any, data: Any) -> Any:
         if not isinstance(data, kind):
             raise TypeError(f"expected {kind.__name__}, got {type(data).__name__}")
         return data
+    # JSON writes 2.0 as 2.0 but a hand-written or rounded 2 as 2: either is a float field's.
+    if kind is float:
+        if isinstance(data, bool) or not isinstance(data, (int, float)):
+            raise TypeError(f"expected float, got {type(data).__name__}")
+        return float(data)
     raise TypeError(f"cannot decode {kind!r}")
 
 

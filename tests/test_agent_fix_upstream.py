@@ -283,7 +283,10 @@ def test_the_agents_open_fix_is_a_number(value, number) -> None:
 
 def _bot_pulls(heads):
     """GitHub's answer to the search for the bot's pull requests, one from each of ``heads``."""
-    return {}, {"data": {"search": {"nodes": [{"number": n, "headRefName": head} for n, head in enumerate(heads, 1)]}}}
+    return {}, {"data": {"search": {
+        "nodes": [{"number": n, "headRefName": head} for n, head in enumerate(heads, 1)],
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+    }}}
 
 
 def _gh(*, earlier=(), open_count: int = 0):
@@ -371,7 +374,10 @@ def test_a_labelled_issues_change_does_not_count_against_the_cap() -> None:
     assert upstream.open_count(gh, "valkey-io/valkey", "unstable") == 2
     assert not upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
     (_query, variables), _ = repo.requester.graphql_query.call_args
-    assert variables == {"search": "repo:valkey-io/valkey is:pr is:open base:unstable author:app/valkeyrie-ops sort:updated-desc"}
+    assert variables == {
+        "search": "repo:valkey-io/valkey is:pr is:open base:unstable author:app/valkeyrie-ops sort:updated-desc",
+        "after": None,
+    }
 
 
 def test_the_cap_is_a_repository_variable(monkeypatch) -> None:

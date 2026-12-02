@@ -312,9 +312,21 @@ def test_labelled_issues_are_picked_up_only_while_the_switch_is_on():
     assert steps["Dispatch"]["env"]["MAX_RUNS"] == "${{ inputs.max_runs || vars.AGENT_FIX_MAX_RUNS || '2' }}"
     assert steps["Dispatch"]["env"]["DRY_RUN"] == "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
     token = steps["Generate target repository token"]["with"]
+    # Issues are written once: a labelling whose attempts are used up is answered, and loses its label.
     assert {k: v for k, v in token.items() if k.startswith("permission-")} == {
-        "permission-issues": "read", "permission-pull-requests": "read", "permission-metadata": "read",
+        "permission-issues": "write", "permission-pull-requests": "read", "permission-metadata": "read",
     }
+
+
+def test_a_labelled_run_answers_a_label_only_while_the_switch_is_on_and_takes_the_commit_quoted():
+    """A run started by hand writes to Valkey like a dispatched one; a replay writes nothing, and runs either way."""
+    workflow = yaml.load(Path(".github/workflows/agent-fix-labelled.yml").read_text(encoding="utf-8"),
+                         Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["fix"]
+    assert "(inputs.replay != '' || vars.AGENT_FIX_DISPATCH == 'true')" in job["if"]
+    # Built with format(), the replay commit is quoted by toJSON: a quote typed into it adds no key to the request.
+    assert '"replay":{2}' in job["with"]["request"] and "toJSON(inputs.replay)" in job["with"]["request"]
+    assert '"replay":"{2}"' not in job["with"]["request"]
 
 
 def test_the_issue_dispatcher_schedule_runs_until_switched_off_and_never_writes_valkey():

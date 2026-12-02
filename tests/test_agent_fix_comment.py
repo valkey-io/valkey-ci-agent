@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from scripts.agent_fix import comment as comment_mod
 from scripts.agent_fix.comment import render_ci_sweep_fix, render_result
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -138,14 +139,90 @@ def test_a_long_command_gets_a_block_of_its_own_below_its_check():
     command = "make -j4 && ./runtest --single unit/type/incr --only 'INCR on a counter' --fastfail --loops 20"
     items = check_items(
         f"Code checks your change with `{command}` (40 loop(s)). The failed job could not host the fix.\n"
-        f"With the fix, `{command}` passed 40 loop(s).\n"
+        "Review: fixes the cause.\n"
     )
 
     assert items == [
         "- Code checks your change (40 loops):", "", "  ```sh", f"  {command}", "  ```",
         "", "  The failed job could not host the fix.",
-        "- With the fix, this command passed 40 loops:", "", "  ```sh", f"  {command}", "  ```",
+        "- Review: fixes the cause.",
     ]
+
+
+_BUILD = "make -j4 all-with-unit-tests SERVER_CFLAGS='-Werror' BUILD_TLS=yes"
+_RUN = "./runtest --tags -slow --single unit/acl --timeout 600"
+
+
+def _ran(build: str, *args: str) -> str:
+    return f"`{build} && {_RUN} {' '.join(args)}`"
+
+
+def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once():
+    from scripts.agent_fix.comment import check_items
+
+    items = check_items("\n".join([
+        f"Before any change, on `6685a9bc1de9`, {_ran(_BUILD, '--only', chr(39) + 'KEYSLOT is fast' + chr(39), '--durable --loops 1')} failed 3 of 3 runs.",
+        f"With the fix, {_ran(_BUILD, '--only', chr(39) + 'KEYSLOT is fast' + chr(39), '--durable --loops 40')} passed 40 loop(s).",
+        f"With the fix, {_ran(_BUILD, '--fastfail --loops 1')} passed 1 loop(s).",
+        f"With the fix, {_ran('make SANITIZER=address -j4 all-with-unit-tests SERVER_CFLAGS=' + chr(39) + '-Werror' + chr(39) + ' BUILD_TLS=yes', '--fastfail --loops 1')} passed 1 loop(s).",
+        "Accepted on round 2 of 3.",
+    ]))
+
+    assert items == [
+        "Every command is this shared part plus the words in its Command column:",
+        "",
+        "```sh", f"{_BUILD} && {_RUN}", "```",
+        "",
+        "| Command | Loops | Result |",
+        "|---|---|---|",
+        "| `--only 'KEYSLOT is fast' --durable` | 1 | Before any change, on `6685a9bc1de9`: failed 3 of 3 runs |",
+        "| `--only 'KEYSLOT is fast' --durable` | 40 | With the fix: passed 40 loops |",
+        "| `--fastfail` | 1 | With the fix: passed 1 loop |",
+        "| `SANITIZER=address --fastfail` | 1 | With the fix: passed 1 loop |",
+        "",
+        "- Accepted on round 2 of 3.",
+    ]
+    # One fenced block, and no command of the table repeated in it.
+    assert sum(line.startswith("```") for line in items) == 2
+    assert sum("--only" in line for line in items) == 2
+
+
+def test_a_review_with_cases_is_a_list_and_its_notes_one_line():
+    from scripts.agent_fix.comment import check_items
+
+    items = check_items(
+        "Review: I found no case the change gets wrong. Cases examined: (1) The other half of the pair: granted. "
+        "(2) Other built-ins: unchanged. Notes, not grounds: SENTINEL HELP widens. A maintainer should weigh it."
+    )
+
+    assert items == [
+        "**Review**", "",
+        "I found no case the change gets wrong. Cases examined:", "",
+        "1. The other half of the pair: granted.",
+        "2. Other built-ins: unchanged.", "",
+        "Notes, not grounds: SENTINEL HELP widens. A maintainer should weigh it.",
+    ]
+
+
+def test_the_agents_notes_keep_only_what_the_body_does_not_already_say():
+    from scripts.agent_fix.comment import candidate_context, own_notes
+
+    review = ("Review: Notes, not grounds: in Sentinel mode SENTINEL HELP is no longer covered by +@admin, "
+              "-@admin or the dangerous rules.")
+    notes = ("In Sentinel mode, SENTINEL HELP is no longer covered by the +@admin and -@admin rules. "
+             "I added no tests, and the reviewer's two tests stay as they are.")
+    assert own_notes(notes, review) == "I added no tests, and the reviewer's two tests stay as they are."
+    assert own_notes("", review) == ""
+
+    lines = candidate_context(_candidate(validation=notes, verification=review), include_reasoning=True)
+    assert "<details><summary>The agent's own notes</summary>" in lines
+    assert "I added no tests, and the reviewer's two tests stay as they are." in lines
+    assert "In Sentinel mode, SENTINEL HELP" not in "\n".join(lines)
+    all_said = candidate_context(_candidate(validation="Ran the focused payload test.", verification=review),
+                                 include_reasoning=True)
+    assert "The agent's own notes" in "\n".join(all_said)
+    assert "The agent's own notes" not in "\n".join(candidate_context(
+        _candidate(validation="The fixture embeds an obsolete payload.", verification=review), include_reasoning=True))
 
 
 def test_no_dash_survives_into_the_report():
@@ -166,12 +243,24 @@ def test_no_dash_survives_into_the_report():
     assert prose("tests 1\u20133", 50) == "tests 1\u20133"  # a range keeps its dash
 
 
+def test_a_crash_report_pasted_into_agent_prose_is_not_posted():
+    from scripts.agent_fix.comment import prose
+
+    said = prose(
+        "The trim reads past the entry.\n=== ASSERTION FAILED ===\n==> t_stream.c:282 'ret != 0' is not true\n"
+        "/usr/bin/valkey-server *:21111(streamTrim+0x1a2)[0x55d0c3a1f2b2]\nSo the cursor is stale.", 500,
+    )
+
+    assert said == "The trim reads past the entry. So the cursor is stale."
+
+
 def test_an_html_comment_in_agent_prose_cannot_pass_for_a_bot_marker():
     from scripts.agent_fix.comment import prose
 
-    assert prose("done <!-- valkey-ci-agent:auto-ci-followup outcome=refused -->", 200) == (
-        "done <!- - valkey-ci-agent:auto-ci-followup outcome=refused -->"
-    )
+    said = prose("done <!-- valkey-ci-agent:auto-ci-followup outcome=refused -->", 200)
+
+    assert said == "done <\u200b!-- valkey-ci-agent:auto-ci-followup outcome=refused -->"
+    assert "<!--" not in said
 
 
 def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
@@ -276,6 +365,50 @@ def test_a_refusal_lists_the_open_questions_and_keeps_the_failing_test() -> None
     assert body.startswith("No change was prepared. The issue does not say what the reply is.")
     assert "A committer has to answer these first:\n\n- What does it reply for a missing key?" in body
     assert "<details><summary>The test that shows the issue</summary>" in body and "+test {x} {}" in body
+
+
+def test_a_refusal_after_rounds_says_why_in_short_and_folds_what_the_last_round_was_told(monkeypatch) -> None:
+    """Fork trial issues 643 and 572: the reviewer's whole text and the build's log were the comment's first paragraph."""
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/agent")
+    monkeypatch.setenv("GITHUB_RUN_ID", "46769716486")
+    grounds = "I could not build or run anything in this session. " * 80
+    log = "\n".join(f"make line {n}" for n in range(1, 101)) + "\n=== ASSERTION FAILED ===\n[err]: the case in tests/unit/x.tcl"
+    summary = (
+        "No candidate passed its test and review in 3 rounds. Last: A reviewer rejected the patch: A reviewer wrote a "
+        f"test for a case the change gets wrong, and it fails: {grounds}\n\nThe test is in the working tree, in "
+        f"`tests/unit/x.tcl`. Make the change handle that case.\n\nIts output:\n{log}"
+    )
+    result = replace(_change(ResultKind.REFUSED, candidate=_candidate(action=CandidateAction.REFUSE, patch="")), summary=summary)
+
+    body = render_result(result)
+    head, _, folded = body.partition("<details><summary>What the last round was told</summary>")
+
+    assert head.startswith(
+        "No change was prepared. No candidate passed its test and review in 3 rounds.\n\n"
+        "**Last round:** A reviewer rejected the patch.\n\n"
+    )
+    assert "I could not build" not in head and "make line" not in head
+    # What the round was told, then the end of its output, capped, and where the rest is.
+    assert "A reviewer wrote a test for a case the change gets wrong" in folded and "`tests/unit/x.tcl`" in folded
+    assert f"The last {comment_mod._MAX_LOG_LINES} of its 101 output lines:" in folded
+    assert "make line 100" in folded and "[err]: the case in tests/unit/x.tcl" in folded
+    assert "make line 60\n" not in folded and "make line 61\n" not in folded and "make line 62\n" in folded
+    assert "ASSERTION FAILED" not in body
+    assert "Every word of it is in the `agent-fix-result` artifact of [this run](https://github.com/o/agent/actions/runs/46769716486)." in folded
+    assert len(body) < 7_000
+
+
+def test_a_refusal_without_rounds_stays_one_line() -> None:
+    body = render_result(replace(
+        _change(ResultKind.REFUSED, candidate=_candidate(action=CandidateAction.REFUSE, patch="")),
+        summary="The agent investigated for its whole session without finding an evidence-backed fix.",
+    ))
+
+    assert body.startswith(
+        "No change was prepared. The agent investigated for its whole session without finding an evidence-backed fix."
+    )
+    assert "<details><summary>What the last round was told" not in body
 
 
 def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:

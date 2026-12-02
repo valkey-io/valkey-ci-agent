@@ -79,6 +79,8 @@ class AgentRunResult:
     model: str
     started_at: str
     finished_at: str
+    # What the session cost, in dollars, as the CLI's result event reports it (``session_cost``); 0 when it did not.
+    cost_usd: float = 0.0
 
 
 # Over fourteen failures whose fix is known, Fable 5.2 sessions ran 25
@@ -238,9 +240,33 @@ def run_agent(
         model=resolved_model or "",
         started_at=started_at,
         finished_at=finished_at,
+        cost_usd=session_cost(stdout),
     )
+    _spent.append(result.cost_usd)
     _write_evidence(result, profile, evidence_dir)
     return result
+
+
+def session_cost(stdout: str) -> float:
+    """What the session whose event stream is ``stdout`` cost, in dollars: its result event's total, or 0."""
+    for line in reversed(stdout.strip().splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            cost = event.get("total_cost_usd")
+            return float(cost) if isinstance(cost, (int, float)) else 0.0
+    return 0.0
+
+
+# What each session run in this process cost: a fix job's sessions, summed for its outcome (``spent_usd``).
+_spent: list[float] = []
+
+
+def spent_usd() -> float:
+    """What the sessions run so far in this process cost, in dollars, as the CLI reported it."""
+    return round(sum(_spent), 4)
 
 
 def discard_kept_sessions() -> None:

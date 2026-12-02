@@ -54,7 +54,12 @@ concurrency:
 
 jobs:
   fix:
-    if: github.repository == 'valkey-io/valkey-ci-agent'
+    # A run that answers a label writes to Valkey, so it runs only while the
+    # switch the dispatcher runs under is on, started by hand or not. A
+    # replay writes nothing, and runs either way.
+    if: >-
+      github.repository == 'valkey-io/valkey-ci-agent'
+      && (inputs.replay != '' || vars.AGENT_FIX_DISPATCH == 'true')
     permissions:
       actions: read
       contents: read
@@ -62,7 +67,8 @@ jobs:
     uses: ./.github/workflows/agent-fix-run.yml
     with:
       front_door: label
-      request: ${{ format('{{"repo":"valkey-io/valkey","issue":{0},"attempt":{1},"replay":"{2}","dispatched":{3}}}', inputs.issue, inputs.attempt, inputs.replay, inputs.dispatched) }}
+      # The commit is quoted by toJSON, so nothing typed into it can add a key to the request.
+      request: ${{ format('{{"repo":"valkey-io/valkey","issue":{0},"attempt":{1},"replay":{2},"dispatched":{3}}}', inputs.issue, inputs.attempt, toJSON(inputs.replay), inputs.dispatched) }}
       key: label-${{ inputs.issue }}
     secrets:
       VALKEYRIE_BOT_APP_ID: ${{ secrets.VALKEYRIE_BOT_APP_ID }}

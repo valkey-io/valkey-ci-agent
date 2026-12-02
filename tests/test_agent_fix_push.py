@@ -512,6 +512,20 @@ def test_commit_message_is_concise_and_wraps_the_explanation() -> None:
     assert all(len(line) <= 72 for line in message.splitlines())
 
 
+def test_commit_message_carries_no_line_of_the_servers_crash_report() -> None:
+    candidate = FixCandidate(
+        action=CandidateAction.PATCH, title="Recompute the trim cursor after the listpack shrinks",
+        root_cause="streamTrim restores a byte offset taken before lpReplaceInteger shrank the listpack.\n"
+        "=== ASSERTION FAILED ===\n==> t_stream.c:282 'ret != 0' is not true",
+        reasoning="    #0 0x7f3a1 in lpGetIntegerIfValid src/listpack.c:120\nThe cursor is recomputed from the entry.",
+    )
+
+    message = commit_message(candidate)
+
+    assert "ASSERTION FAILED" not in message and "t_stream.c:282" not in message and "0x7f3a1" not in message
+    assert "shrank\nthe listpack." in message and "The cursor is recomputed from the entry." in message
+
+
 def test_a_ported_upstream_commit_that_changes_ci_definitions_is_not_pushed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

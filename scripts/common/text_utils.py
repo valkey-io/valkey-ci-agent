@@ -21,14 +21,18 @@ def compact_text(value: str, limit: int) -> str:
 
 
 # What GitHub acts on in a comment, a pull request's description or a commit
-# message: a Markdown link or image, a URL, a mention, an HTML tag, and a
+# message: a Markdown link or image, a URL, a mention, an HTML tag, a comment,
+# processing instruction or CDATA section (``<!--``, ``<?``, ``<![CDATA[``,
+# which hide what follows from the rendered text), a character entity (which
+# GitHub resolves before it looks for a mention: ``&#64;user``), and a
 # closing keyword before an issue reference.
 _LINK_RE = re.compile(r"!?\[([^\]\n]*)\]\(([^)\s]+)[^)\n]*\)")
 _ACTIVE_RE = re.compile(
     r"(?P<scheme>\b[a-z][a-z0-9+.-]*:)(?=//)"
     r"|(?P<www>\bwww)(?=\.)"
     r"|(?<![A-Za-z0-9])(?P<at>@)(?=[A-Za-z0-9])"
-    r"|(?P<tag><)(?=[A-Za-z/])"
+    r"|(?P<tag><)(?=[A-Za-z/!?])"
+    r"|(?P<entity>&)(?=[#A-Za-z])"
     # A link _LINK_RE does not read as one: a space before its destination, brackets in its text, or a
     # reference with its definition somewhere else.
     r"|(?P<text>\])(?=[(\[:])"
@@ -46,9 +50,10 @@ def defused(text: str) -> str:
     Published as it is, a mention notifies someone, a link leads anywhere,
     and "fixes #12" in a pull request's description or a commit message
     closes that issue on merge. A zero-width space after the ``@``, the
-    URL's scheme, a tag's ``<``, a link text's ``]`` or the reference's
-    ``#`` leaves the text reading the same and GitHub with nothing to act
-    on. No markup is added, so none can be played against the text's own:
+    URL's scheme, a tag's or a comment's ``<``, an entity's ``&``, a link
+    text's ``]`` or the reference's ``#`` leaves the text reading the same
+    and GitHub with nothing to act on. No markup is added, so none can be
+    played against the text's own:
     this holds inside a code span and outside one, wherever GitHub thinks
     the span ends.
     """

@@ -6,9 +6,11 @@ There are two queues: the open Daily detector issues, each fixed by a
 run. What follows describes the first; :func:`dispatch_labelled` describes
 the second.
 
-Each tick reads the target repository (never writes it) and dispatches
+Each tick reads the target repository and dispatches
 ``agent-fix-ci-issues.yml`` in this repository for the newest open detector issues
-that are worth an attempt. An issue is skipped while:
+that are worth an attempt. It writes to the target once: a labelled issue
+whose attempts are used up gets its answer (:func:`dispatch_labelled`). An
+issue is skipped while:
 
 - an agent-fix-ci-issues run for it is queued or in progress (each run is named
   after its issue, see ``RUN_NAME``),
@@ -183,13 +185,16 @@ def dispatch_labelled(
     bot_login: str,
     max_runs: int,
     dispatch: Callable[[int, int, int], None],
+    dry_run: bool = False,
 ) -> list[Decision]:
     """Dispatch a run for each labelled issue that waits for an answer, bugs first, until ``max_runs`` are active.
 
     Whether the labelling is one to act on is the run's to check, and to
-    answer on the issue: this only reads. A labelling waits while a run for
-    its issue is active, and is given up after ``MAX_FAILED_ATTEMPTS`` failed
-    runs, the last of which says so on the issue. While changes are
+    answer on the issue. A labelling waits while a run for its issue is
+    active, and is given up after ``MAX_FAILED_ATTEMPTS`` failed runs: the
+    issue is answered here, and loses its label, when the last run did not
+    answer it (``labelled.give_up``), as one that died before reaching the
+    issue cannot. Not in a dry run, which writes nothing. While changes are
     published as pull requests, nothing is dispatched once as many are open
     as may be, or after the last few were closed unmerged (``labelled.hold_reason``).
     """
@@ -201,20 +206,26 @@ def dispatch_labelled(
     waiting = labelled.open_requests(target, bot_login, limit=_MAX_ISSUES)
     if not waiting:
         return []
-    if labelled.publication() is IssuePublication.DRAFT_PR:
-        held = labelled.hold_reason(target, bot_login)
-        if held:
-            return [Decision(issue.number, "skipped", held) for issue, _applied in waiting]
+    held = labelled.hold_reason(target, bot_login) if labelled.publication() is IssuePublication.DRAFT_PR else ""
     failed = failed_attempts(workflow, LABELLED_RUN_NAME)
     decisions = []
     for issue, applied in waiting:
-        if slots <= 0:
-            break
         attempts = failed[(issue.number, applied.event)]
         if issue.number in running:
             decisions.append(Decision(issue.number, "skipped", f"an {LABELLED_WORKFLOW} run for it is in progress"))
         elif attempts >= MAX_FAILED_ATTEMPTS:
-            decisions.append(Decision(issue.number, "skipped", f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed"))
+            # Waiting means unanswered (``labelled.open_requests``): the last run died without saying so. Told
+            # while publication is held too, which may last days: it starts no run.
+            if not dry_run:
+                labelled.give_up(issue, applied, attempts)
+            told = "would be told" if dry_run else "is told"
+            decisions.append(Decision(
+                issue.number, "skipped", f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue {told}",
+            ))
+        elif held:
+            decisions.append(Decision(issue.number, "skipped", held))
+        elif slots <= 0:
+            continue
         else:
             dispatch(issue.number, applied.event, attempts + 1)
             decisions.append(Decision(issue.number, "dispatched"))
@@ -258,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             dispatch=lambda issue, label, attempt: start(
                 issue, {"label_event": str(label), "attempt": str(attempt), "dispatched": "true"},
             ),
+            dry_run=args.dry_run,
         )
     else:
         decisions = dispatch_issues(

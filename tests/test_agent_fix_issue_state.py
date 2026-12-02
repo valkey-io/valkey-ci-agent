@@ -8,7 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.agent_fix.issue_state import AGENT_LABEL, has_open_linked_pr, parse_detector_occurrence, request_rejection
+from scripts.agent_fix.issue_state import (
+    AGENT_LABEL,
+    has_open_linked_pr,
+    open_linked_prs,
+    parse_detector_occurrence,
+    request_rejection,
+)
 from scripts.agent_fix.models import IssueRequest
 from scripts.test_failure_detector.issue_renderer import MARKER_NAMESPACE
 
@@ -27,9 +33,21 @@ def test_parse_detector_occurrence_rejects_missing_or_malformed_markers() -> Non
     )
 
 
-def _event(event: str = "cross-referenced", state: str = "open", title: str = "", body: str = "") -> SimpleNamespace:
-    source = SimpleNamespace(number=31, pull_request=object(), state=state, title=title, body=body)
+def _event(
+    event: str = "cross-referenced", state: str = "open", title: str = "", body: str = "", author: str = "someone",
+) -> SimpleNamespace:
+    source = SimpleNamespace(
+        number=31, pull_request=object(), state=state, title=title, body=body, user=SimpleNamespace(login=author),
+    )
     return SimpleNamespace(event=event, source=SimpleNamespace(issue=source))
+
+
+def test_the_linked_pull_requests_can_be_read_for_one_author_alone():
+    issue = SimpleNamespace(number=7, get_timeline=lambda: [_event(body="Fixes #7"), _event(body="Closes #7", author="bot")])
+
+    assert open_linked_prs(issue) == [31, 31]
+    assert open_linked_prs(issue, by="bot") == [31]
+    assert open_linked_prs(issue, by="nobody") == []
 
 
 @pytest.mark.parametrize(

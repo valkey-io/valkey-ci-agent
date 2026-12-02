@@ -9,7 +9,7 @@ import pytest
 from github.GithubException import GithubException
 
 from scripts.agent_fix import issue_state, labelled
-from scripts.agent_fix.issue_state import AGENT_LABEL
+from scripts.agent_fix.issue_state import AGENT_LABEL, DECISION_LABEL
 from scripts.agent_fix.models import (
     MAX_FAILED_ATTEMPTS,
     CandidateAction,
@@ -70,11 +70,28 @@ def _issue(
     return issue
 
 
-def _repo(*issues, last_edited=None, pulls=(), compared=None, closing=()):
+_SEARCH_PAGE = 100
+
+
+def _repo(*issues, last_edited=None, pulls=(), compared=None, closing=(), searches=None):
     def permission(login):
         if login not in _PERMISSIONS:
             raise GithubException(404, {"message": "Not Found"}, None)
         return _PERMISSIONS[login]
+
+    def search(variables):
+        """GitHub's search for the bot's own pull requests, open or closed, a page at a time: nobody else's are in it."""
+        if searches is not None:
+            searches.append(variables)
+        found = [
+            {"number": pull.number, "headRefName": pull.head.ref, "closedAt": pull.closed_at.isoformat(),
+             "merged": pull.merged_at is not None}
+            for pull in pulls if f"is:{pull.state} " in variables.get("search", "")
+            and "author:app/valkeyrie-ops" in variables.get("search", "") and pull.user.login == _BOT
+        ]
+        start = int(variables.get("after") or 0)
+        page = found[start:start + _SEARCH_PAGE]
+        return {"nodes": page, "pageInfo": {"hasNextPage": start + _SEARCH_PAGE < len(found), "endCursor": str(start + _SEARCH_PAGE)}}
 
     by_number = {issue.number: issue for issue in issues}
     return SimpleNamespace(
@@ -87,13 +104,7 @@ def _repo(*issues, last_edited=None, pulls=(), compared=None, closing=()):
             "repository": {"issue": {
                 "lastEditedAt": last_edited, "closedByPullRequestsReferences": {"nodes": list(closing)},
             }},
-            # The search for the bot's own pull requests, open or closed: nobody else's are in the answer.
-            "search": {"nodes": [
-                {"number": pull.number, "headRefName": pull.head.ref, "closedAt": pull.closed_at.isoformat(),
-                 "merged": pull.merged_at is not None}
-                for pull in pulls if f"is:{pull.state} " in variables.get("search", "")
-                and "author:app/valkeyrie-ops" in variables.get("search", "") and pull.user.login == _BOT
-            ]},
+            "search": search(variables),
         }})),
     )
 
@@ -157,11 +168,14 @@ def test_a_permission_that_cannot_be_read_is_an_error_not_a_no():
 
 
 def test_a_labelling_is_answered_by_the_bots_own_marker_for_it():
-    marker = labelled._MARKER.format(label=500, outcome="refused")
-    issue = _issue(comments=[_comment("mallory", marker), _comment(_BOT, labelled._MARKER.format(label=499, outcome="opened"))])
+    marker, other = labelled._MARKER.format(label=500, outcome="refused"), labelled._MARKER.format(label=499, outcome="opened")
+    issue = _issue(comments=[_comment("mallory", marker), _comment(_BOT, other)])
 
     assert not labelled.answered(issue, 500, _BOT)
-    issue.comments.append(_comment(_BOT, f"No change was prepared.\n\n{marker}"))
+    # The bot's comment holds the agent's patch, and a line of that is no marker: only the last line is.
+    issue.comments.append(_comment(_BOT, f"A change for this issue.\n\n```diff\n+# {marker}\n```\n\n{other}"))
+    assert not labelled.answered(issue, 500, _BOT)
+    issue.comments.append(_comment(_BOT, f"No change was prepared.\n\n{marker}\n"))
     assert labelled.answered(issue, 500, _BOT)
 
 
@@ -179,6 +193,28 @@ def test_a_crash_log_in_the_text_does_not_make_an_issue_a_crash_report(monkeypat
 
     assert not _plan(hidden, monkeypatch).task.request.crash_report
     assert _plan(_issue(title="[CRASH] on restart"), monkeypatch).task.request.crash_report
+    # It does say the issue reports a crash, which counts once a test has crashed the unchanged code.
+    assert _plan(hidden, monkeypatch).task.request.reports_crash
+
+
+@pytest.mark.parametrize(("text", "reported"), [
+    ("[BUG] Server aborts in streamTrim()\nXTRIM after RESTORE can crash the server.", True),
+    ("[BUG] wrong reply\nThe primary crashes with the propagateNow() assertion.", True),
+    ("[BUG] wrong reply\n# === ASSERTION FAILED ===\n# ==> server.c:3891 'x' is not true", True),
+    ("[BUG] wrong reply\nSegfaults on an empty key.", True),
+    ("[BUG] wrong reply\nThe server does not crash, but the reply is wrong.", False),
+    ("[BUG] wrong reply\nNo crash, but the key is gone after RESTORE.", False),
+    ("[BUG] wrong reply\nThe server doesn't crash, but the reply is wrong.", False),
+    ("[BUG] wrong reply\nIt never crashes; the key is gone after RESTORE.", False),
+    ("[BUG] wrong reply\nDEBUG RELOAD returns without crashing, but the key is gone.", False),
+    ("[BUG] wrong reply\nSince 9.0 it no longer crashes, but the reply is wrong.", False),
+    ("[BUG] wrong reply\nIt does not crash on 9.0 but crashes on 9.1.", True),
+    ("[BUG] wrong reply\nIt didn't crash on 9.0, but it crashes on 9.1.", True),
+    ("[BUG] wrong reply\nHSETEX KEEPTTL drops the key TTL on the replica.", False),
+    ("[BUG] wrong reply\nThe migration aborts and FAILOVER ABORT replies with an error.", False),
+])
+def test_an_issue_reports_a_crash_in_its_words_or_in_a_pasted_crash_report_line(text, reported):
+    assert labelled.reports_crash(text) is reported
 
 
 def test_the_requests_that_wait_are_listed_bugs_first():
@@ -252,6 +288,24 @@ def test_the_pause_holds_however_many_pull_requests_others_closed_since():
     assert "(#3, #2, #1)" in labelled.hold_reason(_repo(pulls=[upstream_fix, *unwanted]), _BOT)
 
 
+def test_the_pause_holds_however_many_of_the_bots_own_fixes_share_the_search():
+    """The search is paged until three of a labelled issue's changes are found: CI fixes and backports fill its first page."""
+    unwanted = [_pull(number, state="closed", closed_at=_AT + timedelta(hours=number)) for number in (1, 2, 3)]
+    fixes = [
+        _pull(number, state="closed", ref=f"agent/fix/ci-issue-{number}-1", closed_at=_AT + timedelta(hours=number))
+        for number in range(10, 260)
+    ]
+    searches = []
+
+    assert "(#3, #2, #1)" in labelled.hold_reason(_repo(pulls=fixes + unwanted, searches=searches), _BOT)
+    # One page for the open ones, three for the closed: the third holds the changes.
+    assert [variables.get("after") for variables in searches] == [None, None, "100", "200"]
+    # And no further than needed: the next closed change is on a page that is never read.
+    searches.clear()
+    labelled.hold_reason(_repo(pulls=fixes[:50] + unwanted + fixes[50:] + [_pull(4, state="closed")], searches=searches), _BOT)
+    assert [variables.get("after") for variables in searches] == [None, None]
+
+
 def test_the_pause_ends_once_someone_has_looked_into_why(monkeypatch):
     unwanted = [_pull(number, state="closed", closed_at=_AT + timedelta(hours=number)) for number in (1, 2, 3)]
     monkeypatch.setenv(labelled.REVIEWED_THROUGH_ENV, "3")
@@ -265,6 +319,17 @@ def test_the_pause_ends_once_someone_has_looked_into_why(monkeypatch):
     # Three more after that pause it again.
     later = [_pull(number, state="closed", closed_at=_AT + timedelta(hours=number)) for number in (4, 5, 6)]
     assert "(#6, #5, #4)" in labelled.hold_reason(_repo(pulls=unwanted + later), _BOT)
+
+
+def test_the_pause_holds_when_a_reviewed_pull_request_was_touched_since(monkeypatch):
+    """The search is in updated order: a reviewed one commented on yesterday must not take a place from the newest three."""
+    monkeypatch.setenv(labelled.REVIEWED_THROUGH_ENV, "2")
+    touched = _pull(2, state="closed", closed_at=_AT)
+    unwanted = [_pull(number, state="closed", closed_at=_AT + timedelta(hours=number)) for number in (40, 39, 38)]
+    # The first page ends with the reviewed one and two of the three: counted before the filter, that is enough.
+    fixes = [_pull(number, state="closed", ref=f"agent/fix/ci-issue-{number}-1") for number in range(100, 100 + _SEARCH_PAGE - 3)]
+
+    assert "(#40, #39, #38)" in labelled.hold_reason(_repo(pulls=[touched, *fixes, *unwanted]), _BOT)
 
 
 def test_a_pause_setting_that_is_not_a_pull_request_number_is_an_error(monkeypatch):
@@ -307,6 +372,18 @@ def test_a_crash_report_is_planned_as_one(monkeypatch):
     plan = _plan(_issue(title="[CRASH] SIGSEGV in dictFind"), monkeypatch)
 
     assert plan.task.request.crash_report
+
+
+@pytest.mark.parametrize(("actor", "approved"), [("committer", True), ("admin", True), ("triager", False), ("stranger", False)])
+def test_a_decision_the_project_approved_is_a_committers_label(monkeypatch, actor, approved):
+    """Fork issue 672: a feature the project had decided was refused as a new command. The label lifts that rule,
+    when someone with write access applied it, as the bot's own label has to be."""
+    issue = _issue(labels=(AGENT_LABEL, DECISION_LABEL), events=[_event(), _event(501, actor=actor, label=DECISION_LABEL)])
+
+    plan = _plan(issue, monkeypatch)
+
+    assert plan.task.request.decision_approved is approved
+    assert not _plan(_issue(), monkeypatch).task.request.decision_approved
 
 
 def test_the_branch_goes_to_the_bots_fork_when_it_has_one(monkeypatch):
@@ -478,8 +555,10 @@ def test_an_issue_longer_than_the_bot_reads_is_turned_down_on_the_issue(monkeypa
     assert issue.removed == [AGENT_LABEL]
 
 
-def test_the_last_attempt_that_cannot_be_planned_says_so_on_the_issue(monkeypatch):
-    """The publish job does not run without a plan, so nobody else would."""
+def test_an_attempt_that_cannot_be_planned_posts_nothing_and_the_dispatcher_answers_for_it(monkeypatch):
+    """A fork trial run died on a connect timeout at its first request: a plan job cannot be trusted to reach the
+    issue when it dies, on its last attempt or any other. The dispatcher, which runs with GitHub reachable, tells the
+    issue once it counts the failed attempts (``give_up``), in the words the run's own last attempt uses."""
     def broken(*_args, **_kwargs):
         raise RuntimeError("GitHub is down")
 
@@ -491,8 +570,11 @@ def test_the_last_attempt_that_cannot_be_planned_says_so_on_the_issue(monkeypatc
     with pytest.raises(RuntimeError):
         _plan(last, monkeypatch, request={"attempt": labelled.MAX_FAILED_ATTEMPTS})
 
-    assert first.comments == [] and first.removed == []
+    assert first.comments == first.removed == last.comments == last.removed == []
+    labelled.give_up(last, labelled.Labelling(500, "committer", _AT), labelled.MAX_FAILED_ATTEMPTS)
     assert "2 attempts stopped with an error" in last.comments[0].body and last.removed == [AGENT_LABEL]
+    assert last.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="failed"))
+    assert labelled.answered(last, 500, _BOT)
 
 
 def test_an_earlier_attempts_own_pull_request_is_recovered_not_taken_for_somebody_elses(monkeypatch):

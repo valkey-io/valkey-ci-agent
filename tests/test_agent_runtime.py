@@ -43,6 +43,23 @@ def test_run_agent_applies_profile_and_writes_hashed_evidence(tmp_path, monkeypa
     assert "secret stdout" not in evidence_files[0].read_text(encoding="utf-8")
 
 
+def test_run_agent_reads_what_the_session_cost_and_adds_it_to_the_processs_total(monkeypatch) -> None:
+    """The CLI's result event carries the session's total cost; the trials summed it by hand from the logs."""
+    streams = iter([
+        '{"type":"system","subtype":"init"}\n{"type":"result","subtype":"success","total_cost_usd":1.25,"num_turns":3}\n',
+        "not json\n",  # a session that died before its result event
+        '{"type":"result","total_cost_usd":"a lot"}\n',
+        '{"type":"result","total_cost_usd":0.5}\n',
+    ])
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (next(streams), "", 0))
+    before = agent_runtime.spent_usd()
+
+    costs = [agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp").cost_usd for _ in range(4)]
+
+    assert costs == [1.25, 0.0, 0.0, 0.5]
+    assert agent_runtime.spent_usd() - before == 1.75
+
+
 def test_run_agent_writes_default_github_actions_evidence(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")

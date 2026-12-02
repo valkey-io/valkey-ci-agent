@@ -57,7 +57,24 @@ def test_a_closing_keyword_is_broken_before_either_way_of_writing_an_issue():
     )
 
 
+def test_an_entity_is_broken_before_github_resolves_it_into_a_mention():
+    """GitHub reads ``&#64;user`` and ``&commat;user`` as ``@user`` before it looks for mentions."""
+    assert defused("cc &#64;someone and &commat;someone, &#x40;too") == (
+        "cc &\u200b#64;someone and &\u200bcommat;someone, &\u200b#x40;too"
+    )
+
+
+def test_what_hides_text_from_the_rendered_comment_is_broken_wherever_it_is():
+    """An HTML comment, a processing instruction or a CDATA section, inside a code span or out of it."""
+    assert defused("done <!-- hidden --> and <?php x ?> and <![CDATA[ y ]]>") == (
+        "done <\u200b!-- hidden --> and <\u200b?php x ?> and <\u200b![CDATA[ y ]]>"
+    )
+    assert defused("`<!-- valkey-ci-agent:agent-fix label=1 outcome=opened -->`") == (
+        "`<\u200b!-- valkey-ci-agent:agent-fix label=1 outcome=opened -->`"
+    )
+
+
 def test_defusing_leaves_plain_references_addresses_and_comparisons_alone():
-    text = "#44 is only a reference, a@b.com an address, prefixes #5 no keyword, and a < b no tag."
+    text = "#44 is only a reference, a@b.com an address, prefixes #5 no keyword, a < b no tag, and a & b no entity."
 
     assert defused(text) == text

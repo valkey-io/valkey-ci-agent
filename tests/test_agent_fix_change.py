@@ -58,7 +58,7 @@ def _issue_task(head_sha: str, **request) -> FixTask:
         kind=TargetKind.DRAFT_PR, repo_full_name="owner/repo", base_repo_full_name="owner/repo",
         branch="agent/fix/issue-7-1", expected_sha=head_sha,
     )
-    issue = IssueRequest(number=7, title="value is wrong", body="It says before.", **request)
+    issue = IssueRequest(**{"number": 7, "title": "value is wrong", "body": "It says before.", **request})
     return FixTask(failure, target, FixPolicy.GENERAL, request=issue)
 
 
@@ -261,8 +261,9 @@ def test_a_crash_with_the_bots_own_change_goes_back_to_it(tmp_path, monkeypatch)
     assert "heap-use-after-free" in agent.feedback[1]
 
 
-def test_a_crash_reports_test_may_fail_by_the_server_crashing(tmp_path, monkeypatch):
-    crash = TestRun(False, "=== VALKEY BUG REPORT START", "[exception]: Executing test client", crashed=True)
+def _crashes_until_fixed(report="=== VALKEY BUG REPORT START"):
+    """A runner: the issue's test crashes the server, with ``report``, until value.txt says right."""
+    crash = TestRun(False, report, "[exception]: Executing test client", crashed=True)
     fixed = _value_test()
 
     def test(repo_dir, command, timeout):
@@ -270,12 +271,83 @@ def test_a_crash_reports_test_may_fail_by_the_server_crashing(tmp_path, monkeypa
             return fixed(repo_dir, command, timeout)
         return crash
 
+    return test
+
+
+def test_a_crash_reports_test_may_fail_by_the_server_crashing(tmp_path, monkeypatch):
     candidate, _head = _prepare_change(
-        tmp_path, monkeypatch, test_writer=_test_writer("crash"), test=test, crash_report=True,
+        tmp_path, monkeypatch, test_writer=_test_writer("crash"), test=_crashes_until_fixed(), crash_report=True,
     )
 
     assert candidate.action is CandidateAction.PATCH
     assert "failed 3 of 3 runs with the server crashing, as the issue reports" in candidate.verification
+
+
+def test_a_crash_the_issues_text_reports_is_the_evidence_and_the_run_goes_on_as_a_crash_reports(tmp_path, monkeypatch):
+    """A [BUG] issue whose text says the server crashes has disclosed it: the test that crashes the unchanged code
+    shows what it reports, and from there the change is made as for a [CRASH] title (fork trial issues 648, 656)."""
+    author = _value_agent("right")
+    seen = []
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        seen.append(task.request.crash_report)
+        return author(task, repo_dir, job_log, **kwargs)
+
+    report = "=== VALKEY BUG REPORT START\n------ STACK TRACE ------\n#3 0x55d0c3a1f2b2 streamTrim at src/t_stream.c:821"
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("crash"), test=_crashes_until_fixed(report), agent=agent,
+        reports_crash=True, body="XTRIM after RESTORE aborts the server in streamTrim().",
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    assert "failed 3 of 3 runs with the server crashing, as the issue reports" in candidate.verification
+    # The author is told the test may fail by a crash, as a crash report's author is.
+    assert seen == [True]
+
+
+def test_a_crash_an_issue_reports_without_naming_a_function_is_the_one_its_words_report(tmp_path, monkeypatch):
+    """The plain user-filed crash bug: "crashes the server", no trace, no function. Its words are all the issue has,
+    and they are enough: the crash in the first evidence runs is the one it reports, wherever the trace puts it."""
+    report = "=== VALKEY BUG REPORT START\n#3 0x55d0c3a1f2b2 lpValidateNext at src/listpack.c:1501"
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("crash"), test=_crashes_until_fixed(report),
+        reports_crash=True, body="XTRIM MAXLEN 0 after RESTORE crashes the server.",
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    assert "failed 3 of 3 runs with the server crashing, as the issue reports" in candidate.verification
+
+
+def test_a_crash_in_code_the_issue_does_not_name_is_nobodys_whatever_its_text_says(tmp_path, monkeypatch, caplog):
+    """The issue's repro is what the reporter disclosed: a test that crashes the server somewhere else found a crash
+    nobody reported, and the attempt ends with nothing said, as for an issue that says nothing of a crash."""
+    report = "=== VALKEY BUG REPORT START\n#3 0x55d0c3a1f2b2 lpValidateNext at src/listpack.c:1501"
+
+    with caplog.at_level("INFO"), pytest.raises(change_mod.UnexpectedCrash):
+        _prepare_change(
+            tmp_path, monkeypatch, test_writer=_test_writer("crash"), test=_crashes_until_fixed(report),
+            reports_crash=True, body="XTRIM after RESTORE aborts the server in streamTrim().",
+        )
+
+    assert "BUG REPORT" not in caplog.text and "lpValidateNext" not in caplog.text
+
+
+def test_a_crash_the_issues_text_reports_is_still_nobodys_when_the_test_did_not_crash_the_unchanged_code(
+    tmp_path, monkeypatch, caplog,
+):
+    """Only the evidence runs may turn the run into a crash report's. A reviewer's test that crashes the unchanged
+    code, where the test showing the issue did not, ends the attempt as before, whatever the issue's text says."""
+    _reviewed_by(monkeypatch, _counterexample("counterexample", "crash"))
+    crash = TestRun(False, "=== VALKEY BUG REPORT START", "[exception]: Executing test client", crashed=True)
+
+    with caplog.at_level("INFO"), pytest.raises(change_mod.UnexpectedCrash):
+        _prepare_change(
+            tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), review=None,
+            test=_fails_the_reviewers_test(crash), reports_crash=True,
+        )
+
+    assert "BUG REPORT" not in caplog.text
 
 
 def test_what_failed_is_the_issue_when_the_agent_does_not_say(tmp_path, monkeypatch):
@@ -544,7 +616,9 @@ def _review(tmp_path, reviewer, result=None):
         ran.append(command)
         return result
 
-    review = change_mod._counterexample_review(task, run_test, time.monotonic() + 600, JobCommands("true", "true"), reviewer)
+    review = change_mod._counterexample_review(
+        task, run_test, run_test, time.monotonic() + 600, JobCommands("true", "true"), reviewer,
+    )
     verdict = review(candidate, str(source), "log", context=FixContext(), timeout=60)
     return source, verdict, ran
 
@@ -648,6 +722,29 @@ def test_a_rejection_on_style_with_a_test_that_passes_is_a_note(tmp_path):
     assert not (source / "tests/unit/more.tcl").exists()
 
 
+def test_each_rounds_reviewer_is_shown_the_earlier_verdicts(tmp_path):
+    """Fork issue 677: reviewer 2 named the shape it would approve, the author made it, and reviewer 3 rejected it."""
+    source, task, candidate = _reviewed_tree(tmp_path)
+    reviewers = iter([
+        _counterexample("reject", grounds="symptom_not_cause"), _counterexample("approve"), _counterexample("approve"),
+    ])
+    contexts = []
+
+    def reviewer(*args, **kwargs):
+        contexts.append(kwargs["context"].past_reviews)
+        return next(reviewers)(*args, **kwargs)
+
+    review = change_mod._counterexample_review(
+        task, lambda *_a: None, lambda *_a: None, time.monotonic() + 600, JobCommands("true", "true"), reviewer,
+    )
+    verdicts = [review(candidate, str(source), "log", context=FixContext(), timeout=60) for _ in range(3)]
+
+    assert [approved for approved, _text in verdicts] == [False, True, True]
+    assert contexts[0] == ""
+    assert contexts[1] == "## Review 1: sent back\n\nIt is wrong after a restart."
+    assert contexts[2] == contexts[1] + "\n\n## Review 2: approved\n\nIt is wrong after a restart."
+
+
 def test_a_review_cut_short_by_an_outage_is_run_once_more_on_the_tree_it_was_given(tmp_path, monkeypatch):
     from scripts.agent_fix.agent import ModelUnavailable
 
@@ -736,6 +833,7 @@ def test_a_case_with_no_test_does_not_cost_a_round(tmp_path, monkeypatch):
 
 
 def test_a_crash_in_the_reviewers_test_that_nobody_reported_ends_the_attempt(tmp_path, monkeypatch, caplog):
+    """The reviewer's test crashes the server with the change taken out too: that is the unchanged code's crash."""
     _reviewed_by(monkeypatch, _counterexample("counterexample", "crash"))
     crash = TestRun(False, "=== VALKEY BUG REPORT START", "[exception]: Executing test client", crashed=True)
 
@@ -746,6 +844,39 @@ def test_a_crash_in_the_reviewers_test_that_nobody_reported_ends_the_attempt(tmp
         )
 
     assert "BUG REPORT" not in caplog.text
+
+
+def test_a_crash_in_the_reviewers_test_that_the_change_causes_goes_back_to_it(tmp_path, monkeypatch, caplog):
+    """The docs: a crash with the bot's own change in the tree is that change failing its check."""
+    _reviewed_by(monkeypatch, _counterexample("counterexample", "assert_equal loudly [value]"), _counterexample("approve"))
+    crash = TestRun(False, "=== VALKEY BUG REPORT START\nchange.c:12", "[exception]: Executing test client", crashed=True)
+    value = _value_test()
+    trees = []
+
+    def run(repo_dir, command, timeout):
+        ran = value(repo_dir, command, timeout)
+        text = (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        if command == "true" or not (Path(repo_dir) / "tests/unit/more.tcl").exists():
+            return ran
+        trees.append(text.strip())
+        if "loudly" in text:
+            return TestRun(True, ran.output, f"{ran.report}\n[ok]: after a restart (1 ms)")
+        # The reviewer's case crashes the server only with the change ("right") in the tree.
+        return crash if "right" in text else TestRun(False, "the output", "[err]: after a restart in tests/unit/more.tcl")
+
+    agent = _value_agent("right", "right, loudly")
+    with caplog.at_level("INFO"):
+        candidate, _head = _prepare_change(
+            tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent, review=None,
+            test=run,
+        )
+
+    assert candidate.action is CandidateAction.PATCH and "+right, loudly" in candidate.patch
+    # With the change, without it (the base's value.txt), and with it again, logged this time.
+    assert trees[:3] == ["right", "before", "right"]
+    assert "A reviewer wrote a test for a case the change gets wrong, and it fails" in agent.feedback[1]
+    assert "change.c:12" in agent.feedback[1]
+    assert "the server crashed with the change and not without it" in caplog.text
 
 
 def test_a_change_that_never_passes_is_reported_with_the_test_that_shows_the_issue(tmp_path, monkeypatch):
@@ -873,6 +1004,101 @@ def test_what_is_not_evidence_goes_back_to_the_agent_with_the_reason(tmp_path, m
     assert problem in writer.feedback[1]
 
 
+_DROPPED_REPLICA_RUN = (Path(__file__).parent / "fixtures" / "agent_fix" / "dropped_replica_run.txt").read_text()
+
+
+def test_a_test_whose_client_the_server_dropped_failed_on_the_drop_not_on_the_issue(tmp_path, monkeypatch):
+    """Fork issue 655's test asserted an error reply to REPLCONF over a replica link. It failed every run, and the
+    server log in the same output says why: the reply guard dropped the replica before any reply was read."""
+    # The run's output as it was; its report names this test's name and file, as the plan reads them.
+    dropped = TestRun(False, _DROPPED_REPLICA_RUN, f"[err]: {_TEST_NAME} in {_TEST_FILE}")
+    runs = iter([dropped] * change_mod.EVIDENCE_RUNS)
+    value = _value_test()
+    writer = _test_writer("assert_match {-*} $reply", "assert_equal right [value]")
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=writer,
+        test=lambda repo_dir, command, timeout: value(repo_dir, command, timeout) if command == "true"
+        else next(runs, None) or value(repo_dir, command, timeout),
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    feedback = writer.feedback[1]
+    assert "failed 3 of 3 runs, but the server log in its output says the server dropped a client:" in feedback
+    assert "# Replica generated a reply to command 'replconf', disconnecting it: id=5" in feedback
+    assert "refuse and say so" in feedback and "Expected '' to match '-*'" in feedback
+
+
+def test_a_test_about_the_drop_itself_asserts_on_the_server_log_and_the_drop_is_its_evidence(tmp_path, monkeypatch):
+    """An issue about a wrongful disconnect: the test waits for the log line, or for its absence, and the drop in
+    the output is what it shows. Fork issue 655's shape, an asserted reply, is still sent back."""
+    dropped = TestRun(False, _DROPPED_REPLICA_RUN, f"[err]: {_TEST_NAME} in {_TEST_FILE}")
+    runs = iter([dropped] * change_mod.EVIDENCE_RUNS)
+    value = _value_test()
+    writer = _test_writer('wait_for_log_messages 0 {"*disconnecting it*"} 0 100 10')
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=writer,
+        test=lambda repo_dir, command, timeout: value(repo_dir, command, timeout) if command == "true"
+        else next(runs, None) or value(repo_dir, command, timeout),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "wait_for_log_messages" in candidate.test_patch
+    assert writer.feedback == [""]
+    assert "failed 3 of 3 runs." in candidate.verification
+
+
+def test_a_crash_reports_drop_is_its_crash(tmp_path, monkeypatch):
+    """A server that crashed dropped its clients too: the crash is what the test shows."""
+    crash = TestRun(False, f"{_DROPPED_REPLICA_RUN}\n=== VALKEY BUG REPORT START", "[exception]: Executing test client", crashed=True)
+    fixed = _value_test()
+
+    def test(repo_dir, command, timeout):
+        if command == "true" or "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8"):
+            return fixed(repo_dir, command, timeout)
+        return crash
+
+    candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=_test_writer("crash"), test=test, crash_report=True)
+
+    assert candidate.action is CandidateAction.PATCH and "with the server crashing" in candidate.verification
+
+
+def test_the_agent_is_told_how_a_fallback_ran_its_test(tmp_path, monkeypatch):
+    """Fork issue 661: with --only the file failed before the test, the test ran in its own block and passed, and
+    the agent read a command it did not write. The fallback's own note says what ran."""
+    whole = VerifyPlan(
+        build="true", test="whole", tests=(FailedTest(_TEST_NAME, _TEST_FILE),), single_run=True, attributed=True,
+        notes=("The test could not run alone, so its whole file runs once, without loops.",),
+    )
+    isolated = VerifyPlan(
+        build="true", test="isolated", tests=(FailedTest(_TEST_NAME, _TEST_FILE),), attributed=True, fallback=whole,
+        notes=("With --only, tests/unit/value.tcl failed before reaching the test, so the test runs in its own "
+               "top-level block of the file, whole.",),
+    )
+    first = VerifyPlan(build="true", test="only", tests=(FailedTest(_TEST_NAME, _TEST_FILE),), fallback=isolated)
+    monkeypatch.setattr(change_mod, "plan_for", lambda repo_dir, tests, **_kwargs: first)
+    setup_failed = TestRun(False, "", "[exception]: Executing test client: replica didn't sync in time")
+    passed = TestRun(True, "", f"[ok]: {_TEST_NAME} (1 ms)")
+    # Attempt 1: --only fails before the test, its own block passes. Attempt 2: all three fail before the test.
+    runs = iter([setup_failed, passed, setup_failed, setup_failed, setup_failed])
+    value = _value_test()
+    writer = _test_writer("assert_equal right [value]", "assert_equal right [value]", "assert_equal right [value]")
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=writer,
+        test=lambda repo_dir, command, timeout: value(repo_dir, command, timeout) if command == "true"
+        else next(runs, None) or value(repo_dir, command, timeout),
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    assert writer.feedback[1].startswith(
+        "Your test passes on the unchanged code (`true && isolated`), so it does not show the issue. With --only, "
+        "tests/unit/value.tcl failed before reaching the test, so the test runs in its own top-level block"
+    )
+    assert writer.feedback[2].startswith("`true && whole` failed, but not on your test's own assertion.")
+    assert "is not the issue. The test could not run alone, so its whole file runs once, without loops." in writer.feedback[2]
+
+
 @pytest.mark.parametrize(("added", "removed", "allowed"), [(300, 0, True), (301, 0, False), (200, 101, False)])
 def test_three_hundred_lines_of_product_source_added_and_removed_is_the_most(tmp_path, added, removed, allowed):
     source, _head = _source_repo(tmp_path)
@@ -886,6 +1112,106 @@ def test_three_hundred_lines_of_product_source_added_and_removed_is_the_most(tmp
 
     assert (rejection == "") == allowed
     assert allowed or f"adds and removes {added + removed} lines of product source" in rejection
+
+
+def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch):
+    """Fork issue 674: the author has no git to count with, and lost two of three rounds to the cap. Code counts,
+    in the same round; a second change still over it goes back as before, and that one costs the round."""
+    large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
+    agent = _value_agent(large, large, "right")
+    timeouts = []
+    author = agent
+
+    def timed(task, repo_dir, job_log, **options):
+        timeouts.append(options.get("timeout"))
+        return author(task, repo_dir, job_log, **options)
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=timed,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch and "line 0;" not in candidate.patch
+    # Removes "before" and adds 301 lines: 302, which the author is told in the same round, with what it concluded.
+    assert agent.feedback[0] == ""
+    assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source, by code's count of its diff")
+    assert "Your previous session concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
+    # Still over: the rule costs the round, as before.
+    assert agent.feedback[2].startswith("The change adds and removes 302 lines of product source")
+    assert "Accepted on round 2 of 3." in candidate.verification
+    # Trimming a change is bounded, the round's session is not.
+    assert timeouts[1] == change_mod._TRIM_S and timeouts[0] > change_mod._TRIM_S and timeouts[2] > change_mod._TRIM_S
+
+
+def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path, monkeypatch):
+    """The trim is one session inside the round. When it runs out, the change goes back as it was before the trim,
+    the cap costs the round as before, and the run goes on to the next round: a timeout there ended the run."""
+    large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
+    agent = _value_agent(large, "right")
+    seen = []
+
+    def author(task, repo_dir, job_log, *, feedback="", **options):
+        value = Path(repo_dir) / "value.txt"
+        if feedback.startswith("The change adds and removes"):
+            seen.append(value.read_text(encoding="utf-8"))
+            if len(seen) == 1:
+                # The trim, half done when the session runs out.
+                value.write_text("half trimmed\n", encoding="utf-8")
+                raise AgentTimeout("the session ran out")
+        return agent(task, repo_dir, job_log, feedback=feedback, **options)
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=author,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
+    assert "Accepted on round 2 of 3." in candidate.verification
+    # Round 1 is lost to the cap, as before the correction; round 2 starts from the change as it was before the trim.
+    assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source")
+    assert engine_mod._KEPT_TREE in agent.feedback[1]
+    assert seen == [f"{large}\n", f"{large}\n"]
+
+
+def test_the_correction_is_bounded_by_the_time_left(monkeypatch):
+    """The round's session may have used its whole budget: the trim leaves verification its reserve."""
+    monkeypatch.setattr(change_mod, "time", SimpleNamespace(monotonic=lambda: 0.0))
+
+    assert change_mod._trim_timeout(2 * 60 * 60, 10 * 60 * 60) == change_mod._TRIM_S
+    assert change_mod._trim_timeout(10 * 60, 10 * 60 * 60) == 10 * 60
+    assert change_mod._trim_timeout(2 * 60 * 60, 40 * 60) == 20 * 60
+    assert change_mod._trim_timeout(None, 40 * 60) == 20 * 60
+    assert change_mod._trim_timeout(2 * 60 * 60, 30) == 60
+
+
+def test_a_new_command_is_allowed_once_the_project_decided_it(tmp_path):
+    source, _head = _source_repo(tmp_path)
+    (source / "src" / "commands").mkdir(parents=True)
+    (source / "src" / "commands" / "xnack.json").write_text('{"XNACK": {}}\n', encoding="utf-8")
+    patch = engine_mod.tree_patch(str(source))
+
+    assert change_mod.change_rejection(str(source), ("src/commands/xnack.json",), patch).startswith(
+        "The change adds a command (`src/commands/xnack.json`). A new command is the project's to decide",
+    )
+    assert change_mod.change_rejection(str(source), ("src/commands/xnack.json",), patch, decision_approved=True) == ""
+
+
+def test_the_decision_the_project_approved_reaches_the_changes_rules(tmp_path, monkeypatch):
+    seen = []
+
+    def agent(task, repo_dir, job_log, **_kwargs):
+        (Path(repo_dir) / "src" / "commands").mkdir(parents=True)
+        (Path(repo_dir) / "src" / "commands" / "xnack.json").write_text('{"XNACK": {}}\n', encoding="utf-8")
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, changed_paths=("src/commands/xnack.json", "value.txt"))
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent,
+        test=lambda repo_dir, command, timeout: seen.append(command) or _value_test()(repo_dir, command, timeout),
+        decision_approved=True,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "src/commands/xnack.json" in candidate.changed_paths
+    # The command table is regenerated from the change's JSON, as Valkey's CI checks it.
+    assert "python3 utils/generate-command-code.py" in seen
 
 
 def test_an_outage_or_the_time_running_out_is_a_failed_attempt_not_an_answer(tmp_path, monkeypatch):

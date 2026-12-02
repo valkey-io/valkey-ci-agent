@@ -183,19 +183,22 @@ def _labelled_issue(number, *, title="[BUG] wrong reply", event=500):
         id=event, event="labeled", label=SimpleNamespace(name=AGENT_LABEL), actor=SimpleNamespace(login="committer"),
         created_at=datetime(2026, 11, 20, tzinfo=timezone.utc),
     )
-    return SimpleNamespace(
+    issue = SimpleNamespace(
         number=number, title=title, pull_request=None, labels=[SimpleNamespace(name=AGENT_LABEL)],
-        get_events=lambda: [applied], get_comments=lambda: [],
+        get_events=lambda: [applied], get_comments=lambda: [], comments=[], removed=[],
     )
+    issue.create_comment = issue.comments.append
+    issue.remove_from_labels = issue.removed.append
+    return issue
 
 
-def _dispatch_labelled(listed, workflow, monkeypatch, *, max_runs=3, publish="", held=""):
+def _dispatch_labelled(listed, workflow, monkeypatch, *, max_runs=3, publish="", held="", dry_run=False):
     monkeypatch.setenv(labelled.PUBLICATION_ENV, publish)
     monkeypatch.setattr(labelled, "hold_reason", lambda _repo, _bot: held)
     dispatched = []
     decisions = issue_dispatch.dispatch_labelled(
         SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow, bot_login=_BOT, max_runs=max_runs,
-        dispatch=lambda issue, label, attempt: dispatched.append((issue, label, attempt)),
+        dispatch=lambda issue, label, attempt: dispatched.append((issue, label, attempt)), dry_run=dry_run,
     )
     return dispatched, {d.issue: d.reason for d in decisions if d.action == "skipped"}
 
@@ -223,7 +226,9 @@ def test_no_labelled_issue_is_listed_when_the_cap_is_already_reached(monkeypatch
     assert decisions == []
 
 
-def test_a_labelling_is_given_up_after_its_attempts_failed(monkeypatch):
+def test_a_labelling_is_given_up_after_its_attempts_failed_and_the_issue_is_told(monkeypatch):
+    """The issue still waits (it is listed), so its last run died without answering it: as a run that cannot reach
+    GitHub does. The dispatcher runs with GitHub reachable, and answers for it."""
     failed = ["Agent fix issue #7 (label 500)"] * MAX_FAILED_ATTEMPTS + [
         "Agent fix issue #6 (label 500)", "Agent fix issue #5 (label 499)", "Agent fix issue #5",
     ]
@@ -231,10 +236,25 @@ def test_a_labelling_is_given_up_after_its_attempts_failed(monkeypatch):
 
     dispatched, skipped = _dispatch_labelled(listed, _workflow(failed=failed), monkeypatch)
 
-    # The next attempt's number goes with it: the last one reports its failure on the issue.
+    # The next attempt's number goes with it: the last one reports its failure on the issue when it gets that far.
     # A failed run for an earlier labelling of the issue, or a manual one, does not count.
     assert dispatched == [(6, 500, 2), (5, 500, 1)]
-    assert skipped == {7: f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed"}
+    assert skipped == {7: f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue is told"}
+    given_up, *others = listed
+    assert len(given_up.comments) == 1 and given_up.removed == [AGENT_LABEL]
+    assert f"No change was prepared: {MAX_FAILED_ATTEMPTS} attempts stopped with an error." in given_up.comments[0]
+    assert given_up.comments[0].endswith(labelled._MARKER.format(label=500, outcome="failed"))
+    assert all(issue.comments == [] and issue.removed == [] for issue in others)
+
+
+def test_a_dry_run_tells_no_issue_its_attempts_are_used_up(monkeypatch):
+    failed = ["Agent fix issue #7 (label 500)"] * MAX_FAILED_ATTEMPTS
+    issue = _labelled_issue(7)
+
+    _dispatched, skipped = _dispatch_labelled([issue], _workflow(failed=failed), monkeypatch, dry_run=True)
+
+    assert skipped == {7: f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue would be told"}
+    assert issue.comments == [] and issue.removed == []
 
 
 def test_labelled_issues_wait_while_no_more_pull_requests_may_be_opened(monkeypatch):
@@ -247,6 +267,20 @@ def test_labelled_issues_wait_while_no_more_pull_requests_may_be_opened(monkeypa
     # A change posted as a comment opens no pull request, so nothing holds it.
     assert _dispatch_labelled(listed, _workflow(), monkeypatch, held=held)[0] == [(7, 500, 1), (6, 500, 1)]
     assert _dispatch_labelled(listed, _workflow(), monkeypatch, publish="draft-pr")[0] == [(7, 500, 1), (6, 500, 1)]
+
+
+def test_a_labelling_whose_attempts_are_used_up_is_told_while_publication_is_held(monkeypatch):
+    """A hold lasts until a pull request merges or someone looks: the label must not stay on that long, unanswered."""
+    failed = ["Agent fix issue #7 (label 500)"] * MAX_FAILED_ATTEMPTS
+    given_up, waiting = _labelled_issue(7), _labelled_issue(6)
+    held = "5 of the bot's pull requests for labelled issues are open (the most is 5)"
+
+    dispatched, skipped = _dispatch_labelled(
+        [given_up, waiting], _workflow(failed=failed), monkeypatch, publish="draft-pr", held=held,
+    )
+
+    assert dispatched == [] and skipped[6] == held
+    assert len(given_up.comments) == 1 and given_up.removed == [AGENT_LABEL] and waiting.comments == []
 
 
 def test_the_dispatcher_starts_the_labelled_workflow_with_inputs_it_declares(monkeypatch):

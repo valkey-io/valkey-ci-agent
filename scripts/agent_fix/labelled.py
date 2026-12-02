@@ -36,6 +36,7 @@ from github.GithubException import GithubException
 from scripts.agent_fix.comment import render_change
 from scripts.agent_fix.issue_state import (
     AGENT_LABEL,
+    DECISION_LABEL,
     Labelling,
     labelling,
     labels_of,
@@ -60,6 +61,7 @@ from scripts.agent_fix.models import (
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, number_from_env, push_repo
 from scripts.agent_fix.publish import reconcile_draft_pr
 from scripts.agent_fix.upstream import bot_pulls
+from scripts.agent_fix.verification import shows_crash
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.text_utils import compact_text
@@ -94,6 +96,13 @@ _MARKER_RE = re.compile(r"<!-- valkey-ci-agent:agent-fix label=(?P<label>\d+) ou
 _BRANCH_RE = re.compile(rf"^{re.escape(CHANGE_BRANCH_PREFIX)}(?P<issue>\d+)-(?P<label>\d+)$")
 _BUG_TITLE_RE = re.compile(r"^\s*\[(?:BUG|CRASH)\]", re.IGNORECASE)
 _CRASH_TITLE_RE = re.compile(r"^\s*\[CRASH\]", re.IGNORECASE)
+# The words a reporter says a crash in (``reports_crash``), and not "does not crash", "doesn't crash", "no crash",
+# "never crashes", "without crashing" or "no longer crashes"; a pasted crash report line is read by ``shows_crash``.
+_CRASH_TEXT_RE = re.compile(
+    r"(?<!\bnot )(?<!n't )(?<!\bno )(?<!\bnever )(?<!\bwithout )(?<!\bno longer )"
+    r"\b(?:crash(?:es|ed|ing)?|segfaults?|SIGSEGV|SIGABRT|assertion fail(?:s|ed|ure)?|core dumps?)\b",
+    re.IGNORECASE,
+)
 _MAX_BODY_CHARS = 20_000
 _MAX_COMMENT_CHARS = 2_000
 _MAX_COMMENTS = 10
@@ -122,16 +131,22 @@ def has_write_access(repo: Any, login: str) -> bool:
 
 
 def answered(issue: Any, label_event: int, bot_login: str) -> bool:
-    """Whether the bot has reported on this labelling of ``issue``: a change, a refusal, or its last failure."""
+    """Whether the bot has reported on this labelling of ``issue``: a change, a refusal, or its last failure.
+
+    By the marker ``_answer`` ends its comment with, on the last line alone:
+    the comment holds the agent's patch, and a line of that could read as a
+    marker.
+    """
     comments = retry_github_call(
         lambda: list(issue.get_comments()), retries=2, description=f"read issue #{issue.number} comments",
     )
-    return any(
-        int(match.group("label")) == label_event
-        for comment in comments
-        if str(getattr(getattr(comment, "user", None), "login", "") or "") == bot_login
-        for match in _MARKER_RE.finditer(str(getattr(comment, "body", "") or ""))
-    )
+    for comment in comments:
+        if str(getattr(getattr(comment, "user", None), "login", "") or "") != bot_login:
+            continue
+        match = _MARKER_RE.fullmatch(str(getattr(comment, "body", "") or "").strip().rsplit("\n", 1)[-1])
+        if match is not None and int(match.group("label")) == label_event:
+            return True
+    return False
 
 
 def is_crash_report(title: str) -> bool:
@@ -140,9 +155,23 @@ def is_crash_report(title: str) -> bool:
     By its title, as Valkey's crash report template writes it, which the
     committer who labelled the issue saw. Not by its text: a crash log
     pasted into it, or hidden in a comment of it, would turn off the rule
-    that stops the run at a crash nobody reported.
+    that stops the run at a crash nobody reported. The text counts only once
+    a test has crashed the unchanged code (:func:`reports_crash`).
     """
     return bool(_CRASH_TITLE_RE.match(title))
+
+
+def reports_crash(text: str) -> bool:
+    """Whether an issue's title or text says the server crashes: in words, or in a crash report line pasted in.
+
+    The reporter then disclosed the crash, and a test that crashes the
+    unchanged code shows what they reported: the run goes on as a crash
+    report's from there, and posts nothing of the crash report itself
+    (:func:`scripts.agent_fix.change.prepare_change`). An issue that says
+    nothing of a crash, whose test the bot wrote crashes the server, still
+    ends the run with nothing said.
+    """
+    return shows_crash(text) or bool(_CRASH_TEXT_RE.search(text))
 
 
 def is_bug(issue: Any) -> bool:
@@ -186,15 +215,15 @@ def hold_reason(repo: Any, bot_login: str) -> str:
     opened moments ago by a minute: the cap is a soft one, and runs that
     publish together can overshoot it by their number.
     """
-    pulls = change_pulls(repo, bot_login)
     most = number_from_env(MAX_OPEN_PRS_ENV, MAX_OPEN_PRS)
+    pulls = change_pulls(repo, bot_login, need=most)
     if len(pulls) >= most:
         return f"{len(pulls)} of the bot's pull requests for labelled issues are open (the most is {most})"
     reviewed = os.environ.get(REVIEWED_THROUGH_ENV, "").strip()
     if reviewed and not reviewed.isdigit():
         raise ValueError(f"{REVIEWED_THROUGH_ENV} must be a pull request number, not {reviewed!r}")
     closed = sorted(
-        (pull for pull in change_pulls(repo, bot_login, "closed") if int(pull["number"]) > int(reviewed or 0)),
+        change_pulls(repo, bot_login, "closed", need=PAUSE_AFTER_CLOSED, after=int(reviewed or 0)),
         key=lambda pull: str(pull["closedAt"]), reverse=True,
     )
     last = closed[:PAUSE_AFTER_CLOSED]
@@ -207,12 +236,24 @@ def hold_reason(repo: Any, bot_login: str) -> str:
     return ""
 
 
-def change_pulls(repo: Any, bot_login: str, state: str = "open") -> list[dict[str, Any]]:
-    """The bot's ``state`` pull requests for labelled issues into the default branch (:func:`upstream.bot_pulls`)."""
-    return [
-        pull for pull in bot_pulls(repo, bot_login, repo.default_branch, state)
-        if is_change_branch(str(pull["headRefName"]))
-    ]
+def change_pulls(
+    repo: Any, bot_login: str, state: str = "open", *, need: int | None = None, after: int = 0,
+) -> list[dict[str, Any]]:
+    """The bot's ``state`` pull requests for labelled issues into the default branch (:func:`upstream.bot_pulls`).
+
+    Those numbered above ``after`` only: the ones up to ``REVIEWED_THROUGH``
+    are counted out before anything else is, or one of them touched since
+    would take a place from the newest. The bot's CI fixes and backports
+    come from the same search, a page at a time: with ``need``, pages are
+    read until that many of these are found, or the search runs out.
+    """
+    def these(pulls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            pull for pull in pulls if is_change_branch(str(pull["headRefName"])) and int(pull["number"]) > after
+        ]
+
+    enough = None if need is None else (lambda pulls: len(these(pulls)) >= need)
+    return these(bot_pulls(repo, bot_login, repo.default_branch, state, enough=enough))
 
 
 def is_change_branch(branch: str) -> bool:
@@ -255,31 +296,40 @@ def plan_request(
         if str(getattr(merged, "status", "") or "") not in ("ahead", "identical"):
             raise ValueError(f"a replay is made on a commit of {repo.default_branch}, which {replay[:12]} is not")
         return FixPlan(front_door=FrontDoor.LABEL, task=_task(repo, issue, Labelling(0, "", utc(issue.created_at)), replay))
+    # A plan job that dies here, on its last attempt too, posts nothing: the publish job does not run without
+    # a plan, and GitHub may be what it died on. The dispatcher answers the issue instead, on its next tick,
+    # once it counts this many failed attempts (``give_up``).
+    attempt = int(request.get("attempt") or 0)
     applied = labelling(issue)
     if applied is None or str(getattr(issue, "state", "") or "") != "open":
         return {**skipped, "reason": f"issue #{number} is not open with the `{AGENT_LABEL}` label"}
     if answered(issue, applied.event, bot_login):
         return {**skipped, "reason": "the bot already answered this labelling"}
-    attempt = int(request.get("attempt") or 0)
-    try:
-        plan = FixPlan(front_door=FrontDoor.LABEL, task=_task(repo, issue, applied, bot_login=bot_login), attempt=attempt)
-        if publication() is IssuePublication.DRAFT_PR:
-            # What an earlier attempt at this labelling got as far as: its pull request, whose answer on the
-            # issue was lost, or its branch, pushed before the pull request could be opened. Before the checks
-            # below, which would take the bot's own pull request for somebody else's.
-            recovered = reconcile_draft_pr(gh, plan.task)
-            if recovered is not None:
-                return report_result(gh, plan, recovered)
-        rejection = _intake_rejection(repo, issue, applied, bot_login)
-        if rejection:
-            _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
-            return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
-        return plan
-    except Exception:
-        # The publish job does not run without a plan. The last attempt says so here, or nobody would.
-        if attempt >= MAX_FAILED_ATTEMPTS:
-            _answer(issue, applied.event, ResultKind.FAILED, _GAVE_UP.format(attempts=attempt))
-        raise
+    plan = FixPlan(front_door=FrontDoor.LABEL, task=_task(repo, issue, applied, bot_login=bot_login), attempt=attempt)
+    if publication() is IssuePublication.DRAFT_PR:
+        # What an earlier attempt at this labelling got as far as: its pull request, whose answer on the
+        # issue was lost, or its branch, pushed before the pull request could be opened. Before the checks
+        # below, which would take the bot's own pull request for somebody else's.
+        recovered = reconcile_draft_pr(gh, plan.task)
+        if recovered is not None:
+            return report_result(gh, plan, recovered)
+    rejection = _intake_rejection(repo, issue, applied, bot_login)
+    if rejection:
+        _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
+        return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
+    return plan
+
+
+def give_up(issue: Any, applied: Labelling, attempts: int) -> None:
+    """Answer ``issue``'s labelling with the attempts at it that failed, and take the label off.
+
+    The dispatcher's, for a labelling it stops dispatching: a run that died
+    before it could answer (a connect timeout at its first request, as fork
+    trial issue 659's did) would otherwise leave the label on with no answer
+    under it. The run's own last attempt reports the same way when it gets
+    as far as publishing (:func:`report_result`).
+    """
+    _answer(issue, applied.event, ResultKind.FAILED, _GAVE_UP.format(attempts=attempts))
 
 
 def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str) -> str:
@@ -345,11 +395,23 @@ def issue_request(repo: Any, issue: Any, label_event: int, bot_login: str, *, re
     Not what they said on a replayed issue: its comments say how it was fixed.
     """
     title = str(getattr(issue, "title", "") or "")
+    body = str(getattr(issue, "body", "") or "")[:_MAX_BODY_CHARS]
     return IssueRequest(
-        number=int(issue.number), title=title, body=str(getattr(issue, "body", "") or "")[:_MAX_BODY_CHARS],
-        label_event=label_event, crash_report=is_crash_report(title),
+        number=int(issue.number), title=title, body=body, label_event=label_event,
+        crash_report=is_crash_report(title), reports_crash=reports_crash(f"{title}\n{body}"),
+        decision_approved=decision_approved(repo, issue),
         comments=() if replay else committer_comments(repo, issue, bot_login), replay=replay,
     )
+
+
+def decision_approved(repo: Any, issue: Any) -> bool:
+    """Whether a committer put ``DECISION_LABEL`` on ``issue``: the project decided to do what it asks for.
+
+    By who applied it, as for the bot's own label: someone with triage
+    access can apply a label, and the rule it lifts is the project's.
+    """
+    applied = labelling(issue, DECISION_LABEL)
+    return applied is not None and has_write_access(repo, applied.actor)
 
 
 def change_task(repo_full_name: str, branch: str, sha: str, request: IssueRequest, target: FixTarget) -> FixTask:

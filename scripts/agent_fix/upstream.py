@@ -20,7 +20,7 @@ import hashlib
 import logging
 from dataclasses import replace
 from itertools import islice
-from typing import Any
+from typing import Any, Callable
 
 from github.GithubException import GithubException
 
@@ -70,29 +70,45 @@ def _author_query(bot_login: str) -> str:
 
 
 _PULLS_QUERY = """
-query($search: String!) {
-  search(query: $search, type: ISSUE, first: 100) {
+query($search: String!, $after: String) {
+  search(query: $search, type: ISSUE, first: 100, after: $after) {
     nodes { ... on PullRequest { number headRefName closedAt merged } }
+    pageInfo { hasNextPage endCursor }
   }
 }
 """
+# The most pages of that search read for one answer: GitHub's search stops at 1,000 results anyway.
+_MAX_SEARCH_PAGES = 10
 
 
-def bot_pulls(repo: Any, bot_login: str, branch: str, state: str) -> list[dict[str, Any]]:
+def bot_pulls(
+    repo: Any, bot_login: str, branch: str, state: str, *, enough: Callable[[list[dict[str, Any]]], bool] | None = None,
+) -> list[dict[str, Any]]:
     """``bot_login``'s ``state`` pull requests into ``branch``, the most recently updated first.
 
     Each with its number, the branch it is from (``headRefName``), when it
     was closed and whether it merged. The search is for the bot's own, so
-    other people's pull requests, however many, push none of them out.
+    other people's pull requests, however many, push none of them out. The
+    bot's own kinds share it, though: with ``enough``, pages are read until
+    it says the pull requests so far are enough (or ``_MAX_SEARCH_PAGES``
+    are read); without it, the first page.
     """
     search = f"repo:{repo.full_name} is:pr is:{state} base:{branch} author:{_author_query(bot_login)} sort:updated-desc"
-    _headers, answer = retry_github_call(
-        lambda: repo.requester.graphql_query(_PULLS_QUERY, {"search": search}),
-        retries=2,
-        description=f"list the bot's {state} PRs into {branch}",
-    )
-    # Read as it is: an answer without them must not pass for the bot having none.
-    return list(answer["data"]["search"]["nodes"])
+    pulls: list[dict[str, Any]] = []
+    after = None
+    for _page in range(_MAX_SEARCH_PAGES):
+        _headers, answer = retry_github_call(
+            lambda: repo.requester.graphql_query(_PULLS_QUERY, {"search": search, "after": after}),
+            retries=2,
+            description=f"list the bot's {state} PRs into {branch}",
+        )
+        # Read as it is: an answer without them must not pass for the bot having none.
+        found = answer["data"]["search"]
+        pulls += list(found["nodes"])
+        if enough is None or enough(pulls) or not found["pageInfo"]["hasNextPage"]:
+            break
+        after = found["pageInfo"]["endCursor"]
+    return pulls
 
 
 def open_count(gh: Any, repo_full_name: str, branch: str) -> int:

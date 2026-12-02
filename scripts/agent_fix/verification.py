@@ -152,6 +152,71 @@ def shows_crash(output: str) -> bool:
     return bool(_CRASH_RE.search(output))
 
 
+# The whole crash report, START to END, as the server writes it: registers,
+# info and client sections and all. The line list below is for a report
+# pasted in part.
+_CRASH_REPORT_RE = re.compile(r"=== \w+ BUG REPORT START.*?BUG REPORT END[^\n]*\n?", re.DOTALL)
+# A line of a crash report as the server or a sanitizer writes it, and no
+# sentence anyone writes: the report's start and end, a section heading, the
+# assertion line, a stack frame (glibc's, libbacktrace's, a sanitizer's,
+# macOS's), a sanitizer's error, runtime error or summary.
+_CRASH_LINE_RE = re.compile(
+    r"=== .*BUG REPORT (?:START|END)|=== ASSERTION FAILED ===|^\s*==> \S+\.[ch]:\d+ |^\s*------ [A-Z][A-Z /]+ ------\s*$|"
+    r"\(\+?\w*\+?0x[0-9a-f]+\)\s*\[0x[0-9a-f]+\]|==\d+==\s*(?:ERROR|WARNING): |^\s*#\d+ 0x[0-9a-f]+ |"
+    r"^\s*\d+\s+\S+\s+0x[0-9a-f]+ \w+ \+ \d+|: runtime error: |"
+    r"SUMMARY: \w*Sanitizer|Guru Meditation|(?:crashed|killed) by signal: \d+",
+    re.MULTILINE,
+)
+
+
+def without_crash_lines(text: str) -> str:
+    """``text`` without a server's crash report, and the stray lines of one, a stack trace or sanitizer output.
+
+    For what the bot posts of an agent's words: a crash the issue reports is
+    worked on in the open, and its report is not. A whole report goes as a
+    span; what a line says in words stays, and the pasted lines of a report
+    cut short go.
+    """
+    text = _CRASH_REPORT_RE.sub("", text)
+    return "\n".join(line for line in text.splitlines() if not _CRASH_LINE_RE.search(line))
+
+
+# A frame of a crash report's stack trace, by its function: glibc's (``valkey-server *:6379(streamTrim+0x1a2)``),
+# libbacktrace's (``#3 0x55d0 streamTrim at src/t_stream.c:821``) and a sanitizer's (``#0 0x7f3a in streamTrim``).
+_FRAME_RE = re.compile(r"\((\w+)\+0x[0-9a-f]+\)|^\s*#\d+ 0x[0-9a-f]+ (?:in )?(\w+)", re.MULTILINE)
+# Frames every crash, or every thread of the report, passes through: naming one names no crash.
+_EVERY_CRASH = frozenset({
+    "main", "call", "processCommand", "processCommandAndResetClient", "processInputBuffer", "readQueryFromClient",
+    "aeMain", "aeProcessEvents", "connSocketEventHandler", "callHandler", "_serverAssert", "serverAssert",
+    "bugReportStart", "sigsegvHandler", "mutexQueuePop", "bioProcessBackgroundJobs", "asan_thread_start",
+    "start_thread", "clone", "clone3", "_start", "__libc_start_main", "__libc_start_call_main", "unknown",
+})
+
+
+# Text that names a function or a stack frame: ``streamTrim()``, a glibc frame, a numbered frame.
+_NAMES_A_FRAME_RE = re.compile(r"\b\w+\(\)|\(\w+\+0x|^\s*#\d+ 0x", re.MULTILINE)
+
+
+def frames_named_in(text: str) -> bool:
+    """Whether ``text`` names a function or a frame of a stack trace."""
+    return bool(_NAMES_A_FRAME_RE.search(text))
+
+
+def crash_named(output: str, text: str) -> bool:
+    """Whether the crash ``output``'s report shows is the one ``text``, an issue that says the server crashes, reports.
+
+    For an issue whose text names a function or a frame, its test's crash
+    on the unchanged code is the reported one only where it is in code the
+    issue names, not anywhere the test happened to reach. An issue that
+    names none, and only says the server crashes, has said all it can: its
+    words are enough.
+    """
+    if not frames_named_in(text):
+        return True
+    frames = {name for match in _FRAME_RE.findall(output) for name in match if name} - _EVERY_CRASH
+    return any(re.search(rf"\b{re.escape(name)}\b", text) for name in frames)
+
+
 def failure_report(output: str) -> str:
     """The lines of ``output`` that say which tests failed and how, then which passed."""
     failures: list[str] = []

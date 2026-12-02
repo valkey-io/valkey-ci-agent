@@ -546,6 +546,24 @@ def test_a_crash_reports_test_may_crash_and_a_refusal_carries_its_questions(tmp_
     assert candidate.questions == ("What does GET reply for a missing key?",)
 
 
+def test_a_decision_the_project_approved_lifts_the_new_command_rule_in_both_sessions(tmp_path, monkeypatch) -> None:
+    seen = _capture(monkeypatch, {"action": "refuse", "kind": "feature", "summary": "Not settled."})
+    agent_mod.write_failing_test(_issue_task(decision_approved=True), str(tmp_path))
+    evidence = seen["prompt"]
+    agent_mod.write_change(_issue_task(decision_approved=True), str(tmp_path), "[err]: the failing run")
+    change = seen["prompt"]
+
+    assert "A committer put the `major-decision-approved` label on the issue" in evidence
+    assert "A new command or a breaking change it\nasks for is then not a reason to refuse" in evidence
+    # The rule is still read first: what the issue leaves unsettled is still a refusal.
+    assert "a new command, a breaking change, a\n  refactor, or work whose outcome nobody has agreed on" in evidence
+    assert "never add a command" not in change
+    assert "so the change may add the command it asks for, and no other" in change
+
+    agent_mod.write_failing_test(_issue_task(), str(tmp_path))
+    assert "major-decision-approved" not in seen["prompt"]
+
+
 def test_the_change_is_made_from_the_failing_test_and_never_ported(tmp_path, monkeypatch) -> None:
     seen = _capture(monkeypatch, {"action": "patch", "summary": "Reply with an error.", "changed_paths": ["src/t_string.c"]})
     context = FixContext(
@@ -577,7 +595,10 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
         action=CandidateAction.PATCH, patch="+++ b/src/t_string.c\n+x\n", root_cause="GET replies nil.",
         verification="It passed 40 loop(s).",
     )
-    context = FixContext(guide="the guide", past_changes="## #5: Fix a\n", evidence_detail="The test: +test {x} {}")
+    context = FixContext(
+        guide="the guide", past_changes="## #5: Fix a\n", evidence_detail="The test: +test {x} {}",
+        past_reviews="## Review 1: sent back\n\nSkip the broadcast when myself has no replicas.",
+    )
 
     review = agent_mod.find_counterexample(_issue_task(), candidate, str(tmp_path), "the failing run", context=context)
 
@@ -600,9 +621,14 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
     assert " ".join(agent_mod._REVIEW_RULES.split()) not in prompt and "Reject a handler" not in prompt
     assert "It passed 40 loop(s)." in prompt and "+++ b/src/t_string.c" in prompt
     # What it reads is named in the prompt, each with what it is.
-    assert set(seen["files"]) == {"issue-7.md", "failing-test.md", "failing-run.log", "test-guide.md", "past-changes.md"}
+    assert set(seen["files"]) == {
+        "issue-7.md", "failing-test.md", "failing-run.log", "test-guide.md", "past-changes.md", "past-reviews.md",
+    }
     assert seen["files"]["failing-test.md"] == "The test: +test {x} {}"
     assert all(f"{name}: " in prompt for name in seen["files"] if name != "issue-7.md")
+    # The earlier rounds' verdicts: the author followed them, so the shape they asked for is not grounds.
+    assert seen["files"]["past-reviews.md"].startswith("## Review 1: sent back")
+    assert "do not send the change back for the shape they asked for unless a test of yours shows it wrong" in prompt
 
 
 @pytest.mark.parametrize(("grounds", "read"), [

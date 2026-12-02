@@ -58,6 +58,9 @@ jobs:
           repositories: valkey
           permission-actions: read
           permission-issues: write
+          # A failure seen again is noted on the bot's open pull request for
+          # its issue (scripts/test_failure_detector/manage_issues.py).
+          permission-pull-requests: write
           permission-metadata: read
 
       - name: Run test failure detector

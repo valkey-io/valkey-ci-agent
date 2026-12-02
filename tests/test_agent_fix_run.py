@@ -366,6 +366,29 @@ def test_the_fix_job_prepares_from_the_plan_alone_with_the_jobs_own_commands(mon
     assert outcome == FixOutcome(candidate=_CANDIDATE, started=True)
 
 
+def test_the_fix_job_records_what_its_own_sessions_cost_and_publish_carries_it(front_door, monkeypatch, tmp_path):
+    """Every outcome carries it, a failure's too; sessions run before the fix are not its own."""
+    from scripts.ai import runtime as agent_runtime
+
+    monkeypatch.setattr(agent_runtime, "_spent", [9.0])
+    save(tmp_path / run.PLAN_FILE, _pr_plan())
+
+    def prepare_fix(*_args, **_kwargs):
+        agent_runtime._spent.extend([1.5, 0.25])
+        raise RuntimeError("agent died")
+
+    monkeypatch.setattr(run, "prepare_fix", prepare_fix)
+
+    outcome = run.fix(tmp_path, tmp_path / "out")
+
+    assert outcome.cost_usd == 1.75 and "agent died" in outcome.error
+    assert load(tmp_path / "out" / run.OUTCOME_FILE, FixOutcome).cost_usd == 1.75
+    assert _publish(tmp_path, tmp_path / "out") == {"action": "failed", "cost_usd": 1.75}
+    # A fix job that never got to a session reports none.
+    run.record_failure(tmp_path / "setup", "setup failed")
+    assert "cost_usd" not in _publish(tmp_path, tmp_path / "setup")
+
+
 def test_a_fix_job_stopped_mid_fix_leaves_an_attempt_that_started(monkeypatch, tmp_path):
     save(tmp_path / run.PLAN_FILE, _pr_plan())
     monkeypatch.setattr(run, "prepare_fix", MagicMock(side_effect=KeyboardInterrupt))
@@ -725,6 +748,9 @@ def test_the_run_page_says_whether_a_fix_was_published(tmp_path, monkeypatch):
     text = summary.read_text(encoding="utf-8")
     assert "**refused** (no fix published)" in text and "No safe fix." in text
     assert "**suggested** (a fix was published)" in text
+    assert "cost" not in text
+    run.write_summary({"action": "opened", "summary": "Opened #9.", "cost_usd": 12.694})
+    assert "The agent sessions cost $12.69." in summary.read_text(encoding="utf-8")
 
 
 # --- a labelled issue: no failed job, a change made from a test written first -------

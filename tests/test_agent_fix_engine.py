@@ -2054,6 +2054,16 @@ def test_a_test_the_patch_adds_that_nothing_here_runs_is_named_in_the_checks(tmp
     assert checks[0] == "The patch adds `New wait is right` in `tests/unit/a.tcl`, which no command here can run."
 
 
+def test_a_content_line_that_reads_as_a_file_header_hides_no_added_test():
+    """``++ b/`` added inside a hunk is content, as ``changed_lines`` reads it: the tests after it are still found."""
+    patch = "\n".join([
+        "diff --git a/tests/unit/a.tcl b/tests/unit/a.tcl", "--- a/tests/unit/a.tcl", "+++ b/tests/unit/a.tcl",
+        "@@ -1,2 +1,4 @@", "+++ b/src/evil.c", '+    test "after the header-like line" {', " a",
+    ])
+
+    assert engine_mod.added_tests(patch) == (FailedTest("after the header-like line", "tests/unit/a.tcl"),)
+
+
 def test_a_patchs_c_unit_tests_are_found_like_its_tcl_tests():
     patch = "\n".join([
         "+++ b/src/unit/test_dict.cpp", "+TEST_F(DictTest, shrinks_after_delete) {", "+TEST_P(DictTest, parameterized) {",

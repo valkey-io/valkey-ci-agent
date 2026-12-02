@@ -23,7 +23,10 @@ hour, bugs before feature requests, and works on two at a time.
 
 It is meant for bugs and for small features whose behaviour is agreed in the
 issue. A new command, a breaking change, a refactor and anything whose outcome
-nobody has settled are not for it, and it says so if it is asked.
+nobody has settled are not for it, and it says so if it is asked. When the
+project has decided one, a committer puts `major-decision-approved` on the
+issue as well, and the bot may then add the command it asks for; who applied
+that label is checked as for `needs-agent-fix`.
 
 Before anything runs, the bot checks the request itself:
 
@@ -63,7 +66,10 @@ stops there, and the bot posts the questions a committer has to answer.
 **Code checks that the test is evidence.** Only test files may have changed.
 The bot builds `unstable` and runs the test three times. It has to fail every
 time, on its own assertion: a build that breaks, a missing command or a server
-that does not start says nothing about the issue. When Claude wrote several
+that does not start says nothing about the issue, and nor does a server that
+dropped the test's client, which its log in the output shows: an assertion
+that then sees the connection go fails on the drop, unless the test asserts on
+the server log itself, as a test about the drop does. When Claude wrote several
 tests, at most three, each of them has to fail, and one command has to run
 them all. A test that does not qualify
 goes back to Claude with the output, up to five times. After that the bot
@@ -94,9 +100,12 @@ Some changes are sent back before they are run:
 - a change to CI configuration or to vendored code under `deps/`
 - a binary file, or a `.gitattributes` file, which can hide a file's lines
   from a diff
-- a new command, which is the project's to decide
+- a new command, which is the project's to decide, unless a committer put
+  `major-decision-approved` on the issue
 - more than 300 lines of product source, which is more than a reviewer reads
-  in one sitting (tests are not counted)
+  in one sitting (tests are not counted). Claude has no `git diff` to count
+  with, so code tells it the number once, in the same round, and only a
+  change still over the cap after that costs the round.
 - a test that sleeps for a fixed time instead of waiting for a condition
 
 **A second session looks for a counterexample.** Its job is not to approve
@@ -113,7 +122,10 @@ its cause. Such a rejection stands whether or not the reviewer also wrote a
 test. A rejection on any other grounds is a note like a case without a test:
 the size of a change, its style and how it would backport are not grounds,
 and code holds the reviewer to that, not the prompt alone. It is asked to say
-which cases it examined when it approves.
+which cases it examined when it approves. Each round's reviewer is a new
+session, and is shown what the earlier rounds' reviewers found and asked for:
+the author was sent back with that, so the shape one reviewer asked for is not
+what the next one sends the change back for.
 
 A change gets three rounds in all. One that does not pass is reported with
 the failing test and the analysis, so that the next person does not start
@@ -125,21 +137,50 @@ as Valkey's template writes it and as the committer who labelled it saw it. A
 crash log in the text does not make it one, or text hidden in an issue could
 switch this rule off. For any other issue, a server that crashes on code the
 bot has not changed may be a vulnerability: while the test is first run, or
-when a reviewer's counterexample is. The attempt ends there. The sessions it
-kept are deleted, and the command and its output are not logged. The issue
-gets one comment in fixed words, that the attempt ended without a result and
-a maintainer should look, and loses its label; nothing is said about the
-crash, and the attempt is not retried. The session that wrote the test may
-have found the crash first, so for an issue that is not a crash report, the
-log of that session and of the reviewer's shows which tools they used and
-nothing they wrote. A crash with the bot's own change in the tree is
-that change failing its check, and goes back to Claude like any other.
+when a reviewer's counterexample crashes with the change taken out as well.
+The attempt ends there. The sessions it kept are deleted, and the command and
+its output are not logged. The issue gets one comment in fixed words, that
+the attempt ended without a result and a maintainer should look, and loses
+its label; nothing is said about the crash, and the attempt is not retried.
+The session that wrote the test may have found the crash first, so for an
+issue that is not a crash report, the log of that session and of the
+reviewer's shows which tools they used and nothing they wrote. A crash with
+the bot's own change in the tree is that change failing its check, and goes
+back to Claude like any other: a reviewer's test that crashes the server is
+run once more without the change to tell the two apart.
+
+**A crash the issue itself reports is the issue.** A `[BUG]` issue whose
+text says the server crashes, in words or in a pasted crash report line, has
+disclosed the crash: the reporter published how to reach it. When the test
+written from such an issue crashes the unchanged server in its first runs,
+that crash is what the issue reports, and from there the run goes on as a
+crash report's does: the change is made, checked and published as above.
+For an issue whose text names a function or a stack frame, the crash counts
+only in a function the issue names (by the crash report's stack trace;
+frames every crash passes through, such as `processCommand`, do not count),
+and a crash anywhere else is one the bot found, not the one reported, and
+ends the run as above. For an issue that names none, the words saying the
+server crashes are enough.
+Nothing the bot posts carries the server's crash report, stack trace or
+sanitizer output: not the issue comment, not the pull request's description,
+not its commit message. A pasted line of those in Claude's words is left out
+before posting; the test that reaches the crash is in the change, as it is
+for a crash report. Only the test's first runs can turn a run into a crash
+report's. An issue that says nothing of a crash, whose test found one, ends
+as above, with nothing said; so does a reviewer's counterexample that crashes
+the unchanged code when the issue's own test did not.
 
 ## What you get back
 
 By default the bot posts the tested change on the issue as a patch, with the
 root cause, the acceptance criteria if there were any, and what it checked.
 Nothing is pushed.
+
+When there is no change, the comment says why in a line, and names what
+stopped the last round (a reviewer's rejection, a build that broke). What
+that round was told, and the last 40 lines of its output, are folded below
+it; every word of them is in the run's `agent-fix-result` artifact, which
+the comment links.
 
 If `AGENT_FIX_PUBLISH` is set to `draft-pr`, the bot pushes a branch named
 `agent/fix/issue-<issue>-<labelling>` and opens a draft pull request. Its
@@ -172,7 +213,10 @@ with it.
 
 An attempt that fails, because the bot crashed or ran out of time, posts
 nothing and is tried once more. If that fails too, the bot says so on the
-issue and takes the label off. An attempt the bot ended at a crash nobody
+issue and takes the label off: the run itself when it gets as far as
+publishing, else the hourly dispatcher, on the tick after it counts the two
+failed runs, which also covers a run that died before it reached the issue
+(a connect timeout at its first request). An attempt the bot ended at a crash nobody
 reported is not a failure: it is answered at once, as above, and not retried.
 
 ## After the pull request opens
@@ -243,8 +287,10 @@ next is turned on.
 4. **Review loop.** Not built yet.
 
 Setting `AGENT_FIX_DISPATCH` to anything else stops the bot from picking up
-labels. Runs that have started still finish and publish: cancel them in the
-Actions tab to stop them.
+labels, and a labelled run started by hand then stops at once too: only a
+replay, which writes nothing, runs with the switch off. Runs that have
+started still finish and publish: cancel them in the Actions tab to stop
+them.
 
 ## Running it by hand
 

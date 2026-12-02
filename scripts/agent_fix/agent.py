@@ -157,8 +157,7 @@ Policy:
 Make the smallest coherent change to the source that makes the test pass,
 the change a maintainer would make: remove the cause, not only the symptom
 the test happens to check. Follow the code around it: its naming, its error
-replies, its helpers. Never change CI configuration or code under `deps/`,
-and never add a command. Do not weaken a test. If the right change is larger
+replies, its helpers. Never change CI configuration or code under `deps/`{commands}. Do not weaken a test. If the right change is larger
 than a reviewer reads in one sitting, or is not this repository's to make,
 choose `refuse` and say what a person should do.
 
@@ -216,7 +215,7 @@ First decide what the issue asks for.
 - Neither: a question, a discussion, a new command, a breaking change, a
   refactor, or work whose outcome nobody has agreed on. Choose `refuse` and
   say which.
-{crash}
+{crash}{decision}
 The test:
 
 - Is a Tcl test under `tests/unit/` or `tests/integration/`, or a C unit test
@@ -258,8 +257,21 @@ Finish with only this JSON object:
 
 _CRASH_REPORT = """
 The issue is a crash report: the test may fail by the server crashing, as
-the report says it does.
+the report says it does. Say what crashes and why in your own words: nothing
+you write is published with the server's crash report, stack trace or
+sanitizer output in it, and a line of those in your text is left out.
 """
+
+# A committer put `major-decision-approved` on the issue (IssueRequest.decision_approved).
+_DECISION_APPROVED = """
+A committer put the `major-decision-approved` label on the issue: the project
+has decided to do what it asks for. A new command or a breaking change it
+asks for is then not a reason to refuse; what it leaves unsettled still is.
+"""
+_NO_NEW_COMMAND = ",\nand never add a command"
+_APPROVED_COMMAND = """. A committer put the
+`major-decision-approved` label on the issue: the project has decided to do
+what it asks for, so the change may add the command it asks for, and no other"""
 
 _FEEDBACK = """
 ## Your previous attempt was not accepted
@@ -523,6 +535,7 @@ def write_change(
             repo=task.failure.repo_full_name,
             working_sha=task.target.expected_sha or task.failure.head_sha,
             base_branch=task.failure.base_branch or "(unknown)",
+            commands=_APPROVED_COMMAND if task.request is not None and task.request.decision_approved else _NO_NEW_COMMAND,
             log_path=log_path,
             target=target_capabilities(task.target.kind).publication_guidance,
             # Written here: nothing upstream has the change to port.
@@ -562,11 +575,14 @@ def _session_result(
 def _may_find_a_crash(request: IssueRequest | None) -> bool:
     """Whether a session writing a test for ``request`` is kept out of the log.
 
-    A server that crashes where the issue reports no crash may be a
+    A server that crashes where the issue says nothing of a crash may be a
     vulnerability, and the attempt then ends with nothing logged about it
     (``change.UnexpectedCrash``). The session that wrote the test may have
     found the crash first, and said how: its messages are not logged as it
-    runs, and the session kept with the evidence goes with the attempt.
+    runs, and the session kept with the evidence goes with the attempt. An
+    issue whose text says the server crashes has disclosed it, but the
+    session is kept quiet all the same: it is the evidence runs that decide
+    whether the crash is the reported one.
     """
     return request is not None and not request.crash_report
 
@@ -609,6 +625,7 @@ def write_failing_test(
             working_sha=task.target.expected_sha or task.failure.head_sha,
             base_branch=task.failure.base_branch or "(unknown)",
             crash=_CRASH_REPORT if request is not None and request.crash_report else "",
+            decision=_DECISION_APPROVED if request is not None and request.decision_approved else "",
             context=_context_prompt(context, Path(log_dir), False),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         )
@@ -1018,6 +1035,9 @@ def find_counterexample(
              "the change against"),
             ("past-changes.md", context.past_changes,
              "the last commits to the files this change touches: hold it to the standard of the code's own history"),
+            ("past-reviews.md", context.past_reviews,
+             "what the earlier rounds' reviewers found and asked for, which the author was sent back with and "
+             "followed: do not send the change back for the shape they asked for unless a test of yours shows it wrong"),
         ):
             if text:
                 (directory / name).write_text(text, encoding="utf-8")

@@ -14,10 +14,13 @@ from scripts.agent_fix.verification import (
     TestRun,
     VerifyPlan,
     build_plan,
+    crash_named,
     failure_report,
+    frames_named_in,
     plan_for,
     ran_tests,
     shows_failure_of,
+    without_crash_lines,
 )
 from scripts.common.text_utils import strip_ansi
 
@@ -512,3 +515,79 @@ def test_evidence_runs_to_the_end_and_reports_an_error_reply_as_the_test_failing
     # A unit test's command takes neither option.
     unit = VerifyPlan(build="make", test="./src/unit/valkey-unit-gtests --gtest_repeat=1")
     assert to_the_end(unit, checkout) == unit
+
+
+_CRASH_REPORT = """\
+[err]: XTRIM after RESTORE in tests/unit/type/stream.tcl
+=== VALKEY BUG REPORT START: Cut & paste starting from here ===
+Valkey 9.1.2 crashed by signal: 6, si_code: 0
+=== ASSERTION FAILED ===
+==> t_stream.c:282 'ret != 0' is not true
+Crashed running the instruction at: 0x55d0c3a1f2b2
+------ STACK TRACE ------
+/usr/bin/valkey-server *:21111(streamTrim+0x1a2)[0x55d0c3a1f2b2]
+------ REGISTERS ------
+RAX:0000000000000000 RBX:000055d0c4b2a2c0
+------ INFO OUTPUT ------
+# Server
+redis_version:9.1.2
+=== VALKEY BUG REPORT END. Make sure to include from START to END. ===
+==12345==ERROR: AddressSanitizer: heap-use-after-free on address 0x60200000eff0
+    #0 0x7f3a1 in lpGetIntegerIfValid src/listpack.c:120
+SUMMARY: AddressSanitizer: heap-use-after-free src/listpack.c:120 in lpGetIntegerIfValid
+"""
+
+
+def test_the_lines_of_a_crash_report_are_left_out_of_what_is_posted():
+    """What a line says in words stays: the pasted report, whole, and a sanitizer's lines go."""
+    kept = without_crash_lines(f"{_CRASH_REPORT}The server crashed by signal 6 in streamTrim, as the issue reports.")
+
+    assert kept.splitlines() == [
+        "[err]: XTRIM after RESTORE in tests/unit/type/stream.tcl",
+        "The server crashed by signal 6 in streamTrim, as the issue reports.",
+    ]
+    assert without_crash_lines("The fix: check ret before reading the entry.") == "The fix: check ret before reading the entry."
+
+
+def test_the_lines_of_a_crash_report_pasted_in_part_are_left_out_too():
+    """A report cut short of its END line, UBSan's line and a macOS frame have no span to go with: the lines go."""
+    pasted = (
+        "The trim reads past the entry.\n"
+        "=== VALKEY BUG REPORT START: Cut & paste starting from here ===\n"
+        "Valkey 9.1.2 crashed by signal: 11, si_code: 1\n"
+        "------ STACK TRACE ------\n"
+        "0   valkey-server                       0x0000000104a1f2b2 streamTrim + 418\n"
+        "src/t_stream.c:821:5: runtime error: member access within null pointer of type 'stream'\n"
+        "So the cursor is stale.\n"
+    )
+
+    assert without_crash_lines(pasted) == "The trim reads past the entry.\nSo the cursor is stale."
+
+
+
+@pytest.mark.parametrize(("frame", "named"), [
+    ("/usr/bin/valkey-server *:21111(streamTrim+0x1a2)[0x55d0c3a1f2b2]", True),  # glibc's backtrace
+    ("#3 0x55d0c3a1f2b2 streamTrim at src/t_stream.c:821", True),  # libbacktrace's
+    ("    #0 0x7f3a1 in lpGetIntegerIfValid src/listpack.c:120", True),  # AddressSanitizer's
+    ("#3 0x55d0c3a1f2b2 lpValidateNext at src/listpack.c:1501", False),  # code the issue does not name
+    ("#9 0x55d0c3a1f2b2 processCommand at src/server.c:4120", False),  # every crash passes through it
+])
+def test_a_crash_is_the_one_an_issue_reports_when_it_is_in_code_the_issue_names(frame, named):
+    issue = "XTRIM after RESTORE aborts in streamTrim(): lpGetIntegerIfValid asserts, via processCommand."
+
+    assert crash_named(f"=== VALKEY BUG REPORT START\n------ STACK TRACE ------\n{frame}\n", issue) is named
+    assert not crash_named("=== VALKEY BUG REPORT START\n", issue)
+
+
+@pytest.mark.parametrize(("text", "names"), [
+    ("XTRIM after RESTORE aborts in streamTrim().", True),
+    ("/usr/bin/valkey-server *:6379(streamTrim+0x1a2)[0x55d0c3a1f2b2]", True),
+    ("    #3 0x55d0c3a1f2b2 streamTrim at src/t_stream.c:821", True),
+    ("XTRIM MAXLEN 0 after RESTORE crashes the server.", False),
+])
+def test_an_issue_that_names_no_function_has_said_all_it_can_and_its_words_name_the_crash(text, names):
+    """The gate on the crashing function holds for an issue that names one; an issue that names none is believed."""
+    report = "=== VALKEY BUG REPORT START\n#3 0x55d0c3a1f2b2 lpValidateNext at src/listpack.c:1501\n"
+
+    assert frames_named_in(text) is names
+    assert crash_named(report, text) is not names

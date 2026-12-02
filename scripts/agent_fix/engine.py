@@ -1084,11 +1084,8 @@ _ADDED_UNIT_TEST_RE = re.compile(r"^\+\s*TEST(?:_F)?\(\s*(\w+)\s*,\s*(\w+)\s*\)"
 def added_tests(patch: str, *, limit: int | None = _MAX_TESTS) -> tuple[FailedTest, ...]:
     """The tests ``patch`` adds, by name and file: Tcl tests under ``tests/``, C unit tests under ``src/unit/``."""
     tests: list[FailedTest] = []
-    path = ""
-    for line in patch.splitlines():
-        if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else ""
-        elif path.startswith("tests/") and path.endswith(".tcl"):
+    for path, line in _hunk_lines(patch):
+        if path.startswith("tests/") and path.endswith(".tcl"):
             match = _ADDED_TEST_RE.match(line)
             if match:
                 tests.append(FailedTest(match.group(1) or match.group(2), path))
