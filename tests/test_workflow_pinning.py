@@ -376,7 +376,7 @@ def test_every_fix_front_door_runs_the_shared_fix():
     doors = set()
     for filename, job_id in (("agent-fix.yml", "agent-fix"), ("backport-ci-followup.yml", "follow-up"),
                              ("agent-fix-ci-issues.yml", "fix"), ("agent-fix-labelled.yml", "fix"),
-                             ("agent-fix-labelled-dispatch.yml", "upkeep")):
+                             ("agent-fix-labelled-dispatch.yml", "upkeep"), ("agent-fix-review.yml", "review")):
         job = yaml.safe_load((Path(".github/workflows") / filename).read_text(encoding="utf-8"))["jobs"][job_id]
         assert job["uses"] == f"./{_RUN.as_posix()}", filename
         # actions: read lets the plan job read earlier plans, which record

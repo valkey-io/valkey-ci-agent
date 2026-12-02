@@ -13,6 +13,9 @@ reaction and ``200`` when it already existed, so only the run that observes
 Order per comment: parse, reject bots, confirm it is a PR, authorize the
 verified comment author, skip if already marked, claim (atomic), dispatch. Each
 step that cannot proceed skips without claiming, so a later tick can retry.
+
+Each pass also starts a revision for the bot's own pull requests whose review
+comments wait for an answer (:mod:`scripts.agent_fix.review_poll`).
 """
 
 from __future__ import annotations
@@ -25,7 +28,9 @@ from typing import Any, Callable
 
 from github import Auth, Github
 
+from scripts.agent_fix import review_poll
 from scripts.agent_fix.gate import ParsedCommand, is_authorized, parse_command
+from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging, log_outcome
 from scripts.common.polling import env_int, env_seconds, run_poll_loop
@@ -293,6 +298,7 @@ def dispatch_agent_fix(
             "run_url": run_url,
             "hint": command.hint,
             "commenter": commenter,
+            "command": command.verb,
         }
         if comment_id:
             inputs["comment_id"] = str(comment_id)
@@ -371,11 +377,13 @@ def main() -> int:
     # Dispatch on the agent repository with its own token, so the target
     # repository's token never carries actions:write.
     dispatch_token = os.environ.get("AGENT_FIX_POLL_DISPATCH_TOKEN", "") or token
-    dispatch = dispatch_agent_fix(Github(auth=Auth.Token(dispatch_token)), agent_repo=agent_repo,
-                               workflow=workflow, ref=ref)
+    agent_gh = Github(auth=Auth.Token(dispatch_token))
+    dispatch = dispatch_agent_fix(agent_gh, agent_repo=agent_repo, workflow=workflow, ref=ref)
+    gql = GitHubGraphQLClient(token)
+    dispatch_review = review_poll.dispatch_review(agent_gh, agent_repo=agent_repo, ref=ref)
 
     def _poll() -> int:
-        return poll_once(
+        commands = poll_once(
             gh,
             target_repo=target_repo,
             org=org,
@@ -384,6 +392,9 @@ def main() -> int:
             lookback_minutes=_lookback_minutes(),
             dispatch=dispatch,
             claim=claim_via_status,
+        )
+        return commands + review_poll.poll_once(
+            gh, gql, agent_gh, target_repo=target_repo, agent_repo=agent_repo, dispatch=dispatch_review,
         )
 
     try:

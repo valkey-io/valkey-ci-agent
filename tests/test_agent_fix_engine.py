@@ -2127,3 +2127,188 @@ def test_only_a_failed_jobs_guide_says_to_look_for_the_fix_in_the_test_first():
     assert failed_job.startswith("# Fixing a failed CI job\n") and failed_job.endswith(change)
     assert "Look for the test or harness fix first" in failed_job
     assert engine_mod.guide_for("nobody/nothing", failed_job=True) == ""
+
+
+# --- revising the bot's own pull request for its review comments -------------
+
+_REVISED_TEST = "tests/unit/wait.tcl"
+
+
+def _reviewed_pr(tmp_path: Path, monkeypatch) -> FixTask:
+    """A pull request whose one commit changes the test "child is killed", with a review thread on it."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    source, _initial = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / _REVISED_TEST).write_text(
+        'test "server starts" {\n    assert 1\n}\n\ntest "child is killed" {\n    after 100\n}\n', encoding="utf-8",
+    )
+    git(source, "add", "tests")
+    git(source, "commit", "-m", "add the tests")
+    base_sha = git(source, "rev-parse", "HEAD")
+    (source / _REVISED_TEST).write_text(
+        'test "server starts" {\n    assert 1\n}\n\ntest "child is killed" {\n    wait_for_child\n}\n', encoding="utf-8",
+    )
+    git(source, "commit", "-am", "Wait for the child")
+    head_sha = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(
+        node_id="T1", comment_id=11, path=_REVISED_TEST, line=6, diff_hunk="@@ -5,3 +5,3 @@",
+        comments=(ThreadComment("alice", "Say why the wait matters."),),
+    )
+    return replace(
+        _task(head_sha), revision=Revision(title="Wait for the child", body="", base_sha=base_sha, threads=(thread,)),
+    )
+
+
+def _reviewed_pr_task(head_sha: str, base_sha: str) -> FixTask:
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    thread = ReviewThread(node_id="T1", comment_id=11, path="src/unit/test_value.cpp", line=1, diff_hunk="",
+                          comments=(ThreadComment("alice", "Name the case."),))
+    return replace(_task(head_sha), revision=Revision(title="t", body="", base_sha=base_sha, threads=(thread,)))
+
+
+def _revising_agent(seen: dict, *, action=CandidateAction.PATCH):
+    from scripts.agent_fix.models import ThreadReply
+
+    def agent(task, repo_dir, job_log, *, context, **_kwargs):
+        seen.update(job_log=job_log, context=context)
+        if action is CandidateAction.PATCH:
+            path = Path(repo_dir) / _REVISED_TEST
+            path.write_text(path.read_text(encoding="utf-8").replace(
+                "    wait_for_child", "    # The handler must be installed first.\n    wait_for_child",
+            ), encoding="utf-8")
+        return FixCandidate(
+            action=action, title="Say why the test waits", reasoning="adds the comment",
+            changed_paths=(_REVISED_TEST,) if action is CandidateAction.PATCH else (),
+            replies=(ThreadReply("T1", True, "Added the reason."), ThreadReply("T9", True, "Not a thread shown.")),
+        )
+
+    return agent
+
+
+def _ran(*_args) -> TestRun:
+    return TestRun(passed=True, output="", report="[ok]: child is killed (3 ms)")
+
+
+def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / _REVISED_TEST).write_text(
+        'proc helper {} {}\n\ntest "server starts" {\n    assert 1\n}\n\ntest {child is killed} {\n    wait\n}\n',
+        encoding="utf-8",
+    )
+    patch = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -7,3 +7,3 @@\n test {{child is killed}} {{\n-    after\n+    wait\n }}\n"
+
+    assert engine_mod.changed_tests(str(tmp_path), patch) == (FailedTest("child is killed", _REVISED_TEST),)
+    # A change outside every test, or to a file that is not a Tcl test, names none.
+    outside = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -1 +1 @@\n-proc helper {{}} {{ }}\n+proc helper {{}} {{}}\n"
+    assert engine_mod.changed_tests(str(tmp_path), outside) == ()
+    assert engine_mod.changed_tests(str(tmp_path), "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n-a\n+b\n") == ()
+
+
+def test_a_revision_is_made_on_the_pull_requests_head_and_run_with_the_tests_it_changes(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    planned: dict = {}
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.update(tests=tests, **kwargs) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: dict = {}
+
+    candidate = engine_mod.prepare_revision(task, agent_func=_revising_agent(seen), test_func=_ran)
+
+    # The agent and the reviewer are shown the pull request's change and its threads, and no job log.
+    assert seen["job_log"] == ""
+    assert "-    after 100\n+    wait_for_child" in seen["context"].revision_diff
+    assert '"thread": "T1"' in seen["context"].revision_threads
+    assert "Say why the wait matters." in seen["context"].revision_threads
+    assert "the tests this pull request changes must run and pass" in seen["context"].verification
+    # Only the test the pull request changes runs, with the plain commands: no job failed.
+    assert planned == {
+        "tests": (FailedTest("child is killed", _REVISED_TEST),), "scheduled": False, "job": engine_mod._REVISION_JOB,
+    }
+    # The patch is the revision alone, on top of the pull request's own change.
+    assert candidate.action is CandidateAction.PATCH
+    assert "+    # The handler must be installed first." in candidate.patch
+    assert "after 100" not in candidate.patch
+    assert "passed 40 loop(s)" in candidate.verification
+    # Only a thread the agent was shown is answered.
+    assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", True)]
+
+
+def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_revising_agent({}, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", False)]
+
+
+def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):
+    """A labelled issue's test may be a C unit test: its pull request is revised like any other."""
+    source, base = _source_repo(tmp_path)
+    (source / "src" / "unit").mkdir(parents=True)
+    (source / "src" / "unit" / "test_value.cpp").write_text("TEST_F(ValueTest, is_right) {\n}\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request")
+    _install_clone(monkeypatch, source)
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda _repo, tests, **_kwargs: planned.append(tests))
+    task = _reviewed_pr_task(git(source, "rev-parse", "HEAD"), base)
+
+    engine_mod.prepare_revision(task, agent_func=lambda *a, **k: pytest.fail("no session starts"))
+
+    assert planned == [(FailedTest("ValueTest.is_right", "src/unit/test_value.cpp"),)]
+
+
+def test_a_pull_request_that_changes_no_test_the_bot_can_run_is_not_revised(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *a, **k: None)
+
+    candidate = engine_mod.prepare_revision(task, agent_func=lambda *a, **k: pytest.fail("no session starts"))
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.agent_refused
+    assert "changes no test the bot can run" in candidate.summary
+
+
+def test_a_fix_that_changes_only_the_server_is_revised_with_the_tests_it_was_made_for(tmp_path, monkeypatch):
+    """A CI-issue fix's pull request changes src/ alone: the revision runs its detector issue's test."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    source, _initial = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / _REVISED_TEST).write_text('test "child is killed" {\n    wait_for_child\n}\n', encoding="utf-8")
+    (source / "src").mkdir()
+    (source / "src" / "server.c").write_text("int x = 1;\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the base")
+    base_sha = git(source, "rev-parse", "HEAD")
+    (source / "src" / "server.c").write_text("int x = 2;\n", encoding="utf-8")
+    git(source, "commit", "-am", "Fix the server")
+    head_sha = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    fixed = FailedTest("child is killed", _REVISED_TEST)
+    thread = ReviewThread(node_id="T1", comment_id=11, path="src/server.c", line=1, diff_hunk="",
+                          comments=(ThreadComment("alice", "Say why."),))
+    task = replace(
+        _task(head_sha), failure=replace(_task(head_sha).failure, failed_tests=(fixed,)),
+        revision=Revision(title="Fix the server", body="", base_sha=base_sha, threads=(thread,)),
+    )
+    planned: dict = {}
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.update(tests=tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: dict = {}
+
+    def agent(task, repo_dir, job_log, *, context, **_kwargs):
+        seen.update(context=context)
+        return FixCandidate(action=CandidateAction.REFUSE, reasoning="nothing to change", replies=())
+
+    engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran)
+
+    assert planned == {"tests": (fixed,)}
+    assert "the tests this pull request fixes must run and pass" in seen["context"].verification

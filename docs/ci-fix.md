@@ -50,8 +50,12 @@ this keeps its unsigned commit.
 
 ## Other ways a fix starts
 
-The bot also starts without being asked in two situations, and a committer
+The bot also starts without being asked in three situations, and a committer
 can start it from an issue.
+
+When a maintainer leaves review comments on a fix the bot opened into
+`unstable`, the bot revises the fix. See
+[Review comments on the bot's own fixes](#review-comments-on-the-bots-own-fixes).
 
 When one of the bot's own backport PRs fails CI, the backport workflow's
 hourly CI follow-up hands one failed job at a time to this bot. That is
@@ -260,6 +264,54 @@ CI is green, the hourly upkeep of the bot's pull requests marks it ready for
 review (see [labelled issues](labelled-issues.md#looking-after-the-pull-request));
 it runs while `AGENT_FIX_DISPATCH` is `true`.
 
+## Review comments on the bot's own fixes
+
+When the bot opens a pull request into `unstable` to fix something, review it
+the way you would review any other: leave inline comments on the change. You
+don't need a command. Every half hour, together with the check for fix
+requests, the bot looks at its open fix PRs into `unstable` for review
+threads that wait for an answer, and starts a revision for a PR that has one.
+
+A thread waits for an answer while it is unresolved and its last comment is
+from a member of `valkey-io/contributors`. When the bot picks the threads up
+it says so on the PR ("Addressing 2 review comments."), and that comment
+becomes the result when it is done.
+
+The revision is made like any other fix. Claude gets the PR's description,
+its whole change and the threads, and works on the PR's head, which already
+holds the fix. It is told to make what each comment asks for when that is
+right for the fix, and nothing that no comment asks for. The revised change
+has to build and pass the tests the PR changes, looped the way a fix's test
+is, and a second Claude session checks that every change is one a thread
+asked for and that the fix still holds. Then the bot pushes it as a new
+commit.
+
+The bot replies in every thread it picked up, with what changed and the
+commit, or with why nothing did. A question gets an answer and no change.
+When no revision could be made at all, for example because none passed its
+tests and review, each thread points to the bot's comment on the PR, which
+says why. The bot does not resolve threads: whoever asked decides whether the
+reply settles it. To ask again, reply in the thread.
+
+There are a few limits:
+
+- Only inline review threads are read. A review's summary, a plain PR comment
+  and a suggested PR description are not. To say something that is not about
+  one line, comment `@valkeyrie-ops address` followed by it: that starts a
+  revision now, and what you added is answered in the bot's comment.
+- The revision runs on the bot's own runner with plain `make` and `runtest`,
+  not in a recreated CI job, and only the Tcl tests whose own blocks the PR
+  changes, and the C unit tests it adds, are run. A PR with none, such as one
+  that only touches product source, is not revised: the bot never pushes a
+  change it could not run, and says so in each thread.
+- One revision takes up at most 20 threads, oldest first.
+- An attempt that fails, because the bot crashed or ran out of time, answers
+  nothing and is tried once more. After two failed attempts the bot waits for
+  a new comment.
+- Backport PRs are not covered, because their content is their source PRs'.
+  Release PRs have a flow of their own
+  ([Release notes](release-notes.md#applying-review-comments)).
+
 ## How the failed job is recreated
 
 To run the fix in the environment that failed, the bot reads the workflow
@@ -334,6 +386,13 @@ gh workflow run agent-fix-comment-poll.yml --repo valkey-io/valkey-ci-agent \
   --field lookback_minutes=180
 ```
 
+To address the review comments on one of the bot's fix PRs now:
+
+```bash
+gh workflow run agent-fix-review.yml --repo valkey-io/valkey-ci-agent \
+  --field repo=valkey-io/valkey --field pr=1234
+```
+
 To try to fix one detector issue:
 
 ```bash
@@ -390,8 +449,9 @@ Each way of starting a fix has a small front door that checks the request and
 turns it into the same `FixTask`: `main.py` for PR requests,
 `comment_poll.py` for picking up comments, `issues.py` and
 `issue_dispatch.py` for detector issues, `scripts/backport/ci_followup.py`
-for backport PRs, and `labelled.py` and `upkeep.py` for
-[labelled issues](labelled-issues.md) and the PRs opened for them. `gate.py`
+for backport PRs, `labelled.py` and `upkeep.py` for
+[labelled issues](labelled-issues.md) and the PRs opened for them, and
+`review.py` and `review_poll.py` for review comments on the bot's own PRs. `gate.py`
 parses commands and checks that the requester is allowed. `github_runs.py` and `issue_state.py` read the state of runs and
 issues.
 

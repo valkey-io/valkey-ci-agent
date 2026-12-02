@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -18,7 +19,9 @@ from scripts.agent_fix.models import (
     FixTask,
     FrontDoor,
     ResultKind,
+    Revision,
     TargetKind,
+    ThreadComment,
 )
 
 _SHA = "a" * 40
@@ -179,3 +182,84 @@ def test_reaction_uses_minus_one_for_refusal() -> None:
         "/repos/o/r/issues/comments/7/reactions",
         input={"content": "-1"},
     )
+
+
+# --- `address`: the bot's own pull request revised for its review threads, when asked ------------
+
+_ADDRESS = {**_REQUEST, "command": "address", "hint": "keep it small"}
+
+
+@pytest.fixture
+def review(wired, monkeypatch):
+    """The `address` plan with the shared review planner (scripts/agent_fix/review.py) faked."""
+    seen: dict = {}
+
+    def revision_task(_gh, _repo, _pull, *, authorize, asked):
+        seen.update(authorize=authorize, asked=asked)
+        return wired.task, wired.reason
+
+    monkeypatch.setattr(main_mod.review, "not_revisable", lambda _pull, _repo: wired.not_revisable)
+    monkeypatch.setattr(main_mod.review, "authorizer", lambda _gh, _repo, _pull: lambda login: login == "alice")
+    monkeypatch.setattr(main_mod.review, "revision_task", revision_task)
+    wired.task, wired.reason, wired.not_revisable, wired.seen = _task(), "", "", seen
+    wired.plan = lambda request=_ADDRESS: main_mod.plan_request(MagicMock(), None, request, bot_login=_BOT)
+    return wired
+
+
+def test_an_address_command_is_planned_as_a_revision_with_what_was_added_to_it(review) -> None:
+    plan = review.plan()
+
+    assert plan == FixPlan(front_door=FrontDoor.PR, task=_task(), comment_id=7)
+    # What the maintainer added is one more request to answer, and whose word counts is decided once.
+    assert review.seen["asked"] == ThreadComment("alice", "keep it small")
+    assert review.seen["authorize"]("alice") and not review.seen["authorize"]("mallory")
+    assert review.posted == [] and review.reacted == []
+
+
+def test_only_someone_whose_review_the_bot_acts_on_may_ask(review) -> None:
+    result = review.plan({**_ADDRESS, "commenter": "mallory"})
+
+    assert result["action"] == ResultKind.REFUSED.value and review.seen == {}
+    assert review.posted[0][2] == "No change was pushed: mallory is not someone whose review the bot acts on here."
+    assert review.reacted == [(7, ResultKind.REFUSED)]
+
+
+def test_only_a_fix_the_bot_opened_is_revised_on_command(review) -> None:
+    review.not_revisable = "the pull request is not a fix the bot opened"
+
+    result = review.plan()
+
+    assert result["action"] == ResultKind.REFUSED.value and review.seen == {}
+    assert review.posted[0][2] == "No change was pushed: the pull request is not a fix the bot opened."
+
+
+def test_there_has_to_be_something_to_address(review) -> None:
+    review.task, review.reason = None, "no review thread waits for an answer"
+
+    result = review.plan({**_ADDRESS, "hint": ""})
+
+    assert result["action"] == ResultKind.REFUSED.value
+    assert review.posted[0][2] == "No change was pushed: no review thread waits for an answer."
+
+
+def test_a_review_that_cannot_be_read_stays_in_the_workflow(review, monkeypatch) -> None:
+    def unreadable(*_args):
+        raise RuntimeError("GitHub is down")
+
+    monkeypatch.setattr(main_mod.review, "authorizer", unreadable)
+
+    result = review.plan()
+
+    assert result["action"] == ResultKind.FAILED.value
+    assert review.posted == [] and review.reacted == [(7, ResultKind.FAILED)]
+
+
+def test_a_revisions_result_is_answered_in_its_threads_and_on_the_pull_request(wired, monkeypatch) -> None:
+    task = replace(_task(), revision=Revision(title="t", body="", base_sha="b" * 40, threads=()))
+    result = FixResult(kind=ResultKind.PUSHED, summary="pushed", task=task, commit_sha="c" * 40)
+    monkeypatch.setattr(main_mod.review, "answer_threads", lambda _gh, answered, _result: f"answered {answered is task}")
+
+    report = main_mod.report_result(MagicMock(), FixPlan(front_door=FrontDoor.PR, task=task, comment_id=7), result)
+
+    assert report["action"] == "pushed"
+    assert wired.posted == [("valkey-io/valkey", 42, "answered True")] and wired.reacted == [(7, ResultKind.PUSHED)]

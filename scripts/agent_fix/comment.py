@@ -82,6 +82,27 @@ def render_result(result: FixResult) -> str:
     return f"The fix attempt for {job} stopped with an error: {sentence(result.summary)}"
 
 
+def render_revision(result: FixResult, count: int) -> str:
+    """The pull request's report of one attempt to address ``count`` review comments.
+
+    Each thread has its own answer (``scripts/agent_fix/review.py``); this says
+    what was pushed and what the bot checked.
+    """
+    comments = f"{count} review {'comment' if count == 1 else 'comments'}"
+    candidate = result.candidate
+    if result.kind is ResultKind.PUSHED:
+        body = [f"Pushed {result.commit_sha} to this branch for {comments}. Each thread has its answer.", ""]
+        checks = check_items(candidate.verification) if candidate is not None else []
+        if checks:
+            body += ["**What the bot checked**", "", *checks, ""]
+        body += [_footer("This PR's own CI decides whether the change holds, and the bot never merges.")]
+        return "\n".join(body)
+    if result.kind is ResultKind.FAILED:
+        # Why stays in the bot's own workflow run, like every failed attempt's.
+        return f"The attempt to address {comments} stopped with an error."
+    return f"No change was made for {comments}. {sentence(result.summary)}"
+
+
 # A sentence of the agent's summary about whether its fix ran: it writes it
 # before code runs the test, and code says what ran instead.
 _SELF_CHECK_RE = re.compile(r"\b(?:unverified|nothing was (?:run|built)|not (?:been )?(?:run|built|verified))\b", re.I)

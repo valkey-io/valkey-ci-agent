@@ -1,0 +1,325 @@
+"""Plan a revision of the bot's own pull request for its review comments, and report it.
+
+A maintainer reviews a pull request the bot opened into the default branch
+the way they review any other: with inline comments. The comment poller
+(:mod:`scripts.agent_fix.review_poll`) dispatches ``agent-fix-review.yml`` for a
+pull request with unanswered threads, and the revision runs like every other
+fix (:mod:`scripts.agent_fix.run`): it is made on the pull request's head, has to
+pass the tests the pull request changes and a separate review, and is pushed
+as a new commit.
+
+A thread is unanswered while it is unresolved and its last comment is from
+someone whose word the bot takes on that pull request (:func:`authorizer`).
+The bot answers every thread it takes up, in the thread, so its own reply is
+what marks one as answered, and a maintainer who replies again asks again. A
+failed attempt answers nothing, and is tried again. The bot resolves no
+thread: the reviewer decides whether the answer settles it.
+
+The bot's pull request for a labelled issue is revised the same way, with
+one difference in when: once a committer has reviewed it the bot acts there
+only when asked, so its revision starts with ``@valkeyrie-ops address``
+(:mod:`scripts.agent_fix.main`) and not from the poller.
+
+The dispatch carries only the pull request: the threads and their authors
+are read and authorized again here, so nothing a dispatcher passes is trusted.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any, Callable, Iterable
+
+from scripts.agent_fix import issues, labelled
+from scripts.agent_fix.comment import render_revision, sentence
+from scripts.agent_fix.gate import is_authorized
+from scripts.agent_fix.models import (
+    MAX_REVIEW_THREADS,
+    Failure,
+    FixPlan,
+    FixPolicy,
+    FixResult,
+    FixTarget,
+    FixTask,
+    FrontDoor,
+    IssueRequest,
+    ResultKind,
+    ReviewThread,
+    Revision,
+    TargetKind,
+    ThreadComment,
+)
+from scripts.agent_fix.policy import can_update_branch, is_backport_branch, is_own_repo
+from scripts.backport.sweep_graphql import GitHubGraphQLClient
+from scripts.common.github_client import retry_github_call
+from scripts.common.logging_utils import log_outcome
+from scripts.release_notes import review as release_review
+
+logger = logging.getLogger(__name__)
+
+_AUTH_ORG = os.environ.get("AGENT_FIX_AUTH_ORG", "valkey-io")
+_AUTH_TEAM = os.environ.get("AGENT_FIX_AUTH_TEAM", "contributors")
+# agent-fix-review.yml's App token covers this repository only.
+_SCOPE = "valkey-io/valkey"
+
+# The comment to address is shown whole, up to this; a longer one is not taken up.
+_COMMENT_CHARS = 12_000
+# What the agent is shown of the earlier comments, the hunk and the description.
+_CONTEXT_CHARS = 8_000
+_DIFF_CHARS = 6_000
+_BODY_CHARS = 20_000
+# The thread that stands for what a maintainer added to ``@valkeyrie-ops address``: it has no place in the diff.
+COMMAND_THREAD = "command"
+
+
+def not_revisable(pr: Any, repo: Any) -> str:
+    """Why ``pr`` is not one whose review comments the bot addresses; "" when it is.
+
+    It is an open pull request the bot opened into the default branch from a
+    fix branch of the same repository, or of its own fork of it: a fix it
+    made, on a branch it may push to. A backport's content is its source pull requests', and a
+    release's notes have a flow of their own (``scripts/release_notes``).
+    """
+    if str(getattr(pr, "state", "") or "") != "open":
+        return "the pull request is not open"
+    head = getattr(pr, "head", None)
+    branch = str(getattr(head, "ref", "") or "")
+    bot_owned = can_update_branch(
+        same_repo=is_own_repo(str(getattr(getattr(head, "repo", None), "full_name", "") or ""), repo.full_name),
+        branch=branch,
+        author=str(getattr(getattr(pr, "user", None), "login", "") or ""),
+    )
+    if not bot_owned or is_backport_branch(branch):
+        return "the pull request is not a fix the bot opened"
+    if str(getattr(getattr(pr, "base", None), "ref", "") or "") != repo.default_branch:
+        return f"the pull request is not into {repo.default_branch}"
+    return ""
+
+
+def authorizer(gh: Any, repo: Any, pr: Any) -> Callable[[str], bool]:
+    """Whose comments on ``pr`` the bot answers.
+
+    On its pull request for a labelled issue, a committer's: that change was
+    made from an issue anyone can write, on a committer's word alone
+    (:mod:`scripts.agent_fix.labelled`). On its other fixes, an active member
+    of the team that may ask for a fix.
+    """
+    return labelled.committer_check(repo) if labelled.issue_of(pr)[0] else team_member(gh)
+
+
+def team_member(gh: Any) -> Callable[[str], bool]:
+    """Whether a login is an active member of the team that may ask for a fix, each looked up once."""
+    known: dict[str, bool] = {}
+
+    def member(login: str) -> bool:
+        if login not in known:
+            known[login] = is_authorized(gh, _AUTH_ORG, _AUTH_TEAM, login)
+        return known[login]
+
+    return member
+
+
+def unanswered_threads(
+    gql: GitHubGraphQLClient, repo_full_name: str, pr_number: int, authorized: Callable[[str], bool],
+) -> tuple[ReviewThread, ...]:
+    """The review threads on the pull request that wait for the bot's answer."""
+    return select_unanswered(release_review.list_review_threads(gql, repo_full_name, pr_number), authorized)
+
+
+def select_unanswered(
+    threads: Iterable[release_review.ReviewThread], authorized: Callable[[str], bool],
+) -> tuple[ReviewThread, ...]:
+    """``threads`` that are unresolved and end on an authorized person's comment, oldest request first."""
+    selected: list[ReviewThread] = []
+    for thread in threads:
+        last = thread.comments[-1]
+        if (
+            thread.resolved
+            or not last.is_human
+            or not last.body.strip()
+            or len(last.body) > _COMMENT_CHARS
+            or not authorized(last.author_login)
+        ):
+            continue
+        selected.append(ReviewThread(
+            node_id=thread.node_id,
+            comment_id=thread.root_comment_id,
+            path=thread.path,
+            line=thread.line or 0,
+            diff_hunk=last.diff_hunk[:_DIFF_CHARS],
+            comments=tuple(
+                ThreadComment(comment.author_login, comment.body if comment is last else comment.body[:_CONTEXT_CHARS])
+                for comment in thread.comments
+            ),
+            asked_at=last.created_at,
+        ))
+    selected.sort(key=lambda thread: (thread.asked_at, thread.node_id))
+    return tuple(selected[:MAX_REVIEW_THREADS])
+
+
+def revision_task(
+    gh: Any,
+    repo: Any,
+    pr: Any,
+    *,
+    gql: GitHubGraphQLClient | None = None,
+    authorize: Callable[[str], bool] | None = None,
+    asked: ThreadComment | None = None,
+) -> tuple[FixTask | None, str]:
+    """The task of revising ``pr`` for its unanswered threads, or why there is none.
+
+    ``asked`` is what a maintainer added to the command that asked for the
+    revision: one more request to answer, and enough to start one by itself.
+    """
+    reason = not_revisable(pr, repo)
+    if reason:
+        return None, reason
+    threads = unanswered_threads(
+        gql or GitHubGraphQLClient(os.environ["TARGET_TOKEN"]), str(repo.full_name), int(pr.number),
+        authorize or authorizer(gh, repo, pr),
+    )
+    if asked is not None and asked.body.strip():
+        threads += (ReviewThread(node_id=COMMAND_THREAD, comment_id=0, path="", line=0, diff_hunk="", comments=(asked,)),)
+    if not threads:
+        return None, "no review thread waits for an answer"
+    head_sha = str(pr.head.sha)
+    return FixTask(
+        failure=Failure(
+            repo_full_name=str(repo.full_name), run_id=0, head_sha=head_sha, job_id=0, job_name="",
+            base_branch=str(pr.base.ref), pr_number=int(pr.number),
+            # A CI-issue fix changes no test: the revision runs the test it was made for.
+            failed_tests=issues.fixed_tests(repo, str(pr.head.ref)),
+        ),
+        target=FixTarget(
+            kind=TargetKind.UPDATE_PR, repo_full_name=str(pr.head.repo.full_name),
+            base_repo_full_name=str(repo.full_name), branch=str(pr.head.ref), expected_sha=head_sha,
+        ),
+        policy=FixPolicy.GENERAL,
+        request=_issue_request(repo, pr),
+        revision=Revision(
+            title=str(pr.title or ""), body=str(pr.body or "")[:_BODY_CHARS], base_sha=str(pr.base.sha),
+            threads=threads,
+        ),
+    ), ""
+
+
+def _issue_request(repo: Any, pr: Any) -> IssueRequest | None:
+    """The labelled issue ``pr`` is for, as far as a revision needs it: whether it reports a crash."""
+    number, label_event = labelled.issue_of(pr)
+    if not number:
+        return None
+    issue = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get issue #{number}")
+    title = str(getattr(issue, "title", "") or "")
+    return IssueRequest(
+        number=number, title=title, body="", label_event=label_event, crash_report=labelled.is_crash_report(title),
+    )
+
+
+def plan_request(
+    gh: Any,
+    _artifact_client: Any,
+    request: dict[str, Any],
+    *,
+    bot_login: str,
+    gql: GitHubGraphQLClient | None = None,
+    authorize: Callable[[str], bool] | None = None,
+) -> FixPlan | dict[str, Any]:
+    """The plan to revise ``request``'s pull request (``{"repo", "pr"}``), or why there is none.
+
+    A planned revision is announced on the pull request, in the comment that
+    later holds its result. Raises ``ValueError`` for a malformed request.
+    """
+    repo_full_name = str(request.get("repo") or "")
+    pr_number = int(request.get("pr") or 0)
+    if repo_full_name != _SCOPE:
+        raise ValueError(f"agent-fix-review.yml is scoped to {_SCOPE} (got {repo_full_name!r})")
+    if pr_number <= 0:
+        raise ValueError("a review request needs a positive PR number")
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
+    pr = retry_github_call(lambda: repo.get_pull(pr_number), retries=2, description=f"get PR #{pr_number}")
+    task, reason = revision_task(gh, repo, pr, gql=gql, authorize=authorize)
+    if task is None or task.revision is None:
+        return {"repo": repo_full_name, "pr": pr_number, "action": "skipped", "reason": reason}
+    count = len(task.revision.threads)
+    status = retry_github_call(
+        lambda: repo.get_issue(pr_number).create_comment(_addressing(count)),
+        retries=3,
+        description=f"comment on PR #{pr_number}",
+    )
+    return FixPlan(front_door=FrontDoor.REVIEW, task=task, comment_id=int(status.id))
+
+
+def answer_threads(gh: Any, task: FixTask, result: FixResult) -> str:
+    """Answer each thread ``task`` took up, and return the pull request's own report of the attempt.
+
+    A failed attempt answers no thread, so they still wait and it is tried
+    again; anything else answers every one of them.
+    """
+    failure, revision = task.failure, task.revision
+    if revision is None:
+        raise ValueError("only a revision is reported to its review threads")
+    asked = next((thread for thread in revision.threads if thread.node_id == COMMAND_THREAD), None)
+    if result.kind is not ResultKind.FAILED:
+        pr = retry_github_call(
+            lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number), retries=3,
+            description=f"get PR #{failure.pr_number}",
+        )
+        for thread in revision.threads:
+            if thread is asked:
+                continue
+            retry_github_call(
+                lambda: pr.create_review_comment_reply(thread.comment_id, thread_reply(thread, result)),
+                retries=3,
+                description=f"reply to review comment {thread.comment_id}",
+            )
+    body = render_revision(result, len(revision.threads))
+    if asked is not None and result.kind is ResultKind.PUSHED:
+        # What was added to the command has no thread to be answered in.
+        body = body.replace("\n\n", f"\n\nOn what was added to the command: {thread_reply(asked, result)}\n\n", 1)
+    return body
+
+
+def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
+    """Answer each thread, and turn the progress comment into the result."""
+    failure = plan.task.failure
+    body = answer_threads(gh, plan.task, result)
+    issue = gh.get_repo(failure.repo_full_name).get_issue(failure.pr_number)
+    retry_github_call(
+        lambda: issue.get_comment(plan.comment_id).edit(body) if plan.comment_id else issue.create_comment(body),
+        retries=3,
+        description=f"report on PR #{failure.pr_number}",
+    )
+    if result.kind is ResultKind.FAILED:
+        level = logging.ERROR
+    elif result.kind.successful:
+        level = logging.INFO
+    else:
+        level = logging.WARNING
+    log_outcome(
+        logger, level, "Review of %s#%s %s: %s",
+        failure.repo_full_name, failure.pr_number, result.kind.value, " ".join(result.summary.split()),
+    )
+    return {
+        "repo": failure.repo_full_name, "pr": failure.pr_number, "action": result.kind.value,
+        "summary": result.summary,
+    }
+
+
+def thread_reply(thread: ReviewThread, result: FixResult) -> str:
+    """The bot's answer in ``thread``: the agent's own, when what it says happened did."""
+    candidate = result.candidate
+    reply = next((reply for reply in candidate.replies if reply.node_id == thread.node_id), None) if candidate else None
+    if result.kind is ResultKind.PUSHED:
+        if reply is None:
+            return f"The revision in {result.commit_sha} does not say how it answers this comment."
+        answer = sentence(reply.reply)
+        return f"{answer} Addressed in {result.commit_sha}." if reply.addressed else answer
+    # Nothing was pushed: only an agent that chose to change nothing speaks for the result.
+    if reply is not None and candidate is not None and candidate.agent_refused:
+        return sentence(reply.reply)
+    # Why is said once, in the pull request's own comment (``comment.render_revision``).
+    return "No change was made for this comment. The bot's comment on this pull request says why."
+
+
+def _addressing(count: int) -> str:
+    return f"Addressing {count} review {'comment' if count == 1 else 'comments'}."

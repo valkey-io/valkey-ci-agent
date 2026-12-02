@@ -5,6 +5,13 @@ pull request; the comment poller dispatches ``agent-fix.yml`` with the request.
 The fix runs like every other (:mod:`scripts.agent_fix.run`). A request the gate
 refuses is answered right away. A request it cannot evaluate stays in the
 workflow logs.
+
+On a pull request the bot opened, a maintainer can also comment
+``@valkeyrie-ops address [what else to change]``: its unanswered review
+threads are addressed in one commit, as the comment poller starts it unasked
+for the bot's CI fixes (:mod:`scripts.agent_fix.review`). On the pull request
+for a labelled issue this command is the only way it starts, and a
+committer's to give.
 """
 
 from __future__ import annotations
@@ -13,6 +20,7 @@ import logging
 import os
 from typing import Any
 
+from scripts.agent_fix import review
 from scripts.agent_fix.comment import render_result
 from scripts.agent_fix.gate import (
     GateError,
@@ -21,7 +29,7 @@ from scripts.agent_fix.gate import (
     build_fix_task,
     parse_run_url,
 )
-from scripts.agent_fix.models import FixPlan, FixResult, FrontDoor, ResultKind
+from scripts.agent_fix.models import FixPlan, FixResult, FrontDoor, ResultKind, ThreadComment
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import log_outcome
 
@@ -57,6 +65,8 @@ def plan_request(
     if not (pr_number > 0 and commenter):
         raise ValueError("an agent-fix request needs a positive PR number and a commenter")
     hint = str(request.get("hint") or "").strip()
+    if str(request.get("command") or "fix") == "address":
+        return _plan_review(gh, repo_full_name, pr_number, commenter, comment_id, hint)
     command = ParsedCommand("", "", 0, hint)
     if request.get("run_url"):
         parsed = parse_run_url(str(request["run_url"]))
@@ -79,12 +89,37 @@ def plan_request(
     return _report(gh, repo_full_name, pr_number, comment_id, body, kind, task.reason)
 
 
+def _plan_review(
+    gh: Any, repo_full_name: str, pr_number: int, commenter: str, comment_id: int, hint: str,
+) -> FixPlan | dict[str, Any]:
+    """The plan to revise the bot's own pull request for its review threads, or the answer why not."""
+    try:
+        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
+        pull = retry_github_call(lambda: repo.get_pull(pr_number), retries=2, description=f"get PR #{pr_number}")
+        task, reason = None, review.not_revisable(pull, repo)
+        if not reason:
+            authorized = review.authorizer(gh, repo, pull)
+            if not authorized(commenter):
+                reason = f"{commenter} is not someone whose review the bot acts on here"
+            else:
+                task, reason = review.revision_task(
+                    gh, repo, pull, authorize=authorized, asked=ThreadComment(commenter, hint),
+                )
+    except Exception as exc:  # noqa: BLE001 - transient reads stay in the workflow logs
+        logger.exception("Planning the review of #%s failed", pr_number)
+        return _report(gh, repo_full_name, pr_number, comment_id, "", ResultKind.FAILED, str(exc))
+    if task is None:
+        return _report(
+            gh, repo_full_name, pr_number, comment_id, f"No change was pushed: {reason}.", ResultKind.REFUSED, reason,
+        )
+    return FixPlan(front_door=FrontDoor.PR, task=task, comment_id=comment_id)
+
+
 def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
     failure = plan.task.failure
-    return _report(
-        gh, failure.repo_full_name, failure.pr_number, plan.comment_id,
-        render_result(result), result.kind, result.summary,
-    )
+    # A revision answers in its threads too.
+    body = review.answer_threads(gh, plan.task, result) if plan.task.revision is not None else render_result(result)
+    return _report(gh, failure.repo_full_name, failure.pr_number, plan.comment_id, body, result.kind, result.summary)
 
 
 def _report(

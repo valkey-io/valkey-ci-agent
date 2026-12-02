@@ -274,6 +274,57 @@ class UpstreamRun:
         return bool(self.title or self.reasoning)
 
 
+# One revision answers at most this many review threads; the rest wait for the next.
+MAX_REVIEW_THREADS = 20
+
+
+@dataclass(frozen=True)
+class ThreadComment:
+    """One comment of a review thread."""
+
+    author: str
+    body: str
+
+
+@dataclass(frozen=True)
+class ReviewThread:
+    """An unresolved review thread on the bot's own pull request, as the agent is shown it."""
+
+    node_id: str
+    # The thread's first comment, which a reply answers; 0 for what a
+    # maintainer added to the command that asked for the revision.
+    comment_id: int
+    path: str
+    # 0 when the line it was left on has since changed.
+    line: int
+    diff_hunk: str
+    # Oldest first; the last one is the maintainer's comment to address.
+    comments: tuple[ThreadComment, ...]
+    # When that comment was made (ISO 8601): attempts are counted from it.
+    asked_at: str = ""
+
+
+@dataclass(frozen=True)
+class Revision:
+    """The review comments to address on one of the bot's own pull requests (:mod:`scripts.agent_fix.review`)."""
+
+    title: str
+    body: str
+    # The base branch's commit the pull request is compared with.
+    base_sha: str
+    threads: tuple[ReviewThread, ...]
+
+
+@dataclass(frozen=True)
+class ThreadReply:
+    """The agent's answer to one review thread."""
+
+    node_id: str
+    # The patch makes the change the thread asks for.
+    addressed: bool
+    reply: str
+
+
 @dataclass(frozen=True)
 class FixTask:
     """A validated failure paired with its publication destination."""
@@ -290,6 +341,9 @@ class FixTask:
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.
     request: Optional[IssueRequest] = None
+    # Set when the task is not a failed job but the review of the bot's own
+    # pull request: the fix is already on the working commit, and is revised.
+    revision: Optional[Revision] = None
 
 
 @dataclass(frozen=True)
@@ -339,6 +393,8 @@ class FixCandidate:
     # Why no fix for the default branch, whose failing test it shares, could
     # be made. Never written by the agent.
     upstream_refusal: str = ""
+    # For a revision: the agent's answer to each review thread it was shown.
+    replies: tuple[ThreadReply, ...] = ()
     # For a labelled issue. Whether it asks for new behaviour, not a bug fix,
     # and the acceptance criteria the agent read from it; on a refusal, the
     # questions it could not answer without guessing.
@@ -380,6 +436,11 @@ class FixContext:
     # On the default branch: the fix made for the release branch that
     # failed, to make the same fix here (``engine.prepare_upstream``).
     release_fix: str = ""
+    # For a revision: the pull request's whole change, which the working
+    # commit already holds, and the review threads to address, as JSON
+    # (``engine.prepare_revision``).
+    revision_diff: str = ""
+    revision_threads: str = ""
     # How code verifies a candidate, and whether it does.
     verification: str = ""
     verified_by_code: bool = False
@@ -464,6 +525,7 @@ class FrontDoor(str, Enum):
     FOLLOW_UP = "follow-up"  # a bot-owned PR's red head (scripts/backport/ci_followup.py)
     LABEL = "label"  # an issue a committer labelled for a change (scripts/agent_fix/labelled.py)
     UPKEEP = "upkeep"  # the bot's own PR for a labelled issue (scripts/agent_fix/upkeep.py)
+    REVIEW = "review"  # maintainers' review comments on the bot's own PR (scripts/agent_fix/review.py)
 
 
 @dataclass(frozen=True)
@@ -476,6 +538,7 @@ class FixPlan:
     # ISSUE: the occurrence the issue records; publication rechecks it.
     issue: Optional[IssueFailure] = None
     # PR: the command comment, which gets a success reaction after publication.
+    # REVIEW: the bot's own progress comment, which becomes the result.
     comment_id: int = 0
     # FOLLOW-UP: successful-result markers and identities for silent attempts.
     markers: tuple[str, ...] = ()

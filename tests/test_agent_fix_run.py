@@ -925,6 +925,53 @@ def test_how_a_labelled_issues_change_is_published_is_its_own_variables_choice(m
     assert seen["mode"] is IssuePublication.COMMENT
 
 
+def _review_plan() -> FixPlan:
+    """A review's plan: no job failed, the bot's own pull request is revised for its threads."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    plan = _pr_plan()
+    thread = ReviewThread(node_id="T1", comment_id=1, path="tests/unit/a.tcl", line=3, diff_hunk="",
+                          comments=(ThreadComment("alice", "Say why."),), asked_at="2026-11-18T05:35:52Z")
+    task = replace(
+        plan.task, failure=replace(plan.task.failure, run_id=0, job_id=0, job_name="", workflow=""),
+        revision=Revision(title="Wait for the child", body="", base_sha="c" * 40, threads=(thread,)),
+    )
+    return FixPlan(front_door=FrontDoor.REVIEW, task=task, comment_id=900)
+
+
+def test_a_revision_has_no_failed_job_and_is_made_on_the_bots_runner(monkeypatch, workflows, tmp_path):
+    planned = _review_plan()
+    monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.REVIEW, (lambda *_a, **_k: planned, MagicMock()))
+    artifacts = SimpleNamespace(download_job_log=MagicMock(side_effect=AssertionError("there is no job log")))
+
+    outputs = run.plan(MagicMock(), artifacts, FrontDoor.REVIEW, {}, bot_login=_BOT, out=tmp_path)
+
+    assert outputs == {"mode": "local"}
+    assert workflows == []
+    # The threads survive the handoff to the fix and publish jobs.
+    assert load(tmp_path / run.PLAN_FILE, FixPlan) == planned
+
+
+def test_the_fix_job_revises_a_reviewed_pull_request(monkeypatch, tmp_path):
+    save(tmp_path / run.PLAN_FILE, _review_plan())
+    seen = {}
+    monkeypatch.setattr(run, "prepare_fix", MagicMock(side_effect=AssertionError("no job failed")))
+    monkeypatch.setattr(run, "prepare_review", MagicMock(side_effect=AssertionError("not for a labelled issue")))
+    monkeypatch.setattr(run, "prepare_revision", lambda task, **kwargs: seen.update(task=task, **kwargs) or _CANDIDATE)
+
+    outcome = run.fix(tmp_path, tmp_path / "out")
+
+    assert seen == {"task": _review_plan().task, "repo_dir": ""}
+    assert outcome == FixOutcome(candidate=_CANDIDATE, started=True)
+    # The bot's pull request for a labelled issue is revised with what its change had to pass besides.
+    reviewed = _review_plan()
+    save(tmp_path / run.PLAN_FILE, replace(reviewed, task=replace(reviewed.task, request=_label_plan().task.request)))
+    monkeypatch.setattr(run, "prepare_revision", MagicMock(side_effect=AssertionError("it is a labelled issue's")))
+    monkeypatch.setattr(run, "prepare_change", MagicMock(side_effect=AssertionError("the pull request has its test")))
+    monkeypatch.setattr(run, "prepare_review", lambda task, *, repo_dir: _CANDIDATE)
+    assert run.fix(tmp_path, tmp_path / "out").candidate == _CANDIDATE
+
+
 def test_looking_after_a_pull_request_counts_its_failed_attempts_from_earlier_plans(monkeypatch, tmp_path):
     planner = MagicMock(return_value={"action": "skipped"})
     monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.UPKEEP, (planner, MagicMock()))

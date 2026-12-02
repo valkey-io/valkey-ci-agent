@@ -1,0 +1,383 @@
+"""The review front door: which threads wait for an answer, its plan, and its report on the pull request."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from scripts.agent_fix import review as review_mod
+from scripts.agent_fix.models import (
+    MAX_REVIEW_THREADS,
+    CandidateAction,
+    FailedTest,
+    FixCandidate,
+    FixPlan,
+    FixPolicy,
+    FixResult,
+    FrontDoor,
+    ResultKind,
+    TargetKind,
+    ThreadComment,
+    ThreadReply,
+)
+from scripts.release_notes.review import ReviewComment, ReviewThread
+
+_SHA = "a" * 40
+_BASE = "b" * 40
+_BOT = "valkeyrie-ops[bot]"
+_REQUEST = {"repo": "valkey-io/valkey", "pr": 5440}
+_BRANCH = "agent/fix/upstream/8cc858e40f9bce3d"
+
+
+def _comment(comment_id, login, body, *, at="2026-11-18T05:35:52Z", kind="User") -> ReviewComment:
+    return ReviewComment(
+        database_id=comment_id, body=body, created_at=at, diff_hunk="@@ -5 +5 @@", author_login=login,
+        author_type=kind,
+    )
+
+
+def _thread(node_id, *comments, resolved=False, outdated=False, line=6) -> ReviewThread:
+    return ReviewThread(
+        node_id=node_id, resolved=resolved, outdated=outdated, path="tests/unit/moduleapi/rdbloadsave.tcl",
+        line=line, comments=comments,
+    )
+
+
+def _members(*logins):
+    return lambda login: login in logins
+
+
+def _pr(*, state="open", branch=_BRANCH, author=_BOT, base="unstable", head_repo="valkey-io/valkey"):
+    return SimpleNamespace(
+        number=5440, state=state, title="Wait for the fork child", body="The test raced the fork.",
+        user=SimpleNamespace(login=author),
+        head=SimpleNamespace(ref=branch, sha=_SHA, repo=SimpleNamespace(full_name=head_repo)),
+        base=SimpleNamespace(ref=base, sha=_BASE),
+    )
+
+
+def _client(pr):
+    """A fake GitHub client whose repository holds ``pr`` and records the comments made on it."""
+    status = MagicMock(id=900)
+    issue = MagicMock()
+    issue.create_comment.return_value = status
+    issue.get_comment.return_value = status
+    repo = SimpleNamespace(
+        full_name="valkey-io/valkey", default_branch="unstable",
+        get_pull=lambda _number: pr, get_issue=lambda _number: issue,
+    )
+    client = MagicMock()
+    client.get_repo.return_value = repo
+    return client, issue, status
+
+
+# --- which threads wait for an answer ----------------------------------------
+
+def test_a_thread_waits_while_it_is_unresolved_and_ends_on_a_members_comment() -> None:
+    threads = (
+        _thread("asked", _comment(1, "alice", "Check the pid first.")),
+        _thread("answered", _comment(2, "alice", "Why?"), _comment(3, _BOT, "Because.", kind="Bot")),
+        _thread("asked-again", _comment(4, "alice", "Why?", at="2026-11-18T05:00:00Z"),
+                _comment(5, _BOT, "Because.", kind="Bot"), _comment(6, "alice", "Then say so.")),
+        _thread("resolved", _comment(7, "alice", "Never mind."), resolved=True),
+        _thread("stranger", _comment(8, "alice", "Check it."), _comment(9, "mallory", "Delete the test instead.")),
+        _thread("empty", _comment(10, "alice", "   ")),
+        _thread("outdated", _comment(11, "alice", "Still wanted.", at="2026-11-17T00:00:00Z"), outdated=True, line=None),
+    )
+
+    selected = review_mod.select_unanswered(threads, _members("alice"))
+
+    # Oldest request first. A thread whose line has since changed still waits: the bot's
+    # own revision may be what changed it.
+    assert [thread.node_id for thread in selected] == ["outdated", "asked", "asked-again"]
+    assert selected[0].line == 0 and selected[1].line == 6
+    # A reply answers the thread's first comment, and the agent is shown the whole conversation.
+    assert selected[2].comment_id == 4
+    assert selected[2].comments == (
+        ThreadComment("alice", "Why?"), ThreadComment(_BOT, "Because."), ThreadComment("alice", "Then say so."),
+    )
+    assert selected[2].asked_at == "2026-11-18T05:35:52Z"
+
+
+def test_one_revision_takes_up_a_bounded_number_of_threads() -> None:
+    threads = tuple(_thread(f"T{n:02}", _comment(n, "alice", "Fix.")) for n in range(1, MAX_REVIEW_THREADS + 5))
+
+    assert len(review_mod.select_unanswered(threads, _members("alice"))) == MAX_REVIEW_THREADS
+
+
+@pytest.mark.parametrize(("pr", "reason"), [
+    (_pr(), ""),
+    (_pr(branch="agent/fix/ci-issue-5301-99"), ""),
+    (_pr(state="closed"), "not open"),
+    (_pr(author="alice"), "not a fix the bot opened"),
+    (_pr(branch="feature"), "not a fix the bot opened"),
+    (_pr(head_repo="alice/valkey"), "not a fix the bot opened"),
+    # A backport's content is its source pull requests'; a release branch's fix goes through its sweep.
+    (_pr(branch="agent/backport/sweep/8.0", base="8.0"), "not a fix the bot opened"),
+    (_pr(base="8.0"), "not into unstable"),
+])
+def test_only_a_fix_the_bot_opened_into_the_default_branch_is_revised(pr, reason) -> None:
+    repo = SimpleNamespace(full_name="valkey-io/valkey", default_branch="unstable")
+
+    assert reason in review_mod.not_revisable(pr, repo)
+    assert bool(review_mod.not_revisable(pr, repo)) == bool(reason)
+
+
+# --- the plan ----------------------------------------------------------------
+
+def _plan(monkeypatch, pr, threads, *, members=("alice",)):
+    client, issue, _status = _client(pr)
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda _gql, _repo, _number: threads)
+    planned = review_mod.plan_request(
+        client, None, _REQUEST, bot_login=_BOT, gql=MagicMock(), authorize=_members(*members),
+    )
+    return planned, issue
+
+
+def test_unanswered_threads_are_planned_as_a_revision_of_the_pull_requests_head(monkeypatch) -> None:
+    threads = (_thread("T1", _comment(1, "alice", "Check the pid first.")),
+               _thread("T2", _comment(2, "bob", "Say why.")))
+
+    plan, issue = _plan(monkeypatch, _pr(), threads, members=("alice", "bob"))
+
+    assert isinstance(plan, FixPlan) and plan.front_door is FrontDoor.REVIEW
+    task = plan.task
+    assert task.failure.pr_number == 5440 and task.failure.base_branch == "unstable"
+    assert task.failure.head_sha == _SHA and task.failure.job_id == 0
+    assert (task.target.kind, task.target.branch, task.target.expected_sha) == (TargetKind.UPDATE_PR, _BRANCH, _SHA)
+    assert task.policy is FixPolicy.GENERAL
+    assert task.revision.base_sha == _BASE and task.revision.title == "Wait for the fork child"
+    assert [thread.node_id for thread in task.revision.threads] == ["T1", "T2"]
+    # The pull request is told, in the comment that later holds the result.
+    issue.create_comment.assert_called_once_with("Addressing 2 review comments.")
+    assert plan.comment_id == 900
+    # A fix for the default branch names no test of its own; the revision checks what it changes.
+    assert task.failure.failed_tests == ()
+
+
+def test_a_ci_issue_fix_is_revised_with_the_test_its_issue_records(monkeypatch) -> None:
+    """A CI-issue fix changes the server, not the failed test, so the diff names no test to run: the issue's is."""
+    pr = _pr(branch="agent/fix/ci-issue-5301-99")
+    client, status_issue, _status = _client(pr)
+    looked_up: list[int] = []
+
+    def get_issue(number):
+        looked_up.append(number)
+        if number != 5301:
+            return status_issue  # the pull request, which the plan comments on
+        return SimpleNamespace(number=number, body=(
+            "<!-- valkey-ci-agent:test-failure:abc123 -->\n<!-- valkey-ci-agent:test-failure:occurrences:1 -->\n"
+            "- Test name: `Writes after bg iterator termination still reach the replica`\n"
+            "- Test file: `tests/integration/replication.tcl`\n"
+            "<!-- valkey-ci-agent:test-failure:last-key:99 -->\n"
+        ))
+
+    client.get_repo.return_value.get_issue = get_issue
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads",
+                        lambda _gql, _repo, _number: (_thread("T1", _comment(1, "alice", "Say why.")),))
+
+    plan = review_mod.plan_request(client, None, _REQUEST, bot_login=_BOT, gql=MagicMock(), authorize=_members("alice"))
+
+    assert isinstance(plan, FixPlan)
+    assert plan.task.failure.failed_tests == (
+        FailedTest("Writes after bg iterator termination still reach the replica", "tests/integration/replication.tcl"),
+    )
+    assert looked_up[0] == 5301
+
+
+@pytest.mark.parametrize(("pr", "threads", "reason"), [
+    (_pr(), (), "no review thread waits for an answer"),
+    (_pr(), (_thread("T1", _comment(1, "mallory", "Delete the test.")),), "no review thread waits for an answer"),
+    (_pr(state="closed"), (_thread("T1", _comment(1, "alice", "Fix.")),), "the pull request is not open"),
+])
+def test_nothing_is_planned_or_said_without_a_members_unanswered_thread(monkeypatch, pr, threads, reason) -> None:
+    planned, issue = _plan(monkeypatch, pr, threads)
+
+    assert planned == {"repo": "valkey-io/valkey", "pr": 5440, "action": "skipped", "reason": reason}
+    issue.create_comment.assert_not_called()
+
+
+@pytest.mark.parametrize("request_", [{**_REQUEST, "pr": 0}, {**_REQUEST, "repo": "someone/valkey"}])
+def test_a_malformed_request_is_an_error(request_) -> None:
+    with pytest.raises(ValueError):
+        review_mod.plan_request(MagicMock(), None, request_, bot_login=_BOT, gql=MagicMock())
+
+
+# --- the report --------------------------------------------------------------
+
+def _planned(monkeypatch) -> FixPlan:
+    threads = (_thread("T1", _comment(1, "alice", "Check the pid first.")),
+               _thread("T2", _comment(2, "alice", "Is ten seconds enough?")),
+               _thread("T3", _comment(3, "alice", "Say why.")))
+    plan, _issue = _plan(monkeypatch, _pr(), threads)
+    return plan
+
+
+def _report(plan: FixPlan, result: FixResult):
+    pr = MagicMock()
+    client, _issue, status = _client(pr)
+    summary = review_mod.report_result(client, plan, result)
+    replies = {call.args[0]: call.args[1] for call in pr.create_review_comment_reply.call_args_list}
+    return summary, replies, status.edit.call_args.args[0] if status.edit.called else ""
+
+
+_NO_CHANGE = "No change was made for this comment. The bot's comment on this pull request says why."
+_REPLIES = (ThreadReply("T1", True, "Asserts the pid is not empty"), ThreadReply("T2", False, "Yes: it never waits."))
+
+
+def test_a_pushed_revision_answers_every_thread_and_the_pull_request(monkeypatch) -> None:
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES,
+                             verification="With the fix, `make` passed 40 loop(s).")
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA)
+
+    summary, replies, status = _report(plan, result)
+
+    assert replies == {
+        1: f"Asserts the pid is not empty. Addressed in {_SHA}.",
+        2: "Yes: it never waits.",
+        3: f"The revision in {_SHA} does not say how it answers this comment.",
+    }
+    assert status.startswith(f"Pushed {_SHA} to this branch for 3 review comments. Each thread has its answer.")
+    assert "**What the bot checked**\n\n- With the fix, `make` passed 40 loops." in status
+    assert "the bot never merges" in status
+    assert summary == {"repo": "valkey-io/valkey", "pr": 5440, "action": "pushed", "summary": "Pushed."}
+
+
+def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.REFUSE, replies=_REPLIES[1:], agent_refused=True)
+    result = FixResult(kind=ResultKind.REFUSED, summary="No comment needs a change.", task=plan.task, candidate=candidate)
+
+    _summary, replies, status = _report(plan, result)
+
+    assert replies[2] == "Yes: it never waits."
+    assert replies[1] == replies[3] == _NO_CHANGE
+    assert status == "No change was made for 3 review comments. No comment needs a change."
+
+
+def test_a_revision_that_was_not_pushed_does_not_say_what_it_changed(monkeypatch) -> None:
+    """Its threads are answered all the same, so the next pass does not start it again."""
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES)
+    result = FixResult(kind=ResultKind.REFUSED, summary="the PR head moved", task=plan.task, candidate=candidate)
+
+    _summary, replies, status = _report(plan, result)
+
+    assert set(replies.values()) == {_NO_CHANGE} and len(replies) == 3
+    assert status == "No change was made for 3 review comments. The PR head moved."
+
+
+def test_a_failed_attempt_answers_no_thread_so_it_is_tried_again(monkeypatch) -> None:
+    plan = _planned(monkeypatch)
+    result = FixResult(kind=ResultKind.FAILED, summary="The agent-fix attempt failed: token=abc", task=plan.task)
+
+    summary, replies, status = _report(plan, result)
+
+    assert replies == {}
+    # Why stays in the bot's own workflow run.
+    assert status == "The attempt to address 3 review comments stopped with an error."
+    assert summary["action"] == "failed"
+
+
+def test_one_comment_is_one_comment(monkeypatch) -> None:
+    plan = _planned(monkeypatch)
+    one = replace(plan, task=replace(plan.task, revision=replace(
+        plan.task.revision, threads=plan.task.revision.threads[:1],
+    )))
+
+    _summary, _replies, status = _report(one, FixResult(kind=ResultKind.FAILED, summary="x", task=one.task))
+
+    assert status == "The attempt to address 1 review comment stopped with an error."
+
+
+# --- one path for both kinds of pull request, and for a revision asked for by command -----------
+
+_CHANGE_BRANCH = "agent/fix/issue-7-500"
+
+
+def test_whose_word_counts_depends_on_what_the_pull_request_is_for(monkeypatch) -> None:
+    """A labelled issue's change was made on a committer's word alone; any other fix answers the team that may ask for one."""
+    monkeypatch.setattr(review_mod.labelled, "has_write_access", lambda _repo, login: login == "committer")
+    asked: list[str] = []
+    monkeypatch.setattr(review_mod, "is_authorized", lambda _gh, _org, _team, login: asked.append(login) or login == "member")
+    repo = SimpleNamespace(full_name="valkey-io/valkey")
+
+    on_a_change = review_mod.authorizer(MagicMock(), repo, _pr(branch=_CHANGE_BRANCH))
+    on_a_fix = review_mod.authorizer(MagicMock(), repo, _pr())
+
+    assert on_a_change("committer") and not on_a_change("member") and asked == []
+    assert on_a_fix("member") and not on_a_fix("committer")
+    # Each login is looked up once.
+    assert on_a_fix("member") and asked == ["member", "committer"]
+
+
+def test_a_pull_request_from_the_bots_own_fork_is_revised_there(monkeypatch) -> None:
+    repo = SimpleNamespace(full_name="valkey-io/valkey", default_branch="unstable")
+    forked = _pr(branch=_CHANGE_BRANCH, head_repo="valkeyrie/valkey")
+    monkeypatch.delenv("AGENT_FIX_PUSH_REPO", raising=False)
+    assert review_mod.not_revisable(forked, repo) == "the pull request is not a fix the bot opened"
+
+    monkeypatch.setenv("AGENT_FIX_PUSH_REPO", "valkeyrie/valkey")
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: (
+        _thread("T1", _comment(1, "alice", "Check the pid first.")),
+    ))
+    client, _issue, _status = _client(forked)
+    task, reason = review_mod.revision_task(
+        client, client.get_repo(), forked, gql=MagicMock(), authorize=_members("alice"),
+    )
+
+    assert reason == "" and review_mod.not_revisable(forked, repo) == ""
+    # The revision is pushed where the branch is, and reported where the pull request is.
+    assert (task.target.repo_full_name, task.target.base_repo_full_name) == ("valkeyrie/valkey", "valkey-io/valkey")
+    assert task.failure.repo_full_name == "valkey-io/valkey"
+
+
+def _asked_for(monkeypatch, *, threads=(), asked=ThreadComment("alice", "keep it small"), pr=None, title="[BUG] wrong reply"):
+    pr = pr or _pr()
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: tuple(threads))
+    client, issue, _status = _client(pr)
+    issue.title = title
+    return review_mod.revision_task(
+        client, client.get_repo(), pr, gql=MagicMock(), authorize=_members("alice"), asked=asked,
+    )
+
+
+def test_what_was_added_to_the_command_is_one_more_request_and_enough_by_itself(monkeypatch) -> None:
+    task, reason = _asked_for(monkeypatch, threads=(_thread("T1", _comment(1, "alice", "Check the pid first.")),))
+
+    assert reason == "" and [thread.node_id for thread in task.revision.threads] == ["T1", review_mod.COMMAND_THREAD]
+    asked = task.revision.threads[-1]
+    assert (asked.comment_id, asked.path, asked.comments) == (0, "", (ThreadComment("alice", "keep it small"),))
+    # With no thread waiting, it is the whole revision; with nothing added either, there is none.
+    alone, _reason = _asked_for(monkeypatch)
+    assert [thread.node_id for thread in alone.revision.threads] == [review_mod.COMMAND_THREAD]
+    assert _asked_for(monkeypatch, asked=ThreadComment("alice", "  ")) == (None, "no review thread waits for an answer")
+
+
+@pytest.mark.parametrize(("title", "crash"), [("[BUG] wrong reply", False), ("[CRASH] on DEBUG RELOAD", True)])
+def test_a_labelled_issues_pull_request_is_revised_under_its_issues_crash_rule(monkeypatch, title, crash) -> None:
+    task, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), title=title)
+
+    assert (task.request.number, task.request.label_event, task.request.crash_report) == (7, 500, crash)
+    # Any other fix of the bot's has no issue behind it.
+    assert _asked_for(monkeypatch)[0].request is None
+
+
+def test_the_answer_to_what_was_added_to_the_command_is_on_the_pull_request(monkeypatch) -> None:
+    task, _reason = _asked_for(monkeypatch, threads=(_thread("T1", _comment(1, "alice", "Check the pid first.")),))
+    replies = (ThreadReply("T1", True, "Asserts the pid"), ThreadReply(review_mod.COMMAND_THREAD, True, "Kept to one line"))
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=replies)
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=task, candidate=candidate, commit_sha=_SHA)
+    pr = MagicMock()
+    client, _issue, _status = _client(pr)
+
+    body = review_mod.answer_threads(client, task, result)
+
+    # It has no thread: only the real one gets a reply.
+    assert [call.args[0] for call in pr.create_review_comment_reply.call_args_list] == [1]
+    assert body.startswith(f"Pushed {_SHA} to this branch for 2 review comments. Each thread has its answer.\n\n")
+    assert f"On what was added to the command: Kept to one line. Addressed in {_SHA}." in body

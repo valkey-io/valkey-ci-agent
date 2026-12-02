@@ -38,6 +38,7 @@ from scripts.agent_fix.agent import (
     run_fix_agent,
     write_change,
     write_failing_test,
+    write_revision,
 )
 from scripts.agent_fix.engine import (
     _COMMITTED,
@@ -65,12 +66,12 @@ from scripts.agent_fix.engine import (
     added_tests,
     changed_lines,
     checkout,
-    guide_for,
+    full_guide,
     is_test_path,
     locate_unit_tests,
     prepare_fix,
-    repository_guidelines,
     restore,
+    revise,
     run_test_command,
     tree_patch,
 )
@@ -207,7 +208,7 @@ def prepare_change(
         deadline = time.monotonic() + PREPARE_BUDGET_S
         request = _request(task)
         run_test, stopping_at_crash = _runners(task, test_func)
-        guide = _change_guide(task, repo_dir)
+        guide = full_guide(task, repo_dir)
         evidence = _establish_evidence(
             task, repo_dir, base, guide, evidence_func=evidence_func,
             run_test=_runners(task, test_func, reported=True)[1] if request.reports_crash else stopping_at_crash,
@@ -228,6 +229,58 @@ def prepare_change(
         return replace(made, patch=build_approved_patch(repo_dir, paths, strict=True, base=base), changed_paths=paths)
 
 
+def prepare_review(
+    task: FixTask,
+    agent_func: AgentFunc = write_revision,
+    review_func: ReviewFunc | None = None,
+    test_func: TestFunc | None = None,
+    *,
+    repo_dir: str = "",
+) -> FixCandidate:
+    """The bot's pull request for a labelled issue, revised for its review threads (``task.revision``).
+
+    As any pull request of the bot's is revised (:func:`scripts.agent_fix.engine.revise`),
+    on its head, with what a labelled issue's change has to pass besides:
+    its commands run off the network, the limits on a change hold for the
+    revision, the test files it touches pass in full and its tests pass
+    under AddressSanitizer. And because a review may change a test, the tests
+    the pull request adds have to fail again with the product change taken
+    out (:func:`_fails_without`).
+    """
+    _request(task)  # a labelled issue's pull request, or an error
+    revision = task.revision
+    if revision is None:
+        raise ValueError("only a task with review comments is a revision")
+    with checkout(task, repo_dir) as (repo_dir, head), _ending_at_a_crash():
+        deadline = time.monotonic() + PREPARE_BUDGET_S
+        run_test, stopping_at_crash = _runners(task, test_func)
+        added = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", f"{revision.base_sha}...HEAD")
+        tests = locate_unit_tests(repo_dir, added_tests(added))
+        plan = plan_for(repo_dir, tests, scheduled=False) if tests else None
+        if plan is None:
+            return _refusal(
+                "This pull request adds no test that code can run, so a change to it could not be checked. "
+                "No change was made."
+            )
+        # The pull request's test files are run in full too, as the test a labelled issue's change was made from is.
+        test_files = tuple(dict.fromkeys(test.file for test in tests))
+        sanitized = _with_sanitizer(None)
+
+        def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
+            return change_rejection(repo_dir, changed_paths, patch)
+
+        def checks(candidate: FixCandidate, found: list[str]) -> str:
+            return _fails_without(repo_dir, plan, stopping_at_crash, deadline, found) or _change_checks(
+                candidate, repo_dir, tests, test_files, found,
+                run_test=run_test, deadline=deadline, job=None, sanitized=sanitized,
+            )
+
+        return revise(
+            task, repo_dir, head, deadline, agent_func=_tidied(agent_func, run_test, deadline), review_func=review_func,
+            run_test=run_test, reject=reject, also=checks,
+        )
+
+
 def prepare_own_fix(
     task: FixTask,
     job_log: str,
@@ -244,7 +297,8 @@ def prepare_own_fix(
     fix is (:func:`scripts.agent_fix.engine.prepare_fix`), with its commands
     off the network, as they were when the change was made, and held to what
     that change was (:func:`change_rejection`), with the tests the pull
-    request adds frozen: they are what the change was made from.
+    request adds frozen: only a committer's review changes them
+    (:func:`prepare_review`).
     """
 
     def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
@@ -271,12 +325,6 @@ def _request(task: FixTask) -> IssueRequest:
     if task.request is None:
         raise ValueError("a change is prepared for a labelled issue")
     return task.request
-
-
-def _change_guide(task: FixTask, repo_dir: str) -> str:
-    """The bot's guide for a change, ending with the repository's own guidelines."""
-    guide = guide_for(task.failure.repo_full_name)
-    return guide + repository_guidelines(repo_dir) if guide else ""
 
 
 def _make_change(
@@ -568,10 +616,7 @@ def _not_failing(plan: VerifyPlan, runs: list[TestRun], patch: str) -> str:
             f"Your test failed {failed} of {EVIDENCE_RUNS} runs of `{command}` on the unchanged code. It has to "
             "fail every run: make it deterministic, by waiting for the state it depends on."
         )
-    passing = [
-        test for test in plan.tests
-        if not all(shows_failure_of(run.report, (test,), attributed=True) or run.crashed for run in runs)
-    ]
+    passing = _passing(plan, runs)
     if passing:
         return (
             "Every test you write has to fail on the unchanged code, and "
@@ -657,12 +702,57 @@ def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
     return not run.passed and (plan.failed(run) or run.crashed)
 
 
+def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
+    """The tests of ``plan`` that ``runs``, each of which shows a failure, do not all show failing."""
+    return [
+        test for test in plan.tests
+        if not all(shows_failure_of(run.report, (test,), attributed=True) or run.crashed for run in runs)
+    ]
+
+
 def _branch_point(repo_dir: str) -> str:
     """The commit of the default branch that the checked-out pull request's change starts from."""
     default_ref = default_branch_ref(repo_dir)
     if not default_ref:
         raise RuntimeError("the checkout has no default branch to take the pull request's change from")
     return git_output(repo_dir, "merge-base", default_ref, "HEAD").strip()
+
+
+def _fails_without(
+    repo_dir: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, checks: list[str],
+) -> str:
+    """Whether the pull request's tests still fail once its product change is taken out; feedback when not.
+
+    A review may ask for the test to change, and a test is evidence only
+    while it fails without the change it comes with. The product change, from
+    the default branch to the working tree, is taken out for the runs and put
+    back after them.
+    """
+    base = _branch_point(repo_dir)
+    paths = tuple(
+        path for path in git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base)
+        if not is_test_path(path)
+    )
+    if not paths:
+        return ""
+    with _taken_out(repo_dir, build_approved_patch(repo_dir, paths, strict=True, base=base)):
+        # To the end, as when the tests were first seen failing: each of them has to fail.
+        plan, runs = _runs_before(to_the_end(plan, repo_dir), repo_dir, run_test, deadline)
+    failed = sum(_shows_failure(plan, run) for run in runs)
+    if failed < EVIDENCE_RUNS:
+        return (
+            f"Without the product change, the pull request's tests failed {failed} of {EVIDENCE_RUNS} runs of "
+            f"`{plan.quoted(1)}`. A test has to fail every run without the change it comes with."
+        )
+    passing = _passing(plan, runs)
+    if passing:
+        return (
+            "Without the product change, " + ", ".join(f"`{test.name}`" for test in passing)
+            + f" did not fail in every run of `{plan.quoted(1)}`. A test has to fail every run without the "
+            "change it comes with."
+        )
+    checks.append(f"Without the product change, `{plan.quoted(1)}` failed {EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs.")
+    return ""
 
 
 def _change_checks(
@@ -720,17 +810,23 @@ def _fails_as_it_was(
     paths = tuple(path for path in candidate.changed_paths if is_test_path(path) and _in_head(repo_dir, path))
     if not paths:
         return ""
-    theirs = build_approved_patch(repo_dir, paths, strict=True)
-    run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=theirs)
-    try:
+    with _taken_out(repo_dir, build_approved_patch(repo_dir, paths, strict=True)):
         failed = _verify_with_plan(replace(plan, single_run=True), repo_dir, run_test, deadline, [])
-    finally:
-        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=theirs)
     named = ", ".join(f"`{path}`" for path in paths)
     return failed and (
         f"With {named} as it was when the test failed, the test does not pass, so what you changed there is what "
         f"makes it pass. The change to the product has to.\n\n{failed}"
     )
+
+
+@contextmanager
+def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
+    """The working tree without ``patch``, which is put back on the way out."""
+    run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
+    try:
+        yield
+    finally:
+        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
 
 
 _MAKE_RE = re.compile(r"^(\s*make)(?=\s|$)", re.MULTILINE)

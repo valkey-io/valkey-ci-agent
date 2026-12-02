@@ -51,7 +51,9 @@ from scripts.agent_fix.agent import (
     AgentTimeout,
     ModelUnavailable,
     review_candidate,
+    review_threads_json,
     run_fix_agent,
+    write_revision,
 )
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -83,6 +85,7 @@ from scripts.agent_fix.verification import (
     TestRun,
     VerifyPlan,
     build_plan,
+    default_commands,
     failure_report,
     plan_for,
     shows_crash,
@@ -347,6 +350,112 @@ def _made_upstream(
     )
 
 
+# A revision is made on the bot's own runner: no failed job names its commands.
+_REVISION_JOB = default_commands(scheduled=False)
+
+
+def prepare_revision(
+    task: FixTask,
+    agent_func: AgentFunc = write_revision,
+    review_func: ReviewFunc | None = None,
+    test_func: TestFunc | None = None,
+    *,
+    repo_dir: str = "",
+) -> FixCandidate:
+    """The bot's own pull request, revised for the review comments in ``task.revision``."""
+    with checkout(task, repo_dir) as (repo_dir, original_head):
+        return revise(
+            task, repo_dir, original_head, time.monotonic() + PREPARE_BUDGET_S,
+            agent_func=agent_func, review_func=review_func, run_test=test_func or run_test_command,
+        )
+
+
+def revise(
+    task: FixTask,
+    repo_dir: str,
+    original_head: str,
+    deadline: float,
+    *,
+    agent_func: AgentFunc,
+    review_func: ReviewFunc | None,
+    run_test: TestFunc,
+    reject: RejectFunc | None = None,
+    also: Callable[[FixCandidate, list[str]], str] | None = None,
+) -> FixCandidate:
+    """The checked-out pull request, revised for the review threads in ``task.revision``.
+
+    The working commit is the pull request's head, which already holds the
+    fix. The agent makes what the reviewers ask for on top of it, and answers
+    each thread. The revision has to build and pass the tests the pull
+    request changes or adds, looped, and a separate review, like any fix. A
+    pull request with no test the bot can run is not revised: a change that
+    was not run is never pushed. ``reject`` and ``also`` are the caller's own
+    rules for the revision (:func:`_fix_loop`).
+    """
+    revision = task.revision
+    if revision is None:
+        raise ValueError("only a task with review comments is a revision")
+    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", f"{revision.base_sha}...HEAD")
+    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, diff), *added_tests(diff)))))
+    # A fix that changes only the server names no test of its own: the tests
+    # it was made for (a detector issue's) stand in.
+    what = "changes"
+    if not tests and task.failure.failed_tests:
+        tests, what = locate_unit_tests(repo_dir, task.failure.failed_tests), "fixes"
+    plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB)
+    if plan is None:
+        return _refusal(
+            "The pull request changes no test the bot can run, so a revision could not be checked. "
+            "No change was made."
+        )
+    _ignore_generated_copies(repo_dir)
+    loops = plan.loops
+    logger.info("Verification plan: %s", plan.command(loops))
+    context = FixContext(
+        revision_diff=diff,
+        revision_threads=review_threads_json(revision),
+        verification=" ".join([
+            f"Code checks your change with `{plan.command(loops)}`: the build must pass and the tests this "
+            f"pull request {what} must run and pass, once and then looped (up to {loops} loop(s), fewer "
+            "when one loop is slow).",
+            *plan.notes,
+        ]),
+        verified_by_code=True,
+        guide=full_guide(task, repo_dir),
+    )
+    candidate = _fix_loop(
+        task, repo_dir, original_head, "", context, plan,
+        agent_func=agent_func, review=review_func or review_candidate,
+        run_test=run_test, deadline=deadline, job=_REVISION_JOB, reject=reject, also=also,
+    )
+    # Only a thread the agent was shown is answered, and only a patch addresses one.
+    shown = {thread.node_id for thread in revision.threads}
+    patched = candidate.action is CandidateAction.PATCH
+    return replace(candidate, replies=tuple(
+        replace(reply, addressed=reply.addressed and patched) for reply in candidate.replies if reply.node_id in shown
+    ))
+
+
+def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
+    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them."""
+    changed = changed_lines(patch)
+    tests: list[FailedTest] = []
+    for path in changed:
+        if not (path.startswith("tests/") and path.endswith(".tcl")):
+            continue
+        try:
+            source = Path(repo_dir, path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for text in source:
+            match = _ADDED_TEST_RE.match(f"+{text}")
+            if match:
+                test = FailedTest(match.group(1) or match.group(2), path)
+                if _changes_test(repo_dir, changed, test):
+                    tests.append(test)
+    return tuple(dict.fromkeys(tests))[:_MAX_TESTS]
+
+
 def _unverifiable_refusal(context: FixContext, plan: VerifyPlan | None) -> FixCandidate | None:
     """Refuse when no command can run the failing test, where a fix may not be published on review alone."""
     if plan is not None:
@@ -586,9 +695,7 @@ def _establish(
     fixes = found or ()
     if fixes:
         logger.info("Existing-fix candidates: %s", "; ".join(f"{f.sha[:12]} {f.subject}" for f in fixes))
-    guide = guide_for(task.failure.repo_full_name, failed_job=True)
-    if guide:
-        guide += repository_guidelines(repo_dir)
+    guide = full_guide(task, repo_dir, failed_job=True)
     named_paths = tuple(dict.fromkeys([*(test.file for test in tests if test.file), *paths]))
     context = FixContext(
         prior_fixes=summarize_prior_fixes(fixes),
@@ -694,6 +801,12 @@ def repository_guidelines(repo_dir: str) -> str:
         "lack a helper or an option they mention: use only what this branch has.\n\n"
         + "\n".join(sections)
     )
+
+
+def full_guide(task: FixTask, repo_dir: str, *, failed_job: bool = False) -> str:
+    """The bot's guide for ``task``'s repository (:func:`guide_for`), ending with the repository's own guidelines."""
+    guide = guide_for(task.failure.repo_full_name, failed_job=failed_job)
+    return guide + repository_guidelines(repo_dir) if guide else ""
 
 
 def guide_for(repo_full_name: str, *, failed_job: bool = False) -> str:

@@ -4,6 +4,10 @@ name: Agent Fix Comment Poll
 # and dispatches the agent-fix workflow for each new one. The trigger only; the
 # fix itself runs in agent-fix.yml. Idempotency is a reaction marker on the
 # comment, so overlapping or replayed ticks never double-dispatch.
+#
+# Each pass also dispatches agent-fix-review.yml for the bot's own pull requests
+# into the default branch whose review comments wait for an answer
+# (scripts/agent_fix/review_poll.py).
 
 on:
   schedule:
@@ -52,7 +56,7 @@ jobs:
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
           owner: valkey-io
           repositories: valkey
-          # Read comments and team membership, claim with a reaction.
+          # Read comments, review threads and team membership, claim with a reaction.
           permission-members: read
           permission-issues: write
           permission-pull-requests: read
@@ -66,7 +70,8 @@ jobs:
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
           owner: valkey-io
           repositories: valkey-ci-agent
-          # Dispatch agent-fix.yml; nothing else on the agent repository.
+          # Dispatch agent-fix.yml and agent-fix-review.yml, and read the latter's
+          # runs; nothing else on the agent repository.
           permission-actions: write
           permission-metadata: read
 
