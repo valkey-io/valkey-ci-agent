@@ -142,6 +142,12 @@ def render_change(result: FixResult) -> str:
         return "\n".join(body)
     if result.kind is ResultKind.SUGGESTED:
         body = [
+            # A change made again for a conflicting pull request that could not be run here is posted on that pull
+            # request, as a pushed one is; a change for the issue, on the issue.
+            f"This pull request conflicted with `{base}`, so the change was made again on "
+            f"`{task.target.expected_sha[:12]}`. It could not be run here, so nothing was pushed: a committer applies "
+            "it on this branch, or not."
+            if task.target.replaces else
             f"A change for this issue, prepared and checked on `{base}` at `{task.target.expected_sha[:12]}`. "
             "Nothing was pushed and no PR was opened: a committer applies it, or not.",
             "",

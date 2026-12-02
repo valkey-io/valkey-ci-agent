@@ -2,7 +2,7 @@
 
 Until a committer reviews it or pushes to it, a pull request the bot opened
 (:mod:`scripts.agent_fix.labelled`) is the bot's to look after. Each run looks
-at every open one, and plans a change for the first that needs one:
+at every open one, oldest first, and plans a change for the first that needs one:
 
 - Its change conflicts with the base branch: the change is made again on the
   branch's tip, test first, and replaces the pull request's head. That is the
@@ -12,8 +12,14 @@ at every open one, and plans a change for the first that needs one:
   (:mod:`scripts.backport.ci_followup`). A failure the base branch has
   without the change is not this pull request's to fix.
 
-A draft whose CI is green is marked ready for review as the run passes it,
-which needs no change.
+A draft whose CI is green is marked ready for review, which needs no change:
+every green draft first, so that one that needs a change does not keep the
+others waiting on it. Green skips what the follow-up skips, a job the base
+branch fails too or one the registry ignores, and reads the head's check
+runs with its workflow runs: DCO and codecov are check runs, not jobs. The
+draft PRs the bot opens for detector issues (:mod:`scripts.agent_fix.issues`)
+are marked ready the same way, and get nothing else here: a failure of
+theirs is the detector's to report again.
 
 Once a committer has reviewed it or pushed to it, the bot leaves it alone,
 and acts only when asked (``@valkeyrie-ops fix``).
@@ -27,7 +33,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Any
 
-from scripts.agent_fix import labelled
+from scripts.agent_fix import issues, labelled
 from scripts.agent_fix.comment import render_change
 from scripts.agent_fix.github_runs import (
     FAILED_RUN_CONCLUSIONS,
@@ -50,18 +56,23 @@ from scripts.agent_fix.models import (
     TargetKind,
 )
 from scripts.agent_fix.policy import push_repo
+from scripts.agent_fix.upstream import bot_pulls
 from scripts.backport import ci_followup
 from scripts.backport.registry import load_registry
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import COMMIT_EMAIL, LEGACY_COMMIT_EMAIL
+from scripts.common.workflow_jobs import job_is_ignored
 
 logger = logging.getLogger(__name__)
 
 _REBASE_MARKER = "<!-- valkey-ci-agent:agent-fix-rebase head={head} outcome={outcome} -->"
 _REBASE_MARKER_RE = re.compile(r"<!-- valkey-ci-agent:agent-fix-rebase head=(?P<head>[0-9a-f]{40}) outcome=[a-z]+ -->")
 _GREEN = frozenset({"success", "skipped", "neutral"})
-# The base branch's finished runs that are read, newest first: enough to hold the last of every workflow.
-_BASE_RUNS = 100
+# The runs that are the base branch's own CI: not a pull request's, which a
+# fork's branch of the same name would list under it.
+_BASE_EVENTS = ("push", "schedule", "workflow_dispatch")
+# The App whose check runs are the workflow runs' jobs, judged as runs above.
+_ACTIONS_APP = "github-actions"
 
 
 def plan_request(
@@ -79,40 +90,69 @@ def plan_request(
     repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
     branch = str(repo.default_branch)
     reasons: dict[str, str] = {}
-    base_failures: frozenset[str] | None = None
-    for listed in labelled.change_pulls(repo, bot_login):
-        number = int(listed["number"])
+    pulls: list[tuple[str, Any]] = []
+    # A detector issue's fix, which is only marked ready here (one search lists both kinds, with the bot's others).
+    ci_fixes: set[str] = set()
+    # Oldest first: the search lists them by last update, and the one waiting longest should not wait on the newest.
+    for listed in sorted(bot_pulls(repo, bot_login, branch, "open"), key=lambda listed: int(listed["number"])):
+        number, head = int(listed["number"]), str(listed["headRefName"])
         name = f"#{number}"
+        if head.startswith(issues.BRANCH_PREFIX):
+            ci_fixes.add(name)
+        elif not labelled.is_change_branch(head):
+            continue
         try:
             # The pull request itself, not its list entry, says whether it merges cleanly.
             pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get {name}")
             if taken_over(repo, pull):
                 reasons[name] = "a committer has reviewed it or pushed to it"
-                continue
-            if str(pull.head.repo.full_name) != (push_repo() or repo_full_name):
+            elif name not in ci_fixes and str(pull.head.repo.full_name) != (push_repo() or repo_full_name):
                 # Opened before the bot's fork was set, or the reverse: this run's token cannot push there.
                 reasons[name] = "its branch is not where the bot pushes now"
-                continue
-            if pull.mergeable is None:
+            elif pull.mergeable is None:
                 # GitHub is still working it out. Until it has, the head's CI may be green against an older base.
                 reasons[name] = "GitHub has not yet said whether it merges"
-                continue
+            else:
+                pulls.append((name, pull))
+        except Exception as exc:  # noqa: BLE001 - the pull requests after it are still looked after
+            logger.warning("Could not look after %s: %s", name, exc)
+            reasons[name] = f"it could not be looked at: {exc}"
+    base_failures: list[frozenset[str]] = []
+
+    def left_alone() -> frozenset[str]:
+        if not base_failures:
+            base_failures.append(_base_failures(gh, repo, branch))
+        return base_failures[0]
+
+    # Every green draft is marked ready first: the run goes to one pull request, and a flip needs no run.
+    for name, pull in pulls:
+        if not pull.draft or pull.mergeable is False:
+            continue
+        try:
+            if _ci_is_green(gh, repo, pull, left_alone=left_alone(), ignored=entry.ci_followup_ignored_jobs):
+                retry_github_call(pull.mark_ready_for_review, retries=2, description=f"mark {name} ready for review")
+                reasons[name] = "its CI is green: marked ready for review"
+        except Exception as exc:  # noqa: BLE001 - the pull requests after it are still looked after
+            logger.warning("Could not look after %s: %s", name, exc)
+            reasons[name] = f"it could not be looked at: {exc}"
+    for name, pull in pulls:
+        if name in reasons:
+            continue
+        if name in ci_fixes:
+            reasons[name] = "a detector issue's fix, marked ready once its CI is green"
+            continue
+        try:
             if pull.mergeable is False:
                 plan, reasons[name] = _made_again(repo, pull, bot_login, prior_plans)
                 if plan is not None:
                     return plan
                 continue
-            if base_failures is None:
-                base_failures = _base_failures(gh, repo, branch)
             target, reasons[name] = ci_followup.followup_for_pr(
                 gh, pull, repo_entry=entry, target_branch=branch, bot_login=bot_login,
-                prior_plans=prior_plans, left_alone=base_failures,
+                prior_plans=prior_plans, left_alone=left_alone(),
             )
             if target is not None:
                 return _ci_fix(repo_full_name, branch, pull, target)
-            if pull.draft and _ci_is_green(gh, repo_full_name, pull):
-                retry_github_call(pull.mark_ready_for_review, retries=2, description=f"mark {name} ready for review")
-                reasons[name] = "its CI is green: marked ready for review"
         except Exception as exc:  # noqa: BLE001 - the pull requests after it are still looked after
             logger.warning("Could not look after %s: %s", name, exc)
             reasons[name] = f"it could not be looked at: {exc}"
@@ -138,16 +178,32 @@ def taken_over(repo: Any, pull: Any) -> bool:
 def _base_failures(gh: Any, repo: Any, branch: str) -> frozenset[str]:
     """The jobs that fail in the base branch's own CI: failures the pull request did not cause.
 
-    In each workflow's newest run that has finished. The run of the branch's
-    tip may be minutes old, and says nothing until it is over.
+    In the newest finished run of each workflow, read workflow by workflow:
+    a flat list of the branch's runs is a day or two of them, and a daily or
+    weekly workflow falls out of it. The run of the branch's tip may be
+    minutes old, and says nothing until it is over. Only the branch's own
+    runs count (``_BASE_EVENTS``, from this repository): a pull request from
+    a fork's branch of the same name is listed under it too.
     """
-    runs = retry_github_call(
-        lambda: list(islice(repo.get_workflow_runs(branch=branch, status="completed"), _BASE_RUNS)),
-        retries=2,
-        description=f"list {branch}'s workflow runs",
+    workflows = retry_github_call(
+        lambda: list(repo.get_workflows()), retries=2, description=f"list {repo.full_name}'s workflows",
     )
+    runs = []
+    for workflow in workflows:
+        for event in _BASE_EVENTS:
+            newest = retry_github_call(
+                lambda: next(
+                    (run for run in islice(workflow.get_runs(branch=branch, event=event, status="completed"), 10)
+                     if _is_branchs_own(run, repo, branch)),
+                    None,
+                ),
+                retries=2,
+                description=f"read {branch}'s newest {event} run of {workflow.path}",
+            )
+            if newest is not None:
+                runs.append(newest)
     names: set[str] = set()
-    for run in newest_runs_by_workflow(run for run in runs if str(getattr(run, "head_branch", "") or "") == branch):
+    for run in newest_runs_by_workflow(runs):
         if str(getattr(run, "conclusion", "") or "") in FAILED_RUN_CONCLUSIONS:
             names.update(job.name for job in failed_jobs_for_run(
                 gh, str(repo.full_name), int(run.id), run_attempt=int(getattr(run, "run_attempt", 1) or 1),
@@ -155,11 +211,47 @@ def _base_failures(gh: Any, repo: Any, branch: str) -> frozenset[str]:
     return frozenset(names)
 
 
-def _ci_is_green(gh: Any, repo_full_name: str, pull: Any) -> bool:
-    runs = newest_runs_for_head(gh, repo_full_name, branch=str(pull.head.ref), head_sha=str(pull.head.sha))
-    return bool(runs) and all(
-        str(getattr(run, "status", "") or "") == "completed" and str(getattr(run, "conclusion", "") or "") in _GREEN
-        for run in runs
+def _is_branchs_own(run: Any, repo: Any, branch: str) -> bool:
+    """Whether ``run`` ran ``branch`` of ``repo`` itself, by one of ``_BASE_EVENTS``."""
+    head_repo = str(getattr(getattr(run, "head_repository", None), "full_name", "") or "")
+    return (
+        str(getattr(run, "head_branch", "") or "") == branch
+        and head_repo == str(repo.full_name)
+        and str(getattr(run, "event", "") or "") in _BASE_EVENTS
+    )
+
+
+def _ci_is_green(gh: Any, repo: Any, pull: Any, *, left_alone: frozenset[str], ignored: tuple[str, ...]) -> bool:
+    """Whether the pull request's head passed its CI, but for the jobs the follow-up leaves alone.
+
+    Its workflow runs have finished, and each passed, or failed only in jobs
+    the base branch fails too (``left_alone``) or the registry ignores: the
+    follow-up would fix nothing else, and the draft would wait forever. And
+    the head's other check runs passed: DCO and codecov are check runs, not
+    workflow runs, so a red one is no job of any run.
+    """
+    head_sha = str(pull.head.sha)
+    runs = newest_runs_for_head(gh, str(repo.full_name), branch=str(pull.head.ref), head_sha=head_sha)
+    if not runs or any(str(getattr(run, "status", "") or "") != "completed" for run in runs):
+        return False
+    for run in runs:
+        conclusion = str(getattr(run, "conclusion", "") or "")
+        if conclusion in _GREEN:
+            continue
+        if conclusion not in FAILED_RUN_CONCLUSIONS:
+            return False
+        failed = failed_jobs_for_run(
+            gh, str(repo.full_name), int(run.id), run_attempt=int(getattr(run, "run_attempt", 1) or 1),
+        )
+        if not failed or not all(job.name in left_alone or job_is_ignored(job.name, ignored) for job in failed):
+            return False
+    checks = retry_github_call(
+        lambda: list(repo.get_commit(head_sha).get_check_runs()), retries=2,
+        description=f"list #{pull.number}'s check runs",
+    )
+    return all(
+        str(getattr(check, "status", "") or "") == "completed" and str(getattr(check, "conclusion", "") or "") in _GREEN
+        for check in checks if str(getattr(getattr(check, "app", None), "slug", "") or "") != _ACTIONS_APP
     )
 
 

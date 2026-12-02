@@ -77,6 +77,7 @@ jobs:
       extra_path: ${{ steps.plan.outputs.extra_path }}
       ci_changes: ${{ steps.plan.outputs.ci_changes }}
       upstream: ${{ steps.plan.outputs.upstream }}
+      push_repo: ${{ steps.plan.outputs.push_repo }}
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -321,20 +322,22 @@ jobs:
           owner: ${{ inputs.target_owner }}
           repositories: ${{ inputs.target_repo }}
           permission-actions: read
-          # A labelled issue's branch, and the pull request opened from it,
-          # live in the bot's fork when it has one: publishing its change, or
-          # looking after that pull request, then needs no write access to
-          # the target's code.
-          permission-contents: ${{ (inputs.front_door == 'label' || inputs.front_door == 'upkeep') && vars.AGENT_FIX_PUSH_REPO != '' && 'read' || 'write' }}
+          # A run whose plan pushes to the bot's fork (a labelled issue's
+          # change, or looking after or revising the pull request opened from
+          # it) needs no write access to the target's code: the plan says
+          # where the push goes, whatever the front door.
+          permission-contents: ${{ needs.plan.outputs.push_repo != '' && 'read' || 'write' }}
           permission-pull-requests: write
           permission-issues: write
           permission-metadata: read
 
       # The bot's own fork, for the branch of a labelled issue's change. A
       # pull request from it runs CI with an outside contributor's permissions.
+      # Its token is minted only for a run whose plan pushes there, whatever
+      # the front door: not for one on a branch of the target repository.
       - name: Name the bot's fork
         id: fork
-        if: vars.AGENT_FIX_PUSH_REPO != '' && (inputs.front_door == 'label' || inputs.front_door == 'upkeep' || inputs.front_door == 'pr')
+        if: vars.AGENT_FIX_PUSH_REPO != '' && needs.plan.outputs.push_repo == vars.AGENT_FIX_PUSH_REPO
         shell: bash
         env:
           PUSH_REPO: ${{ vars.AGENT_FIX_PUSH_REPO }}

@@ -169,7 +169,16 @@ def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dic
         "ci_changes": "true" if allows_ci_changes(fix_plan.task) else "",
         # A sweep's fix may be made for the default branch too (plan_upstream).
         "upstream": "true" if fix_plan.task.target.upstream_branch else "",
+        # The fork the push goes to, when it is one: publish mints that fork's token, and for no other run.
+        "push_repo": pushed_to_fork(fix_plan.task),
     }
+
+
+def pushed_to_fork(task: FixTask) -> str:
+    """The fork ``task``'s branch is pushed to, or "" when the push goes to the repository the change is for."""
+    target = task.target
+    base = target.base_repo_full_name or task.failure.repo_full_name
+    return target.repo_full_name if target.repo_full_name != base else ""
 
 
 def _job_outputs(gh: Any, task: FixTask, out: Path) -> dict[str, str]:
@@ -280,7 +289,9 @@ def job_for(gh: Any, task: FixTask) -> JobSpec | None:
         and not task.target.replaces
     ):
         return None
-    if failure.scheduled or not failure.pr_number:
+    # A change made again for a conflicting pull request is made on the base branch's tip: that pull request has
+    # no merge commit for the job to check out.
+    if failure.scheduled or not failure.pr_number or task.target.replaces:
         ref = f"refs/heads/{failure.base_branch}"
     else:
         ref = f"refs/pull/{failure.pr_number}/merge"
@@ -392,11 +403,10 @@ def _published(gh: Any, fix_plan: FixPlan, candidate: FixCandidate, *, git_env: 
             if held:
                 logger.info("No pull request is opened: %s", held)
                 mode = IssuePublication.COMMENT
-    if fix_plan.front_door is FrontDoor.UPKEEP and candidate.action is not CandidateAction.REFUSE:
-        taken = upkeep.taken_over_since(gh, fix_plan)
-        if taken:
-            return FixResult(kind=ResultKind.REFUSED, summary=taken, task=task)
-    return publish_candidate(gh, task, candidate, git_env=git_env, issue_publication=mode)
+    # A pull request the bot looks after is rechecked for a committer taking it over right before the push, with
+    # the clone, the apply and the commit done: a review that lands during those is seen too.
+    taken_over = (lambda: upkeep.taken_over_since(gh, fix_plan)) if fix_plan.front_door is FrontDoor.UPKEEP else None
+    return publish_candidate(gh, task, candidate, git_env=git_env, issue_publication=mode, pre_push_check=taken_over)
 
 
 def load_prior_plans(

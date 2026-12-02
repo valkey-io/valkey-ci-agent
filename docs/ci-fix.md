@@ -255,7 +255,10 @@ If `AGENT_FIX_CI_ISSUES_PUBLISH` is set to `draft-pr`, the bot instead pushes a
 branch named `agent/fix/ci-issue-<issue>-<run>` and opens a draft PR that says
 `Fixes #<issue>`. One test file often has several open issues, so if the patch
 touches the test of another open detector issue, the bot runs that test as
-well and mentions the issue in the PR, without closing it.
+well and mentions the issue in the PR, without closing it. Once the draft's
+CI is green, the hourly upkeep of the bot's pull requests marks it ready for
+review (see [labelled issues](labelled-issues.md#looking-after-the-pull-request));
+it runs while `AGENT_FIX_DISPATCH` is `true`.
 
 ## How the failed job is recreated
 

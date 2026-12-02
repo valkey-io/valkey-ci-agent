@@ -233,10 +233,18 @@ after it, one thing an hour:
   job, the bot fixes that failure the way it fixes a backport PR's. A failure
   `unstable` has without the change is not this pull request's to fix, and
   Claude is told to refuse one that the change did not cause.
-- When its CI is green, the draft is marked ready for review.
+- When its CI is green, the draft is marked ready for review. Green means
+  every workflow run and check run on its head (DCO and codecov are check
+  runs) has finished and passed, or failed only in a job `unstable` fails
+  too or one the registry ignores: what the bot would not fix must not keep
+  a draft a draft. Every green draft is marked ready before the hour's run
+  goes to the oldest pull request that needs a change. The draft PRs the bot
+  opens for [detector issues](ci-fix.md) are marked ready in the same pass,
+  by the same rule, and get nothing else from it.
 
-Right before it pushes, the bot checks again that no committer has reviewed
-the pull request or pushed to it since the run started.
+Right before it pushes, with the change cloned, applied and committed, the
+bot checks again that no committer has reviewed the pull request or pushed
+to it since the run started.
 
 A CI fix runs on the bot's own runner with a plain `make`, not in the replayed
 CI job: the pull request's head is a change nobody has reviewed, and a

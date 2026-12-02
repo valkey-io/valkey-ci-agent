@@ -234,6 +234,53 @@ def test_a_bot_agent_fix_branch_never_takes_a_ci_change(monkeypatch: pytest.Monk
     assert seen["allow_ci_changes"] is False
 
 
+def test_the_front_doors_own_check_is_asked_right_before_the_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After the target's recheck, with the clone and the commit done: a review that landed meanwhile stops the push."""
+    task = _task(TargetKind.UPDATE_PR)
+    gh, _repo = _gh(pr=_pr())
+    asked = []
+
+    def pushed(*_args, pre_push_check, **_kwargs):
+        reason = pre_push_check()
+        if reason:
+            raise PushRefused(reason)
+        return _NEW
+
+    def taken_over():
+        asked.append(True)
+        return "A committer has reviewed this pull request or pushed to it since."
+
+    monkeypatch.setattr(publish_mod, "push_candidate", pushed)
+
+    result = publish_candidate(gh, task, _candidate(), git_env={}, pre_push_check=taken_over)
+
+    assert result.kind is ResultKind.REFUSED and result.summary == "A committer has reviewed this pull request or pushed to it since."
+    assert asked == [True]
+    assert publish_candidate(gh, task, _candidate(), git_env={}, pre_push_check=lambda: "").kind is ResultKind.PUSHED
+
+
+def test_a_patch_that_was_not_run_is_not_posted_on_a_pull_request_a_committer_took_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The front door's check holds for the patch that is posted, not pushed: a comment is the bot's doing too."""
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("nothing may be pushed"))
+    task = _task(TargetKind.UPDATE_PR)
+    gh, _repo = _gh(pr=_pr())
+    unrun = replace(_candidate(), not_run=True)
+    asked = []
+
+    def taken_over():
+        asked.append(True)
+        return "A committer has reviewed this pull request or pushed to it since."
+
+    result = publish_candidate(gh, task, unrun, git_env={}, pre_push_check=taken_over)
+
+    assert result.kind is ResultKind.REFUSED
+    assert result.summary == "Not posting the suggestion: A committer has reviewed this pull request or pushed to it since."
+    assert asked == [True]
+    assert publish_candidate(gh, task, unrun, git_env={}, pre_push_check=lambda: "").kind is ResultKind.SUGGESTED
+
+
 def test_non_bot_pr_is_never_updated(monkeypatch: pytest.MonkeyPatch) -> None:
     task = _task(TargetKind.UPDATE_PR)
     gh, _repo = _gh(pr=_pr(author="alice"))

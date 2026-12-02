@@ -419,10 +419,9 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
         # issue's branch goes to the bot's fork when it has one, and its publish then cannot write the target's code.
         assert permissions == {
             "permission-actions": "read", "permission-issues": "write", "permission-metadata": "read",
-            "permission-contents": "read" if plan else (
-                "${{ (inputs.front_door == 'label' || inputs.front_door == 'upkeep') "
-                "&& vars.AGENT_FIX_PUSH_REPO != '' && 'read' || 'write' }}"
-            ),
+            # Publish writes the target's code only when the plan's push does not go to the bot's fork: the same
+            # output that mints the fork's token decides it, and no front door is named.
+            "permission-contents": "read" if plan else "${{ needs.plan.outputs.push_repo != '' && 'read' || 'write' }}",
             "permission-pull-requests": (
                 "${{ (inputs.front_door == 'upkeep' || inputs.front_door == 'label') && 'write' || 'read' }}"
             ) if plan else "write",
@@ -437,8 +436,12 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             assert ci["if"] == "needs.plan.outputs.ci_changes == 'true'"
             ci_permissions = {k: v for k, v in ci["with"].items() if k.startswith("permission-")}
             assert ci_permissions == {**permissions, "permission-contents": "write", "permission-workflows": "write"}
-            # The fork's token pushes a branch there and nothing else, and only where a fork is named.
+            # The fork's token pushes a branch there and nothing else, and only where a fork is named and this
+            # run's plan pushes to it (run.pushed_to_fork), whatever the front door.
             assert fork["if"] == "steps.fork.outputs.owner != ''"
+            named = next(step for step in steps if step.get("id") == "fork")
+            assert named["if"] == "vars.AGENT_FIX_PUSH_REPO != '' && needs.plan.outputs.push_repo == vars.AGENT_FIX_PUSH_REPO"
+            assert jobs["plan"]["outputs"]["push_repo"] == "${{ steps.plan.outputs.push_repo }}"
             # workflows: write only so that a fork behind the target takes the target's own workflow files.
             assert {k: v for k, v in fork["with"].items() if k.startswith("permission-")} == {
                 "permission-contents": "write", "permission-workflows": "write", "permission-metadata": "read",

@@ -89,18 +89,41 @@ def _issue(*, state="open", events=None):
     )
 
 
-def _run(run_id=10, *, sha=_HEAD, branch=_BRANCH, conclusion="failure", status="completed"):
+def _run(
+    run_id=10, *, sha=_HEAD, branch=_BRANCH, conclusion="failure", status="completed", event=None, repo=_REPO,
+    path=".github/workflows/ci.yml", workflow_id=100,
+):
+    """A workflow run: a pull request's on the bot's branch, or the base branch's own push run."""
     return SimpleNamespace(
-        id=run_id, workflow_id=100, head_sha=sha, head_branch=branch, status=status, conclusion=conclusion,
-        run_attempt=1, path=".github/workflows/ci.yml",
+        id=run_id, workflow_id=workflow_id, head_sha=sha, head_branch=branch, status=status, conclusion=conclusion,
+        run_attempt=1, path=path, event=event or ("push" if branch == "unstable" else "pull_request"),
+        head_repository=SimpleNamespace(full_name=repo),
     )
 
 
-def _gh(pull, issue=None, *, runs=(), last_edited=None):
+def _check(app, conclusion="success", status="completed", name=None):
+    """A check run on the head: an App's (``dco``, ``codecov``), or a workflow job's (``github-actions``)."""
+    return SimpleNamespace(app=SimpleNamespace(slug=app), name=name or app, status=status, conclusion=conclusion)
+
+
+def _gh(pull, issue=None, *, runs=(), checks=(), last_edited=None):
     def permission(login):
         if login not in _PERMISSIONS:
             raise GithubException(404, {"message": "Not Found"}, None)
         return _PERMISSIONS[login]
+
+    def workflows():
+        """The repository's workflows, each listing its own runs, as GitHub does: newest first."""
+        by_path = {}
+        for run in runs:
+            by_path.setdefault(run.path, SimpleNamespace(
+                path=run.path, get_runs=lambda branch, event="", status="", path=run.path: [
+                    run for run in sorted(runs, key=lambda run: -run.id)
+                    if run.path == path and run.head_branch == branch and event in ("", run.event)
+                    and status in ("", run.status)
+                ],
+            ))
+        return list(by_path.values())
 
     def graphql(_query, variables):
         # The search for the bot's own open pull requests answers with what ``get_pulls`` holds.
@@ -122,6 +145,8 @@ def _gh(pull, issue=None, *, runs=(), last_edited=None):
             run for run in runs
             if run.head_branch == branch and head_sha in ("", run.head_sha) and status in ("", run.status)
         ],
+        get_workflows=workflows,
+        get_commit=lambda _sha: SimpleNamespace(get_check_runs=lambda: list(checks)),
         requester=SimpleNamespace(graphql_query=graphql),
     )
     return SimpleNamespace(get_repo=lambda _name: repo)
@@ -358,8 +383,16 @@ def test_a_failure_the_base_branch_has_too_is_not_the_pull_requests_to_fix(monke
 
     result = _plan(_gh(pull, runs=[_run(), _run(20, sha=_TIP, branch="unstable")]))
 
-    assert result["reason"] == "#77: no-unhandled-actionable-failures"
-    assert pull.ready == []  # its CI is not green either
+    # Nothing to fix, and nothing of its own red: the draft is ready for a reviewer.
+    assert result["reason"] == "#77: its CI is green: marked ready for review"
+    assert pull.ready == [True]
+    # A failure of its own besides stands in the way of both.
+    pull = _pull()
+    _jobs(monkeypatch, {
+        10: [FailedJob("test-ubuntu-latest", id=3), FailedJob("test-macos", id=4)], 20: [FailedJob("test-ubuntu-latest", id=9)],
+    })
+    plan = _plan(_gh(pull, runs=[_run(), _run(20, sha=_TIP, branch="unstable")]))
+    assert isinstance(plan, FixPlan) and plan.task.failure.job_name == "test-macos" and pull.ready == []
 
 
 def test_the_base_branchs_failures_are_those_of_its_newest_finished_runs(monkeypatch):
@@ -372,10 +405,34 @@ def test_the_base_branchs_failures_are_those_of_its_newest_finished_runs(monkeyp
 
     result = _plan(_gh(_pull(), runs=[_run(), tip, before]))
 
-    assert result["reason"] == "#77: no-unhandled-actionable-failures"
+    assert result["reason"] == "#77: its CI is green: marked ready for review"
     # A run of that workflow that passed since says the failure is gone from the branch.
     passed = _run(22, sha=_TIP, branch="unstable", conclusion="success")
     assert isinstance(_plan(_gh(_pull(), runs=[_run(), passed, before])), FixPlan)
+
+
+def test_the_base_branchs_failures_are_read_workflow_by_workflow(monkeypatch):
+    """A flat list of the branch's newest runs is a day or two of them, and a weekly workflow falls out of it."""
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)], 20: [FailedJob("test-ubuntu-latest", id=9)]})
+    weekly = _run(20, sha="c" * 40, branch="unstable", event="schedule", path=".github/workflows/weekly.yml", workflow_id=7)
+    since = [_run(30 + n, sha=_TIP, branch="unstable", conclusion="success") for n in range(150)]
+    pull = _pull()
+
+    result = _plan(_gh(pull, runs=[_run(), *since, weekly]))
+
+    assert result["reason"] == "#77: its CI is green: marked ready for review" and pull.ready == [True]
+
+
+def test_a_strangers_run_on_a_fork_branch_named_like_the_base_branch_is_not_the_base_branchs(monkeypatch):
+    """A pull request from a fork's `unstable` lists under the branch too; its red run must not count as the base failing."""
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)], 20: [FailedJob("test-ubuntu-latest", id=9)]})
+    strangers = _run(20, sha="c" * 40, branch="unstable", event="pull_request", repo="mallory/valkey")
+    own_pr_run = _run(21, sha="d" * 40, branch="unstable", event="pull_request")
+    pull = _pull()
+
+    plan = _plan(_gh(pull, runs=[_run(), strangers, own_pr_run]))
+
+    assert isinstance(plan, FixPlan) and plan.task.failure.job_name == "test-ubuntu-latest" and pull.ready == []
 
 
 def test_a_base_branch_whose_ci_cannot_be_read_leaves_the_failure_for_the_next_run(monkeypatch):
@@ -383,14 +440,11 @@ def test_a_base_branch_whose_ci_cannot_be_read_leaves_the_failure_for_the_next_r
     _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)]})
     gh = _gh(_pull(), runs=[_run()])
     repo = gh.get_repo(_REPO)
-    readable = repo.get_workflow_runs
 
-    def unreadable(branch, **kwargs):
-        if branch == "unstable":
-            raise RuntimeError("GitHub is down")
-        return readable(branch, **kwargs)
+    def unreadable():
+        raise RuntimeError("GitHub is down")
 
-    repo.get_workflow_runs = unreadable
+    repo.get_workflows = unreadable
 
     assert _plan(gh)["reason"] == "#77: it could not be looked at: GitHub is down"
 
@@ -407,6 +461,110 @@ def test_a_green_draft_is_marked_ready_for_review(monkeypatch):
 
     assert pull.ready == [True]
     assert result["reason"] == "#77: its CI is green: marked ready for review"
+
+
+def test_green_skips_the_jobs_the_followup_skips(monkeypatch):
+    """A draft whose only red job is one the registry ignores would otherwise sit as a draft forever."""
+    _jobs(monkeypatch, {10: [FailedJob("DCO", id=1)]})
+    pull = _pull()
+
+    result = _plan(_gh(pull, runs=[_run()]))
+
+    assert result["reason"] == "#77: its CI is green: marked ready for review" and pull.ready == [True]
+    # A failed run that names no job the follow-up could skip is red: a failure at the workflow level.
+    _jobs(monkeypatch, {})
+    pull = _pull()
+    assert _plan(_gh(pull, runs=[_run()]))["reason"] == "#77: no-unhandled-actionable-failures" and pull.ready == []
+
+
+def test_green_reads_the_heads_check_runs_too(monkeypatch):
+    """DCO and codecov are check runs, not workflow runs: a red one is no job of any run."""
+    _jobs(monkeypatch, {})
+    runs = [_run(conclusion="success")]
+    pull = _pull()
+
+    _plan(_gh(pull, runs=runs, checks=[_check("github-actions", "failure", name="test-ubuntu-latest"), _check("dco"), _check("codecov")]))
+
+    assert pull.ready == [True]  # a job's check run is judged as its run above, and the Apps' passed
+    for checks in ([_check("dco", "failure")], [_check("codecov", None, status="in_progress")], [_check("codecov", "action_required")]):
+        pull = _pull()
+        assert _plan(_gh(pull, runs=runs, checks=checks))["reason"] == "#77: no-unhandled-actionable-failures" and pull.ready == []
+
+
+def test_every_green_draft_is_marked_ready_before_one_pull_request_gets_the_run(monkeypatch):
+    _jobs(monkeypatch, {})
+    conflicting, green = _pull(mergeable=False), _pull()
+    green.number = 78
+    gh = _gh(conflicting, runs=[_run(conclusion="success")])
+    repo = gh.get_repo(_REPO)
+    repo.get_pulls = lambda state="open", **_kwargs: [conflicting, green] if state == "open" else []
+    repo.get_pull = {77: conflicting, 78: green}.__getitem__
+
+    plan = _plan(gh)
+
+    assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 77
+    assert green.ready == [True] and conflicting.ready == []
+
+
+def test_the_pull_requests_are_walked_oldest_first_and_no_green_draft_waits_on_the_run(monkeypatch):
+    """The search lists them newest first; the oldest green draft must not wait an hour on a newer one's failure."""
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)]})
+    old, failing, new = _pull(), _pull(), _pull()
+    old.number, old.head.sha, new.number, new.head.sha = 76, "c" * 40, 78, "d" * 40
+    runs = [_run(10), _run(11, sha=old.head.sha, conclusion="success"), _run(12, sha=new.head.sha, conclusion="success")]
+    gh = _gh(failing, runs=runs)
+    repo = gh.get_repo(_REPO)
+    repo.get_pulls = lambda state="open", **_kwargs: [new, failing, old] if state == "open" else []
+    walked: list[int] = []
+    repo.get_pull = lambda number: walked.append(number) or {76: old, 77: failing, 78: new}[number]
+
+    plan = _plan(gh)
+
+    assert walked == [76, 77, 78]
+    assert old.ready == [True] and new.ready == [True] and failing.ready == []
+    assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 77
+
+
+def test_the_detector_issues_green_drafts_are_marked_ready_in_the_same_pass(monkeypatch):
+    """A fork trial left 11 green CI-fix drafts unmarked: upkeep walked the labelled issues' pull requests alone.
+    Every green draft of both kinds is marked in one pass, and the one fix still goes to a labelled issue's."""
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)], 13: [FailedJob("test-macos", id=4)]})
+    green_ci, red_ci, failing, other = _pull(), _pull(), _pull(), _pull()
+    for pull, number, branch, sha in (
+        (green_ci, 70, "agent/fix/ci-issue-12-345", "c" * 40), (red_ci, 71, "agent/fix/ci-issue-13-346", "d" * 40),
+        (failing, 77, _BRANCH, _HEAD), (other, 79, "agent/backport/sweep/9.0", "e" * 40),
+    ):
+        pull.number, pull.head.ref, pull.head.sha = number, branch, sha
+    # A detector issue's branch is the repository's own, whatever the fork labelled changes are pushed to.
+    monkeypatch.setenv("AGENT_FIX_PUSH_REPO", "valkeyrie/valkey")
+    failing.head.repo = SimpleNamespace(full_name="valkeyrie/valkey")
+    runs = [
+        _run(10), _run(12, sha=green_ci.head.sha, branch=green_ci.head.ref, conclusion="success"),
+        _run(13, sha=red_ci.head.sha, branch=red_ci.head.ref),
+        _run(14, sha=other.head.sha, branch=other.head.ref, conclusion="success"),
+    ]
+    gh = _gh(failing, runs=runs)
+    repo = gh.get_repo(_REPO)
+    repo.get_pulls = lambda state="open", **_kwargs: [other, failing, red_ci, green_ci] if state == "open" else []
+    repo.get_pull = {70: green_ci, 71: red_ci, 77: failing, 79: other}.__getitem__
+
+    plan = _plan(gh)
+
+    assert green_ci.ready == [True] and red_ci.ready == [] and other.ready == []
+    # The run goes to the labelled issue's pull request; a detector issue's red draft gets no fix here.
+    assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 77 and plan.task.failure.job_name == "test-ubuntu-latest"
+
+
+def test_a_detector_issues_red_draft_is_only_waited_on(monkeypatch):
+    _jobs(monkeypatch, {13: [FailedJob("test-macos", id=4)]})
+    red_ci = _pull()
+    red_ci.number, red_ci.head.ref = 71, "agent/fix/ci-issue-13-346"
+    gh = _gh(red_ci, runs=[_run(13, branch=red_ci.head.ref)])
+
+    result = _plan(gh)
+
+    assert result == {"repo": _REPO, "action": "skipped", "reason": "#71: a detector issue's fix, marked ready once its CI is green"}
+    assert red_ci.ready == [] and red_ci.posted == []
 
 
 def test_a_ci_fix_that_keeps_failing_is_given_up(monkeypatch):
@@ -457,6 +615,21 @@ def test_a_change_made_again_is_reported_on_the_pull_request_with_its_marker():
     assert (record["action"], record["pr"], record["commit"]) == ("pushed", 77, "c" * 40)
     # The head the answer was for is now answered.
     assert upkeep._REBASE_MARKER_RE.search(pull.posted[0]).group("head") == _HEAD
+
+
+def test_a_change_made_again_that_could_not_be_run_is_posted_on_the_pull_request_as_such():
+    """Not as the issue's "a committer applies it" text: the pull request conflicted, and this is its branch's change."""
+    candidate = FixCandidate(action=CandidateAction.PATCH, root_cause="The value is stale.", patch="+right", not_run=True)
+
+    pull, record = _reported(ResultKind.SUGGESTED, candidate=candidate)
+
+    assert len(pull.posted) == 1 and record["action"] == "suggested"
+    assert pull.posted[0].startswith(
+        f"This pull request conflicted with `unstable`, so the change was made again on `{_TIP[:12]}`. It could not be "
+        "run here, so nothing was pushed: a committer applies it on this branch, or not."
+    )
+    assert "+right" in pull.posted[0] and "no PR was opened" not in pull.posted[0]
+    assert pull.posted[0].endswith(upkeep._REBASE_MARKER.format(head=_HEAD, outcome="suggested"))
 
 
 def test_a_failed_attempt_at_a_conflict_posts_nothing():

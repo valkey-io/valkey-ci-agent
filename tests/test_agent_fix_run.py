@@ -100,7 +100,7 @@ def test_a_failure_its_job_can_host_is_fixed_in_that_job(front_door, workflows, 
         "mode": "job", "job": "test-ubuntu-latest", "runs_on": "ubuntu-latest", "container": "",
         "timeout_minutes": str(JOB_MINUTES), "use_repo": "valkey-io/valkey", "use_git_ref": _HEAD,
         "extra_repository": "ianlancetaylor/libbacktrace", "extra_ref": "b9e40069c0b47a722286b94eb5231f7f05c08713",
-        "extra_path": "libbacktrace", "ci_changes": "", "upstream": "",
+        "extra_path": "libbacktrace", "ci_changes": "", "upstream": "", "push_repo": "",
     }
     # The PR's run used the workflow at its head.
     assert workflows == [("valkey-io/valkey", "ci", _HEAD)]
@@ -153,7 +153,7 @@ def test_an_issue_fix_replays_the_job_from_the_tip_it_checks_out(front_door, wor
 def test_a_failure_its_job_cannot_host_is_fixed_on_the_bots_runner(front_door, workflows, tmp_path):
     front_door.planned = _pr_plan("test-no-workflow-has-this-job")
 
-    assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": ""}
+    assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": "", "push_repo": ""}
     assert (tmp_path / run.PLAN_FILE).exists()
     assert not (tmp_path / run.JOB_FILE).exists()
 
@@ -166,7 +166,7 @@ def test_a_workflow_that_cannot_be_read_falls_back_to_the_bots_runner(front_door
 
     monkeypatch.setattr(run, "workflow_source", unreadable)
 
-    assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": ""}
+    assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": "", "push_repo": ""}
 
 
 @pytest.mark.parametrize(("branch", "policy", "kind", "expected"), [
@@ -190,7 +190,7 @@ def test_a_suggestion_is_never_run_in_a_job(front_door, workflows, tmp_path):
     front_door.planned = replace(plan, task=replace(plan.task, target=replace(plan.task.target,
                                                                              kind=TargetKind.SUGGEST)))
 
-    assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": ""}
+    assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": "", "push_repo": ""}
     assert workflows == []
 
 
@@ -567,7 +567,7 @@ def test_how_an_issue_fix_is_published_is_the_repository_variables_choice(
     monkeypatch.setenv(run.ISSUE_PUBLICATION_ENV, value)
     seen = {}
 
-    def publish(_gh, task, candidate, *, git_env, issue_publication):
+    def publish(_gh, task, candidate, *, git_env, issue_publication, pre_push_check=None):
         seen["mode"] = issue_publication
         return FixResult(kind=ResultKind.SUGGESTED, summary="s", task=task)
 
@@ -605,7 +605,7 @@ def test_the_candidate_is_published_as_its_target_says(front_door, monkeypatch, 
     save(tmp_path / run.OUTCOME_FILE, FixOutcome(candidate=_CANDIDATE))
     seen = {}
 
-    def publish(_gh, task, candidate, *, git_env, issue_publication):
+    def publish(_gh, task, candidate, *, git_env, issue_publication, pre_push_check=None):
         seen.update(task=task, candidate=candidate)
         return FixResult(kind=ResultKind.OPENED, summary="opened", task=task)
 
@@ -796,16 +796,33 @@ def test_the_change_is_made_on_the_targets_code_whichever_fork_its_branch_goes_t
     outputs = run.plan(MagicMock(), SimpleNamespace(), FrontDoor.LABEL, {}, bot_login=_BOT, out=tmp_path)
 
     assert outputs["use_repo"] == "valkey-io/valkey"
+    # And the publish job is told where the push goes, so that it mints the fork's token for this run alone.
+    assert outputs["push_repo"] == "valkeyrie/valkey"
 
 
-def test_the_head_of_the_bots_own_change_pr_is_never_built_by_a_jobs_setup(workflows):
+def test_the_plan_names_the_fork_its_push_goes_to_whatever_the_front_door():
+    """The fork's token is minted for a run that pushes there, and for no other: not by front door, by plan."""
+    assert run.pushed_to_fork(_label_plan(repo_full_name="valkeyrie/valkey", base_repo_full_name="valkey-io/valkey").task) == "valkeyrie/valkey"
+    assert run.pushed_to_fork(_label_plan().task) == ""
+    on_fork = _pr_plan().task
+    on_fork = replace(on_fork, target=replace(on_fork.target, repo_full_name="valkeyrie/valkey", base_repo_full_name="valkey-io/valkey"))
+    assert run.pushed_to_fork(on_fork) == "valkeyrie/valkey"
+    assert run.pushed_to_fork(_pr_plan().task) == ""
+
+
+def test_the_head_of_the_bots_own_change_pr_is_never_built_by_a_jobs_setup(workflows, monkeypatch):
     """A job's setup and build run as the workflow user; that head is a change nobody has reviewed."""
     head = replace(_label_plan(kind=TargetKind.UPDATE_PR).task, request=None)
     made_again = _label_plan(kind=TargetKind.UPDATE_PR, replaces="c" * 40).task
 
     assert run.job_for(MagicMock(), head) is None
-    # The change made again is made on the base branch's tip, which is trusted.
+    # The change made again is made on the base branch's tip, which is trusted: the job checks out that branch,
+    # not the pull request's merge commit, which a conflicting pull request does not have.
+    made_again = replace(made_again, failure=replace(made_again.failure, pr_number=77))
+    refs, resolve = [], run.resolve
+    monkeypatch.setattr(run, "resolve", lambda *args, ref, **kwargs: refs.append(ref) or resolve(*args, ref=ref, **kwargs))
     assert run.job_for(MagicMock(), made_again).name == "test-ubuntu-latest"
+    assert refs == ["refs/heads/unstable"]
     assert run.job_for(MagicMock(), _label_plan().task).name == "test-ubuntu-latest"
     # A detector issue's fix shares the prefix, not the rule: its failed job is replayed as before.
     detector = replace(head, target=replace(head.target, branch="agent/fix/ci-issue-7-100"))
@@ -892,7 +909,7 @@ def test_how_a_labelled_issues_change_is_published_is_its_own_variables_choice(m
     monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.LABEL, (MagicMock(), lambda _gh, _plan, result: result))
     seen = {}
 
-    def publish(_gh, task, candidate, *, git_env, issue_publication):
+    def publish(_gh, task, candidate, *, git_env, issue_publication, pre_push_check=None):
         seen["mode"] = issue_publication
         return FixResult(kind=ResultKind.SUGGESTED, summary="s", task=task)
 
@@ -922,17 +939,27 @@ def test_looking_after_a_pull_request_counts_its_failed_attempts_from_earlier_pl
 
 
 def test_a_pull_request_a_committer_took_over_during_the_run_is_not_pushed_to(monkeypatch, tmp_path):
+    """The check is the push's own, right before it: a review that lands during the clone and the commit is seen."""
     plan = _pr_plan()
     save(tmp_path / run.PLAN_FILE, replace(plan, front_door=FrontDoor.UPKEEP))
     save(tmp_path / run.OUTCOME_FILE, FixOutcome(candidate=_CANDIDATE))
-    reported = []
+    reported, seen = [], {}
     monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.UPKEEP, (MagicMock(), lambda _gh, _plan, result: reported.append(result)))
     monkeypatch.setattr(run.upkeep, "taken_over_since", lambda _gh, _plan: "A committer has reviewed this pull request.")
-    monkeypatch.setattr(run, "publish_candidate", lambda *_a, **_k: pytest.fail("nothing is pushed"))
+
+    def publish_candidate(_gh, task, candidate, *, pre_push_check, **_kwargs):
+        seen["check"] = pre_push_check
+        return FixResult(kind=ResultKind.REFUSED, summary=pre_push_check(), task=task, candidate=candidate)
+
+    monkeypatch.setattr(run, "publish_candidate", publish_candidate)
 
     _publish(tmp_path, tmp_path)
 
     assert reported[0].kind is ResultKind.REFUSED and "A committer has reviewed" in reported[0].summary
+    # Only a pull request the bot looks after is rechecked this way.
+    save(tmp_path / run.PLAN_FILE, plan)
+    _publish(tmp_path, tmp_path)
+    assert seen["check"] is None
 
 
 @pytest.mark.parametrize(("pushed_to", "token"), [("valkeyrie/valkey", "fork-token"), ("valkey-io/valkey", "token")])
