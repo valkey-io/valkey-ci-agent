@@ -284,6 +284,10 @@ class ThreadComment:
 
     author: str
     body: str
+    # Whether its author is someone whose word the bot takes on this pull
+    # request (:func:`scripts.agent_fix.review.authorizer`): only such a
+    # comment is a request; any other is context, and asks for nothing.
+    authorized: bool = False
 
 
 @dataclass(frozen=True)
@@ -310,7 +314,8 @@ class Revision:
 
     title: str
     body: str
-    # The base branch's commit the pull request is compared with.
+    # The base branch's tip as GitHub reports it. The pull request's change is
+    # taken from its branch point (:func:`scripts.agent_fix.engine.revise`).
     base_sha: str
     threads: tuple[ReviewThread, ...]
 

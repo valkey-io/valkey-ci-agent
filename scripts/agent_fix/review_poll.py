@@ -7,20 +7,24 @@ a thread that is unanswered (:mod:`scripts.agent_fix.review`) dispatches
 
 There is no state of its own. A revision in flight is a queued or running
 run of that workflow for the pull request, found by its title. A run that
-ends without answering leaves the threads unanswered, so the next pass
-starts another, ``MAX_FAILED_ATTEMPTS`` times in all for one request: runs
-are counted from the newest unanswered comment, so a maintainer who replies
-again is heard again.
+fails leaves the threads unanswered, so the next pass starts another,
+``MAX_FAILED_ATTEMPTS`` times in all for one request: failed runs are
+counted from the newest unanswered comment, so a maintainer who replies
+again is heard again. A run that ended well answered what it took up, and
+counts for nothing against what it left for the next: the threads past the
+cap. The pull request's runs are read from the day before that comment, so
+however many other pull requests' revisions run, its own are seen.
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from scripts.agent_fix import review, upstream
-from scripts.agent_fix.github_runs import timestamp
+from scripts.agent_fix.github_runs import FAILED_RUN_CONCLUSIONS, timestamp
 from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS, ReviewThread
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
@@ -29,7 +33,7 @@ from scripts.common.github_client import retry_github_call
 logger = logging.getLogger(__name__)
 
 REVIEW_WORKFLOW = "agent-fix-review.yml"
-# How far back the workflow's runs are read: a few a day at most.
+# The most of the workflow's runs read for one pull request, from the day before its newest comment.
 _MAX_RUNS = 100
 
 DispatchFn = Callable[[str, int], None]
@@ -64,7 +68,6 @@ def poll_once(
     ]
     # None of these is for a labelled issue, so one check of the team's members serves them all.
     authorized = authorize or review.team_member(gh)
-    runs: list[Any] | None = None
     dispatched = 0
     for number in numbers:
         try:
@@ -74,8 +77,7 @@ def poll_once(
             threads = review.unanswered_threads(gql, target_repo, number, authorized)
             if not threads:
                 continue
-            if runs is None:
-                runs = _recent_runs(agent_gh, agent_repo)
+            runs = _recent_runs(agent_gh, agent_repo, since=max(thread.asked_at for thread in threads))
             waiting = why_not_started(threads, [run for run in runs if _title(run) == run_title(target_repo, number)])
             if waiting:
                 logger.info("Not starting a revision of %s#%d: %s", target_repo, number, waiting)
@@ -93,8 +95,13 @@ def why_not_started(threads: tuple[ReviewThread, ...], runs: list[Any]) -> str:
     if any(str(getattr(run, "status", "") or "") != "completed" for run in runs):
         return "one is queued or running"
     asked = max(timestamp(thread.asked_at) for thread in threads)
-    # A run that finished after the request and left it unanswered failed it.
-    attempts = sum(1 for run in runs if timestamp(getattr(run, "created_at", None)) > asked)
+    # A run that failed after the request left it unanswered. One that ended well answered what it took up, and
+    # what it left (the threads past the cap) is the next run's.
+    attempts = sum(
+        1 for run in runs
+        if timestamp(getattr(run, "created_at", None)) > asked
+        and str(getattr(run, "conclusion", "") or "") in FAILED_RUN_CONCLUSIONS
+    )
     if attempts >= MAX_FAILED_ATTEMPTS:
         return f"{attempts} attempts since the last comment ended without an answer"
     return ""
@@ -116,14 +123,21 @@ def dispatch_review(agent_gh: Any, *, agent_repo: str, ref: str) -> DispatchFn:
     return _dispatch
 
 
-def _recent_runs(agent_gh: Any, agent_repo: str) -> list[Any]:
+def _recent_runs(agent_gh: Any, agent_repo: str, *, since: str) -> list[Any]:
+    """The review workflow's runs created from the day before ``since`` (ISO 8601), newest first.
+
+    Attempts are counted from that comment, and a run in flight for it may
+    have started a little before it: the day before covers one.
+    """
     workflow = retry_github_call(
         lambda: agent_gh.get_repo(agent_repo).get_workflow(REVIEW_WORKFLOW),
         retries=3,
         description=f"get workflow {REVIEW_WORKFLOW}",
     )
+    asked = timestamp(since)
+    created = (datetime.fromtimestamp(asked, timezone.utc) - timedelta(days=1)).date().isoformat() if asked else ""
     return retry_github_call(
-        lambda: list(itertools.islice(workflow.get_runs(), _MAX_RUNS)),
+        lambda: list(itertools.islice(workflow.get_runs(created=f">={created}") if created else workflow.get_runs(), _MAX_RUNS)),
         retries=3,
         description="list review runs",
     )

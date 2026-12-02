@@ -62,7 +62,7 @@ _AUTH_TEAM = os.environ.get("AGENT_FIX_AUTH_TEAM", "contributors")
 # agent-fix-review.yml's App token covers this repository only.
 _SCOPE = "valkey-io/valkey"
 
-# The comment to address is shown whole, up to this; a longer one is not taken up.
+# The comment to address is shown whole, up to this; a longer one is taken up cut to it.
 _COMMENT_CHARS = 12_000
 # What the agent is shown of the earlier comments, the hunk and the description.
 _CONTEXT_CHARS = 8_000
@@ -121,25 +121,25 @@ def team_member(gh: Any) -> Callable[[str], bool]:
 
 def unanswered_threads(
     gql: GitHubGraphQLClient, repo_full_name: str, pr_number: int, authorized: Callable[[str], bool],
+    *, limit: int = MAX_REVIEW_THREADS,
 ) -> tuple[ReviewThread, ...]:
-    """The review threads on the pull request that wait for the bot's answer."""
-    return select_unanswered(release_review.list_review_threads(gql, repo_full_name, pr_number), authorized)
+    """The review threads on the pull request that wait for the bot's answer, at most ``limit``."""
+    return select_unanswered(release_review.list_review_threads(gql, repo_full_name, pr_number), authorized, limit=limit)
 
 
 def select_unanswered(
-    threads: Iterable[release_review.ReviewThread], authorized: Callable[[str], bool],
+    threads: Iterable[release_review.ReviewThread], authorized: Callable[[str], bool], *, limit: int = MAX_REVIEW_THREADS,
 ) -> tuple[ReviewThread, ...]:
-    """``threads`` that are unresolved and end on an authorized person's comment, oldest request first."""
+    """``threads`` that are unresolved and end on an authorized person's comment, oldest request first, at most ``limit``.
+
+    Every comment of a thread goes to the agent, and anyone can open a
+    thread or reply in one: each is marked as a request, an authorized
+    person's, or as context that asks for nothing.
+    """
     selected: list[ReviewThread] = []
     for thread in threads:
         last = thread.comments[-1]
-        if (
-            thread.resolved
-            or not last.is_human
-            or not last.body.strip()
-            or len(last.body) > _COMMENT_CHARS
-            or not authorized(last.author_login)
-        ):
+        if thread.resolved or not last.is_human or not last.body.strip() or not authorized(last.author_login):
             continue
         selected.append(ReviewThread(
             node_id=thread.node_id,
@@ -148,13 +148,17 @@ def select_unanswered(
             line=thread.line or 0,
             diff_hunk=last.diff_hunk[:_DIFF_CHARS],
             comments=tuple(
-                ThreadComment(comment.author_login, comment.body if comment is last else comment.body[:_CONTEXT_CHARS])
+                ThreadComment(
+                    comment.author_login,
+                    comment.body[:_COMMENT_CHARS] if comment is last else comment.body[:_CONTEXT_CHARS],
+                    authorized=comment.is_human and authorized(comment.author_login),
+                )
                 for comment in thread.comments
             ),
             asked_at=last.created_at,
         ))
     selected.sort(key=lambda thread: (thread.asked_at, thread.node_id))
-    return tuple(selected[:MAX_REVIEW_THREADS])
+    return tuple(selected[:limit])
 
 
 def revision_task(
@@ -174,11 +178,15 @@ def revision_task(
     reason = not_revisable(pr, repo)
     if reason:
         return None, reason
+    if asked is not None and not asked.body.strip():
+        asked = None
+    # The command's request takes one of the places, or with the cap's worth of threads waiting it is the one
+    # request that is never answered.
     threads = unanswered_threads(
         gql or GitHubGraphQLClient(os.environ["TARGET_TOKEN"]), str(repo.full_name), int(pr.number),
-        authorize or authorizer(gh, repo, pr),
+        authorize or authorizer(gh, repo, pr), limit=MAX_REVIEW_THREADS - 1 if asked is not None else MAX_REVIEW_THREADS,
     )
-    if asked is not None and asked.body.strip():
+    if asked is not None:
         threads += (ReviewThread(node_id=COMMAND_THREAD, comment_id=0, path="", line=0, diff_hunk="", comments=(asked,)),)
     if not threads:
         return None, "no review thread waits for an answer"
@@ -204,14 +212,17 @@ def revision_task(
 
 
 def _issue_request(repo: Any, pr: Any) -> IssueRequest | None:
-    """The labelled issue ``pr`` is for, as far as a revision needs it: whether it reports a crash."""
+    """The labelled issue ``pr`` is for, as far as a revision needs it: its text, whether it reports a crash, by its
+    title or its words, and whether the project decided it (a new command it asks for stays allowed)."""
     number, label_event = labelled.issue_of(pr)
     if not number:
         return None
     issue = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get issue #{number}")
     title = str(getattr(issue, "title", "") or "")
+    body = str(getattr(issue, "body", "") or "")[:_BODY_CHARS]
     return IssueRequest(
-        number=number, title=title, body="", label_event=label_event, crash_report=labelled.is_crash_report(title),
+        number=number, title=title, body=body, label_event=label_event, crash_report=labelled.is_crash_report(title),
+        reports_crash=labelled.reports_crash(f"{title}\n{body}"), decision_approved=labelled.decision_approved(repo, issue),
     )
 
 
@@ -240,7 +251,7 @@ def plan_request(
     task, reason = revision_task(gh, repo, pr, gql=gql, authorize=authorize)
     if task is None or task.revision is None:
         return {"repo": repo_full_name, "pr": pr_number, "action": "skipped", "reason": reason}
-    count = len(task.revision.threads)
+    count = comment_count(task.revision.threads)
     status = retry_github_call(
         lambda: repo.get_issue(pr_number).create_comment(_addressing(count)),
         retries=3,
@@ -249,46 +260,85 @@ def plan_request(
     return FixPlan(front_door=FrontDoor.REVIEW, task=task, comment_id=int(status.id))
 
 
-def answer_threads(gh: Any, task: FixTask, result: FixResult) -> str:
-    """Answer each thread ``task`` took up, and return the pull request's own report of the attempt.
+def answer_threads(gh: Any, task: FixTask, result: FixResult) -> None:
+    """Answer each thread ``task`` took up, after the pull request's own report of the attempt is posted.
 
     A failed attempt answers no thread, so they still wait and it is tried
-    again; anything else answers every one of them.
+    again; anything else answers every one of them. A reply that cannot be
+    made is logged and the others are still made; then the run fails
+    (:class:`ReplyFailed`), so that the thread left unanswered counts as a
+    failed attempt (``review_poll.why_not_started``) and is not started
+    again every hour. The report stands either way: it was posted first.
     """
     failure, revision = task.failure, task.revision
     if revision is None:
         raise ValueError("only a revision is reported to its review threads")
+    if result.kind is ResultKind.FAILED:
+        return
     asked = next((thread for thread in revision.threads if thread.node_id == COMMAND_THREAD), None)
-    if result.kind is not ResultKind.FAILED:
-        pr = retry_github_call(
-            lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number), retries=3,
-            description=f"get PR #{failure.pr_number}",
-        )
-        for thread in revision.threads:
-            if thread is asked:
-                continue
+    pr = retry_github_call(
+        lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number), retries=3,
+        description=f"get PR #{failure.pr_number}",
+    )
+    unanswered: list[int] = []
+    for thread in revision.threads:
+        if thread is asked:
+            continue
+        try:
             retry_github_call(
                 lambda: pr.create_review_comment_reply(thread.comment_id, thread_reply(thread, result)),
                 retries=3,
                 description=f"reply to review comment {thread.comment_id}",
             )
-    body = render_revision(result, len(revision.threads))
-    if asked is not None and result.kind is ResultKind.PUSHED:
-        # What was added to the command has no thread to be answered in.
-        body = body.replace("\n\n", f"\n\nOn what was added to the command: {thread_reply(asked, result)}\n\n", 1)
+        except Exception as exc:  # noqa: BLE001 - the other threads are still answered
+            logger.warning("Could not reply to review comment %s on PR #%s: %s", thread.comment_id, failure.pr_number, exc)
+            unanswered.append(thread.comment_id)
+    if unanswered:
+        raise ReplyFailed(
+            f"{len(unanswered)} of {len(revision.threads) - (asked is not None)} review comments on PR "
+            f"#{failure.pr_number} could not be answered: {', '.join(str(number) for number in unanswered)}"
+        )
+
+
+class ReplyFailed(RuntimeError):
+    """A reply the bot could not make, after the report was posted: the run fails, and the attempt counts."""
+
+
+def report_body(task: FixTask, result: FixResult) -> str:
+    """The pull request's own report of the attempt, with the answer to what was added to the command in it."""
+    revision = task.revision
+    if revision is None:
+        raise ValueError("only a revision is reported to its review threads")
+    asked = next((thread for thread in revision.threads if thread.node_id == COMMAND_THREAD), None)
+    body = render_revision(result, comment_count(revision.threads))
+    if asked is not None and result.kind is not ResultKind.FAILED:
+        # What was added to the command has no thread to be answered in: it is answered here, on any result.
+        answer = f"On what was added to the command: {thread_reply(asked, result)}"
+        body = body.replace("\n\n", f"\n\n{answer}\n\n", 1) if "\n\n" in body else f"{body}\n\n{answer}"
     return body
 
 
+def comment_count(threads: tuple[ReviewThread, ...]) -> int:
+    """How many review comments ``threads`` hold: what was added to the command is no comment."""
+    return sum(1 for thread in threads if thread.node_id != COMMAND_THREAD)
+
+
 def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
-    """Answer each thread, and turn the progress comment into the result."""
+    """Turn the progress comment into the result, then answer each thread.
+
+    The report first: a reply that fails must not leave the pull request
+    without its result, which is what the next poll reads. It then fails
+    the run (``answer_threads``), so the attempt counts.
+    """
     failure = plan.task.failure
-    body = answer_threads(gh, plan.task, result)
+    body = report_body(plan.task, result)
     issue = gh.get_repo(failure.repo_full_name).get_issue(failure.pr_number)
     retry_github_call(
         lambda: issue.get_comment(plan.comment_id).edit(body) if plan.comment_id else issue.create_comment(body),
         retries=3,
         description=f"report on PR #{failure.pr_number}",
     )
+    answer_threads(gh, plan.task, result)
     if result.kind is ResultKind.FAILED:
         level = logging.ERROR
     elif result.kind.successful:
@@ -317,9 +367,14 @@ def thread_reply(thread: ReviewThread, result: FixResult) -> str:
     # Nothing was pushed: only an agent that chose to change nothing speaks for the result.
     if reply is not None and candidate is not None and candidate.agent_refused:
         return sentence(reply.reply)
+    if thread.node_id == COMMAND_THREAD:
+        # Answered in the pull request's own comment, which says why right above.
+        return "No change was made for it."
     # Why is said once, in the pull request's own comment (``comment.render_revision``).
     return "No change was made for this comment. The bot's comment on this pull request says why."
 
 
 def _addressing(count: int) -> str:
+    if count == 0:
+        return "Addressing what was added to the command."
     return f"Addressing {count} review {'comment' if count == 1 else 'comments'}."

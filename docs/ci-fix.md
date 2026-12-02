@@ -304,10 +304,18 @@ There are a few limits:
   changes, and the C unit tests it adds, are run. A PR with none, such as one
   that only touches product source, is not revised: the bot never pushes a
   change it could not run, and says so in each thread.
-- One revision takes up at most 20 threads, oldest first.
+- One revision takes up at most 20 threads, oldest first; what was added to
+  an `address` command takes one of those places. The threads left over are
+  taken up by the next run.
+- Every comment of a thread is shown to Claude, but only a member's is a
+  request: anyone can open a thread or reply in one, and a member's "+1"
+  under a stranger's comment does not make that comment the request. A
+  comment longer than 12,000 characters is taken up cut to that.
 - An attempt that fails, because the bot crashed or ran out of time, answers
   nothing and is tried once more. After two failed attempts the bot waits for
-  a new comment.
+  a new comment. A run that ended well counts for nothing against the
+  threads it left for the next; one that could not post a reply posts its
+  report, then fails, so that it counts.
 - Backport PRs are not covered, because their content is their source PRs'.
   Release PRs have a flow of their own
   ([Release notes](release-notes.md#applying-review-comments)).

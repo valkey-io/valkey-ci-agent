@@ -88,10 +88,11 @@ def render_revision(result: FixResult, count: int) -> str:
     Each thread has its own answer (``scripts/agent_fix/review.py``); this says
     what was pushed and what the bot checked.
     """
-    comments = f"{count} review {'comment' if count == 1 else 'comments'}"
+    comments = f"{count} review {'comment' if count == 1 else 'comments'}" if count else "what was added to the command"
     candidate = result.candidate
     if result.kind is ResultKind.PUSHED:
-        body = [f"Pushed {result.commit_sha} to this branch for {comments}. Each thread has its answer.", ""]
+        answered = " Each thread has its answer." if count else ""
+        body = [f"Pushed {result.commit_sha} to this branch for {comments}.{answered}", ""]
         checks = check_items(candidate.verification) if candidate is not None else []
         if checks:
             body += ["**What the bot checked**", "", *checks, ""]

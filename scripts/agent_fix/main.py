@@ -103,7 +103,7 @@ def _plan_review(
                 reason = f"{commenter} is not someone whose review the bot acts on here"
             else:
                 task, reason = review.revision_task(
-                    gh, repo, pull, authorize=authorized, asked=ThreadComment(commenter, hint),
+                    gh, repo, pull, authorize=authorized, asked=ThreadComment(commenter, hint, authorized=True),
                 )
     except Exception as exc:  # noqa: BLE001 - transient reads stay in the workflow logs
         logger.exception("Planning the review of #%s failed", pr_number)
@@ -117,9 +117,13 @@ def _plan_review(
 
 def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
     failure = plan.task.failure
-    # A revision answers in its threads too.
-    body = review.answer_threads(gh, plan.task, result) if plan.task.revision is not None else render_result(result)
-    return _report(gh, failure.repo_full_name, failure.pr_number, plan.comment_id, body, result.kind, result.summary)
+    revision = plan.task.revision is not None
+    body = review.report_body(plan.task, result) if revision else render_result(result)
+    record = _report(gh, failure.repo_full_name, failure.pr_number, plan.comment_id, body, result.kind, result.summary)
+    if revision:
+        # A revision answers in its threads too, once its report is up (``review.report_result``).
+        review.answer_threads(gh, plan.task, result)
+    return record
 
 
 def _report(

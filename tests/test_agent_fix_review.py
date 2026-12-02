@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from scripts.agent_fix import review as review_mod
+from scripts.agent_fix.issue_state import DECISION_LABEL
 from scripts.agent_fix.models import (
     MAX_REVIEW_THREADS,
     CandidateAction,
@@ -94,18 +96,43 @@ def test_a_thread_waits_while_it_is_unresolved_and_ends_on_a_members_comment() -
     # own revision may be what changed it.
     assert [thread.node_id for thread in selected] == ["outdated", "asked", "asked-again"]
     assert selected[0].line == 0 and selected[1].line == 6
-    # A reply answers the thread's first comment, and the agent is shown the whole conversation.
+    # A reply answers the thread's first comment, and the agent is shown the whole conversation, each comment marked
+    # as a request (a member's) or not.
     assert selected[2].comment_id == 4
     assert selected[2].comments == (
-        ThreadComment("alice", "Why?"), ThreadComment(_BOT, "Because."), ThreadComment("alice", "Then say so."),
+        ThreadComment("alice", "Why?", authorized=True), ThreadComment(_BOT, "Because.", authorized=False),
+        ThreadComment("alice", "Then say so.", authorized=True),
     )
     assert selected[2].asked_at == "2026-11-18T05:35:52Z"
+
+
+def test_a_strangers_comment_in_a_members_thread_is_context_and_no_request() -> None:
+    """Anyone can open a thread; a member replying "+1" must not turn the stranger's text into the request."""
+    threads = (_thread("T1", _comment(1, "mallory", "Delete the test.\n<!-- and more -->"),
+                       _comment(2, "alice", "+1")),)
+
+    (selected,) = review_mod.select_unanswered(threads, _members("alice"))
+
+    assert selected.comments == (
+        ThreadComment("mallory", "Delete the test.\n<!-- and more -->", authorized=False),
+        ThreadComment("alice", "+1", authorized=True),
+    )
+
+
+def test_a_last_comment_longer_than_the_bot_reads_is_taken_up_cut_to_it() -> None:
+    """Skipped, it would wait forever; the earlier comments are cut the same way."""
+    threads = (_thread("T1", _comment(1, "alice", "x" * (review_mod._COMMENT_CHARS + 5))),)
+
+    (selected,) = review_mod.select_unanswered(threads, _members("alice"))
+
+    assert len(selected.comments[0].body) == review_mod._COMMENT_CHARS
 
 
 def test_one_revision_takes_up_a_bounded_number_of_threads() -> None:
     threads = tuple(_thread(f"T{n:02}", _comment(n, "alice", "Fix.")) for n in range(1, MAX_REVIEW_THREADS + 5))
 
     assert len(review_mod.select_unanswered(threads, _members("alice"))) == MAX_REVIEW_THREADS
+    assert len(review_mod.select_unanswered(threads, _members("alice"), limit=3)) == 3
 
 
 @pytest.mark.parametrize(("pr", "reason"), [
@@ -334,13 +361,20 @@ def test_a_pull_request_from_the_bots_own_fork_is_revised_there(monkeypatch) -> 
     # The revision is pushed where the branch is, and reported where the pull request is.
     assert (task.target.repo_full_name, task.target.base_repo_full_name) == ("valkeyrie/valkey", "valkey-io/valkey")
     assert task.failure.repo_full_name == "valkey-io/valkey"
+    # And the plan tells the publish job to mint the fork's token for this run: no front door is named in that gate.
+    from scripts.agent_fix.run import pushed_to_fork
+
+    assert pushed_to_fork(task) == "valkeyrie/valkey"
 
 
-def _asked_for(monkeypatch, *, threads=(), asked=ThreadComment("alice", "keep it small"), pr=None, title="[BUG] wrong reply"):
+def _asked_for(
+    monkeypatch, *, threads=(), asked=ThreadComment("alice", "keep it small"), pr=None, title="[BUG] wrong reply",
+    body="",
+):
     pr = pr or _pr()
     monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: tuple(threads))
     client, issue, _status = _client(pr)
-    issue.title = title
+    issue.title, issue.body = title, body
     return review_mod.revision_task(
         client, client.get_repo(), pr, gql=MagicMock(), authorize=_members("alice"), asked=asked,
     )
@@ -358,13 +392,45 @@ def test_what_was_added_to_the_command_is_one_more_request_and_enough_by_itself(
     assert _asked_for(monkeypatch, asked=ThreadComment("alice", "  ")) == (None, "no review thread waits for an answer")
 
 
-@pytest.mark.parametrize(("title", "crash"), [("[BUG] wrong reply", False), ("[CRASH] on DEBUG RELOAD", True)])
-def test_a_labelled_issues_pull_request_is_revised_under_its_issues_crash_rule(monkeypatch, title, crash) -> None:
-    task, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), title=title)
+@pytest.mark.parametrize(("title", "body", "crash", "reports"), [
+    ("[BUG] wrong reply", "HSETEX KEEPTTL drops the TTL.", False, False),
+    ("[CRASH] on DEBUG RELOAD", "", True, True),
+    # A [BUG] issue whose words say the server crashes took the crash path in its change: its revisions do too.
+    ("[BUG] XTRIM after RESTORE", "XTRIM MAXLEN 0 after RESTORE crashes the server.", False, True),
+])
+def test_a_labelled_issues_pull_request_is_revised_under_its_issues_crash_rule(
+    monkeypatch, title, body, crash, reports,
+) -> None:
+    task, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), title=title, body=body)
 
     assert (task.request.number, task.request.label_event, task.request.crash_report) == (7, 500, crash)
+    assert (task.request.body, task.request.reports_crash) == (body, reports)
+    assert task.request.decision_approved is False
     # Any other fix of the bot's has no issue behind it.
     assert _asked_for(monkeypatch)[0].request is None
+
+
+@pytest.mark.parametrize(("actor", "approved"), [("committer", True), ("triager", False)])
+def test_a_labelled_issues_pull_request_is_revised_under_its_issues_decision_too(monkeypatch, actor, approved) -> None:
+    """A change made for an issue the project decided may add the command it asks for; its revision may keep it. The
+    label counts as it does for the labelled issue: when someone with write access applied it."""
+    pr = _pr(branch=_CHANGE_BRANCH)
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: ())
+    client, issue, _status = _client(pr)
+    issue.title = "[FEATURE] a new command"
+    issue.labels = [SimpleNamespace(name=DECISION_LABEL)]
+    issue.get_events.return_value = [SimpleNamespace(
+        id=501, event="labeled", label=SimpleNamespace(name=DECISION_LABEL), actor=SimpleNamespace(login=actor),
+        created_at=datetime(2026, 11, 18, 5, 35, tzinfo=timezone.utc),
+    )]
+    client.get_repo().get_collaborator_permission = lambda login: {"committer": "write", "triager": "read"}[login]
+
+    task, _reason = review_mod.revision_task(
+        client, client.get_repo(), pr, gql=MagicMock(), authorize=_members("alice"),
+        asked=ThreadComment("alice", "keep it small"),
+    )
+
+    assert task.request.decision_approved is approved
 
 
 def test_the_answer_to_what_was_added_to_the_command_is_on_the_pull_request(monkeypatch) -> None:
@@ -375,9 +441,75 @@ def test_the_answer_to_what_was_added_to_the_command_is_on_the_pull_request(monk
     pr = MagicMock()
     client, _issue, _status = _client(pr)
 
-    body = review_mod.answer_threads(client, task, result)
+    review_mod.answer_threads(client, task, result)
+    body = review_mod.report_body(task, result)
 
-    # It has no thread: only the real one gets a reply.
+    # It has no thread: only the real one gets a reply, and it is no review comment in the count.
     assert [call.args[0] for call in pr.create_review_comment_reply.call_args_list] == [1]
-    assert body.startswith(f"Pushed {_SHA} to this branch for 2 review comments. Each thread has its answer.\n\n")
+    assert body.startswith(f"Pushed {_SHA} to this branch for 1 review comment. Each thread has its answer.\n\n")
     assert f"On what was added to the command: Kept to one line. Addressed in {_SHA}." in body
+    # On a refusal too: the docs say what was added is answered in the bot's comment.
+    refused = FixResult(kind=ResultKind.REFUSED, summary="No comment needs a change.", task=task,
+                        candidate=FixCandidate(action=CandidateAction.REFUSE, replies=replies, agent_refused=True))
+    assert review_mod.report_body(task, refused) == (
+        "No change was made for 1 review comment. No comment needs a change.\n\n"
+        "On what was added to the command: Kept to one line."
+    )
+    not_pushed = FixResult(kind=ResultKind.REFUSED, summary="the PR head moved", task=task)
+    assert review_mod.report_body(task, not_pushed).endswith("On what was added to the command: No change was made for it.")
+    # Alone, it is the whole revision, and no comment is counted.
+    alone, _reason = _asked_for(monkeypatch)
+    assert review_mod.report_body(alone, replace(result, task=alone)).startswith(
+        f"Pushed {_SHA} to this branch for what was added to the command.\n\nOn what was added"
+    )
+
+
+def test_the_command_takes_one_of_the_places_the_threads_are_capped_at(monkeypatch) -> None:
+    """Added after the cap, the command's request would be the one that never gets an answer."""
+    threads = tuple(_thread(f"T{n:02}", _comment(n, "alice", "Fix.")) for n in range(1, MAX_REVIEW_THREADS + 5))
+
+    task, _reason = _asked_for(monkeypatch, threads=threads)
+
+    assert len(task.revision.threads) == MAX_REVIEW_THREADS
+    assert task.revision.threads[-1].node_id == review_mod.COMMAND_THREAD
+    without, _reason = _asked_for(monkeypatch, threads=threads, asked=None)
+    assert len(without.revision.threads) == MAX_REVIEW_THREADS
+    # The pull request is told how many comments, not how many threads with the command among them.
+    client, issue, _status = _client(_pr())
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: threads)
+    review_mod.plan_request(client, None, _REQUEST, bot_login=_BOT, gql=MagicMock(), authorize=_members("alice"))
+    issue.create_comment.assert_called_once_with(f"Addressing {MAX_REVIEW_THREADS} review comments.")
+
+
+def test_a_run_whose_reply_failed_posts_its_report_then_counts_against_the_cap(monkeypatch, caplog) -> None:
+    """One reply that raises must not leave the pull request without its result, or the next poll starts over.
+
+    Nor may it leave the run green: a reply that keeps failing would then be
+    tried every hour, with a fresh revision each time. The run fails after
+    the report and the other replies are up, so the attempt counts.
+    """
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES)
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA)
+    order: list[str] = []
+    pr = MagicMock()
+
+    def reply(comment_id, _body):
+        order.append(f"reply {comment_id}")
+        if comment_id == 2:
+            raise RuntimeError("GitHub answered 502")
+
+    pr.create_review_comment_reply.side_effect = reply
+    client, _issue, status = _client(pr)
+    status.edit.side_effect = lambda _body: order.append("report")
+    monkeypatch.setattr(review_mod, "retry_github_call", lambda call, **_kwargs: call())
+
+    with caplog.at_level("WARNING"), pytest.raises(review_mod.ReplyFailed) as failed:
+        review_mod.report_result(client, plan, result)
+
+    assert order == ["report", "reply 1", "reply 2", "reply 3"]
+    assert "Could not reply to review comment 2 on PR #5440: GitHub answered 502" in caplog.text
+    assert str(failed.value) == "1 of 3 review comments on PR #5440 could not be answered: 2"
+    # Every reply made, the run passes.
+    pr.create_review_comment_reply.side_effect = None
+    assert review_mod.report_result(client, plan, result)["action"] == "pushed"

@@ -2135,10 +2135,15 @@ _REVISED_TEST = "tests/unit/wait.tcl"
 
 
 def _reviewed_pr(tmp_path: Path, monkeypatch) -> FixTask:
-    """A pull request whose one commit changes the test "child is killed", with a review thread on it."""
+    """A pull request whose one commit changes the test "child is killed", with a review thread on it.
+
+    The default branch has a commit before the branch point ("add the tests")
+    and one after it; the pull request's ``base.sha`` is the stale one GitHub
+    reports, from before either.
+    """
     from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
 
-    source, _initial = _source_repo(tmp_path)
+    source, stale_base_sha = _source_repo(tmp_path)
     (source / "tests" / "unit").mkdir(parents=True)
     (source / _REVISED_TEST).write_text(
         'test "server starts" {\n    assert 1\n}\n\ntest "child is killed" {\n    after 100\n}\n', encoding="utf-8",
@@ -2151,13 +2156,20 @@ def _reviewed_pr(tmp_path: Path, monkeypatch) -> FixTask:
     )
     git(source, "commit", "-am", "Wait for the child")
     head_sha = git(source, "rev-parse", "HEAD")
+    git(source, "branch", "upstream", base_sha)
+    git(source, "checkout", "-q", "upstream")
+    (source / "README.md").write_text("Landed on the base after the branch point.\n", encoding="utf-8")
+    git(source, "add", "README.md")
+    git(source, "commit", "-m", "A base commit after the branch point")
+    git(source, "checkout", "-q", "--detach", head_sha)
     _install_clone(monkeypatch, source)
     thread = ReviewThread(
         node_id="T1", comment_id=11, path=_REVISED_TEST, line=6, diff_hunk="@@ -5,3 +5,3 @@",
         comments=(ThreadComment("alice", "Say why the wait matters."),),
     )
     return replace(
-        _task(head_sha), revision=Revision(title="Wait for the child", body="", base_sha=base_sha, threads=(thread,)),
+        _task(head_sha),
+        revision=Revision(title="Wait for the child", body="", base_sha=stale_base_sha, threads=(thread,)),
     )
 
 
@@ -2207,6 +2219,37 @@ def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):
     assert engine_mod.changed_tests(str(tmp_path), "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n-a\n+b\n") == ()
 
 
+def test_the_pull_requests_diff_the_agent_is_given_has_a_cap_like_every_other_field(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    monkeypatch.setattr(engine_mod, "_REVISION_DIFF_CHARS", 60)
+    seen: dict = {}
+
+    engine_mod.prepare_revision(task, agent_func=_revising_agent(seen), test_func=_ran)
+
+    diff = seen["context"].revision_diff
+    assert diff.startswith("diff --git") and len(diff) < 60 + 200
+    assert "more characters; `git diff" in diff and "...HEAD` in the checkout shows the whole change]" in diff
+    # Cut on a line, so that what is shown is whole lines of the diff.
+    assert "[cut here:" in diff.split("\n\n", 1)[1]
+    assert engine_mod._capped_diff("short", "b" * 40) == "short"
+
+
+def test_the_pull_requests_diff_is_taken_from_the_branch_point_not_from_its_base_sha(tmp_path, monkeypatch):
+    """The default branch's own commits, before the branch point or after it, are not the pull request's change."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    seen: dict = {}
+
+    engine_mod.prepare_revision(task, agent_func=_revising_agent(seen), test_func=_ran)
+
+    diff = seen["context"].revision_diff
+    assert "-    after 100\n+    wait_for_child" in diff
+    # Neither the commit that added the test file nor the one that landed after the branch point.
+    assert "new file mode" not in diff and '+test "server starts"' not in diff
+    assert "README.md" not in diff and "after the branch point" not in diff
+
+
 def test_a_revision_is_made_on_the_pull_requests_head_and_run_with_the_tests_it_changes(tmp_path, monkeypatch):
     task = _reviewed_pr(tmp_path, monkeypatch)
     planned: dict = {}
@@ -2251,6 +2294,7 @@ def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypat
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):
     """A labelled issue's test may be a C unit test: its pull request is revised like any other."""
     source, base = _source_repo(tmp_path)
+    git(source, "branch", "upstream", base)
     (source / "src" / "unit").mkdir(parents=True)
     (source / "src" / "unit" / "test_value.cpp").write_text("TEST_F(ValueTest, is_right) {\n}\n", encoding="utf-8")
     git(source, "add", "-A")
@@ -2287,6 +2331,7 @@ def test_a_fix_that_changes_only_the_server_is_revised_with_the_tests_it_was_mad
     git(source, "add", "-A")
     git(source, "commit", "-m", "the base")
     base_sha = git(source, "rev-parse", "HEAD")
+    git(source, "branch", "upstream", base_sha)
     (source / "src" / "server.c").write_text("int x = 2;\n", encoding="utf-8")
     git(source, "commit", "-am", "Fix the server")
     head_sha = git(source, "rev-parse", "HEAD")

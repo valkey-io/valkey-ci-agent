@@ -395,7 +395,9 @@ def revise(
     revision = task.revision
     if revision is None:
         raise ValueError("only a task with review comments is a revision")
-    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", f"{revision.base_sha}...HEAD")
+    # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
+    base = branch_point(repo_dir)
+    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
     tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, diff), *added_tests(diff)))))
     # A fix that changes only the server names no test of its own: the tests
     # it was made for (a detector issue's) stand in.
@@ -412,7 +414,7 @@ def revise(
     loops = plan.loops
     logger.info("Verification plan: %s", plan.command(loops))
     context = FixContext(
-        revision_diff=diff,
+        revision_diff=_capped_diff(diff, base),
         revision_threads=review_threads_json(revision),
         verification=" ".join([
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the tests this "
@@ -434,6 +436,21 @@ def revise(
     return replace(candidate, replies=tuple(
         replace(reply, addressed=reply.addressed and patched) for reply in candidate.replies if reply.node_id in shown
     ))
+
+
+# The most of the pull request's own diff the agent is given, as every other field has its cap.
+_REVISION_DIFF_CHARS = 120_000
+
+
+def _capped_diff(diff: str, base_sha: str) -> str:
+    """``diff`` cut to ``_REVISION_DIFF_CHARS``, saying so and where the whole is: the checkout has it."""
+    if len(diff) <= _REVISION_DIFF_CHARS:
+        return diff
+    return (
+        diff[:_REVISION_DIFF_CHARS].rsplit("\n", 1)[0]
+        + f"\n\n[cut here: {len(diff) - _REVISION_DIFF_CHARS:,} more characters; `git diff {base_sha[:12]}...HEAD` in the "
+        "checkout shows the whole change]\n"
+    )
 
 
 def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
@@ -737,6 +754,14 @@ def _establish(
         guide=guide,
     )
     return context, plan
+
+
+def branch_point(repo_dir: str) -> str:
+    """The commit of the default branch that the checked-out pull request's change starts from."""
+    default_ref = default_branch_ref(repo_dir)
+    if not default_ref:
+        raise RuntimeError("the checkout has no default branch to take the pull request's change from")
+    return git_output(repo_dir, "merge-base", default_ref, "HEAD").strip()
 
 
 def _can_port(task: FixTask, repo_dir: str) -> bool:

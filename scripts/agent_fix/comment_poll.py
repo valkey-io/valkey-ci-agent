@@ -393,9 +393,14 @@ def main() -> int:
             dispatch=dispatch,
             claim=claim_via_status,
         )
-        return commands + review_poll.poll_once(
-            gh, gql, agent_gh, target_repo=target_repo, agent_repo=agent_repo, dispatch=dispatch_review,
-        )
+        try:
+            revisions = review_poll.poll_once(
+                gh, gql, agent_gh, target_repo=target_repo, agent_repo=agent_repo, dispatch=dispatch_review,
+            )
+        except Exception as exc:  # noqa: BLE001 - the commands are dispatched; the review pass is tried again next pass
+            logger.warning("The review pass failed after the commands were dispatched: %s", exc)
+            revisions = 0
+        return commands + revisions
 
     try:
         results = run_poll_loop(

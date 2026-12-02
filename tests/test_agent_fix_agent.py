@@ -720,7 +720,7 @@ def test_a_revision_is_asked_for_with_the_pull_request_and_its_threads_not_a_job
     assert seen["files"]["pull-request.md"] == "# Wait for the child\n\nThe test raced the fork.\n"
     assert json.loads(seen["files"]["review-threads.json"]) == [{
         "thread": "T1", "path": "tests/unit/wait.tcl", "line": 6, "diff_hunk": "@@ -5 +5 @@",
-        "conversation": [{"author": "alice", "body": "Say why the wait matters."}],
+        "conversation": [{"author": "alice", "authorized": False, "body": "Say why the wait matters."}],
     }]
     # One answer a thread, and a commit subject of its own when the agent gives none.
     assert candidate.replies == (ThreadReply("T1", True, "Added the reason."),)

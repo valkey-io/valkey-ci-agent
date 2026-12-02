@@ -29,9 +29,9 @@ def _thread(asked_at: str = _ASKED) -> ReviewThread:
     )
 
 
-def _run(number: int, *, status: str = "completed", created: str = "2026-11-18T06:00:00+00:00"):
+def _run(number: int, *, status: str = "completed", created: str = "2026-11-18T06:00:00+00:00", conclusion="failure"):
     return SimpleNamespace(
-        display_title=review_poll.run_title(_REPO, number), status=status,
+        display_title=review_poll.run_title(_REPO, number), status=status, conclusion=conclusion if status == "completed" else None,
         created_at=datetime.fromisoformat(created),
     )
 
@@ -47,7 +47,7 @@ def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: not_revisable)
     monkeypatch.setattr(review_poll.review, "unanswered_threads", lambda *_args, **_kwargs: threads)
-    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo: list(runs))
+    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: list(runs))
     started: list[tuple[str, int]] = []
     target = MagicMock()
     target.get_repo.return_value = SimpleNamespace(default_branch="unstable", get_pull=lambda number: number)
@@ -87,6 +87,26 @@ def test_a_request_is_tried_a_bounded_number_of_times(monkeypatch) -> None:
     # Attempts are counted from the newest comment: a maintainer who replies again is heard again.
     later = _thread("2026-11-19T00:00:00Z")
     assert _poll(monkeypatch, threads=(_thread(), later), runs=(failed,) * MAX_FAILED_ATTEMPTS) == [(_REPO, 5440)]
+    # A run that ended well answered what it took up: the threads it left, past the cap, are not parked by it.
+    answered, cancelled = _run(5440, conclusion="success"), _run(5440, conclusion="cancelled")
+    assert _poll(monkeypatch, runs=(answered,) * (MAX_FAILED_ATTEMPTS + 1)) == [(_REPO, 5440)]
+    assert _poll(monkeypatch, runs=(answered, cancelled, failed)) == []
+
+
+def test_a_pull_requests_runs_are_read_from_the_day_before_its_newest_comment() -> None:
+    """Read as the newest 100 of the workflow, a busy pull request's attempts fall out and its cap resets."""
+    workflow = MagicMock()
+    workflow.get_runs.return_value = iter([_run(5440)])
+    agent = MagicMock()
+    agent.get_repo.return_value.get_workflow.return_value = workflow
+
+    runs = review_poll._recent_runs(agent, "valkey-io/valkey-ci-agent", since=_ASKED)
+
+    assert len(runs) == 1
+    workflow.get_runs.assert_called_once_with(created=">=2026-11-17")
+    # An unreadable time reads every run, as the count does.
+    review_poll._recent_runs(agent, "valkey-io/valkey-ci-agent", since="not a time")
+    assert workflow.get_runs.call_args_list[-1].kwargs == {}
 
 
 def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypatch) -> None:
@@ -99,7 +119,7 @@ def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypat
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: "")
     monkeypatch.setattr(review_poll.review, "unanswered_threads", unanswered)
-    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo: [])
+    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: [])
     started: list[int] = []
 
     review_poll.poll_once(
@@ -121,7 +141,7 @@ def test_the_dispatch_names_only_the_pull_request() -> None:
 
 
 def test_a_timestamp_that_cannot_be_read_counts_every_run() -> None:
-    naive = SimpleNamespace(display_title="", status="completed", created_at=datetime(2026, 11, 18, 6))
+    naive = SimpleNamespace(display_title="", status="completed", conclusion="failure", created_at=datetime(2026, 11, 18, 6))
 
     assert review_poll.why_not_started((_thread("not a time"),), [naive] * MAX_FAILED_ATTEMPTS)
 

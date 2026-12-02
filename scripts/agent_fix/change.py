@@ -64,6 +64,7 @@ from scripts.agent_fix.engine import (
     _run,
     _verify_with_plan,
     added_tests,
+    branch_point,
     changed_lines,
     checkout,
     full_guide,
@@ -99,7 +100,6 @@ from scripts.ai.runtime import discard_kept_sessions
 from scripts.common.proc import (
     EmptyPatch,
     build_approved_patch,
-    default_branch_ref,
     git_output,
     git_paths,
     run_git,
@@ -304,7 +304,7 @@ def prepare_own_fix(
     def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
         if candidate.action is not CandidateAction.PATCH:
             return ""
-        base = _branch_point(repo_dir)
+        base = branch_point(repo_dir)
         added = tuple(
             path for path in git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base, "HEAD")
             if is_test_path(path)
@@ -710,14 +710,6 @@ def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
     ]
 
 
-def _branch_point(repo_dir: str) -> str:
-    """The commit of the default branch that the checked-out pull request's change starts from."""
-    default_ref = default_branch_ref(repo_dir)
-    if not default_ref:
-        raise RuntimeError("the checkout has no default branch to take the pull request's change from")
-    return git_output(repo_dir, "merge-base", default_ref, "HEAD").strip()
-
-
 def _fails_without(
     repo_dir: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, checks: list[str],
 ) -> str:
@@ -728,7 +720,7 @@ def _fails_without(
     the default branch to the working tree, is taken out for the runs and put
     back after them.
     """
-    base = _branch_point(repo_dir)
+    base = branch_point(repo_dir)
     paths = tuple(
         path for path in git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base)
         if not is_test_path(path)

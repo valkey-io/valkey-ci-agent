@@ -210,8 +210,9 @@ def test_an_address_command_is_planned_as_a_revision_with_what_was_added_to_it(r
     plan = review.plan()
 
     assert plan == FixPlan(front_door=FrontDoor.PR, task=_task(), comment_id=7)
-    # What the maintainer added is one more request to answer, and whose word counts is decided once.
-    assert review.seen["asked"] == ThreadComment("alice", "keep it small")
+    # What the maintainer added is one more request to answer (the gate passed its author), and whose word counts
+    # is decided once.
+    assert review.seen["asked"] == ThreadComment("alice", "keep it small", authorized=True)
     assert review.seen["authorize"]("alice") and not review.seen["authorize"]("mallory")
     assert review.posted == [] and review.reacted == []
 
@@ -257,9 +258,14 @@ def test_a_review_that_cannot_be_read_stays_in_the_workflow(review, monkeypatch)
 def test_a_revisions_result_is_answered_in_its_threads_and_on_the_pull_request(wired, monkeypatch) -> None:
     task = replace(_task(), revision=Revision(title="t", body="", base_sha="b" * 40, threads=()))
     result = FixResult(kind=ResultKind.PUSHED, summary="pushed", task=task, commit_sha="c" * 40)
-    monkeypatch.setattr(main_mod.review, "answer_threads", lambda _gh, answered, _result: f"answered {answered is task}")
+    order = []
+    monkeypatch.setattr(main_mod.review, "report_body", lambda answered, _result: f"report {answered is task}")
+    monkeypatch.setattr(main_mod.review, "answer_threads", lambda _gh, answered, _result: order.append(f"answered {answered is task}"))
+    wired.posted.clear()
 
     report = main_mod.report_result(MagicMock(), FixPlan(front_door=FrontDoor.PR, task=task, comment_id=7), result)
 
     assert report["action"] == "pushed"
-    assert wired.posted == [("valkey-io/valkey", 42, "answered True")] and wired.reacted == [(7, ResultKind.PUSHED)]
+    # The report is up before the threads are answered, as on the review front door.
+    assert wired.posted == [("valkey-io/valkey", 42, "report True")] and wired.reacted == [(7, ResultKind.PUSHED)]
+    assert order == ["answered True"]
