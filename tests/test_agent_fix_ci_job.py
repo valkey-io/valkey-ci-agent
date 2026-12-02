@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from scripts.agent_fix import ci_job
-from scripts.agent_fix.ci_job import Checkout, JobCommands, JobSpec, SetupFailure, Step, Unsupported
+from scripts.agent_fix.ci_job import ActionStep, Checkout, JobCommands, JobSpec, Step, Unsupported
 
 # Valkey's own workflows, as of unstable 0704408 (2026-10).
 FIXTURES = Path(__file__).parent / "fixtures" / "valkey_workflows"
@@ -190,27 +190,55 @@ _CHECKED = DAILY.replace(
 )
 
 
-def test_a_job_that_failed_in_a_setup_step_before_its_tests_is_a_setup_failure():
-    with pytest.raises(SetupFailure, match="setup step `check allocator`, before its tests") as raised:
-        _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step="check allocator")
-    assert not isinstance(raised.value, Unsupported)  # the bot's runner is no fallback
+_LIBBACKTRACE_BUILD = "cd libbacktrace && ./configure && make && sudo make install"
+
+
+def test_a_job_that_failed_in_a_setup_step_is_fixed_from_that_step_on():
+    """7.2's weekly run of unstable's job: make passed, `check allocator` failed. The fix has to make it pass."""
+    commands = _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step="check allocator").commands
+
+    assert commands.failed_step == "check allocator"
+    # From the earlier of the failed step and make, to the end of the setup: a fix needs the rebuild.
+    assert commands.build == "make MALLOC=system-jemalloc\nldd src/valkey-server | grep libjemalloc"
+    assert commands.runtest == "./runtest --accurate --dump-logs"
+
+
+def test_a_step_before_make_that_failed_is_replayed_with_make_and_what_follows():
     # A step without a name, as GitHub names it in the run's jobs.
-    with pytest.raises(SetupFailure):
-        _resolve(_CHECKED, "test-ubuntu-jemalloc",
-                 failed_step="Run cd libbacktrace && ./configure && make && sudo make install")
+    commands = _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=f"Run {_LIBBACKTRACE_BUILD}").commands
+
+    assert commands.failed_step == _LIBBACKTRACE_BUILD
+    assert commands.build == f"{_LIBBACKTRACE_BUILD}\nmake MALLOC=system-jemalloc\nldd src/valkey-server | grep libjemalloc"
 
 
 @pytest.mark.parametrize("failed_step", [
-    "make",  # a build break is what the fix is for
+    "Install libbacktrace",  # a checkout
+    "Run actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",  # the job's own, unnamed
+    "Upload test failures",  # the repository's own action, after the tests
+])
+def test_a_job_that_failed_in_an_action_step_has_nothing_to_fix(failed_step):
+    with pytest.raises(ActionStep, match=f"step `{failed_step}`, which runs an action") as raised:
+        _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=failed_step)
+    assert not isinstance(raised.value, Unsupported)  # the bot's runner is no fallback
+
+
+def test_a_build_break_is_fixed_from_make_to_the_end_of_the_setup():
+    commands = _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step="make").commands
+
+    assert commands.failed_step == "make"
+    assert commands.build == "make MALLOC=system-jemalloc\nldd src/valkey-server | grep libjemalloc"
+
+
+@pytest.mark.parametrize("failed_step", [
     "test",  # the tests: the failure is in the job log
     "backward compatibility tests with OSS Redis 7.0",
-    "Upload test failures",  # after the tests, never replayed
     "",  # the front door does not know the step
+    "prep",  # a step the run skipped
 ])
-def test_a_failure_anywhere_but_a_setup_step_resolves_as_before(failed_step):
-    assert _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=failed_step).commands.build == (
-        "make MALLOC=system-jemalloc"
-    )
+def test_a_failure_outside_the_setup_leaves_the_build_as_the_make_step(failed_step):
+    commands = _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=failed_step).commands
+
+    assert commands.failed_step == "" and commands.build == "make MALLOC=system-jemalloc"
 
 
 _MATRIX = DAILY.replace(
@@ -512,9 +540,10 @@ def test_a_skipped_test_steps_setup_is_not_hoisted():
 # --- the setup driver ---------------------------------------------------------
 
 
-def _spec(*steps: Step, env: dict[str, str] | None = None) -> JobSpec:
+def _spec(*steps: Step, env: dict[str, str] | None = None, failed_step: str = "") -> JobSpec:
     return JobSpec(job_id="j", name="j", runs_on="ubuntu-latest", container="", timeout_minutes=10,
-                   env=env or {}, steps=steps, checkout=None, commands=JobCommands("make", "./runtest"))
+                   env=env or {}, steps=steps, checkout=None,
+                   commands=JobCommands("make", "./runtest", failed_step=failed_step))
 
 
 def _drive(tmp_path: Path, spec: JobSpec, *, path: str = "") -> subprocess.CompletedProcess[str]:
@@ -569,15 +598,33 @@ def test_the_setup_stops_at_the_first_failing_step_and_names_it(tmp_path):
 
 
 def test_a_failing_build_step_is_the_failure_to_fix_not_the_end_of_setup(tmp_path):
-    """A job that broke in make (a compile error) is what a build fix is for."""
+    """A job that broke in make (a compile error) is what a build fix is for; so is one whose step is not known."""
     spec = _spec(Step("make", "echo compiling\nfalse"), Step("after", "echo after"))
 
     result = _drive(tmp_path, spec)
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
-        "compiling", "::warning::The job's build failed with exit status 1; the fix starts from that", "after",
+        "compiling", "::warning::The job's step 'make' failed with exit status 1; the fix starts from that", "after",
     ]
+
+
+def test_the_step_the_job_failed_in_is_tolerated_and_the_setup_goes_on(tmp_path):
+    """7.2's `check allocator` failed upstream: its failure here is the one to fix, and testprep still runs."""
+    spec = _spec(Step("make", "echo built"), Step("check allocator", "echo no jemalloc >&2\nfalse"),
+                 Step("testprep", "echo certs"), failed_step="check allocator")
+
+    result = _drive(tmp_path, spec)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "built", "::warning::The job's step 'check allocator' failed with exit status 1; the fix starts from that",
+        "certs",
+    ]
+    assert result.stderr == "no jemalloc\n"
+    # Only that step: a make break in a job that failed elsewhere is the replay's own failure.
+    broken = _spec(Step("make", "false"), Step("check allocator", "true"), failed_step="check allocator")
+    assert _drive(tmp_path, broken).returncode == 1
 
 
 @pytest.mark.parametrize(("shell", "passes"), [

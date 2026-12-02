@@ -19,8 +19,12 @@ runs repeat. Anything this module does not follow exactly (a step of another kin
 reads secrets or another step's outputs, a matrix it cannot enumerate) raises
 :class:`Unsupported`: then no job can host the fix, which is prepared on the
 bot's own runner instead. A job is never run in a way GitHub would not run it.
-A job whose own failure was in one of those setup steps has no test failure
-to fix (:class:`SetupFailure`): the fix is refused instead.
+
+The step the job failed in is the failure to fix, whichever it is: a test
+step's failure is in the job log, and a setup step's (``make``, or a check or
+an install before the tests) is tolerated by the replay and is what the fix
+has to make pass (``JobCommands.build``). A step that runs an action rather
+than the repository's code (``uses:``) leaves nothing to fix (:class:`ActionStep`).
 """
 
 from __future__ import annotations
@@ -43,11 +47,10 @@ class Unsupported(ValueError):
     """The workflow does something a fix job cannot repeat exactly."""
 
 
-class SetupFailure(ValueError):
-    """The job failed in one of its setup steps, before its tests: there is no test failure to fix.
+class ActionStep(ValueError):
+    """The job failed in a step that runs an action (``uses:``), not the repository's code: nothing to fix.
 
-    Not :class:`Unsupported`: the bot's own runner could not fix it either,
-    and replaying the setup would only fail the same step again.
+    Not :class:`Unsupported`: the bot's own runner could not fix it either.
     """
 
 
@@ -59,12 +62,18 @@ class JobCommands:
     without the job's own test selection, and its ``make test-unit`` line.
     """
 
+    # The job's ``make`` step; when the job failed in a setup step, its setup
+    # from the earlier of that step and ``make`` to the end: what the fix has
+    # to make pass, after which the pull request's own CI runs the tests.
     build: str
     runtest: str
     moduleapi: str = ""
     # Its ``make test-unit`` line, with the job's own test arguments
     # (``accurate=1``) and make variables; "" when it runs none.
     unittest: str = ""
+    # The setup step the job failed in, as the fix job replays it; "" when
+    # the failure is in a test step, after the tests, or not known.
+    failed_step: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,11 +127,10 @@ def resolve(
     is unknown, and reading it is :class:`Unsupported`.
 
     ``failed_step`` is the job's first failed step, as GitHub names it, when
-    the run's jobs snapshot told it. One of the setup steps the fix job
-    replays, other than ``make``, is :class:`SetupFailure`: a build break is
-    what the fix is for, and a test failure is found in the job log, but a
-    failed install or check before the tests is the workflow's or the
-    branch's, and the replay would stop at the same step.
+    the run's jobs snapshot told it. A setup step the fix job replays is
+    the failure to fix (``JobCommands.failed_step``); a step that runs an
+    action is :class:`ActionStep`. Unknown, the job's ``make`` step is taken
+    to be what failed in its setup, if anything did.
     """
 
     def github(job_id: str) -> dict[str, Any]:
@@ -164,16 +172,7 @@ def resolve(
     job_id, job, entry = found[0]
     context = {"github": github(job_id), "inputs": {}, "matrix": entry}
     workflow_env = _env(workflow.get("env"), context)
-    spec = _spec(job_id, job_name, job, {**context, "env": workflow_env})
-    # GitHub names a step without a name "Run <its first line>"; _label leaves "Run " out.
-    if failed_step and any(
-        failed_step in (step.name, f"Run {step.name}") for step in spec.steps if step.name != "make"
-    ):
-        raise SetupFailure(
-            f"the job failed in its setup step `{failed_step}`, before its tests. That step is the "
-            "workflow's or the branch's to fix, not a test failure the bot fixes"
-        )
-    return spec
+    return _spec(job_id, job_name, job, {**context, "env": workflow_env}, failed_step)
 
 
 # --- the matrix, and the job's display name -----------------------------------
@@ -234,7 +233,7 @@ _CHECKOUT_KEYS = {"name", "id", "if", "uses", "with"}
 _SHELLS = ("", "bash", "sh")
 
 
-def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any]) -> JobSpec:
+def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any], failed_step: str = "") -> JobSpec:
     """``job``'s instance named ``name``; ``context`` has its matrix entry and the workflow's env."""
     unknown = set(job) - _JOB_KEYS
     if unknown:
@@ -253,6 +252,11 @@ def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any]) 
         raise Unsupported("the job has no steps")
     if any("run" in (step.get("with") or {}) for step in steps):
         raise Unsupported("the job runs its tests in a VM")
+    if failed_step and any("uses" in step and _is_named(step, failed_step) for step in steps):
+        raise ActionStep(
+            f"the job failed in its step `{failed_step}`, which runs an action, not the repository's code; "
+            "there is nothing for a fix to change"
+        )
     first_test = next((index for index, step in enumerate(steps) if _suite(_script(step))), None)
     if first_test is None:
         raise Unsupported("the job runs no tests")
@@ -280,6 +284,11 @@ def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any]) 
         raise Unsupported(f"the job has {main_checkouts} main and {len(checkouts)} other checkouts")
     if builds[0] not in steps[:first_test] or not any(item.name == "make" for item in setup):
         raise Unsupported("the job's make step does not run before its tests")
+    # The setup the fix has to make pass: the make step, or, when the job
+    # failed in its setup, from the earlier of the failed step and make on.
+    make_index = next(index for index, item in enumerate(setup) if item.name == "make")
+    failed = next((index for index, item in enumerate(setup) if _is_named(item, failed_step)), None)
+    replayed = setup[min(failed, make_index):] if failed is not None else [setup[make_index]]
     # A test step that also sets up (installs Tcl, builds the test modules)
     # keeps that setup: the agent's own runs need it just as the job's tests do.
     # Any other script between the tests is setup the fix would not replay,
@@ -301,7 +310,6 @@ def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any]) 
     unittest = _suite_command(tests, "unittest", "make test-unit")
     if not (runtest or moduleapi or unittest):
         raise Unsupported("the job has no single test command for a suite the bot runs")
-    make = _step(builds[0], context)
     checkout = checkouts[0] if checkouts else None
     # The fix job reads these as workflow outputs, one line each.
     if any("\n" in text for text in (name, runs_on, container, *(astuple(checkout) if checkout else ()))):
@@ -316,10 +324,12 @@ def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any]) 
         steps=tuple(setup),
         checkout=checkout,
         commands=JobCommands(
-            build=_build_command({**env, **make.env}, make.run),
+            # A step that is only system setup (an install) has no line of its own here.
+            build="\n".join(filter(None, (_build_command({**env, **step.env}, step.run) for step in replayed))),
             runtest=runtest,
             moduleapi=moduleapi,
             unittest=unittest,
+            failed_step=setup[failed].name if failed is not None else "",
         ),
     )
 
@@ -383,6 +393,16 @@ def _rendered_run(step: dict[str, Any], context: dict[str, Any]) -> str:
 
 def _label(step: dict[str, Any]) -> str:
     return str(step.get("name") or step.get("uses") or _script(step).strip().split("\n")[0])
+
+
+def _is_named(step: Any, name: str) -> bool:
+    """Whether GitHub's name for ``step`` (a workflow step, or a :class:`Step`) is ``name``.
+
+    A step without a name is "Run <its first line>" (or "Run <its action>")
+    in the run's jobs; ``_label`` leaves "Run " out.
+    """
+    label = step.name if isinstance(step, Step) else _label(step)
+    return bool(name) and name in (label, f"Run {label}")
 
 
 # --- the job's build and test commands ----------------------------------------
@@ -600,9 +620,9 @@ agent_fix_step() {
     exec ${agent_fix_shell} "${agent_fix_script}"
   )
   agent_fix_status=$?
-  if [ "${agent_fix_status}" -ne 0 ] && [ "${agent_fix_name}" = make ]; then
-    # A build break is a failure to fix: the fix is checked by building again.
-    echo "::warning::The job's build failed with exit status ${agent_fix_status}; the fix starts from that"
+  if [ "${agent_fix_status}" -ne 0 ] && [ "${agent_fix_name}" = "${agent_fix_failed_step}" ]; then
+    # The step the job failed in is the failure to fix: the fix is checked by running it again.
+    echo "::warning::The job's step '${agent_fix_name}' failed with exit status ${agent_fix_status}; the fix starts from that"
   elif [ "${agent_fix_status}" -ne 0 ]; then
     echo "::error::The job's setup step '${agent_fix_name}' failed with exit status ${agent_fix_status}"
     exit "${agent_fix_status}"
@@ -620,10 +640,12 @@ _SHELL_COMMANDS = {"": "${agent_fix_default}", "bash": "bash --noprofile --norc 
 def setup_script(spec: JobSpec) -> str:
     """A POSIX ``sh`` script that runs ``spec``'s setup steps as GitHub runs them, in the job's env.
 
-    It stops at the first step that fails, naming it, except the job's
-    ``make`` step: a build break is what the fix is for.
+    It stops at the first step that fails, naming it, except the step the
+    job itself failed in (its ``make`` step, when that is not known): that
+    failure is what the fix is for.
     """
     lines = [_DRIVER.replace("@TITLE@", f"The setup steps of {spec.name}.").rstrip("\n"), ""]
+    lines += [f"agent_fix_failed_step={_quoted(spec.commands.failed_step or 'make')}"]
     lines += [f"export {name}={_quoted(item)}" for name, item in spec.env.items()]
     for index, step in enumerate(spec.steps, 1):
         delimiter = _delimiter(step.run)

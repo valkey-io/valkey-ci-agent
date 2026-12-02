@@ -157,7 +157,7 @@ class Failure:
     # the default branch's jobs on each of them.
     workflow_sha: str = ""
     # The job's first failed step, as GitHub names it, or "" when the front
-    # door does not know it. A setup step before the tests is refused, not fixed.
+    # door does not know it: the step whose failure the fix is for.
     failed_step: str = ""
 
     @property

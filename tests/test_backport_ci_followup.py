@@ -727,7 +727,7 @@ def test_the_plan_for_a_weekly_failure_replays_the_scheduled_job_on_the_sweep_he
     assert task.target.branch == "agent/backport/sweep/9.0" and task.target.expected_sha == _HEAD
 
 
-def test_the_plan_carries_the_jobs_failed_step_for_the_resolver_to_refuse_a_setup_failure(monkeypatch) -> None:
+def test_the_plan_carries_the_jobs_failed_step_for_the_fix_to_start_from(monkeypatch) -> None:
     """7.2's test-ubuntu-system-jemalloc-tls-no-tls failed in `check allocator`, before its tests (run 46738403527)."""
     job = FailedJob("run-daily-for-release-branches (9.0) / test-ubuntu-system-jemalloc-tls-no-tls", id=75,
                     failed_step="check allocator")

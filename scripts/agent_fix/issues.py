@@ -758,6 +758,7 @@ def _plan_occurrence(
             job_name=job.name,
             description=description,
             other_failed_jobs=other_jobs,
+            failed_step=job.failed_step,
         ),
     )
     return FixPlan(front_door=FrontDoor.ISSUE, task=task, issue=failure)
