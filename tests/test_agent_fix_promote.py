@@ -47,7 +47,10 @@ def _repos(*reports):
         created.append(kwargs)
         return SimpleNamespace(number=5000 + len(created))
 
-    source = SimpleNamespace(full_name="valkey-io/private-reports", get_issues=get_issues)
+    source = SimpleNamespace(
+        full_name="valkey-io/private-reports", get_issues=get_issues,
+        get_issue=lambda number: next(report for report in reports if report.number == number),
+    )
     target = SimpleNamespace(full_name="valkey-io/valkey", create_issue=create_issue)
     return source, target, created, asked
 
@@ -84,7 +87,7 @@ def test_no_more_are_published_in_a_run_than_the_cap_oldest_first():
 
 
 @pytest.mark.parametrize(("report", "why"), [
-    (_report(1, labels=("impact:security",)), "it is also labelled a vulnerability"),
+    (_report(1, labels=("impact:security",)), "it is labelled a vulnerability"),
     (_report(1, labels=("duplicate",)), "it is a duplicate"),
     (_report(1, labels=("status:pr-open",)), "a fix is already open"),
     (_report(1, labels=("status:needs-release",)), "a fix is already merged"),
@@ -100,6 +103,22 @@ def test_a_report_that_is_not_for_publishing_stays_private_and_takes_no_place_un
 
     assert decisions == [promote.Decision(1, "skipped", why), promote.Decision(2, "published", "valkey-io/valkey#5001")]
     assert len(created) == 1 and len(report.comments) <= 1
+
+
+@pytest.mark.parametrize(("labels", "why"), [
+    (("impact:bug", "impact:security"), "it is labelled a vulnerability"),
+    (("impact:security",), "it is no longer labelled a bug"),
+])
+def test_a_report_labelled_a_vulnerability_after_the_listing_is_never_published(labels, why):
+    listed, relabelled = _report(1), _report(1)
+    relabelled.labels = [SimpleNamespace(name=name) for name in labels]
+    source, target, created, _asked = _repos(listed)
+    source.get_issue = lambda _number: relabelled
+
+    decisions = promote.promote(source, target, bot_login=_BOT, max_issues=5)
+
+    assert decisions == [promote.Decision(1, "skipped", why)]
+    assert created == [] and listed.comments == []
 
 
 def test_a_link_to_another_private_report_does_not_make_a_report_public_already():

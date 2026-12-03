@@ -64,11 +64,12 @@ first, as issues in `valkey-io/valkey` with `needs-agent-fix` already on them
 was classed a bug where it was made, and that stands in for a committer's
 label. It stands only on an issue the bot itself wrote and labelled.
 
-A report stays private while it is also labelled `impact:security`, is a
-`duplicate`, already has a fix open or merged (`status:pr-open`,
-`status:needs-release`), came in by mail (`email`: its text is a reporter's
-own letter), already names a public issue or pull request, or holds what looks
-like a credential.
+A report labelled `impact:security` is never published, whatever else it is
+labelled: its labels are read again right before it would go public. A report
+also stays private while it is a `duplicate`, already has a fix open or merged
+(`status:pr-open`, `status:needs-release`), came in by mail (`email`: its text
+is a reporter's own letter), already names a public issue or pull request, or
+holds what looks like a credential.
 
 The public issue has the report's text without what belongs to the private
 repository: who reported it, mail addresses, the lines about the archive it

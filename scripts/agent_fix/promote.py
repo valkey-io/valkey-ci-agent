@@ -6,7 +6,9 @@ the oldest open ones for the target repository that are not public yet, up
 to a cap, with ``needs-agent-fix`` on them, so that the labelled-issue flow
 (:mod:`scripts.agent_fix.labelled`) picks them up.
 
-A report stays where it is while it also carries ``impact:security``, is a
+A report that carries ``impact:security`` is never published, whatever else
+it carries: its labels are read when the reports are listed and again right
+before it would go public. A report also stays where it is while it is a
 duplicate, already has a fix open or merged, came in by mail (its text is a
 reporter's own letter), already names a public issue or pull request, or
 holds what looks like a credential.
@@ -50,8 +52,9 @@ logger = logging.getLogger(__name__)
 
 BUG_LABEL = "impact:bug"
 # Why a report with ``BUG_LABEL`` is not published, by the label that says so.
+# A vulnerability first: no other label makes one public.
 _HELD = {
-    "impact:security": "it is also labelled a vulnerability",
+    "impact:security": "it is labelled a vulnerability",
     "duplicate": "it is a duplicate",
     "status:pr-open": "a fix is already open",
     "status:needs-release": "a fix is already merged",
@@ -90,6 +93,8 @@ def held(report: Any, public: re.Pattern[str]) -> str:
     ``public`` matches a link to an issue or a pull request that is already public.
     """
     labels = {str(getattr(label, "name", "") or "") for label in getattr(report, "labels", ())}
+    if BUG_LABEL not in labels:
+        return "it is no longer labelled a bug"
     for label, why in _HELD.items():
         if label in labels:
             return why
@@ -153,6 +158,12 @@ def promote(source: Any, target: Any, *, bot_login: str, max_issues: int, dry_ru
             "a comment already names a public issue or pull request"
             if any(public.search(str(comment.body or "")) for comment in comments) else ""
         )
+        if not why:
+            # Read again right before it goes public: one labelled a vulnerability since the listing stays private.
+            report = retry_github_call(
+                lambda: source.get_issue(number), retries=2, description=f"read report #{number} again",
+            )
+            why = held(report, public)
         if why:
             decisions.append(Decision(number, "skipped", why))
             continue
