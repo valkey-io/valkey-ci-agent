@@ -54,6 +54,32 @@ When you apply the label to a crash report, decide first whether the crash
 could be a security problem. If it could, follow `SECURITY.md` instead: what
 the bot produces is public.
 
+## Reports from the private security repository
+
+Some reports reach the project in private, in a repository of their own. One
+that is labelled `impact:bug` there is a defect and not a vulnerability, and
+belongs in public. Once a day the bot publishes up to five of them, oldest
+first, as issues in `valkey-io/valkey` with `needs-agent-fix` already on them
+(`scripts/agent_fix/promote.py`). The label is the bot's own here: the report
+was classed a bug where it was made, and that stands in for a committer's
+label. It stands only on an issue the bot itself wrote and labelled.
+
+A report stays private while it is also labelled `impact:security`, is a
+`duplicate`, already has a fix open or merged (`status:pr-open`,
+`status:needs-release`), came in by mail (`email`: its text is a reporter's
+own letter), already names a public issue or pull request, or holds what looks
+like a credential.
+
+The public issue has the report's text without what belongs to the private
+repository: who reported it, mail addresses, the lines about the archive it
+came with, and its references to other private reports. The report's comments
+are not published. The report gets a comment with the public issue's number,
+and is never published twice.
+
+It runs only while `AGENT_FIX_PROMOTE_FROM` names that repository. **Agent Fix
+Promote** run by hand lists what it would publish and writes nothing, unless
+`dry_run` is switched off.
+
 ## What the bot does
 
 **It writes the test first.** Claude reads the issue and what committers said
@@ -372,6 +398,8 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 | `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour and look after the bot's pull requests. |
 | `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
+| `AGENT_FIX_PROMOTE_FROM` | unset | The private repository's name. Set, its `impact:bug` reports are published every day. |
+| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published in a day. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_REVIEWED_THROUGH` | unset | A pull request number. The bot's pull requests up to it no longer count towards the pause after three closed unmerged. |
@@ -384,7 +412,8 @@ conventions, and another repository would need its own.
 
 `scripts/agent_fix/labelled.py` is the front door: it checks the labelling, plans
 the change and reports the result on the issue. `issue_dispatch.py` starts
-the runs, for this queue and for the detector's. `upkeep.py` looks after the
+the runs, for this queue and for the detector's. `promote.py` publishes the
+private repository's bug-class reports with the label on. `upkeep.py` looks after the
 bot's pull requests, and plans the change made again on a conflict. The
 `address` command is parsed in `gate.py`, and planned and answered by
 `review.py`, which revises every kind of pull request the bot opens;

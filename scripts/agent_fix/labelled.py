@@ -37,6 +37,7 @@ from scripts.agent_fix.comment import render_change
 from scripts.agent_fix.issue_state import (
     AGENT_LABEL,
     DECISION_LABEL,
+    PROMOTED_MARKER,
     Labelling,
     labelling,
     labels_of,
@@ -355,7 +356,7 @@ def give_up(issue: Any, applied: Labelling, attempts: int) -> None:
 
 def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str) -> str:
     """Why this labelling is not acted on, or ""."""
-    if not has_write_access(repo, applied.actor):
+    if not (has_write_access(repo, applied.actor) or _published_by_bot(issue, applied, bot_login)):
         return (
             f"The `{AGENT_LABEL}` label was applied by {applied.actor or 'someone'}, who does not have write "
             "access to this repository. A committer applies it."
@@ -372,6 +373,18 @@ def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str)
             "label again."
         )
     return ""
+
+
+def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
+    """Whether the bot published ``issue`` from a private report and labelled it itself.
+
+    Such a report was classed a bug where it was made
+    (:mod:`scripts.agent_fix.promote`), and that stands in for a committer's
+    label. Who wrote an issue and who labelled it are GitHub's word. The
+    marker in its text, which anyone can write, is not enough by itself.
+    """
+    author = str(getattr(getattr(issue, "user", None), "login", "") or "")
+    return applied.actor == bot_login == author and PROMOTED_MARKER in str(getattr(issue, "body", "") or "")
 
 
 def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:

@@ -94,6 +94,11 @@ def leaked_secret(candidate: FixCandidate) -> str:
         added, candidate.summary, candidate.title, candidate.root_cause, candidate.reasoning,
         candidate.validation, candidate.verification, *candidate.criteria, *candidate.questions,
     ))
+    return secret_in(text)
+
+
+def secret_in(text: str) -> str:
+    """What looks like a credential in ``text``, or ""."""
     return next((kind for kind, shape in _SECRETS if shape.search(text)), "")
 
 

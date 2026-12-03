@@ -18,6 +18,8 @@ DECISION_LABEL = "major-decision-approved"
 # How a rejection says an open pull request already links the issue: a
 # publication that finds one checks whether it is its own (scripts/agent_fix/publish.py).
 LINKED_PR = "already has an open linked pull request"
+# Ends the text of an issue the bot published from a private report (scripts/agent_fix/promote.py).
+PROMOTED_MARKER = "<!-- valkey-ci-agent:promoted-report -->"
 
 _OCCURRENCE_RE = re.compile(
     rf"<!-- {re.escape(MARKER_NAMESPACE)}:last-key:(?P<run>\d+) -->"

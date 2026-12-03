@@ -9,7 +9,7 @@ import pytest
 from github.GithubException import GithubException
 
 from scripts.agent_fix import issue_state, labelled
-from scripts.agent_fix.issue_state import AGENT_LABEL, DECISION_LABEL
+from scripts.agent_fix.issue_state import AGENT_LABEL, DECISION_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.models import (
     MAX_FAILED_ATTEMPTS,
     CandidateAction,
@@ -435,6 +435,24 @@ def test_a_labelling_that_is_not_acted_on_loses_its_label_with_the_reason(monkey
     assert issue.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="refused"))
     # The answer is the labelling's: the same run is not planned again.
     assert labelled.answered(issue, 500, _BOT)
+
+
+def test_the_bots_own_label_stands_only_on_a_report_it_published(monkeypatch):
+    """A report classed a bug where it was made in private: that stands in for a committer's label."""
+    # GitHub answers `none` for the App's own account.
+    monkeypatch.delitem(_PERMISSIONS, _BOT)
+
+    def labelled_by_the_bot(author, body):
+        issue = _issue(events=[_event(actor=_BOT)], body=body)
+        issue.user = SimpleNamespace(login=author)
+        return _plan(issue, monkeypatch)
+
+    published = f"It says before.\n{PROMOTED_MARKER}"
+    assert isinstance(labelled_by_the_bot(_BOT, published), FixPlan)
+    # The marker is text anyone can write, and the bot's label alone is nobody's word.
+    for author, body in (("stranger", published), (_BOT, "It says before.")):
+        refused = labelled_by_the_bot(author, body)
+        assert refused["action"] == ResultKind.REFUSED.value and "does not have write access" in refused["summary"]
 
 
 def test_an_issue_somebody_is_fixing_is_left_to_them(monkeypatch):
