@@ -56,13 +56,13 @@ the bot produces is public.
 
 ## Reports from the private security repository
 
-Some reports reach the project in private, in a repository of their own. One
+Some reports reach the project in private, in `valkey-io/valkey-security`. One
 that is labelled `impact:bug` there is a defect and not a vulnerability, and
 belongs in public. Once a day the bot publishes up to five of them, oldest
-first, each as an issue in the repository its `repo:` label names
-(`scripts/agent_fix/promote.py`). `AGENT_FIX_PROMOTE_TO` lists the
-repositories it publishes to, `valkey` alone unless set; a report for any
-other stays where it is. Nothing outside `valkey-io` is read or published to.
+first, each as an issue in the `valkey-io` repository its `repo:` label names
+(`scripts/agent_fix/promote.py`). A label can name no repository outside
+`valkey-io`. A report for a repository the bot's App cannot open issues in
+stays where it is until it can.
 
 An issue published in `valkey-io/valkey` has `needs-agent-fix` already on it.
 The label is the bot's own here: the report was classed a bug where it was
@@ -82,9 +82,9 @@ came with, and its references to other private reports. The report's comments
 are not published. The report gets a comment with the public issue's number,
 and is never published twice.
 
-It runs only while `AGENT_FIX_PROMOTE_FROM` names that repository. **Agent Fix
-Promote** run by hand lists what it would publish and writes nothing, unless
-`dry_run` is switched off.
+It runs only while `AGENT_FIX_DISPATCH` is `true`, like the rest of the
+label's flow. **Agent Fix Promote** run by hand lists what it would publish
+and writes nothing, unless `dry_run` is switched off.
 
 ## What the bot does
 
@@ -401,12 +401,10 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour and look after the bot's pull requests. |
+| `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
 | `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
-| `AGENT_FIX_PROMOTE_FROM` | unset | The private repository's name. Set, its `impact:bug` reports are published every day. |
 | `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published in a day. |
-| `AGENT_FIX_PROMOTE_TO` | `valkey` | The repositories of `valkey-io` reports are published to, by name, separated by commas. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_REVIEWED_THROUGH` | unset | A pull request number. The bot's pull requests up to it no longer count towards the pause after three closed unmerged. |

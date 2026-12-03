@@ -2,11 +2,12 @@
 
 Reports arrive in a private repository. One that carries ``impact:bug`` is a
 defect and not a vulnerability, and gets a public issue in the repository
-its ``repo:`` label names. Each run publishes the oldest open ones that are
-not public yet, up to a cap. In the repository whose issues the bot fixes
-they carry ``needs-agent-fix``, so that the labelled-issue flow
-(:mod:`scripts.agent_fix.labelled`) picks them up. Nothing outside the
-project's own organisation is read or published to.
+of the project's organisation that its ``repo:`` label names. Each run
+publishes the oldest open ones that are not public yet, up to a cap. In the
+repository whose issues the bot fixes they carry ``needs-agent-fix``, so
+that the labelled-issue flow (:mod:`scripts.agent_fix.labelled`) picks them
+up. Nothing outside that organisation is read or published to: a label can
+name no repository elsewhere.
 
 A report that carries ``impact:security`` is never published, whatever else
 it carries: its labels are read when the reports are listed and again right
@@ -42,6 +43,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from github import Auth, Github
+from github.GithubException import GithubException
 
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.publish import secret_in
@@ -55,6 +57,8 @@ logger = logging.getLogger(__name__)
 ORG = "valkey-io"
 BUG_LABEL = "impact:bug"
 _REPO_LABEL = "repo:"
+# What GitHub answers when the bot may not open an issue in a repository, or it takes none.
+_NOT_ALLOWED = frozenset({403, 404, 410})
 # Why a report with ``BUG_LABEL`` is not published, by the label that says so.
 # A vulnerability first: no other label makes one public.
 _HELD = {
@@ -121,7 +125,7 @@ def public_title(title: str) -> str:
 
 def promote(
     source: Any,
-    targets: dict[str, Any],
+    client: Any,
     *,
     labelled: str,
     bot_login: str,
@@ -130,10 +134,10 @@ def promote(
 ) -> list[Decision]:
     """Publish up to ``max_issues`` of ``source``'s bug-class reports, oldest first, each in its own repository.
 
-    ``targets`` are the repositories this run publishes to, by the name a
-    report's ``repo:`` label gives them. A report for any other repository is
-    passed over. Only an issue in ``labelled``, the repository whose issues
-    the bot fixes, gets the bot's label.
+    A report's ``repo:`` label names the repository of ``source``'s
+    organisation it is published in, which ``client`` opens. Only an issue
+    in ``labelled``, the repository whose issues the bot fixes, gets the
+    bot's label.
     """
     owner, private = str(source.full_name).split("/", 1)
     # In the same organisation and not in the private repository itself.
@@ -143,11 +147,11 @@ def promote(
         retries=2,
         description=f"list {source.full_name}'s bug-class reports",
     )
+    targets: dict[str, Any] = {}
     decisions: list[Decision] = []
     published = 0
     for report in reports:
-        target = _target(report, targets)
-        if target is None or getattr(report, "pull_request", None) is not None:
+        if getattr(report, "pull_request", None) is not None:
             continue
         if published >= max_issues:
             break
@@ -174,65 +178,85 @@ def promote(
                 lambda: source.get_issue(number), retries=2, description=f"read report #{number} again",
             )
             why = held(report, public)
-        if why:
-            decisions.append(Decision(number, "skipped", why))
+        target = None if why else _target(report, client, owner, private, targets)
+        if target is None:
+            decisions.append(Decision(number, "skipped", why or "its label names no repository the bot can open"))
             continue
-        published += 1
         name = str(target.full_name)
         if dry_run:
             # By its number alone: this run's log is public, and the report is not yet.
+            published += 1
             decisions.append(Decision(number, "would publish", name))
             continue
         claim = retry_github_call(
             lambda: report.create_comment(_CLAIM.format(target=name)), retries=2,
             description=f"claim report #{number}",
         )
-        issue = retry_github_call(
-            lambda: target.create_issue(
-                title=public_title(str(report.title or "")), body=public_text(str(report.body or "")),
-                labels=[AGENT_LABEL] if name == labelled else [],
-            ),
-            retries=2,
-            description=f"publish report #{number}",
-        )
+        try:
+            issue = retry_github_call(
+                lambda: target.create_issue(
+                    title=public_title(str(report.title or "")), body=public_text(str(report.body or "")),
+                    labels=[AGENT_LABEL] if name == labelled else [],
+                ),
+                retries=2,
+                description=f"publish report #{number}",
+            )
+        except GithubException as exc:
+            if exc.status not in _NOT_ALLOWED:
+                raise
+            # Nothing was created: the claim goes, and the report waits for the bot to be let into that repository.
+            retry_github_call(claim.delete, retries=2, description=f"withdraw the claim on report #{number}")
+            decisions.append(Decision(number, "skipped", f"the bot cannot open issues in {name}"))
+            continue
         retry_github_call(
             lambda: claim.edit(_PUBLISHED.format(target=name, issue=issue.number)), retries=2,
             description=f"record where report #{number} was published",
         )
+        published += 1
         logger.info("Published report #%d as %s#%d", number, name, issue.number)
         decisions.append(Decision(number, "published", f"{name}#{issue.number}"))
     return decisions
 
 
-def _target(report: Any, targets: dict[str, Any]) -> Any:
-    """The repository ``report`` is for, when it is one of ``targets``."""
+def _target(report: Any, client: Any, owner: str, private: str, targets: dict[str, Any]) -> Any:
+    """The repository of ``owner`` that ``report``'s ``repo:`` label names, or None; each is opened once."""
     for label in getattr(report, "labels", ()):
         name = str(getattr(label, "name", "") or "")
-        if name.startswith(_REPO_LABEL) and name[len(_REPO_LABEL):] in targets:
-            return targets[name[len(_REPO_LABEL):]]
+        if not name.startswith(_REPO_LABEL) or name[len(_REPO_LABEL):] == private:
+            continue
+        name = name[len(_REPO_LABEL):]
+        if name not in targets:
+            try:
+                targets[name] = retry_github_call(
+                    lambda: client.get_repo(f"{owner}/{name}"), retries=2, description=f"get {owner}/{name}",
+                )
+            except GithubException as exc:
+                if exc.status != 404:
+                    raise
+                targets[name] = None
+        if targets[name] is not None:
+            return targets[name]
     return None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, help="the private repository the reports are in")
-    parser.add_argument("--target", required=True, action="append", help="a repository they are published to")
     parser.add_argument("--labelled", required=True, help="the repository whose issues the bot fixes")
     parser.add_argument("--max-issues", type=int, required=True)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.max_issues < 1:
         parser.error("--max-issues must be at least 1")
-    outside = [name for name in (args.source, *args.target) if not name.startswith(f"{ORG}/")]
+    outside = [name for name in (args.source, args.labelled) if not name.startswith(f"{ORG}/")]
     if outside:
         parser.error(f"only {ORG}'s repositories are read and published to, not {', '.join(outside)}")
     configure_logging()
 
-    source = Github(auth=Auth.Token(os.environ["SOURCE_TOKEN"])).get_repo(args.source)
-    public = Github(auth=Auth.Token(os.environ["TARGET_TOKEN"]))
+    client = Github(auth=Auth.Token(os.environ["PROMOTE_TOKEN"]))
     decisions = promote(
-        source, {name.split("/", 1)[1]: public.get_repo(name) for name in args.target},
-        labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]", max_issues=args.max_issues, dry_run=args.dry_run,
+        client.get_repo(args.source), client, labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]",
+        max_issues=args.max_issues, dry_run=args.dry_run,
     )
     print(json.dumps([asdict(decision) for decision in decisions], indent=2))
     return 0

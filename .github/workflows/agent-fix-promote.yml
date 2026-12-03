@@ -1,21 +1,17 @@
 name: Agent Fix Promote
 
-# Publishes the private security repository's bug-class reports as issues in
-# the repository each is for (scripts/agent_fix/promote.py). A report is
-# bug-class when it carries `impact:bug` there, and never when it carries
-# `impact:security`. Each run publishes the oldest ones that are not public
-# yet, up to max_issues, and records on each report where it went. One
-# published in valkey-io/valkey is labelled `needs-agent-fix`, so that the
-# labelled-issue flow picks it up.
+# Publishes the bug-class reports of valkey-io/valkey-security, the private
+# repository reports are triaged in, as issues in the valkey-io repository
+# each is for (scripts/agent_fix/promote.py). A report is bug-class when it
+# carries `impact:bug` there, and never when it carries `impact:security`.
+# Each run publishes the oldest ones that are not public yet, up to
+# max_issues, and records on each report where it went. One published in
+# valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
+# flow picks it up.
 #
-# AGENT_FIX_PROMOTE_TO lists the repositories of this organisation it
-# publishes to, by name and separated by commas: valkey alone unless set.
-# The bot's App has to be installed on each.
-#
-# The AGENT_FIX_PROMOTE_FROM repository variable names the private repository
-# in this organisation, and is the switch: nothing runs while it is unset. A
-# run started by hand lists what it would publish unless dry_run is switched
-# off.
+# The schedule runs only while the AGENT_FIX_DISPATCH repository variable is
+# "true": the switch that turns the label on and off. A run started by hand
+# lists what it would publish unless dry_run is switched off.
 on:
   schedule:
     - cron: "17 9 * * *"
@@ -41,7 +37,8 @@ jobs:
   promote:
     name: "Publish bug-class reports"
     if: >-
-      github.repository == 'valkey-io/valkey-ci-agent' && vars.AGENT_FIX_PROMOTE_FROM != ''
+      github.repository == 'valkey-io/valkey-ci-agent'
+      && (github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -59,48 +56,30 @@ jobs:
       - name: Set up agent dependencies
         uses: ./.github/actions/setup-agent
 
-      - name: Generate private repository token
-        id: source-token
+      - name: Generate organisation token
+        id: token
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
         with:
           app-id: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
+          # Every valkey-io repository the App is installed on, and issues
+          # alone: a report's label says which repository it goes to. Read
+          # the reports and their comments, open the public issue with its
+          # label, and comment on the report with where it went.
           owner: valkey-io
-          repositories: ${{ vars.AGENT_FIX_PROMOTE_FROM }}
-          # Read the reports and their comments; comment on a report with
-          # where it was published.
-          permission-issues: write
-          permission-metadata: read
-
-      - name: Generate target repository token
-        id: target-token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
-        with:
-          app-id: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
-          private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
-          owner: valkey-io
-          repositories: ${{ vars.AGENT_FIX_PROMOTE_TO || 'valkey' }}
-          # Open the public issue, with its label.
           permission-issues: write
           permission-metadata: read
 
       - name: Publish
         shell: bash
         env:
-          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
-          TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
-          SOURCE: valkey-io/${{ vars.AGENT_FIX_PROMOTE_FROM }}
-          TARGETS: ${{ vars.AGENT_FIX_PROMOTE_TO || 'valkey' }}
+          PROMOTE_TOKEN: ${{ steps.token.outputs.token }}
           MAX_ISSUES: ${{ inputs.max_issues || vars.AGENT_FIX_PROMOTE_MAX_PER_DAY || '5' }}
           # A scheduled run has no inputs and publishes for real.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
-          args=(--source "${SOURCE}" --labelled valkey-io/valkey --max-issues "${MAX_ISSUES}")
-          IFS=',' read -ra names <<< "${TARGETS}"
-          for name in "${names[@]}"; do
-            args+=(--target "valkey-io/${name// /}")
-          done
+          args=(--source valkey-io/valkey-security --labelled valkey-io/valkey --max-issues "${MAX_ISSUES}")
           if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
           fi
