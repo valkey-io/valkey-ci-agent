@@ -190,6 +190,10 @@ class FixTarget:
     # there too, and when it applies there it is a pull request into it, not
     # a CI-sweep fix (:mod:`scripts.agent_fix.upstream`).
     upstream_branch: str = ""
+    # Set when the bot's pull request for a labelled issue conflicts with its
+    # base branch: the head of ``branch``, which the push replaces with the
+    # change made again on ``expected_sha``, the base branch's tip.
+    replaces: str = ""
 
 
 @dataclass(frozen=True)
@@ -231,6 +235,10 @@ class IssueRequest:
     # test shows. Anywhere else a crash stops the run, and nothing is
     # published about it, unless the issue's text says the server crashes.
     crash_report: bool = False
+    # The bot's pull request for the issue, when it conflicts with its base
+    # branch: its number, and its diff, which is the change to make again.
+    pr_number: int = 0
+    earlier: str = ""
     # The issue's text says the server crashes (``labelled.reports_crash``):
     # the reporter disclosed it, so a test that crashes the unchanged code
     # shows what they reported, and the run goes on as a crash report's from
@@ -455,6 +463,7 @@ class FrontDoor(str, Enum):
     PR = "pr"  # a maintainer's command on a PR (scripts/agent_fix/main.py)
     FOLLOW_UP = "follow-up"  # a bot-owned PR's red head (scripts/backport/ci_followup.py)
     LABEL = "label"  # an issue a committer labelled for a change (scripts/agent_fix/labelled.py)
+    UPKEEP = "upkeep"  # the bot's own PR for a labelled issue (scripts/agent_fix/upkeep.py)
 
 
 @dataclass(frozen=True)

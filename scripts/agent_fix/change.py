@@ -35,6 +35,7 @@ from scripts.agent_fix.agent import (
     ModelUnavailable,
     Review,
     find_counterexample,
+    run_fix_agent,
     write_change,
     write_failing_test,
 )
@@ -67,6 +68,7 @@ from scripts.agent_fix.engine import (
     guide_for,
     is_test_path,
     locate_unit_tests,
+    prepare_fix,
     repository_guidelines,
     restore,
     run_test_command,
@@ -96,7 +98,9 @@ from scripts.ai.runtime import discard_kept_sessions
 from scripts.common.proc import (
     EmptyPatch,
     build_approved_patch,
+    default_branch_ref,
     git_output,
+    git_paths,
     run_git,
     worktree_changed_paths,
 )
@@ -222,6 +226,45 @@ def prepare_change(
             return made
         paths = tuple(sorted({*evidence.paths, *made.changed_paths}))
         return replace(made, patch=build_approved_patch(repo_dir, paths, strict=True, base=base), changed_paths=paths)
+
+
+def prepare_own_fix(
+    task: FixTask,
+    job_log: str,
+    agent_func: AgentFunc = run_fix_agent,
+    review_func: ReviewFunc | None = None,
+    test_func: TestFunc | None = None,
+    *,
+    repo_dir: str = "",
+    job: JobCommands | None = None,
+) -> FixCandidate:
+    """A fix for a failed CI job of the bot's own pull request for a labelled issue.
+
+    Its head is a change nobody has reviewed yet. The fix is made as any CI
+    fix is (:func:`scripts.agent_fix.engine.prepare_fix`), with its commands
+    off the network, as they were when the change was made, and held to what
+    that change was (:func:`change_rejection`), with the tests the pull
+    request adds frozen: they are what the change was made from.
+    """
+
+    def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
+        if candidate.action is not CandidateAction.PATCH:
+            return ""
+        base = _branch_point(repo_dir)
+        added = tuple(
+            path for path in git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base, "HEAD")
+            if is_test_path(path)
+        )
+        frozen = git_output(
+            repo_dir, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, "HEAD", "--", *added,
+        ) if added else ""
+        tests = locate_unit_tests(repo_dir, added_tests(frozen))
+        return change_rejection(repo_dir, changed_paths, patch, frozen, tests)
+
+    return prepare_fix(
+        task, job_log, agent_func, review_func, test_func or partial(run_test_command, offline=True),
+        repo_dir=repo_dir, job=job, reject=reject,
+    )
 
 
 def _request(task: FixTask) -> IssueRequest:
@@ -612,6 +655,14 @@ def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
     (:func:`_runners`), and one with the change in the tree is the change's.
     """
     return not run.passed and (plan.failed(run) or run.crashed)
+
+
+def _branch_point(repo_dir: str) -> str:
+    """The commit of the default branch that the checked-out pull request's change starts from."""
+    default_ref = default_branch_ref(repo_dir)
+    if not default_ref:
+        raise RuntimeError("the checkout has no default branch to take the pull request's change from")
+    return git_output(repo_dir, "merge-base", default_ref, "HEAD").strip()
 
 
 def _change_checks(

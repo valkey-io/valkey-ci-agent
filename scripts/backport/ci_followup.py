@@ -56,7 +56,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import is_backport_branch, is_bot_author, is_writable_branch
+from scripts.agent_fix.policy import is_backport_branch, is_bot_author, is_own_repo, is_writable_branch
 from scripts.backport import ci_sweep
 from scripts.backport.registry import RepoEntry, load_registry
 from scripts.backport.sweep import _BRANCH_PREFIX
@@ -87,7 +87,7 @@ _MAX_ATTEMPTS_PER_HEAD = 7
 # could not install or build) says nothing about the job and is not one of
 # those. It has this bound of its own, so that a runner or a setup that stays
 # broken is not retried every hour for as long as the head stands.
-_MAX_UNSTARTED_PER_HEAD = 7
+MAX_UNSTARTED_PER_HEAD = 7
 # A job the fixer declined this many times on one PR is left alone on later
 # heads too: a new head rarely changes why it could not be fixed, and each
 # time costs a session and a comment on the PR.
@@ -148,7 +148,7 @@ def find_followup_target(
         return None, "no-open-bot-pr"
     reasons: list[str] = []
     for pr in prs:
-        target, reason = _followup_for_pr(
+        target, reason = followup_for_pr(
             gh,
             pr,
             repo_entry=repo_entry,
@@ -195,7 +195,7 @@ def _bot_prs_into(
     return found
 
 
-def _followup_for_pr(
+def followup_for_pr(
     gh: Any,
     pr: Any,
     *,
@@ -203,8 +203,12 @@ def _followup_for_pr(
     target_branch: str,
     bot_login: str,
     prior_plans: tuple[FixPlan, ...] = (),
+    left_alone: frozenset[str] = frozenset(),
 ) -> tuple[FollowupTarget | None, str]:
-    """One unhandled failure on ``pr``'s exact current head, or why there is none."""
+    """One unhandled failure on ``pr``'s exact current head, or why there is none.
+
+    A job named in ``left_alone`` is not the pull request's to fix.
+    """
     head_branch = str(getattr(getattr(pr, "head", None), "ref", "") or "")
     if not is_writable_branch(head_branch):
         return None, "head-branch-not-writable"
@@ -227,7 +231,7 @@ def _followup_for_pr(
     )
     if is_sweep:
         handled = replace(handled, fixed_jobs=_ci_sweep_jobs(gh, repo_entry, target_branch))
-    if handled.attempt_count >= _MAX_ATTEMPTS_PER_HEAD or handled.unstarted_count >= _MAX_UNSTARTED_PER_HEAD:
+    if handled.attempt_count >= _MAX_ATTEMPTS_PER_HEAD or handled.unstarted_count >= MAX_UNSTARTED_PER_HEAD:
         return None, "attempt-budget-exhausted"
 
     current_runs = newest_runs_for_head(
@@ -250,7 +254,7 @@ def _followup_for_pr(
         keep=lambda run, job: bool(job.id)
         and job.id not in handled.job_ids
         and _job_key(run, job.name) not in handled.job_keys | handled.backport_keys
-        and job.name not in handled.fixed_jobs
+        and job.name not in handled.fixed_jobs | left_alone
         and not job_is_ignored(job.name, repo_entry.ci_followup_ignored_jobs),
     )
     release_run = False
@@ -422,7 +426,7 @@ def plan_request(
     )
     return FixPlan(
         front_door=FrontDoor.FOLLOW_UP, task=task,
-        markers=tuple(_markers(failure, target.run, (selected_job,))),
+        markers=tuple(markers(failure, target.run, (selected_job,))),
     )
 
 
@@ -533,7 +537,7 @@ def _validate_bot_pr(
     target_branch: str,
     bot_login: str,
 ) -> str:
-    """Return ``""`` only for an open, bot-owned PR into the target branch from this repository."""
+    """Return ``""`` only for an open, bot-owned PR into the target branch from this repository or the bot's fork."""
     if str(getattr(pr, "state", "open") or "") != "open":
         return "pr-not-open"
     if str(getattr(pr.base, "ref", "") or "") != target_branch:
@@ -541,7 +545,7 @@ def _validate_bot_pr(
     head_repo = str(
         getattr(getattr(pr.head, "repo", None), "full_name", "") or ""
     )
-    if head_repo != repo_full_name:
+    if not is_own_repo(head_repo, repo_full_name):
         return "head-repository-mismatch"
     if not re.fullmatch(
         r"[0-9a-f]{40}",
@@ -625,7 +629,7 @@ def _handled_failures(
                 job_keys.add(key)
     for plan in prior_plans:
         if (
-            plan.front_door is not FrontDoor.FOLLOW_UP
+            plan.front_door not in (FrontDoor.FOLLOW_UP, FrontDoor.UPKEEP)
             or plan.task.failure.pr_number != int(pr.number)
             or plan.task.failure.head_sha != head_sha
         ):
@@ -668,7 +672,7 @@ def _job_key(run: Any, job_name: str) -> str:
     ).hexdigest()
 
 
-def _markers(
+def markers(
     failure: Failure,
     run: Any,
     jobs: tuple[FailedJob, ...],

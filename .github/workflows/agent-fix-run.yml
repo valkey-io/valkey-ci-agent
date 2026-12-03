@@ -2,8 +2,9 @@ name: Agent Fix Run
 
 # One fix, whichever front door asked for it: a Test Failure Detector issue
 # (agent-fix-ci-issues.yml), a maintainer's command on a PR (agent-fix.yml), a
-# bot-owned PR's red head (backport-ci-followup.yml), or an issue a committer
-# labelled for a change (agent-fix-labelled.yml).
+# bot-owned PR's red head (backport-ci-followup.yml), an issue a committer
+# labelled for a change (agent-fix-labelled.yml), or the PR the bot opened for
+# one (agent-fix-labelled-dispatch.yml).
 #
 #   plan -> fix -> [plan-upstream -> fix-upstream] -> publish
 #
@@ -25,7 +26,7 @@ on:
   workflow_call:
     inputs:
       front_door:
-        description: "issue, pr, follow-up or label (scripts/agent_fix/models.py FrontDoor)"
+        description: "issue, pr, follow-up, label or upkeep (scripts/agent_fix/models.py FrontDoor)"
         required: true
         type: string
       request:
@@ -76,6 +77,7 @@ jobs:
       extra_path: ${{ steps.plan.outputs.extra_path }}
       ci_changes: ${{ steps.plan.outputs.ci_changes }}
       upstream: ${{ steps.plan.outputs.upstream }}
+      push_repo: ${{ steps.plan.outputs.push_repo }}
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -99,12 +101,14 @@ jobs:
           # reactions: a refusal, the reaction to a maintainer's command, or
           # a publication recovered from an earlier attempt; and for a
           # labelled issue, the label it takes off a request it turns down.
-          # A labelled issue's plan also opens the pull request an earlier
-          # attempt pushed a branch for, which needs pull-requests: write.
+          # Looking after the bot's own pull requests marks one ready for
+          # review, and a labelled issue's plan opens the pull request an
+          # earlier attempt pushed a branch for: both need
+          # pull-requests: write.
           permission-members: read
           permission-actions: read
           permission-contents: read
-          permission-pull-requests: ${{ inputs.front_door == 'label' && 'write' || 'read' }}
+          permission-pull-requests: ${{ (inputs.front_door == 'upkeep' || inputs.front_door == 'label') && 'write' || 'read' }}
           permission-issues: write
           permission-metadata: read
 
@@ -318,18 +322,22 @@ jobs:
           owner: ${{ inputs.target_owner }}
           repositories: ${{ inputs.target_repo }}
           permission-actions: read
-          # A labelled issue's branch is pushed to the bot's fork when it has
-          # one: its change then needs no write access to the target's code.
-          permission-contents: ${{ inputs.front_door == 'label' && vars.AGENT_FIX_PUSH_REPO != '' && 'read' || 'write' }}
+          # A run whose plan pushes to the bot's fork (a labelled issue's
+          # change, or looking after or revising the pull request opened from
+          # it) needs no write access to the target's code: the plan says
+          # where the push goes, whatever the front door.
+          permission-contents: ${{ needs.plan.outputs.push_repo != '' && 'read' || 'write' }}
           permission-pull-requests: write
           permission-issues: write
           permission-metadata: read
 
       # The bot's own fork, for the branch of a labelled issue's change. A
       # pull request from it runs CI with an outside contributor's permissions.
+      # Its token is minted only for a run whose plan pushes there, whatever
+      # the front door: not for one on a branch of the target repository.
       - name: Name the bot's fork
         id: fork
-        if: vars.AGENT_FIX_PUSH_REPO != '' && inputs.front_door == 'label'
+        if: vars.AGENT_FIX_PUSH_REPO != '' && needs.plan.outputs.push_repo == vars.AGENT_FIX_PUSH_REPO
         shell: bash
         env:
           PUSH_REPO: ${{ vars.AGENT_FIX_PUSH_REPO }}

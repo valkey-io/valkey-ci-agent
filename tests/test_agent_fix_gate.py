@@ -244,6 +244,18 @@ def test_contributor_or_unowned_branch_gets_suggestion(
     assert result.policy is FixPolicy.GENERAL
 
 
+def test_a_branch_on_the_bots_fork_is_the_bots_own_once_the_fork_is_named(monkeypatch) -> None:
+    gh, _repo = _gh(head_repo="valkeyrie/valkey", branch="agent/fix/issue-7-500")
+
+    monkeypatch.delenv("AGENT_FIX_PUSH_REPO", raising=False)
+    assert _build(monkeypatch, gh=gh).target.kind is TargetKind.SUGGEST
+    monkeypatch.setenv("AGENT_FIX_PUSH_REPO", "valkeyrie/valkey")
+    target = _build(monkeypatch, gh=gh).target
+
+    assert target.kind is TargetKind.UPDATE_PR
+    assert (target.repo_full_name, target.base_repo_full_name) == ("valkeyrie/valkey", "valkey-io/valkey")
+
+
 def test_exact_failed_job_link_is_preserved(monkeypatch) -> None:
     result = _build(
         monkeypatch,

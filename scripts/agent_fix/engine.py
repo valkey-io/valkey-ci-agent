@@ -171,6 +171,7 @@ def prepare_fix(
     *,
     repo_dir: str = "",
     job: JobCommands | None = None,
+    reject: RejectFunc | None = None,
 ) -> FixCandidate:
     """Build a patch or port candidate from the exact failed job and its log.
 
@@ -179,6 +180,7 @@ def prepare_fix(
     never run: it is for a PR whose code the bot does not execute. With
     ``repo_dir``, the fix is prepared in that checkout (the failed CI job's),
     built and tested with that ``job``'s commands; otherwise in a clone.
+    ``reject`` is the caller's own rule for what a candidate may not be.
     """
     failure = task.failure
     if failure.job_id <= 0:
@@ -203,7 +205,7 @@ def prepare_fix(
         return _fix_loop(
             task, repo_dir, original_head, job_log, context, plan,
             agent_func=agent_func, review=review_func or review_candidate,
-            run_test=run_test if runs_tests else None, deadline=deadline, job=job,
+            run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject,
         )
 
 

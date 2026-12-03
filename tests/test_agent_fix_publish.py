@@ -234,6 +234,53 @@ def test_a_bot_agent_fix_branch_never_takes_a_ci_change(monkeypatch: pytest.Monk
     assert seen["allow_ci_changes"] is False
 
 
+def test_the_front_doors_own_check_is_asked_right_before_the_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After the target's recheck, with the clone and the commit done: a review that landed meanwhile stops the push."""
+    task = _task(TargetKind.UPDATE_PR)
+    gh, _repo = _gh(pr=_pr())
+    asked = []
+
+    def pushed(*_args, pre_push_check, **_kwargs):
+        reason = pre_push_check()
+        if reason:
+            raise PushRefused(reason)
+        return _NEW
+
+    def taken_over():
+        asked.append(True)
+        return "A committer has reviewed this pull request or pushed to it since."
+
+    monkeypatch.setattr(publish_mod, "push_candidate", pushed)
+
+    result = publish_candidate(gh, task, _candidate(), git_env={}, pre_push_check=taken_over)
+
+    assert result.kind is ResultKind.REFUSED and result.summary == "A committer has reviewed this pull request or pushed to it since."
+    assert asked == [True]
+    assert publish_candidate(gh, task, _candidate(), git_env={}, pre_push_check=lambda: "").kind is ResultKind.PUSHED
+
+
+def test_a_patch_that_was_not_run_is_not_posted_on_a_pull_request_a_committer_took_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The front door's check holds for the patch that is posted, not pushed: a comment is the bot's doing too."""
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("nothing may be pushed"))
+    task = _task(TargetKind.UPDATE_PR)
+    gh, _repo = _gh(pr=_pr())
+    unrun = replace(_candidate(), not_run=True)
+    asked = []
+
+    def taken_over():
+        asked.append(True)
+        return "A committer has reviewed this pull request or pushed to it since."
+
+    result = publish_candidate(gh, task, unrun, git_env={}, pre_push_check=taken_over)
+
+    assert result.kind is ResultKind.REFUSED
+    assert result.summary == "Not posting the suggestion: A committer has reviewed this pull request or pushed to it since."
+    assert asked == [True]
+    assert publish_candidate(gh, task, unrun, git_env={}, pre_push_check=lambda: "").kind is ResultKind.SUGGESTED
+
+
 def test_non_bot_pr_is_never_updated(monkeypatch: pytest.MonkeyPatch) -> None:
     task = _task(TargetKind.UPDATE_PR)
     gh, _repo = _gh(pr=_pr(author="alice"))
@@ -1026,3 +1073,49 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     assert body.startswith("GET now replies with an error. Fixes #\u200b1.\n\nFixes #9\n\n## AI generated details\n")
     assert "- It replies with an error." in body and "- Before any change, it failed 3 of 3 runs." in body
     assert "Its commit carries the bot's DCO sign-off: a committer adds their own before it merges." in body
+
+
+def test_a_change_made_again_is_checked_against_the_head_it_replaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _task(TargetKind.UPDATE_PR)
+    task = replace(
+        task, request=IssueRequest(number=9, title="t", body="b", pr_number=7),
+        target=replace(task.target, branch="agent/fix/issue-9-5", expected_sha=_NEW, replaces=_HEAD),
+    )
+    pr = _pr()
+    pr.head.ref = "agent/fix/issue-9-5"
+    gh, _repo = _gh(pr=pr)
+    checks = []
+
+    def push(candidate, target, *, git_env, pre_push_check, allow_ci_changes):
+        checks.append(pre_push_check())
+        return "d" * 40
+
+    monkeypatch.setattr(publish_mod, "push_candidate", push)
+
+    result = publish_candidate(gh, task, _candidate(), git_env={})
+
+    assert checks == [""]
+    assert (result.kind, result.summary) == (ResultKind.PUSHED, "Made the change again on 9.0.")
+    pr.head.sha = "e" * 40
+    publish_candidate(gh, task, _candidate(), git_env={})
+    assert "the PR head moved from " + _HEAD[:12] in checks[1]
+
+
+def test_the_bots_own_fork_is_a_head_it_may_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = _task(TargetKind.UPDATE_PR)
+    task = replace(task, target=replace(task.target, repo_full_name="valkeyrie/valkey", branch="agent/fix/issue-9-5"))
+    pr = _pr(head_repo="valkeyrie/valkey")
+    pr.head.ref = "agent/fix/issue-9-5"
+    gh, _repo = _gh(pr=pr)
+
+    def push(*_args, pre_push_check, **_kwargs):
+        reason = pre_push_check()
+        if reason:
+            raise PushRefused(f"Refusing to push: {reason}")
+        return _NEW
+
+    monkeypatch.setattr(publish_mod, "push_candidate", push)
+
+    assert "not owned by the CI agent" in publish_candidate(gh, task, _candidate(), git_env={}).summary
+    monkeypatch.setenv("AGENT_FIX_PUSH_REPO", "valkeyrie/valkey")
+    assert publish_candidate(gh, task, _candidate(), git_env={}).kind is ResultKind.PUSHED

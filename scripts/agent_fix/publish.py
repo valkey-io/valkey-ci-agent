@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import replace
-from typing import Any
+from typing import Any, Callable
 
 from github.GithubException import GithubException
 
@@ -44,7 +44,13 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import allows_ci_changes, can_update_branch, is_bot_author, target_capabilities
+from scripts.agent_fix.policy import (
+    allows_ci_changes,
+    can_update_branch,
+    is_bot_author,
+    is_own_repo,
+    target_capabilities,
+)
 from scripts.agent_fix.push import (
     PushFailed,
     PushRefused,
@@ -98,11 +104,15 @@ def publish_candidate(
     *,
     git_env: dict[str, str],
     issue_publication: IssuePublication = IssuePublication.DRAFT_PR,
+    pre_push_check: Callable[[], str] | None = None,
 ) -> FixResult:
     """Publish ``candidate`` according to ``task.target``.
 
     ``issue_publication`` applies to a detector issue's fix: as a draft PR,
     or as a patch posted on the issue, which pushes nothing.
+    ``pre_push_check`` is the front door's own reason not to push an update
+    to a pull request, or to post a patch on it, asked right before the push
+    with the target's own recheck; "" lets it through.
     """
     secret = leaked_secret(candidate)
     if secret:
@@ -140,7 +150,7 @@ def publish_candidate(
         # The fix is the default branch's too: it is made there, and backported.
         return upstream.publish(gh, task, candidate, git_env=git_env)
     if target.kind is TargetKind.SUGGEST:
-        return _publish_suggestion(gh, task, candidate)
+        return _publish_suggestion(gh, task, candidate, pre_push_check=pre_push_check)
     if candidate.not_run and candidate.action is CandidateAction.PATCH:
         # A patch the bot wrote and could not run is never pushed: it is
         # posted, for a person to apply. A port ran where it was merged.
@@ -154,9 +164,9 @@ def publish_candidate(
                 f"The fix could not be run here, so it was not pushed, and its {len(candidate.patch):,}-character "
                 f"patch is more than a comment holds ({limit:,}).",
             )
-        return _publish_suggestion(gh, task, candidate)
+        return _publish_suggestion(gh, task, candidate, pre_push_check=pre_push_check)
     if target.kind is TargetKind.UPDATE_PR:
-        return _publish_update(gh, task, candidate, git_env=git_env)
+        return _publish_update(gh, task, candidate, git_env=git_env, pre_push_check=pre_push_check)
     if issue_publication is IssuePublication.COMMENT:
         return _publish_issue_comment(gh, task, candidate)
     return _publish_draft(gh, task, candidate, git_env=git_env)
@@ -192,13 +202,20 @@ def _publish_issue_comment(gh: Any, task: FixTask, candidate: FixCandidate) -> F
     )
 
 
-def _publish_suggestion(gh: Any, task: FixTask, candidate: FixCandidate) -> FixResult:
+def _publish_suggestion(
+    gh: Any, task: FixTask, candidate: FixCandidate, *, pre_push_check: Callable[[], str] | None = None,
+) -> FixResult:
     try:
         rejection = _validate_pr_target(gh, task, require_bot=False)
     except TargetRevalidationFailed as exc:
         return _failed(task, candidate, str(exc))
     if rejection:
         return _refused(task, candidate, f"Not posting the suggestion: {rejection}.")
+    # The front door's own recheck, as before a push: a patch posted on a pull request a committer took over
+    # mid-run is as unasked for as an update to it.
+    reason = pre_push_check() if pre_push_check else ""
+    if reason:
+        return _refused(task, candidate, f"Not posting the suggestion: {reason}")
     return FixResult(
         kind=ResultKind.SUGGESTED,
         summary=(
@@ -216,12 +233,14 @@ def _publish_update(
     candidate: FixCandidate,
     *,
     git_env: dict[str, str],
+    pre_push_check: Callable[[], str] | None = None,
 ) -> FixResult:
     if task.target.fix_branch:
         return _publish_ci_sweep(gh, task, candidate, git_env=git_env)
 
     def check() -> str:
-        return _validate_pr_target(gh, task, require_bot=True)
+        # The target's own recheck first; then the front door's, right before the push like it.
+        return _validate_pr_target(gh, task, require_bot=True) or (pre_push_check() if pre_push_check else "")
 
     try:
         commit_sha = push_candidate(
@@ -240,6 +259,7 @@ def _publish_update(
         summary=(
             f"Ported an upstream fix for {candidate.failing_check or task.failure.job_name}."
             if candidate.action is CandidateAction.PORT
+            else f"Made the change again on {task.failure.base_branch}." if task.target.replaces
             else f"Pushed a fix for {candidate.failing_check or task.failure.job_name}."
         ),
         task=task,
@@ -674,15 +694,17 @@ def _validate_pr_target(gh: Any, task: FixTask, *, require_bot: bool) -> str:
     if str(getattr(head, "ref", "") or "") != target.branch:
         return f"PR #{task.failure.pr_number} no longer has head branch {target.branch}"
     current_sha = str(getattr(head, "sha", "") or "")
-    if current_sha != target.expected_sha:
+    # A commit that replaces the branch was made on the base branch, not on the head.
+    expected_sha = target.replaces or target.expected_sha
+    if current_sha != expected_sha:
         return (
-            f"the PR head moved from {target.expected_sha[:12]} to "
+            f"the PR head moved from {expected_sha[:12]} to "
             f"{current_sha[:12] or '(missing)'}"
         )
     if require_bot:
         author = str(getattr(getattr(pr, "user", None), "login", "") or "")
         if not can_update_branch(
-            same_repo=target.repo_full_name == task.failure.repo_full_name,
+            same_repo=is_own_repo(target.repo_full_name, task.failure.repo_full_name),
             branch=target.branch,
             author=author,
         ):
