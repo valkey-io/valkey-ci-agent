@@ -20,7 +20,9 @@ bug, and the preference for fixing the test, are for CI fixes only.
 
 Put `needs-agent-fix` on the issue. The bot looks for labelled issues every
 five minutes, bugs before feature requests, and works on two at a time. Only
-issues in `valkey-io` repositories are answered.
+issues in `valkey-io` repositories are answered. The run that looks queues its
+own next run as it starts, as the release pull requests' watcher does, so the
+five minutes do not depend on GitHub's schedule.
 
 It is meant for bugs and for small features whose behaviour is agreed in the
 issue. A new command, a breaking change, a refactor and anything whose outcome

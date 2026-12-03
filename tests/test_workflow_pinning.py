@@ -306,9 +306,20 @@ def test_labelled_issues_are_picked_up_only_while_the_switch_is_on():
                          Loader=yaml.BaseLoader)
     job = workflow["jobs"]["dispatch"]
     # Off unless the variable says true, unlike the detector's queue, which is on unless it says false.
-    assert "(github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true')" in job["if"]
+    # A run that another run queued is under the switch like a scheduled one: off, the chain of runs ends.
+    assert (
+        "((github.event_name == 'workflow_dispatch' && !inputs.sustained) || vars.AGENT_FIX_DISPATCH == 'true')"
+    ) in job["if"]
     assert workflow["on"]["schedule"] == [{"cron": "41 * * * *"}]
     steps = {step.get("name"): step for step in job["steps"]}
+    # A scheduled run and one another run queued read the labelled issues every five minutes; one started by hand, once.
+    sustained = "(github.event_name == 'schedule' || inputs.sustained)"
+    assert steps["Dispatch"]["env"]["AGENT_FIX_DISPATCH_INTERVAL_SECONDS"] == f"${{{{ {sustained} && '300' || '0' }}}}"
+    assert steps["Dispatch"]["env"]["AGENT_FIX_DISPATCH_DURATION_SECONDS"] == f"${{{{ {sustained} && '3300' || '0' }}}}"
+    # The next run waits for this one and is never dropped for it.
+    assert job["concurrency"] == {"group": "agent-fix-labelled-dispatch", "cancel-in-progress": "false"}
+    # The pull requests are looked after once an hour, not once a run.
+    assert "github.event_name == 'schedule'" in workflow["jobs"]["upkeep"]["if"]
     assert steps["Dispatch"]["env"]["MAX_RUNS"] == "${{ inputs.max_runs || vars.AGENT_FIX_MAX_RUNS || '2' }}"
     assert steps["Dispatch"]["env"]["DRY_RUN"] == "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
     token = steps["Generate target repository token"]["with"]

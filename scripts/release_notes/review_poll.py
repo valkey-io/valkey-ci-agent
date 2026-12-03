@@ -23,7 +23,7 @@ from scripts.agent_fix.gate import is_authorized
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging
-from scripts.common.polling import env_int, env_seconds, run_poll_loop
+from scripts.common.polling import LIVE, env_int, env_seconds, lined_up, run_poll_loop
 from scripts.release_notes.review import (
     REPOSITORIES,
     BatchMarker,
@@ -55,8 +55,6 @@ WATCH_WORKFLOW = "release-notes-review-watch.yml"
 # would otherwise hold around the clock. Start the watcher by hand to go on.
 DEFAULT_MAX_AGE_HOURS = 72
 # A run waiting on the watcher's per-PR concurrency group, or for a runner.
-_WAITING = frozenset({"queued", "pending", "waiting", "requested"})
-_LIVE = _WAITING | {"in_progress"}
 
 
 def _authorizer(
@@ -442,7 +440,7 @@ def live_watcher_runs(
         run
         for run in runs
         if (getattr(run, "display_title", "") or "") == title
-        and getattr(run, "status", "") in _LIVE
+        and getattr(run, "status", "") in LIVE
     ]
 
 
@@ -465,12 +463,13 @@ def ensure_watcher(
     hour boundary has no gap, and only a run already waiting makes it
     redundant.
     """
-    live = live_watcher_runs(agent_gh, repo_name, number, agent_repo=agent_repo)
-    blocking = [run for run in live if not successor or getattr(run, "status", "") in _WAITING]
-    if blocking:
+    blocking = lined_up(
+        live_watcher_runs(agent_gh, repo_name, number, agent_repo=agent_repo), successor=successor,
+    )
+    if blocking is not None:
         logger.info(
             "A watcher for %s#%d is already %s (run %s); not starting another",
-            repo_name, number, getattr(blocking[0], "status", "?"), getattr(blocking[0], "id", "?"),
+            repo_name, number, getattr(blocking, "status", "?"), getattr(blocking, "id", "?"),
         )
         return False
     _dispatch_workflow(
