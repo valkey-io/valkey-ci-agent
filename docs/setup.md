@@ -32,6 +32,7 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_MAX_RUNS` | How many labelled issues are worked on at once. Defaults to 2. |
 | `AGENT_FIX_PROMOTE_FROM` | The name of the private security repository in this organisation. Set, the bot publishes its `impact:bug` reports as labelled issues, every day. |
 | `AGENT_FIX_PROMOTE_MAX_PER_DAY` | How many of those reports are published in a day. Defaults to 5. |
+| `AGENT_FIX_PROMOTE_TO` | The repositories of this organisation those reports are published to, by name and separated by commas, each in the one its `repo:` label names. Defaults to `valkey`. The App has to be installed on each. |
 | `AGENT_FIX_PUBLISH` | How a labelled issue's change is shared: `comment` (the default) or `draft-pr`. |
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | How many of the bot's fixes into `unstable` can be open at once. Defaults to 3. While that many are open, a sweep's CI failures wait. |

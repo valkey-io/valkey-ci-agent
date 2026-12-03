@@ -59,10 +59,15 @@ the bot produces is public.
 Some reports reach the project in private, in a repository of their own. One
 that is labelled `impact:bug` there is a defect and not a vulnerability, and
 belongs in public. Once a day the bot publishes up to five of them, oldest
-first, as issues in `valkey-io/valkey` with `needs-agent-fix` already on them
-(`scripts/agent_fix/promote.py`). The label is the bot's own here: the report
-was classed a bug where it was made, and that stands in for a committer's
-label. It stands only on an issue the bot itself wrote and labelled.
+first, each as an issue in the repository its `repo:` label names
+(`scripts/agent_fix/promote.py`). `AGENT_FIX_PROMOTE_TO` lists the
+repositories it publishes to, `valkey` alone unless set; a report for any
+other stays where it is. Nothing outside `valkey-io` is read or published to.
+
+An issue published in `valkey-io/valkey` has `needs-agent-fix` already on it.
+The label is the bot's own here: the report was classed a bug where it was
+made, and that stands in for a committer's label. It stands only on an issue
+the bot itself wrote and labelled.
 
 A report labelled `impact:security` is never published, whatever else it is
 labelled: its labels are read again right before it would go public. A report
@@ -401,6 +406,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
 | `AGENT_FIX_PROMOTE_FROM` | unset | The private repository's name. Set, its `impact:bug` reports are published every day. |
 | `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published in a day. |
+| `AGENT_FIX_PROMOTE_TO` | `valkey` | The repositories of `valkey-io` reports are published to, by name, separated by commas. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_REVIEWED_THROUGH` | unset | A pull request number. The bot's pull requests up to it no longer count towards the pause after three closed unmerged. |

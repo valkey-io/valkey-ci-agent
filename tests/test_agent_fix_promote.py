@@ -19,10 +19,13 @@ def _comment(body, login=_BOT):
     return comment
 
 
-def _report(number, *, title="RESET leaves SCRIPT DEBUG on", body=_BODY, labels=(), comments=(), pull_request=None):
+def _report(
+    number, *, title="RESET leaves SCRIPT DEBUG on", body=_BODY, labels=(), comments=(), pull_request=None,
+    repo="valkey",
+):
     report = SimpleNamespace(
         number=number, title=title, body=body, pull_request=pull_request, comments=list(comments),
-        labels=[SimpleNamespace(name=name) for name in ("impact:bug", "repo:valkey", *labels)],
+        labels=[SimpleNamespace(name=name) for name in ("impact:bug", f"repo:{repo}", *labels)],
     )
     report.get_comments = lambda: list(report.comments)
 
@@ -43,21 +46,26 @@ def _repos(*reports):
 
     created = []
 
-    def create_issue(**kwargs):
-        created.append(kwargs)
-        return SimpleNamespace(number=5000 + len(created))
+    def target(name):
+        def create_issue(**kwargs):
+            created.append({"repo": name, **kwargs})
+            return SimpleNamespace(number=5000 + len(created))
+
+        return SimpleNamespace(full_name=f"valkey-io/{name}", create_issue=create_issue)
 
     source = SimpleNamespace(
         full_name="valkey-io/private-reports", get_issues=get_issues,
         get_issue=lambda number: next(report for report in reports if report.number == number),
     )
-    target = SimpleNamespace(full_name="valkey-io/valkey", create_issue=create_issue)
-    return source, target, created, asked
+    return source, {name: target(name) for name in ("valkey", "valkey-json")}, created, asked
 
 
-def _promote(*reports, max_issues=5, dry_run=False):
-    source, target, created, asked = _repos(*reports)
-    decisions = promote.promote(source, target, bot_login=_BOT, max_issues=max_issues, dry_run=dry_run)
+def _promote(*reports, max_issues=5, dry_run=False, source=None):
+    listed, targets, created, asked = _repos(*reports)
+    decisions = promote.promote(
+        source or listed, targets, labelled="valkey-io/valkey", bot_login=_BOT, max_issues=max_issues,
+        dry_run=dry_run,
+    )
     return decisions, created, asked
 
 
@@ -67,16 +75,42 @@ def test_a_bug_class_report_is_published_with_the_label_the_bot_answers():
     decisions, created, asked = _promote(report)
 
     assert decisions == [promote.Decision(622, "published", "valkey-io/valkey#5001")]
-    # The oldest open reports for the target repository, as the private repository labels them.
-    assert asked == {"state": "open", "labels": ["impact:bug", "repo:valkey"], "sort": "created", "direction": "asc"}
+    # The oldest open reports the private repository labels a bug.
+    assert asked == {"state": "open", "labels": ["impact:bug"], "sort": "created", "direction": "asc"}
     (issue,) = created
-    assert issue["title"] == "[BUG] RESET leaves SCRIPT DEBUG on" and issue["labels"] == [AGENT_LABEL]
+    assert issue["repo"] == "valkey" and issue["labels"] == [AGENT_LABEL]
+    assert issue["title"] == "[BUG] RESET leaves SCRIPT DEBUG on"
     assert issue["body"].startswith("EXISTS says 0 on the replica.") and issue["body"].endswith(PROMOTED_MARKER)
     assert "classed as a bug and not a vulnerability" in issue["body"]
     # The report says where it went, in the comment that claimed it.
     (comment,) = report.comments
-    assert comment.body.startswith(f"Published as valkey-io/valkey#5001, labelled `{AGENT_LABEL}` for the CI agent.")
+    assert comment.body.startswith("Published as valkey-io/valkey#5001.")
     assert comment.body.endswith("<!-- valkey-ci-agent:promoted issue=5001 -->")
+
+
+def test_a_report_is_published_in_the_repository_it_is_for():
+    decisions, created, _asked = _promote(_report(1, repo="valkey-json"), _report(2, repo="valkey-glide"), _report(3))
+
+    # A repository this run does not publish to is passed over, and takes no place under the cap.
+    assert decisions == [
+        promote.Decision(1, "published", "valkey-io/valkey-json#5001"),
+        promote.Decision(3, "published", "valkey-io/valkey#5002"),
+    ]
+    # Only where the bot fixes issues does one carry its label.
+    assert [(issue["repo"], issue["labels"]) for issue in created] == [("valkey-json", []), ("valkey", [AGENT_LABEL])]
+
+
+def test_only_the_projects_own_organisation_is_read_and_published_to(monkeypatch, capsys):
+    monkeypatch.setenv("SOURCE_TOKEN", "x")
+    monkeypatch.setenv("TARGET_TOKEN", "x")
+
+    with pytest.raises(SystemExit):
+        promote.main([
+            "--source", "valkey-io/private-reports", "--target", "valkey-io/valkey", "--target", "someone/valkey",
+            "--labelled", "valkey-io/valkey", "--max-issues", "5",
+        ])
+
+    assert "only valkey-io's repositories are read and published to, not someone/valkey" in capsys.readouterr().err
 
 
 def test_no_more_are_published_in_a_run_than_the_cap_oldest_first():
@@ -112,10 +146,10 @@ def test_a_report_that_is_not_for_publishing_stays_private_and_takes_no_place_un
 def test_a_report_labelled_a_vulnerability_after_the_listing_is_never_published(labels, why):
     listed, relabelled = _report(1), _report(1)
     relabelled.labels = [SimpleNamespace(name=name) for name in labels]
-    source, target, created, _asked = _repos(listed)
+    source, _targets, _created, _asked = _repos(listed)
     source.get_issue = lambda _number: relabelled
 
-    decisions = promote.promote(source, target, bot_login=_BOT, max_issues=5)
+    decisions, created, _asked = _promote(listed, source=source)
 
     assert decisions == [promote.Decision(1, "skipped", why)]
     assert created == [] and listed.comments == []
@@ -144,15 +178,15 @@ def test_a_report_is_never_published_twice():
 
 def test_the_claim_is_on_the_report_before_the_issue_exists():
     report = _report(1)
-    source, target, _created, _asked = _repos(report)
+    source, targets, _created, _asked = _repos(report)
 
     def fails(**_kwargs):
         raise RuntimeError("GitHub is down")
 
-    target.create_issue = fails
+    targets["valkey"].create_issue = fails
 
     with pytest.raises(RuntimeError):
-        promote.promote(source, target, bot_login=_BOT, max_issues=5)
+        promote.promote(source, targets, labelled="valkey-io/valkey", bot_login=_BOT, max_issues=5)
 
     # The next run finds the claim and leaves the report to a person: it may or may not be public.
     assert report.comments[0].body.endswith("<!-- valkey-ci-agent:promoted issue= -->")
@@ -164,7 +198,7 @@ def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():
     decisions, created, _asked = _promote(report, dry_run=True)
 
     # By its number alone: the run's log is public, and the report is not yet.
-    assert decisions == [promote.Decision(1, "would publish")]
+    assert decisions == [promote.Decision(1, "would publish", "valkey-io/valkey")]
     assert created == [] and report.comments == []
 
 

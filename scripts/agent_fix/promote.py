@@ -1,10 +1,12 @@
 """Publish the private security repository's bug-class reports as public issues, for the bot to fix.
 
 Reports arrive in a private repository. One that carries ``impact:bug`` is a
-defect and not a vulnerability, and gets a public issue. Each run publishes
-the oldest open ones for the target repository that are not public yet, up
-to a cap, with ``needs-agent-fix`` on them, so that the labelled-issue flow
-(:mod:`scripts.agent_fix.labelled`) picks them up.
+defect and not a vulnerability, and gets a public issue in the repository
+its ``repo:`` label names. Each run publishes the oldest open ones that are
+not public yet, up to a cap. In the repository whose issues the bot fixes
+they carry ``needs-agent-fix``, so that the labelled-issue flow
+(:mod:`scripts.agent_fix.labelled`) picks them up. Nothing outside the
+project's own organisation is read or published to.
 
 A report that carries ``impact:security`` is never published, whatever else
 it carries: its labels are read when the reports are listed and again right
@@ -50,7 +52,9 @@ from scripts.common.text_utils import defused
 
 logger = logging.getLogger(__name__)
 
+ORG = "valkey-io"
 BUG_LABEL = "impact:bug"
+_REPO_LABEL = "repo:"
 # Why a report with ``BUG_LABEL`` is not published, by the label that says so.
 # A vulnerability first: no other label makes one public.
 _HELD = {
@@ -63,10 +67,7 @@ _HELD = {
 
 _CLAIM_RE = re.compile(r"<!-- valkey-ci-agent:promoted issue=(?P<issue>\d*) -->")
 _CLAIM = "Publishing this report as a public issue in `{target}`.\n<!-- valkey-ci-agent:promoted issue= -->"
-_PUBLISHED = (
-    "Published as {target}#{issue}, labelled `" + AGENT_LABEL + "` for the CI agent.\n"
-    "<!-- valkey-ci-agent:promoted issue={issue} -->"
-)
+_PUBLISHED = "Published as {target}#{issue}.\n<!-- valkey-ci-agent:promoted issue={issue} -->"
 _FOOTER = (
     "<sub>Published by the CI agent from a report made in private, which was classed as a bug and not a "
     "vulnerability.</sub>"
@@ -118,25 +119,35 @@ def public_title(title: str) -> str:
     return title if title.startswith("[") else f"[BUG] {title}"
 
 
-def promote(source: Any, target: Any, *, bot_login: str, max_issues: int, dry_run: bool = False) -> list[Decision]:
-    """Publish up to ``max_issues`` of ``source``'s bug-class reports for ``target`` as issues there, oldest first."""
-    name = str(target.full_name)
-    # In the target's organisation and not in the private repository itself.
-    public = re.compile(
-        rf"github\.com/{re.escape(name.split('/', 1)[0])}/(?!{re.escape(str(source.full_name).split('/', 1)[1])}/)"
-        r"[\w.-]+/(?:issues|pull)/\d+"
-    )
+def promote(
+    source: Any,
+    targets: dict[str, Any],
+    *,
+    labelled: str,
+    bot_login: str,
+    max_issues: int,
+    dry_run: bool = False,
+) -> list[Decision]:
+    """Publish up to ``max_issues`` of ``source``'s bug-class reports, oldest first, each in its own repository.
+
+    ``targets`` are the repositories this run publishes to, by the name a
+    report's ``repo:`` label gives them. A report for any other repository is
+    passed over. Only an issue in ``labelled``, the repository whose issues
+    the bot fixes, gets the bot's label.
+    """
+    owner, private = str(source.full_name).split("/", 1)
+    # In the same organisation and not in the private repository itself.
+    public = re.compile(rf"github\.com/{re.escape(owner)}/(?!{re.escape(private)}/)[\w.-]+/(?:issues|pull)/\d+")
     reports = retry_github_call(
-        lambda: list(source.get_issues(
-            state="open", labels=[BUG_LABEL, f"repo:{name.split('/', 1)[1]}"], sort="created", direction="asc",
-        )),
+        lambda: list(source.get_issues(state="open", labels=[BUG_LABEL], sort="created", direction="asc")),
         retries=2,
         description=f"list {source.full_name}'s bug-class reports",
     )
     decisions: list[Decision] = []
     published = 0
     for report in reports:
-        if getattr(report, "pull_request", None) is not None:
+        target = _target(report, targets)
+        if target is None or getattr(report, "pull_request", None) is not None:
             continue
         if published >= max_issues:
             break
@@ -150,8 +161,7 @@ def promote(source: Any, target: Any, *, bot_login: str, max_issues: int, dry_ru
             for match in [_CLAIM_RE.search(str(comment.body or ""))] if match
         ]
         if claims:
-            issue = claims[-1].group("issue")
-            if not issue:
+            if not claims[-1].group("issue"):
                 decisions.append(Decision(number, "skipped", "an earlier run started publishing it and did not finish"))
             continue
         why = held(report, public) or (
@@ -168,17 +178,20 @@ def promote(source: Any, target: Any, *, bot_login: str, max_issues: int, dry_ru
             decisions.append(Decision(number, "skipped", why))
             continue
         published += 1
+        name = str(target.full_name)
         if dry_run:
             # By its number alone: this run's log is public, and the report is not yet.
-            decisions.append(Decision(number, "would publish"))
+            decisions.append(Decision(number, "would publish", name))
             continue
-        title = public_title(str(report.title or ""))
         claim = retry_github_call(
             lambda: report.create_comment(_CLAIM.format(target=name)), retries=2,
             description=f"claim report #{number}",
         )
         issue = retry_github_call(
-            lambda: target.create_issue(title=title, body=public_text(str(report.body or "")), labels=[AGENT_LABEL]),
+            lambda: target.create_issue(
+                title=public_title(str(report.title or "")), body=public_text(str(report.body or "")),
+                labels=[AGENT_LABEL] if name == labelled else [],
+            ),
             retries=2,
             description=f"publish report #{number}",
         )
@@ -191,21 +204,35 @@ def promote(source: Any, target: Any, *, bot_login: str, max_issues: int, dry_ru
     return decisions
 
 
+def _target(report: Any, targets: dict[str, Any]) -> Any:
+    """The repository ``report`` is for, when it is one of ``targets``."""
+    for label in getattr(report, "labels", ()):
+        name = str(getattr(label, "name", "") or "")
+        if name.startswith(_REPO_LABEL) and name[len(_REPO_LABEL):] in targets:
+            return targets[name[len(_REPO_LABEL):]]
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, help="the private repository the reports are in")
-    parser.add_argument("--target", required=True, help="the public repository they are published to")
+    parser.add_argument("--target", required=True, action="append", help="a repository they are published to")
+    parser.add_argument("--labelled", required=True, help="the repository whose issues the bot fixes")
     parser.add_argument("--max-issues", type=int, required=True)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.max_issues < 1:
         parser.error("--max-issues must be at least 1")
+    outside = [name for name in (args.source, *args.target) if not name.startswith(f"{ORG}/")]
+    if outside:
+        parser.error(f"only {ORG}'s repositories are read and published to, not {', '.join(outside)}")
     configure_logging()
 
     source = Github(auth=Auth.Token(os.environ["SOURCE_TOKEN"])).get_repo(args.source)
-    target = Github(auth=Auth.Token(os.environ["TARGET_TOKEN"])).get_repo(args.target)
+    public = Github(auth=Auth.Token(os.environ["TARGET_TOKEN"]))
     decisions = promote(
-        source, target, bot_login=f"{APP_LOGIN}[bot]", max_issues=args.max_issues, dry_run=args.dry_run,
+        source, {name.split("/", 1)[1]: public.get_repo(name) for name in args.target},
+        labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]", max_issues=args.max_issues, dry_run=args.dry_run,
     )
     print(json.dumps([asdict(decision) for decision in decisions], indent=2))
     return 0
