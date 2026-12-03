@@ -58,7 +58,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, number_from_env, push_repo
+from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, ORG, number_from_env, push_repo
 from scripts.agent_fix.publish import reconcile_draft_pr
 from scripts.agent_fix.upstream import bot_pulls
 from scripts.agent_fix.verification import shows_crash
@@ -72,7 +72,7 @@ logger = logging.getLogger(__name__)
 # repository variable, so that draft PRs are turned on without a change here.
 PUBLICATION_ENV = "AGENT_FIX_PUBLISH"
 # The most of the bot's pull requests for labelled issues that are open at once.
-MAX_OPEN_PRS = 5
+MAX_OPEN_PRS = 50
 MAX_OPEN_PRS_ENV = "AGENT_FIX_MAX_OPEN_PRS"
 # This many of them closed without merging, in a row, and no more are opened
 # until someone has looked into why and said so: the variable below, set to
@@ -300,6 +300,8 @@ def plan_request(
     repo_full_name = str(request.get("repo") or "")
     number = int(request.get("issue") or 0)
     replay = str(request.get("replay") or "")
+    if not repo_full_name.startswith(f"{ORG}/"):
+        raise ValueError(f"only {ORG}'s issues are answered, not {repo_full_name!r}")
     if number <= 0:
         raise ValueError("an explicit positive issue number is required")
     if replay and not is_full_sha(replay):

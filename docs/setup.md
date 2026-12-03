@@ -28,7 +28,7 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_CI_ISSUES_MAX_RUNS` | How many detector issue fixes can run at once. Defaults to 2. |
 | `AGENT_FIX_CI_ISSUES_PUBLISH` | How a detector issue's fix is shared: `comment` (the default) or `draft-pr`. |
 | `AGENT_FIX_DISPATCH` | Set to `true` to have the bot pick up issues labelled `needs-agent-fix`. |
-| `AGENT_FIX_MAX_OPEN_PRS` | How many of the bot's pull requests for labelled issues can be open at once. Defaults to 5. |
+| `AGENT_FIX_MAX_OPEN_PRS` | How many of the bot's pull requests for labelled issues can be open at once. Defaults to 50. |
 | `AGENT_FIX_MAX_RUNS` | How many labelled issues are worked on at once. Defaults to 2. |
 | `AGENT_FIX_PUBLISH` | How a labelled issue's change is shared: `comment` (the default) or `draft-pr`. |
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |

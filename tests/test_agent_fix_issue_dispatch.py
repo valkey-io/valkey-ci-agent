@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -347,3 +348,60 @@ def test_a_run_started_by_hand_waits_while_as_many_started_before_it_are_active(
     )
     assert issue_dispatch.deferral(workflow, max_runs=3, run_id=20) == ""
     assert issue_dispatch.deferral(workflow, max_runs=2, run_id=11) == ""
+
+
+def _main_env(monkeypatch, passes):
+    """``main`` for the labelled queue, with ``dispatch_labelled`` answering one of ``passes`` each time it is read."""
+    repos = {
+        "valkey-io/valkey": SimpleNamespace(),
+        "valkey-io/valkey-ci-agent": SimpleNamespace(get_workflow=lambda _name: None),
+    }
+    monkeypatch.setattr(issue_dispatch, "Github", lambda **_kwargs: SimpleNamespace(get_repo=repos.__getitem__))
+    answers = iter(passes)
+    monkeypatch.setattr(issue_dispatch, "dispatch_labelled", lambda *_args, **_kwargs: next(answers))
+    for name, value in (("TARGET_TOKEN", "t"), ("GITHUB_TOKEN", "g"), ("GITHUB_REPOSITORY", "valkey-io/valkey-ci-agent")):
+        monkeypatch.setenv(name, value)
+
+
+def test_a_scheduled_run_reads_the_labelled_issues_again_every_interval(monkeypatch, capsys):
+    _main_env(monkeypatch, [
+        [issue_dispatch.Decision(7, "dispatched"), issue_dispatch.Decision(8, "skipped", "a run is active")],
+        [issue_dispatch.Decision(8, "dispatched"), issue_dispatch.Decision(9, "skipped", "a run is active")],
+    ])
+    asked = {}
+
+    def twice(poll_once, *, interval_seconds, duration_seconds, **_kwargs):
+        asked.update(interval=interval_seconds, duration=duration_seconds)
+        return [poll_once(), poll_once()]
+
+    monkeypatch.setattr(issue_dispatch, "run_poll_loop", twice)
+    monkeypatch.setenv(issue_dispatch.POLL_INTERVAL_ENV, "300")
+    monkeypatch.setenv(issue_dispatch.POLL_DURATION_ENV, "99999")
+
+    issue_dispatch.main(["--repo", "valkey-io/valkey", "--queue", "labelled", "--max-runs", "2"])
+
+    # The duration is kept under the hour the next scheduled run starts in.
+    assert asked == {"interval": 300, "duration": 55 * 60}
+    # What every pass started, and what the last one left waiting.
+    assert [(d["issue"], d["action"]) for d in json.loads(capsys.readouterr().out)] == [
+        (7, "dispatched"), (8, "dispatched"), (9, "skipped"),
+    ]
+
+
+def test_a_run_started_by_hand_reads_the_labelled_issues_once(monkeypatch, capsys):
+    _main_env(monkeypatch, [[issue_dispatch.Decision(7, "dispatched")]])
+    monkeypatch.delenv(issue_dispatch.POLL_INTERVAL_ENV, raising=False)
+    monkeypatch.delenv(issue_dispatch.POLL_DURATION_ENV, raising=False)
+
+    issue_dispatch.main(["--repo", "valkey-io/valkey", "--queue", "labelled", "--max-runs", "2"])
+
+    assert [d["issue"] for d in json.loads(capsys.readouterr().out)] == [7]
+
+
+def test_only_the_projects_own_issues_are_dispatched_for(monkeypatch, capsys):
+    monkeypatch.setattr(issue_dispatch, "Github", lambda **_kwargs: pytest.fail("no repository is read"))
+
+    with pytest.raises(SystemExit):
+        issue_dispatch.main(["--repo", "someone/valkey", "--queue", "labelled", "--max-runs", "2"])
+
+    assert "only valkey-io's issues are fixed, not someone/valkey's" in capsys.readouterr().err

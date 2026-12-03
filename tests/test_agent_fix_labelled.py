@@ -253,18 +253,20 @@ def test_no_more_pull_requests_are_opened_once_as_many_are_open_as_may_be():
     open_ = [_pull(number) for number in range(1, labelled.MAX_OPEN_PRS + 1)]
 
     assert labelled.hold_reason(_repo(pulls=open_[1:]), _BOT) == ""
-    assert "5 of the bot's pull requests for labelled issues are open" in labelled.hold_reason(_repo(pulls=open_), _BOT)
+    held = labelled.hold_reason(_repo(pulls=open_), _BOT)
+    assert f"{labelled.MAX_OPEN_PRS} of the bot's pull requests for labelled issues are open" in held
     # Somebody else's pull requests, and the bot's other ones, do not count.
-    others = [_pull(20, author="mallory"), _pull(21, ref="agent/backport/sweep/9.0")]
+    others = [_pull(900, author="mallory"), _pull(901, ref="agent/backport/sweep/9.0")]
     assert labelled.hold_reason(_repo(pulls=open_[1:] + others), _BOT) == ""
 
 
 def test_how_many_may_be_open_is_a_repository_variable(monkeypatch):
     open_ = [_pull(number) for number in range(1, labelled.MAX_OPEN_PRS + 1)]
-    monkeypatch.setenv(labelled.MAX_OPEN_PRS_ENV, "6")
+    more = labelled.MAX_OPEN_PRS + 1
+    monkeypatch.setenv(labelled.MAX_OPEN_PRS_ENV, str(more))
 
     assert labelled.hold_reason(_repo(pulls=open_), _BOT) == ""
-    assert "(the most is 6)" in labelled.hold_reason(_repo(pulls=[*open_, _pull(6)]), _BOT)
+    assert f"(the most is {more})" in labelled.hold_reason(_repo(pulls=[*open_, _pull(more)]), _BOT)
 
 
 def test_three_closed_without_merging_in_a_row_pause_the_pull_requests():
@@ -435,6 +437,15 @@ def test_a_labelling_that_is_not_acted_on_loses_its_label_with_the_reason(monkey
     assert issue.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="refused"))
     # The answer is the labelling's: the same run is not planned again.
     assert labelled.answered(issue, 500, _BOT)
+
+
+def test_only_the_projects_own_issues_are_answered():
+    """Whoever started the run: a request that names a repository outside the organisation is refused."""
+    client = SimpleNamespace(get_repo=lambda _name: pytest.fail("no repository outside the organisation is read"))
+
+    for repo in ("someone/valkey", "valkey-io-fork/valkey", ""):
+        with pytest.raises(ValueError, match="only valkey-io's issues are answered"):
+            labelled.plan_request(client, None, {"repo": repo, "issue": 7}, bot_login=_BOT)
 
 
 def test_an_issue_somebody_is_fixing_is_left_to_them(monkeypatch):

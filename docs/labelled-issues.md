@@ -19,7 +19,8 @@ bug, and the preference for fixing the test, are for CI fixes only.
 ## Asking for a change
 
 Put `needs-agent-fix` on the issue. The bot looks for labelled issues every
-hour, bugs before feature requests, and works on two at a time.
+five minutes, bugs before feature requests, and works on two at a time. Only
+issues in `valkey-io` repositories are answered.
 
 It is meant for bugs and for small features whose behaviour is agreed in the
 issue. A new command, a breaking change, a refactor and anything whose outcome
@@ -190,7 +191,7 @@ Claude's own notes follow under "AI generated details". The commit carries
 the bot's DCO sign-off, as every commit the bot makes does, and a committer
 adds their own before it merges.
 
-At most five of these pull requests are open at once, or the number in
+At most 50 of these pull requests are open at once, or the number in
 `AGENT_FIX_MAX_OPEN_PRS`. While that many are open, labelled issues wait, and
 a change that finishes meanwhile is posted on its issue as a patch. The count
 comes from GitHub's search, which can lag a pull request opened moments ago
@@ -214,7 +215,7 @@ with it.
 An attempt that fails, because the bot crashed or ran out of time, posts
 nothing and is tried once more. If that fails too, the bot says so on the
 issue and takes the label off: the run itself when it gets as far as
-publishing, else the hourly dispatcher, on the tick after it counts the two
+publishing, else the dispatcher, on the pass after it counts the two
 failed runs, which also covers a run that died before it reached the issue
 (a connect timeout at its first request). An attempt the bot ended at a crash nobody
 reported is not a failure: it is answered at once, as above, and not retried.
@@ -369,8 +370,8 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour and look after the bot's pull requests. |
-| `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
+| `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every five minutes and look after the bot's pull requests. |
+| `AGENT_FIX_MAX_OPEN_PRS` | `50` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |

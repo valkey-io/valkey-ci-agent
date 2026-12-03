@@ -3,6 +3,8 @@ name: Agent Fix Labelled Dispatch
 # Starts agent-fix-labelled.yml once per Valkey issue that carries
 # `needs-agent-fix` and waits for an answer, bugs first, keeping at most
 # max_runs of those runs active at once (scripts/agent_fix/issue_dispatch.py).
+# A scheduled run reads the labelled issues every five minutes for most of
+# its hour, so a label is picked up within minutes.
 # Each dispatched run answers one issue. The dispatcher itself writes to
 # valkey-io/valkey once: an issue whose runs all failed, the last without
 # answering it, gets its answer and loses its label.
@@ -43,7 +45,7 @@ jobs:
       github.repository == 'valkey-io/valkey-ci-agent'
       && (github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 70
     concurrency:
       group: agent-fix-labelled-dispatch
       cancel-in-progress: false
@@ -87,6 +89,9 @@ jobs:
           AGENT_FIX_REVIEWED_THROUGH: ${{ vars.AGENT_FIX_REVIEWED_THROUGH }}
           # A scheduled run has no inputs and dispatches for real.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          # A run started by hand reads the labelled issues once.
+          AGENT_FIX_DISPATCH_INTERVAL_SECONDS: ${{ github.event_name == 'schedule' && '300' || '0' }}
+          AGENT_FIX_DISPATCH_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '3300' || '0' }}
         run: |
           set -euo pipefail
           args=(--repo valkey-io/valkey --queue labelled --max-runs "${MAX_RUNS}")

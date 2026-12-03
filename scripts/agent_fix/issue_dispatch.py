@@ -46,9 +46,11 @@ from github import Auth, Github
 from scripts.agent_fix import labelled
 from scripts.agent_fix.issues import IssueFailure, fix_reported, open_detector_issues, validate_issue
 from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS, IssuePublication
+from scripts.agent_fix.policy import ORG
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
 from scripts.common.logging_utils import configure_logging
+from scripts.common.polling import env_seconds, run_poll_loop
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,11 @@ LABELLED_RUN_NAME = re.compile(r"^Agent fix issue #(?P<issue>\d+)(?: \(label (?P
 # The most labelled runs active at once, which a run started by hand keeps to as well (``deferral``).
 MAX_RUNS = 2
 MAX_RUNS_ENV = "AGENT_FIX_MAX_RUNS"
+# The labelled queue is read again every interval, for as long as the
+# workflow's schedule gives a run. Unset, a run reads it once.
+POLL_INTERVAL_ENV = "AGENT_FIX_DISPATCH_INTERVAL_SECONDS"
+POLL_DURATION_ENV = "AGENT_FIX_DISPATCH_DURATION_SECONDS"
+_MAX_POLL_SECONDS = 55 * 60
 
 
 def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: int = 0) -> list[int]:
@@ -242,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.max_runs < 1:
         parser.error("--max-runs must be at least 1")
+    if not args.repo.startswith(f"{ORG}/"):
+        parser.error(f"only {ORG}'s issues are fixed, not {args.repo}'s")
     configure_logging()
 
     # The target token reads the target repository; this repository's own
@@ -264,13 +273,23 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"{agent_repo}/{name}@{ref} rejected the dispatch for #{issue}")
 
     if args.queue == "labelled":
-        decisions = dispatch_labelled(
-            target, workflow, bot_login=bot_login, max_runs=args.max_runs,
-            dispatch=lambda issue, label, attempt: start(
-                issue, {"label_event": str(label), "attempt": str(attempt), "dispatched": "true"},
+        # A label is answered within minutes: the queue is read again every interval, for the run's duration.
+        passes = run_poll_loop(
+            lambda: dispatch_labelled(
+                target, workflow, bot_login=bot_login, max_runs=args.max_runs,
+                dispatch=lambda issue, label, attempt: start(
+                    issue, {"label_event": str(label), "attempt": str(attempt), "dispatched": "true"},
+                ),
+                dry_run=args.dry_run,
             ),
-            dry_run=args.dry_run,
+            interval_seconds=env_seconds(POLL_INTERVAL_ENV, 0, minimum=0),
+            duration_seconds=env_seconds(POLL_DURATION_ENV, 0, minimum=0, maximum=_MAX_POLL_SECONDS),
+            logger=logger,
         )
+        # What every pass started, and what the last one left waiting.
+        decisions = [
+            decision for earlier in passes[:-1] for decision in earlier if decision.action == "dispatched"
+        ] + passes[-1]
     else:
         decisions = dispatch_issues(
             target, workflow, repo_full_name=args.repo, bot_login=bot_login,
