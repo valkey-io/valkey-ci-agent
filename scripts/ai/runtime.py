@@ -20,14 +20,17 @@ from scripts.common.isolation import isolated_user
 
 logger = logging.getLogger(__name__)
 
+# What a kept session's file is named after its evidence record (AgentProfile.keeps_session).
+SESSION_SUFFIX = ".stream.jsonl"
+
 AgentProfileName = Literal[
     "conflict_resolve_edit_only",
     "test_adaptation_edit_only",
     "validation_repair_edit_only",
     "fuzzer_analysis_readonly",
-    "ci_fix_edit",
-    "ci_fix_suggest",
-    "ci_fix_review",
+    "agent_fix_edit",
+    "agent_fix_suggest",
+    "agent_fix_review",
     "release_notes_review_edit_only",
 ]
 
@@ -39,7 +42,7 @@ class AgentProfile:
     name: AgentProfileName
     allowed_tools: str
     # None: no limit of its own. The caller's deadline bounds the session
-    # (the CI-fix engine's budget), and the CLI is given no turn cap.
+    # (the agent-fix engine's budget), and the CLI is given no turn cap.
     timeout: int | None
     effort: str | None = "high"
     max_turns: int | None = 200
@@ -52,7 +55,7 @@ class AgentProfile:
     # Suggestion-only CI fixes are confined; bot-owned branches intentionally
     # use the same unconfined edit model as the backport agents.
     confined: bool = False
-    # Run as CI_FIX_AGENT_USER (see scripts/common/isolation.py): for a
+    # Run as AGENT_FIX_USER (see scripts/common/isolation.py): for a
     # profile with Bash in an untrusted checkout, which must not reach the
     # job's environment.
     isolated: bool = False
@@ -76,11 +79,13 @@ class AgentRunResult:
     model: str
     started_at: str
     finished_at: str
+    # What the session cost, in dollars, as the CLI's result event reports it (``session_cost``); 0 when it did not.
+    cost_usd: float = 0.0
 
 
 # Over fourteen failures whose fix is known, Fable 5.2 sessions ran 25
 # seconds to 10 minutes at xhigh, about as long as at high.
-_CI_FIX_EFFORT = "xhigh"
+_AGENT_FIX_EFFORT = "xhigh"
 
 AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
     "conflict_resolve_edit_only": AgentProfile(
@@ -122,11 +127,11 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=False,
         output_schema="text",
     ),
-    "ci_fix_edit": AgentProfile(
-        name="ci_fix_edit",
+    "agent_fix_edit": AgentProfile(
+        name="agent_fix_edit",
         allowed_tools="Read,Edit,MultiEdit,Write,Grep",
         timeout=None,
-        effort=_CI_FIX_EFFORT,
+        effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         writes_allowed=True,
         output_schema="candidate-json",
@@ -135,11 +140,11 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         isolated=True,
         keeps_session=True,
     ),
-    "ci_fix_review": AgentProfile(
-        name="ci_fix_review",
+    "agent_fix_review": AgentProfile(
+        name="agent_fix_review",
         allowed_tools="Read,Grep",
         timeout=None,
-        effort=_CI_FIX_EFFORT,
+        effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         output_schema="review-json",
         disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
@@ -149,11 +154,11 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         isolated=True,
         keeps_session=True,
     ),
-    "ci_fix_suggest": AgentProfile(
-        name="ci_fix_suggest",
+    "agent_fix_suggest": AgentProfile(
+        name="agent_fix_suggest",
         allowed_tools="Read,Edit,MultiEdit,Write,Grep",
         timeout=None,
-        effort=_CI_FIX_EFFORT,
+        effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         writes_allowed=True,
         output_schema="candidate-json",
@@ -189,11 +194,14 @@ def run_agent(
     model: str | None = None,
     evidence_dir: str | Path | None = None,
     extra_dirs: tuple[str, ...] = (),
+    quiet: bool = False,
 ) -> AgentRunResult:
     """Run Claude Code under a named capability profile.
 
     The profile controls tool permissions, timeout, effort, and audit labels.
     ``extra_dirs`` are directories besides ``cwd`` a confined profile may read.
+    ``quiet`` keeps what the session writes out of the log
+    (see claude_code.run_claude_code).
     Optional evidence is written after the process exits so generated files in
     the working tree cannot influence the prompt that just ran.
     """
@@ -218,6 +226,7 @@ def run_agent(
         confined=profile.confined,
         extra_dirs=extra_dirs,
         run_as=isolated_user() if profile.isolated else "",
+        quiet=quiet,
     )
     finished_at = datetime.now(timezone.utc).isoformat()
     result = AgentRunResult(
@@ -231,9 +240,40 @@ def run_agent(
         model=resolved_model or "",
         started_at=started_at,
         finished_at=finished_at,
+        cost_usd=session_cost(stdout),
     )
+    _spent.append(result.cost_usd)
     _write_evidence(result, profile, evidence_dir)
     return result
+
+
+def session_cost(stdout: str) -> float:
+    """What the session whose event stream is ``stdout`` cost, in dollars: its result event's total, or 0."""
+    for line in reversed(stdout.strip().splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            cost = event.get("total_cost_usd")
+            return float(cost) if isinstance(cost, (int, float)) else 0.0
+    return 0.0
+
+
+# What each session run in this process cost: a fix job's sessions, summed for its outcome (``spent_usd``).
+_spent: list[float] = []
+
+
+def spent_usd() -> float:
+    """What the sessions run so far in this process cost, in dollars, as the CLI reported it."""
+    return round(sum(_spent), 4)
+
+
+def discard_kept_sessions() -> None:
+    """Remove the sessions kept with this run's evidence records (``AgentProfile.keeps_session``)."""
+    directory = os.environ.get("CI_AGENT_EVIDENCE_DIR", "")
+    for session in Path(directory).glob(f"*{SESSION_SUFFIX}") if directory else ():
+        session.unlink(missing_ok=True)
 
 
 def _write_evidence(
@@ -260,7 +300,7 @@ def _write_evidence(
         )
         path.write_text(json.dumps(evidence, indent=2, sort_keys=True), encoding="utf-8")
         if profile.keeps_session:
-            path.with_suffix(".stream.jsonl").write_text(result.stdout, encoding="utf-8")
+            path.with_suffix(SESSION_SUFFIX).write_text(result.stdout, encoding="utf-8")
     except OSError as exc:
         logger.warning(
             "Could not write agent evidence for profile %s to %s: %s",

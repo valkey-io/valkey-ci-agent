@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,6 +25,7 @@ try:
     )
     from scripts.test_failure_detector.manage_issues import (
         CLOSED_ISSUE_LOOKBACK,
+        SEEN_AGAIN_MARKER,
         process_failures,
     )
     from scripts.test_failure_detector.parse_failures import JobReference, UniqueFailure
@@ -270,6 +272,99 @@ class TestProcessFailures:
         content = renderer_for(_make_failure()).render("<!-- m -->", 1)
         assert content.labels == ("test-failure",)
         assert content.title.startswith("[TEST-FAILURE]")
+
+
+_BOT = "valkeyrie-ops[bot]"
+
+
+def _linked(number, *, author=_BOT, body="Fixes #2", state="open"):
+    """A timeline event: an open pull request that says it closes issue #2."""
+    source = SimpleNamespace(
+        number=number, pull_request=object(), state=state, title="Fix the test", body=body,
+        user=SimpleNamespace(login=author),
+    )
+    return SimpleNamespace(event="cross-referenced", source=SimpleNamespace(issue=source))
+
+
+def _gh(timeline, *, pull_comments=()):
+    """A repository whose issue #2 has ``timeline`` and whose pull request #31 has ``pull_comments`` (login, body)."""
+    posted: list[str] = []
+    pull = SimpleNamespace(
+        number=31, get_comments=lambda: [SimpleNamespace(user=SimpleNamespace(login=login), body=body) for login, body in pull_comments],
+        create_comment=posted.append,
+    )
+    issue = SimpleNamespace(number=2, get_timeline=lambda: list(timeline))
+    repo = SimpleNamespace(full_name="o/r", get_issue={2: issue, 31: pull}.__getitem__)
+    gh = SimpleNamespace(get_repo=lambda _name: repo)
+    gh.posted = posted
+    return gh
+
+
+class TestRecurrenceNoteOnTheOpenFix:
+    """The fix dispatcher skips an issue an open pull request links: the recurrence is noted on that pull request."""
+
+    @patch("scripts.test_failure_detector.manage_issues.IssueDedupPublisher")
+    def test_a_recurrence_is_noted_once_on_the_bots_open_pull_request(self, mock_publisher_cls) -> None:
+        publisher = mock_publisher_cls.return_value
+        publisher.upsert.return_value = ("updated", "https://github.com/o/r/issues/2")
+        gh = _gh([_linked(31)])
+
+        result = process_failures(gh, "o/r", [_make_failure()], run_id=12345)
+
+        assert result["updated"] == 1 and result["errors"] == 0
+        assert len(gh.posted) == 1
+        note = gh.posted[0]
+        assert "seen again on" in note and "[run 12345](https://github.com/o/r/actions/runs/12345)" in note
+        assert "#2" in note and note.endswith(SEEN_AGAIN_MARKER)
+        # The same run seen again (the detector re-run on it) adds no second note.
+        again = _gh([_linked(31)], pull_comments=[(_BOT, note)])
+        process_failures(again, "o/r", [_make_failure()], run_id=12345)
+        assert again.posted == []
+        # Nor does another run that sees the failure: the pull request was told once; the issue records every run.
+        later = _gh([_linked(31)], pull_comments=[(_BOT, note)])
+        process_failures(later, "o/r", [_make_failure()], run_id=12346)
+        assert later.posted == []
+
+    @pytest.mark.parametrize("timeline", [
+        [],
+        [_linked(31, author="someone")],  # a person's pull request is theirs to read the issue for
+        [_linked(31, body="Related: #2")],  # a mention is not a fix
+        [_linked(31, state="closed")],
+    ])
+    @patch("scripts.test_failure_detector.manage_issues.IssueDedupPublisher")
+    def test_nothing_is_noted_without_an_open_fix_of_the_bots(self, mock_publisher_cls, timeline) -> None:
+        publisher = mock_publisher_cls.return_value
+        publisher.upsert.return_value = ("updated", "https://github.com/o/r/issues/2")
+        gh = _gh(timeline)
+
+        process_failures(gh, "o/r", [_make_failure()], run_id=12345)
+
+        assert gh.posted == []
+
+    @patch("scripts.test_failure_detector.manage_issues.IssueDedupPublisher")
+    def test_a_new_issue_or_a_skipped_update_notes_nothing(self, mock_publisher_cls) -> None:
+        publisher = mock_publisher_cls.return_value
+        publisher.upsert.side_effect = [
+            ("created", "https://github.com/o/r/issues/2"),
+            ("skipped-duplicate", "https://github.com/o/r/issues/2"),
+        ]
+        gh = _gh([_linked(31)])
+
+        process_failures(gh, "o/r", [_make_failure(test_name="a"), _make_failure(test_name="b")], run_id=1)
+
+        assert gh.posted == []
+
+    @patch("scripts.test_failure_detector.manage_issues.IssueDedupPublisher")
+    def test_a_note_that_cannot_be_posted_is_no_error_of_the_issues_update(self, mock_publisher_cls) -> None:
+        publisher = mock_publisher_cls.return_value
+        publisher.upsert.return_value = ("updated", "https://github.com/o/r/issues/2")
+
+        def down(_name):
+            raise RuntimeError("GitHub is down")
+
+        result = process_failures(SimpleNamespace(get_repo=down), "o/r", [_make_failure()], run_id=1)
+
+        assert result == {"created": 0, "updated": 1, "skipped": 0, "skipped_closed": 0, "errors": 0}
 
 
 class TestRecurrenceCommentNewlyFailing:

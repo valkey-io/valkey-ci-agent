@@ -6,17 +6,25 @@ specific title/body/comment rendering lives in
 :mod:`scripts.test_failure_detector.issue_renderer`. The running list of
 failing environments is carried forward across recurrences via the publisher's
 ``body_transform`` hook so it can read and edit the previously published body.
+
+A recurrence is also noted on the bot's own open pull request for the issue,
+when there is one (:func:`note_recurrence`): the fix dispatcher skips an issue
+an open pull request links, so without the note nothing would show a reviewer
+of that pull request that the failure came back.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Callable
+from typing import Any, Callable
 
 from github import Github
 
+from scripts.agent_fix.issue_state import open_linked_prs
+from scripts.common.github_client import retry_github_call
+from scripts.common.identity import APP_LOGIN
 from scripts.common.issue_dedup import IssueDedupPublisher
 from scripts.test_failure_detector import issue_renderer
 from scripts.test_failure_detector.job_failures import JobFailure
@@ -28,6 +36,10 @@ logger = logging.getLogger(__name__)
 # be fixed (and its issue closed) in between. One day covers that gap; a longer
 # window would suppress genuine recurrences.
 CLOSED_ISSUE_LOOKBACK = timedelta(days=1)
+
+# Ends the note a recurrence leaves on the bot's open pull request for the
+# issue: one note per pull request, however many runs see the failure again.
+SEEN_AGAIN_MARKER = f"<!-- {issue_renderer.MARKER_NAMESPACE}:seen-again -->"
 
 
 def process_failures(
@@ -60,6 +72,7 @@ def process_failures(
         filter_label=issue_renderer.LABEL_NAME,
     )
     idempotency_key = str(run_id) if run_id is not None else None
+    bot_login = f"{APP_LOGIN}[bot]"
 
     summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 0}
 
@@ -106,6 +119,8 @@ def process_failures(
             elif action == "updated":
                 logger.info("Updated issue for %s: %s", display_name, url)
                 summary["updated"] += 1
+                if run_id is not None:
+                    note_recurrence(gh, repo_full_name, int(url.rstrip("/").rsplit("/", 1)[-1]), run_id, bot_login)
             elif action == "skipped-duplicate":
                 logger.info("Skipped duplicate for %s: %s", display_name, url)
                 summary["skipped"] += 1
@@ -131,3 +146,41 @@ def process_failures(
         summary["skipped_closed"], summary["errors"],
     )
     return summary
+
+
+def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int, bot_login: str) -> None:
+    """Say on the bot's open pull request for issue ``issue_number`` that its failure was seen again in ``run_id``.
+
+    The issue itself got its "failed again" comment, and gets one for every
+    later run. The pull request gets one note, whose marker ends it: a
+    comment of the bot's ending in it means the pull request was told, and
+    nothing more is posted there. A note that cannot be posted is logged and
+    no more: the issue is updated, which is what the detector is for.
+    """
+    try:
+        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
+        issue = retry_github_call(
+            lambda: repo.get_issue(issue_number), retries=2, description=f"get issue #{issue_number}",
+        )
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        for number in open_linked_prs(issue, by=bot_login):
+            # A pull request's comments are an issue's, to the API.
+            pull = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get #{number}")
+            comments = retry_github_call(
+                lambda: list(pull.get_comments()), retries=2, description=f"read #{number}'s comments",
+            )
+            if any(
+                str(getattr(getattr(comment, "user", None), "login", "") or "") == bot_login
+                and str(getattr(comment, "body", "") or "").rstrip().endswith(SEEN_AGAIN_MARKER)
+                for comment in comments
+            ):
+                continue
+            body = (
+                f"The failure #{issue_number} records was seen again on {today}, in "
+                f"[run {run_id}](https://github.com/{repo_full_name}/actions/runs/{run_id}). "
+                "This pull request is still the open fix for it.\n\n" + SEEN_AGAIN_MARKER
+            )
+            retry_github_call(lambda: pull.create_comment(body), retries=2, description=f"note the recurrence on #{number}")
+            logger.info("Noted run %d on #%d, the open fix for issue #%d", run_id, number, issue_number)
+    except Exception:  # noqa: BLE001 - the issue is updated; the note on the pull request is a courtesy
+        logger.warning("Could not note run %d on the open fix for issue #%d", run_id, issue_number, exc_info=True)

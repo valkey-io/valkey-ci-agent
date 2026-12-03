@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from typing import TypeVar
 
+import requests
 from github.GithubException import GithubException
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,10 @@ _RATE_LIMIT_403_INDICATORS = (
 
 
 def _is_retryable_error(exc: Exception) -> bool:
+    # No answer at all (a connect timeout PyGithub's own retries gave up on, a
+    # reset): the network, not the request. Once more, after a pause.
+    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return True
     if not isinstance(exc, GithubException):
         return False
     if exc.status in RETRYABLE_HTTP_STATUS:

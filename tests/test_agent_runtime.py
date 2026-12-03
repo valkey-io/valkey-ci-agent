@@ -28,6 +28,10 @@ def test_run_agent_applies_profile_and_writes_hashed_evidence(tmp_path, monkeypa
     assert calls["disallowed_tools"] == "Write"
     assert "GITHUB_TOKEN" not in calls["env_allowlist"]
     assert calls["timeout"] == agent_runtime.AGENT_PROFILES["conflict_resolve_edit_only"].timeout
+    # A session's messages are logged unless its caller asks otherwise.
+    assert calls["quiet"] is False
+    agent_runtime.run_agent("conflict_resolve_edit_only", "review this", cwd="/tmp/repo", quiet=True)
+    assert calls["quiet"] is True
     assert calls["effort"] == "max"
 
     evidence_files = list(tmp_path.glob("*.json"))
@@ -37,6 +41,23 @@ def test_run_agent_applies_profile_and_writes_hashed_evidence(tmp_path, monkeypa
     assert "stdout" not in evidence["result"]
     assert "stderr" not in evidence["result"]
     assert "secret stdout" not in evidence_files[0].read_text(encoding="utf-8")
+
+
+def test_run_agent_reads_what_the_session_cost_and_adds_it_to_the_processs_total(monkeypatch) -> None:
+    """The CLI's result event carries the session's total cost; the trials summed it by hand from the logs."""
+    streams = iter([
+        '{"type":"system","subtype":"init"}\n{"type":"result","subtype":"success","total_cost_usd":1.25,"num_turns":3}\n',
+        "not json\n",  # a session that died before its result event
+        '{"type":"result","total_cost_usd":"a lot"}\n',
+        '{"type":"result","total_cost_usd":0.5}\n',
+    ])
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (next(streams), "", 0))
+    before = agent_runtime.spent_usd()
+
+    costs = [agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp").cost_usd for _ in range(4)]
+
+    assert costs == [1.25, 0.0, 0.0, 0.5]
+    assert agent_runtime.spent_usd() - before == 1.75
 
 
 def test_run_agent_writes_default_github_actions_evidence(tmp_path, monkeypatch) -> None:
@@ -77,9 +98,9 @@ def test_fuzzer_profile_is_readonly() -> None:
     assert "Read" in profile.allowed_tools
 
 
-def test_ci_fix_profiles_match_their_publication_targets() -> None:
-    edit = agent_runtime.AGENT_PROFILES["ci_fix_edit"]
-    suggest = agent_runtime.AGENT_PROFILES["ci_fix_suggest"]
+def test_agent_fix_profiles_match_their_publication_targets() -> None:
+    edit = agent_runtime.AGENT_PROFILES["agent_fix_edit"]
+    suggest = agent_runtime.AGENT_PROFILES["agent_fix_suggest"]
 
     assert edit.writes_allowed is True
     assert edit.confined is True
@@ -109,7 +130,7 @@ def test_a_caller_cannot_extend_an_agent_profiles_timeout(monkeypatch) -> None:
     assert captured["timeout"] == agent_runtime.AGENT_PROFILES["release_notes_review_edit_only"].timeout
 
     # A profile with no timeout of its own runs to the caller's deadline, uncapped.
-    agent_runtime.run_agent("ci_fix_edit", "fix it", timeout=9999)
+    agent_runtime.run_agent("agent_fix_edit", "fix it", timeout=9999)
     assert captured["timeout"] == 9999
     assert captured["max_turns"] is None
     assert captured["effort"] == "xhigh"
@@ -142,11 +163,11 @@ def test_run_agent_warns_when_evidence_cannot_be_written(tmp_path, monkeypatch, 
     assert result.profile == "conflict_resolve_edit_only"
 
 
-def test_only_a_ci_fix_session_is_kept_with_its_evidence(tmp_path, monkeypatch) -> None:
+def test_only_an_agent_fix_session_is_kept_with_its_evidence(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: ("the event stream", "", 0))
     monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "")
 
-    agent_runtime.run_agent("ci_fix_review", "review", cwd=str(tmp_path), evidence_dir=tmp_path / "fix")
+    agent_runtime.run_agent("agent_fix_review", "review", cwd=str(tmp_path), evidence_dir=tmp_path / "fix")
     agent_runtime.run_agent("conflict_resolve_edit_only", "resolve", cwd=str(tmp_path), evidence_dir=tmp_path / "other")
 
     kept = list((tmp_path / "fix").glob("*.stream.jsonl"))

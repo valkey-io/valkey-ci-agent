@@ -1,0 +1,79 @@
+Starting test server at port 21079
+[ready]: 13425
+Testing integration/replication.agent-fix-isolated
+=== (repl external:skip tls:skip) Starting server on 127.0.0.1:21111 ok
+
+===== Start of server log (pid 13430) =====
+
+[err]: REPLCONF rdb-only after a completed diskless sync is rejected in tests/integration/replication.agent-fix-isolated.tcl
+Expected '' to match '-*' (context: type eval line 56 cmd {assert_match {-*} $reply} proc ::test) 
+### Starting server for test 
+13430:M 02 Dec 2026 05:15:16.343 * oO0OoO0OoO0Oo Valkey is starting oO0OoO0OoO0Oo
+13430:M 02 Dec 2026 05:15:16.343 * Valkey version=255.255.255, bits=64, commit=6685a9bc, modified=0, pid=13430, just started
+13430:M 02 Dec 2026 05:15:16.343 * Configuration loaded
+13430:M 02 Dec 2026 05:15:16.374 * monotonic clock: X86 TSC @ 2445.66 ticks/us
+13430:M 02 Dec 2026 05:15:16.374 # Failed to write PID file: Permission denied
+                .+^+.                                                
+            .+#########+.                                            
+        .+########+########+.           Valkey 255.255.255 (6685a9bc/0) 64 bit
+    .+########+'     '+########+.                                    
+ .########+'     .+.     '+########.    Running in standalone mode
+ |####+'     .+#######+.     '+####|    Port: 21111
+ |###|   .+###############+.   |###|    PID: 13430                     
+ |###|   |#####*'' ''*#####|   |###|                                 
+ |###|   |####'  .-.  '####|   |###|                                 
+ |###|   |###(  (@@@)  )###|   |###|          https://valkey.io      
+ |###|   |####.  '-'  .####|   |###|                                 
+ |###|   |#####*.   .*#####|   |###|                                 
+ |###|   '+#####|   |#####+'   |###|                                 
+ |####+.     +##|   |#+'     .+####|                                 
+ '#######+   |##|        .+########'                                 
+    '+###|   |##|    .+########+'                                    
+        '|   |####+########+'                                        
+             +#########+'                                            
+                '+v+'                                                
+
+13430:M 02 Dec 2026 05:15:16.374 * Static Module 'lua' successfully loaded (version 1)
+13430:M 02 Dec 2026 05:15:16.375 * Server initialized
+13430:M 02 Dec 2026 05:15:16.375 * Ready to accept connections tcp
+13430:M 02 Dec 2026 05:15:16.375 * Ready to accept connections unix
+13430:M 02 Dec 2026 05:15:16.457 - Accepted 127.0.0.1:45789
+13430:M 02 Dec 2026 05:15:16.457 - Client closed connection id=3 addr=127.0.0.1:45789 laddr=127.0.0.1:21111 fd=11 name= age=0 idle=0 flags=N capa= db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=20474 argv-mem=0 multi-mem=0 rbs=16384 rbp=16384 obl=0 oll=0 omem=0 tot-mem=37504 events=r cmd=ping user=default redir=-1 resp=2 lib-name= lib-ver= tot-net-in=7 tot-net-out=7 tot-cmds=1
+13430:M 02 Dec 2026 05:15:16.462 - Accepted 127.0.0.1:43671
+### Starting test REPLCONF rdb-only after a completed diskless sync is rejected in tests/integration/replication.agent-fix-isolated.tcl
+13430:M 02 Dec 2026 05:15:16.464 - Accepted 127.0.0.1:44341
+13430:M 02 Dec 2026 05:15:16.464 * Replica 127.0.0.1:<unknown-replica-port> asks for synchronization
+13430:M 02 Dec 2026 05:15:16.464 * Full resync requested by replica 127.0.0.1:<unknown-replica-port>
+13430:M 02 Dec 2026 05:15:16.464 * Replication backlog created, my new replication IDs are 'ba1eba7083010f87605a1caed1f6226b61a3760b' and '0000000000000000000000000000000000000000'
+13430:M 02 Dec 2026 05:15:16.464 * Starting BGSAVE for SYNC with target: replicas sockets using: normal sync, compression: none, method: fork
+13430:M 02 Dec 2026 05:15:16.464 * Background RDB transfer started by pid 13445 to pipe through parent process
+13445:C 02 Dec 2026 05:15:16.465 * Fork CoW for RDB: current 0 MB, peak 0 MB, average 0 MB
+13430:M 02 Dec 2026 05:15:16.465 * Diskless rdb transfer, done reading from pipe, 1 replicas still up.
+13430:M 02 Dec 2026 05:15:16.476 * Background RDB transfer terminated with success
+13430:M 02 Dec 2026 05:15:16.477 * Streamed RDB transfer with replica 127.0.0.1:<unknown-replica-port> succeeded (socket). Waiting for REPLCONF ACK from replica to enable streaming
+13430:M 02 Dec 2026 05:15:16.477 * Synchronization with replica 127.0.0.1:<unknown-replica-port> succeeded
+13430:M 02 Dec 2026 05:15:16.566 # Replica generated a reply to command 'replconf', disconnecting it: id=5 addr=127.0.0.1:44341 laddr=127.0.0.1:21111 fd=12 name= age=0 idle=0 flags=SH capa= db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=17 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=1 omem=20504 tot-mem=37569 events=r cmd=replconf user=default redir=-1 resp=2 lib-name= lib-ver= tot-net-in=80 tot-net-out=19 tot-cmds=3
+13430:M 02 Dec 2026 05:15:16.566 * Connection with replica 127.0.0.1:<unknown-replica-port> lost.
+===== End of server log (pid 13430) =====
+
+
+===== Start of server stderr log (pid 13430) =====
+
+
+===== End of server stderr log (pid 13430) =====
+
+[1/1 done]: integration/replication.agent-fix-isolated (0 seconds)
+
+                   The End
+
+Execution time of different units:
+  0 seconds - integration/replication.agent-fix-isolated
+
+Test Summary: 0 passed, 1 failed
+
+!!! WARNING The following tests failed:
+
+*** [err]: REPLCONF rdb-only after a completed diskless sync is rejected in tests/integration/replication.agent-fix-isolated.tcl
+Expected '' to match '-*' (context: type eval line 56 cmd {assert_match {-*} $reply} proc ::test) 
+Cleanup: may take some time... OK
+
