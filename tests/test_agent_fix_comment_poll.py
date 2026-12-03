@@ -349,3 +349,41 @@ def test_dispatch_forwards_a_run_attempt_link_intact():
         .call_args.args[1]
     )
     assert inputs["run_url"] == f"{_RUN_URL}/attempts/3"
+
+
+def test_dispatch_says_which_command_was_given():
+    from scripts.agent_fix.comment_poll import dispatch_agent_fix
+    from scripts.agent_fix.gate import parse_command
+
+    client = MagicMock()
+    dispatch = dispatch_agent_fix(client, agent_repo="o/agent", workflow="agent-fix.yml", ref="main")
+    create_dispatch = client.get_repo.return_value.get_workflow.return_value.create_dispatch
+
+    dispatch("valkey-io/valkey", 5, parse_command("@valkeyrie-ops address only the naming"), "alice", 9)
+    inputs = create_dispatch.call_args.args[1]
+    assert (inputs["command"], inputs["hint"], inputs["run_url"]) == ("address", "only the naming", "")
+
+    dispatch("valkey-io/valkey", 5, parse_command(f"@valkeyrie-ops fix {_RUN_URL}"), "alice", 9)
+    assert create_dispatch.call_args.args[1]["command"] == "fix"
+
+
+def test_a_review_pass_that_fails_does_not_fail_the_pass_after_the_commands_were_dispatched(monkeypatch, caplog):
+    """In one-shot mode the error would end the run with the commands already dispatched; it is logged instead."""
+    monkeypatch.setenv("AGENT_FIX_POLL_TOKEN", "token")
+    monkeypatch.setenv("AGENT_FIX_POLL_APP_SLUG", "valkeyrie-ops")
+    monkeypatch.delenv("AGENT_FIX_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("AGENT_FIX_POLL_DURATION_SECONDS", raising=False)
+    monkeypatch.setattr(comment_poll, "Github", lambda **_kwargs: MagicMock())
+    monkeypatch.setattr(comment_poll, "GitHubGraphQLClient", lambda _token: MagicMock())
+    monkeypatch.setattr(comment_poll, "poll_once", lambda *_args, **_kwargs: 2)
+
+    def review_pass(*_args, **_kwargs):
+        raise RuntimeError("GitHub is down")
+
+    monkeypatch.setattr(comment_poll.review_poll, "poll_once", review_pass)
+
+    with caplog.at_level("INFO"):
+        assert comment_poll.main() == 0
+
+    assert "The review pass failed after the commands were dispatched: GitHub is down" in caplog.text
+    assert "2 fix(es) dispatched across 1 pass(es)" in caplog.text

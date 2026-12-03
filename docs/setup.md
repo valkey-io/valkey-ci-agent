@@ -84,7 +84,7 @@ securing releases, including the tag ruleset.
 | Backport CI Follow-up | every hour at :20 | [Backports](backport.md#when-a-backport-prs-own-ci-fails) |
 | Backport Mark Done Poll | every hour at :30 | [Backports](backport.md#how-a-fix-gets-backported) |
 | Backport Eligibility | every day at 00:30 | [Backports](backport.md#suggesting-backports) |
-| Agent Fix Comment Poll | every hour | [Fixing CI failures](ci-fix.md#asking-for-a-fix) |
+| Agent Fix Comment Poll | every hour; also starts Agent Fix Review for the bot's fix PRs with unanswered review comments | [Fixing CI failures](ci-fix.md#asking-for-a-fix) |
 | Agent Fix CI Issue Dispatch | every hour at :23, once switched on | [Fixing CI failures](ci-fix.md#fixing-detector-issues) |
 | Agent Fix Labelled Dispatch | every hour at :41, once switched on | [Making the change an issue asks for](labelled-issues.md) |
 | Test Failure Detector | every day at 23:00 | [Test Failure Detector](test-failure-detector.md) |
@@ -95,8 +95,8 @@ securing releases, including the tag ruleset.
 | CVE Scan | Mondays at 06:00 | [CVE scan](cve-scan.md) |
 
 These only run when started, by a person or by another workflow: Manual
-Backport, Manual Revert Commit, Agent Fix Bot, Agent Fix CI Issues, Agent Fix
-Labelled, Cut Release Notes
+Backport, Manual Revert Commit, Agent Fix Bot, Agent Fix Review, Agent Fix CI
+Issues, Agent Fix Labelled, Cut Release Notes
 and its Advanced version, Address Release Note Reviews, Prepare Release and
 Publish Release. Backport PR and Agent Fix Run are reusable workflows that other
 workflows call.

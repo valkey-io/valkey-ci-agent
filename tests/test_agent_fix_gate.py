@@ -131,6 +131,30 @@ def test_parse_command_rejects_non_commands(body: str) -> None:
     assert parse_command(body) is None
 
 
+@pytest.mark.parametrize(
+    ("body", "verb", "hint"),
+    [
+        ("@valkeyrie-ops address", "address", ""),
+        ("@valkeyrie-bot Address  only the naming comments\nthanks", "address", "only the naming comments"),
+        # Review comments are the pull request's own: a link, to one of them say, names nothing and is left out.
+        (f"@valkeyrie-ops address {_RUN_URL}", "address", ""),
+        ("@valkeyrie-ops address the one in https://example.com/a and [this](https://example.com/b)", "address",
+         "the one in and"),
+        ("@valkeyrie-ops fix", "fix", ""),
+        (f"@valkeyrie-ops fix {_RUN_URL} the tcl one", "fix", "the tcl one"),
+    ],
+)
+def test_parse_command_tells_a_fix_from_review_comments_to_address(body: str, verb: str, hint: str) -> None:
+    command = parse_command(body)
+    assert command is not None
+    assert (command.verb, command.hint) == (verb, hint)
+    assert verb == "fix" or command.run_id == 0
+
+
+def test_parse_command_rejects_a_word_that_only_starts_like_address() -> None:
+    assert parse_command("@valkeyrie-ops addressed it") is None
+
+
 def test_authorization_is_active_membership_or_explicit_allowlist(monkeypatch) -> None:
     assert is_authorized(_membership_gh("active"), "valkey-io", "contributors", "alice")
     assert not is_authorized(_membership_gh("pending"), "valkey-io", "contributors", "alice")

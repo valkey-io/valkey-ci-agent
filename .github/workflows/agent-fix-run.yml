@@ -3,8 +3,10 @@ name: Agent Fix Run
 # One fix, whichever front door asked for it: a Test Failure Detector issue
 # (agent-fix-ci-issues.yml), a maintainer's command on a PR (agent-fix.yml), a
 # bot-owned PR's red head (backport-ci-followup.yml), an issue a committer
-# labelled for a change (agent-fix-labelled.yml), or the PR the bot opened for
-# one (agent-fix-labelled-dispatch.yml).
+# labelled for a change (agent-fix-labelled.yml), the PR the bot opened for
+# one (agent-fix-labelled-dispatch.yml), or maintainers' review comments on
+# the bot's own PR (agent-fix-review.yml), whose fix is revised on the bot's
+# own runner: no job failed.
 #
 #   plan -> fix -> [plan-upstream -> fix-upstream] -> publish
 #
@@ -26,7 +28,7 @@ on:
   workflow_call:
     inputs:
       front_door:
-        description: "issue, pr, follow-up, label or upkeep (scripts/agent_fix/models.py FrontDoor)"
+        description: "issue, pr, follow-up, label, upkeep or review (scripts/agent_fix/models.py FrontDoor)"
         required: true
         type: string
       request:
@@ -98,8 +100,9 @@ jobs:
           repositories: ${{ inputs.target_repo }}
           # The plan reads the PR, the run, its log and the workflow file,
           # and reads target PR/issue state. It writes only comments and
-          # reactions: a refusal, the reaction to a maintainer's command, or
-          # a publication recovered from an earlier attempt; and for a
+          # reactions: a refusal, the reaction to a maintainer's command, a
+          # publication recovered from an earlier attempt, or the note that
+          # review comments are being addressed; and for a
           # labelled issue, the label it takes off a request it turns down.
           # Looking after the bot's own pull requests marks one ready for
           # review, and a labelled issue's plan opens the pull request an

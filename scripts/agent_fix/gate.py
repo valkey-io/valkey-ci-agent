@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 _COMMAND_RE = re.compile(
     r"^\s*@(?:" + "|".join(re.escape(login) for login in (BOT_LOGIN, APP_LOGIN))
-    + r")\s+fix\b[^\S\n]*(?P<rest>[^\n]*)",
+    + r")\s+(?P<verb>fix|address)\b[^\S\n]*(?P<rest>[^\n]*)",
     re.IGNORECASE,
 )
 _RUN_PATH_RE = re.compile(
@@ -68,6 +68,9 @@ class ParsedCommand:
     hint: str
     job_id: int = 0
     run_attempt: int = 0
+    # ``fix`` a failed job, or ``address`` the review comments on a pull
+    # request the bot opened (scripts/agent_fix/review.py).
+    verb: str = "fix"
 
 
 @dataclass(frozen=True)
@@ -83,7 +86,7 @@ class GateError:
 
 
 def parse_command(body: str) -> ParsedCommand | None:
-    """Parse ``@bot fix [run-or-job-url] [hint]`` from one comment line."""
+    """Parse ``@bot fix [run-or-job-url] [hint]``, or ``@bot address [hint]``, from one comment line."""
     if not body:
         return None
     match = _COMMAND_RE.search(body)
@@ -101,8 +104,10 @@ def parse_command(body: str) -> ParsedCommand | None:
     for pattern in (_MARKDOWN_LINK_RE, _ANGLE_LINK_RE, _BARE_LINK_RE):
         rest = pattern.sub(take, rest)
     hint = " ".join(rest.split())
-    if not links:
-        return ParsedCommand("", "", 0, hint)
+    verb = match.group("verb").lower()
+    # ``address`` takes no link: one a committer adds, to a review thread say, is left out with the others.
+    if not links or verb == "address":
+        return ParsedCommand("", "", 0, hint, verb=verb)
     if len(links) != 1:
         return None
     parsed = parse_run_url(links[0])

@@ -35,6 +35,7 @@ from scripts.agent_fix.github_runs import (
 from scripts.agent_fix.issue_state import has_open_linked_pr, parse_detector_occurrence
 from scripts.agent_fix.models import (
     MAX_FAILED_ATTEMPTS,
+    FailedTest,
     Failure,
     FixCandidate,
     FixPlan,
@@ -346,6 +347,33 @@ def _branch_name(failure: IssueFailure) -> str:
     return (
         f"{BRANCH_PREFIX}{failure.number}-{failure.run_id}"
     )
+
+
+_BRANCH_RE = re.compile(rf"^{re.escape(BRANCH_PREFIX)}(?P<issue>\d+)-(?P<run>\d+)$")
+
+
+def issue_of_branch(branch: str) -> int:
+    """The detector issue a fix branch named by :func:`_branch_name` is for, or 0 for any other branch."""
+    match = _BRANCH_RE.match(branch)
+    return int(match.group("issue")) if match else 0
+
+
+def fixed_tests(repo: Any, branch: str) -> tuple[FailedTest, ...]:
+    """The tests the fix on ``branch`` was made for: its detector issue's, or none.
+
+    A CI-issue fix changes the server, not the test that failed, so its pull
+    request names no test of its own; the issue it was made for does.
+    """
+    number = issue_of_branch(branch)
+    if not number:
+        return ()
+    issue = retry_github_call(
+        lambda: repo.get_issue(number),
+        retries=2,
+        description=f"get issue #{number}",
+    )
+    parsed = parse_issue(issue)
+    return parsed.failed_tests if parsed is not None else ()
 
 
 # How the bot recorded a result before the marker below: a heading, then a

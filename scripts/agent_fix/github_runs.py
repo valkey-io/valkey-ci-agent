@@ -116,16 +116,16 @@ def _run_order(run: Any) -> tuple[float, int, int]:
 
 def _execution_timestamp(run: Any) -> float:
     """Prefer start time so a slow older run cannot supersede a newer run."""
-    started = _timestamp(getattr(run, "run_started_at", None))
+    started = timestamp(getattr(run, "run_started_at", None))
     if started:
         return started
-    updated = _timestamp(getattr(run, "updated_at", None))
+    updated = timestamp(getattr(run, "updated_at", None))
     if updated:
         return updated
-    return _timestamp(getattr(run, "created_at", None))
+    return timestamp(getattr(run, "created_at", None))
 
 
-def _timestamp(value: Any) -> float:
+def timestamp(value: Any) -> float:
     """Normalize PyGithub datetimes and ISO-8601 API strings for sorting."""
     parsed: datetime
     if isinstance(value, datetime):

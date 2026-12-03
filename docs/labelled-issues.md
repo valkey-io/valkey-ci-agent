@@ -259,8 +259,31 @@ request alone and acts only when asked:
 @valkeyrie-ops fix
 ```
 
-fixes a failed CI job, as on any pull request the bot owns. Review comments
-are not applied yet.
+fixes a failed CI job, as on any pull request the bot owns, and
+
+```text
+@valkeyrie-ops address
+```
+
+addresses the review comments, the way the bot addresses them on its other
+fixes ([Review comments on the bot's own fixes](ci-fix.md#review-comments-on-the-bots-own-fixes)):
+it takes up the inline review threads that wait for an answer, plus anything
+you add after `address`, makes the changes in one commit, and replies in each
+thread. Three things differ on these pull requests:
+
+- It starts only with this command, never by itself: once a committer has
+  reviewed the pull request, the bot acts there only when asked.
+- A committer's comments are the ones that count, and `address` is a
+  committer's command: the bot checks for write access.
+- The revision has more to pass. Its commands run without network access, the
+  limits on a change hold for it, the test files it touches are run in full
+  and its tests under AddressSanitizer. And because a review may change the
+  test, the tests the pull request adds have to fail again with the product
+  change taken out.
+
+A review's summary is not read, only its inline threads: put what a summary
+would say after `address`. The issue's text is not read again either, so an
+issue edited since it was labelled does not stop a review.
 
 ## Keeping the bot contained
 
@@ -308,7 +331,8 @@ next is turned on.
    set `AGENT_FIX_DISPATCH` to `true`.
 3. **Pull requests.** Set `AGENT_FIX_PUBLISH` to `draft-pr`, and
    `AGENT_FIX_PUSH_REPO` if the pull requests should come from a fork.
-4. **Review loop.** Not built yet.
+4. **Review loop.** `@valkeyrie-ops address` works on the bot's pull requests
+   as soon as they exist.
 
 Setting `AGENT_FIX_DISPATCH` to anything else stops the bot from picking up
 labels and from looking after its pull requests, and a labelled run started
@@ -361,7 +385,10 @@ conventions, and another repository would need its own.
 `scripts/agent_fix/labelled.py` is the front door: it checks the labelling, plans
 the change and reports the result on the issue. `issue_dispatch.py` starts
 the runs, for this queue and for the detector's. `upkeep.py` looks after the
-bot's pull requests, and plans the change made again on a conflict.
+bot's pull requests, and plans the change made again on a conflict. The
+`address` command is parsed in `gate.py`, and planned and answered by
+`review.py`, which revises every kind of pull request the bot opens;
+`prepare_review` in `change.py` adds what a labelled issue's has to pass.
 
 The change itself is made by `prepare_change` in `change.py`: the test first
 (`_establish_evidence`), then the loop a CI fix goes through in `engine.py`

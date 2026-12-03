@@ -14,6 +14,7 @@ from scripts.agent_fix.github_runs import (
     failed_jobs_for_run,
     newest_runs_by_workflow,
     newest_runs_for_head,
+    timestamp,
 )
 
 
@@ -269,3 +270,18 @@ def test_newest_run_prefers_start_time_over_late_completion():
     newest = newest_runs_by_workflow(runs)
 
     assert [(run.id, run.run_attempt) for run in newest] == [(101, 1)]
+
+
+@pytest.mark.parametrize("value", ["not a time", "", "   ", None, 1_700_000_000, SimpleNamespace()])
+def test_a_timestamp_that_cannot_be_read_is_the_oldest(value):
+    """The poller counts a run's attempts by it: one it cannot read still counts, at the start of time."""
+    assert timestamp(value) == 0.0
+
+
+def test_a_naive_timestamp_is_read_as_utc():
+    at = datetime(2026, 11, 18, 6, tzinfo=timezone.utc).timestamp()
+
+    assert timestamp(datetime(2026, 11, 18, 6)) == at
+    assert timestamp(datetime(2026, 11, 18, 6, tzinfo=timezone.utc)) == at
+    assert timestamp("2026-11-18T06:00:00Z") == at
+    assert timestamp("2026-11-18T07:00:00+01:00") == at

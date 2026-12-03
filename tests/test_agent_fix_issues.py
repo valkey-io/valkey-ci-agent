@@ -601,6 +601,24 @@ def test_branch_name_is_stable_for_the_exact_detector_occurrence():
     assert issues_mod._branch_name(IssueFailure(7, 100)) == "agent/fix/ci-issue-7-100"
 
 
+def test_a_fix_branch_names_the_tests_its_detector_issue_records():
+    issue = _issue()
+    repo = MagicMock()
+    repo.get_issue.return_value = issue
+
+    assert issues_mod.issue_of_branch("agent/fix/ci-issue-7-100") == 7
+    assert issues_mod.fixed_tests(repo, "agent/fix/ci-issue-7-100") == (
+        FailedTest("TTL expiration", "tests/integration/rdb.tcl"),
+    )
+    repo.get_issue.assert_called_once_with(7)
+    # Any other branch of the bot's, or an issue that is not the detector's, names none.
+    for branch in ("agent/fix/issue-7-100", "agent/fix/upstream/8cc858e40f9bce3d", "agent/fix/ci-issue-7"):
+        assert issues_mod.issue_of_branch(branch) == 0
+        assert issues_mod.fixed_tests(repo, branch) == ()
+    repo.get_issue.return_value = _issue(body="A committer's own report.")
+    assert issues_mod.fixed_tests(repo, "agent/fix/ci-issue-7-100") == ()
+
+
 def test_explicit_positive_issue_number_is_required():
     with pytest.raises(ValueError):
         run_issue_fix(

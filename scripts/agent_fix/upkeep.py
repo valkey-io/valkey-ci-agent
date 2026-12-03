@@ -22,7 +22,7 @@ are marked ready the same way, and get nothing else here: a failure of
 theirs is the detector's to report again.
 
 Once a committer has reviewed it or pushed to it, the bot leaves it alone,
-and acts only when asked (``@valkeyrie-ops fix``).
+and acts only when asked (``@valkeyrie-ops fix``, ``@valkeyrie-ops address``).
 """
 
 from __future__ import annotations
