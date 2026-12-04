@@ -16,6 +16,7 @@ from github import GithubException
 from scripts.agent_fix import run
 from scripts.agent_fix.change import UnexpectedCrash
 from scripts.agent_fix.ci_job import JOB_MINUTES, JobCommands, JobSpec, setup_script
+from scripts.agent_fix.comment import render_result
 from scripts.agent_fix.models import (
     CandidateAction,
     FailedTest,
@@ -156,6 +157,65 @@ def test_a_failure_its_job_cannot_host_is_fixed_on_the_bots_runner(front_door, w
     assert _plan(tmp_path, front_door.planned) == {"mode": "local", "ci_changes": "", "upstream": "", "push_repo": ""}
     assert (tmp_path / run.PLAN_FILE).exists()
     assert not (tmp_path / run.JOB_FILE).exists()
+
+
+def test_a_job_that_failed_in_its_build_is_fixed_in_that_job_from_make(front_door, workflows, tmp_path):
+    """A step of the setup failed before any test: the replay tolerates it, and the fix has to make it pass."""
+    plan = _pr_plan("test-ubuntu-jemalloc")
+    failure = replace(plan.task.failure, source=Source.DAILY, workflow="weekly", workflow_sha="f" * 40,
+                      failed_step="make")
+    front_door.planned = replace(plan, task=replace(plan.task, failure=failure))
+
+    outputs = _plan(tmp_path, front_door.planned)
+
+    assert outputs["mode"] == "job" and front_door.reported == []
+    spec = load(tmp_path / run.JOB_FILE, JobSpec)
+    assert spec.commands.failed_step == "make"
+    assert spec.commands.build == (
+        "make all-with-unit-tests SERVER_CFLAGS='-Werror' USE_LIBBACKTRACE=yes"  # testprep's own line is an install
+    )
+    assert "agent_fix_failed_step='make'" in (tmp_path / run.SETUP_FILE).read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(("failed_step", "why"), [
+    ("Install libbacktrace", "which runs an action, not the repository's code; there is nothing for a fix to change"),
+    ("Install gtest", "which sets the runner up before the build, not the repository's code; "
+                      "there is nothing for a fix to change"),
+    ("testprep", "which only installs packages; there is nothing in the repository for a fix to change"),
+])
+def test_a_job_that_failed_in_a_step_with_nothing_to_fix_is_refused_at_the_plan(
+    front_door, workflows, tmp_path, failed_step, why,
+):
+    plan = _pr_plan("test-ubuntu-jemalloc")
+    failure = replace(plan.task.failure, source=Source.DAILY, workflow="weekly", workflow_sha="f" * 40,
+                      failed_step=failed_step)
+    front_door.planned = replace(plan, task=replace(plan.task, failure=failure))
+
+    outputs = _plan(tmp_path, front_door.planned)
+
+    # Reported through the front door, like a fix the engine declines: its comment retires the job.
+    assert outputs == {"mode": "done", "action": "refused"}
+    (result,) = front_door.reported
+    assert result.kind is ResultKind.REFUSED and result.task == front_door.planned.task
+    assert render_result(result) == (
+        "No fix for `test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)). "
+        f"The job failed in its step `{failed_step}`, {why}."
+    )
+    # Nothing for a fix job to run; the plan stays as the attempt's record.
+    assert not (tmp_path / run.JOB_FILE).exists() and not (tmp_path / run.SETUP_FILE).exists()
+    assert (tmp_path / run.PLAN_FILE).exists()
+
+
+def test_a_job_that_failed_in_its_build_or_tests_is_fixed_as_before(front_door, workflows, tmp_path):
+    for failed_step, replayed in (("make", "make"), ("test", "")):
+        plan = _pr_plan("test-ubuntu-jemalloc")
+        failure = replace(plan.task.failure, source=Source.DAILY, workflow="weekly", workflow_sha="f" * 40,
+                          failed_step=failed_step)
+        front_door.planned = replace(plan, task=replace(plan.task, failure=failure))
+
+        assert _plan(tmp_path, front_door.planned)["mode"] == "job"
+        assert front_door.reported == []
+        assert load(tmp_path / run.JOB_FILE, JobSpec).commands.failed_step == replayed
 
 
 def test_a_workflow_that_cannot_be_read_falls_back_to_the_bots_runner(front_door, monkeypatch, tmp_path):
@@ -461,7 +521,7 @@ printf '%s\\n' "$status"
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "23"
     recorded = json.loads((tmp_path / "out" / run.OUTCOME_FILE).read_text(encoding="utf-8"))
-    assert "setup and build replay failed before the fix agent ran" in recorded["error"]
+    assert "stopped in a step other than the one the job failed in, before the fix agent ran" in recorded["error"]
     assert (
         "https://github.example/valkey-io/valkey-ci-agent/actions/runs/41394055294"
         in recorded["error"]

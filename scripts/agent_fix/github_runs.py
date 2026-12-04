@@ -26,6 +26,8 @@ class FailedJob:
 
     name: str
     id: int = 0
+    # The first of its steps that failed, as GitHub names it; "" when unknown.
+    failed_step: str = ""
 
 
 def workflow_identity(run: Any) -> str:
@@ -168,10 +170,22 @@ def failed_jobs_for_run(
 def failed_jobs(jobs: Iterable[Any]) -> list[FailedJob]:
     """Project a raw jobs snapshot down to genuine actionable failures."""
     return [
-        FailedJob(name=str(getattr(j, "name", "") or ""), id=int(getattr(j, "id", 0) or 0))
+        FailedJob(
+            name=str(getattr(j, "name", "") or ""),
+            id=int(getattr(j, "id", 0) or 0),
+            failed_step=_failed_step(getattr(j, "steps", None) or ()),
+        )
         for j in jobs
         if str(getattr(j, "conclusion", "") or "") in FAILED_JOB_CONCLUSIONS
     ]
+
+
+def _failed_step(steps: Iterable[Any]) -> str:
+    """The name of the first step in the job's snapshot that failed, or ""."""
+    for step in steps:
+        if str(getattr(step, "conclusion", "") or "") in FAILED_JOB_CONCLUSIONS:
+            return str(getattr(step, "name", "") or "")
+    return ""
 
 
 def job_priority(name: str) -> int:

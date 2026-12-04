@@ -133,8 +133,6 @@ _MAX_AGENT_ROUND_S = 2 * 60 * 60
 # loops as fit (a 79s test cannot loop 40 times in the time kept back).
 _LOOP_BUDGET_S = 45 * 60
 _TEST_OUTPUT_CHARS = 40_000
-# A make that stopped on an error; ``make[1]: [...] Error 2 (ignored)`` is not one.
-_BUILD_BROKE_RE = re.compile(r"make(?:\[\d+\])?: \*\*\* .*Error \d+")
 # At most this many of a job's failing tests are searched for and verified.
 _MAX_TESTS = 3
 
@@ -675,7 +673,8 @@ def _establish(
     described = ""
     if runs_tests:
         plan = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job)
-        if plan is None and not tests and job is not None and job.build and _BUILD_BROKE_RE.search(job_log):
+        if plan is None and not tests and job is not None and job.failed_step:
+            # The job failed in its setup (its build, a check after it): that step is the failure.
             plan = build_plan(job)
         elif plan is None and _can_port(task, repo_dir):
             # A sanitizer or valgrind report, a sentinel or legacy-cluster
@@ -699,7 +698,7 @@ def _establish(
         loops = plan.loops
         logger.info("Verification plan: %s", plan.command(loops))
         described = " ".join([
-            f"Code checks your change with `{plan.command(loops)}`: the build must pass." if plan.build_only else
+            f"Code checks your change with `{plan.command(loops)}`: it must pass." if plan.build_only else
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the failing test "
             f"must run and pass, once and then looped (up to {loops} loop(s), fewer when one loop is slow).",
             *plan.notes,
@@ -1398,9 +1397,9 @@ def _verify_with_plan(
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
-        return f"With your change, `{plan.build}` does not build.\n\nIts output:\n{built.output}"
+        return f"With your change, `{plan.build}` does not pass.\n\nIts output:\n{built.output}"
     if plan.build_only:
-        checks.append(f"With the fix, `{plan.build}` builds.")
+        checks.append(f"With the fix, `{plan.build}` passes.")
         return ""
     current = plan
     while True:

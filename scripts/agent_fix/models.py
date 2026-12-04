@@ -156,6 +156,9 @@ class Failure:
     # the commit the fix is prepared on: a run of every release branch runs
     # the default branch's jobs on each of them.
     workflow_sha: str = ""
+    # The job's first failed step, as GitHub names it, or "" when the front
+    # door does not know it: the step whose failure the fix is for.
+    failed_step: str = ""
 
     @property
     def scheduled(self) -> bool:

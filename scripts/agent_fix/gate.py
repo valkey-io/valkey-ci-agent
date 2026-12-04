@@ -345,6 +345,7 @@ def build_fix_task(
         pr_number=pr_number,
         other_failed_jobs=tuple(job.name for job in failed if job.id != selected.id),
         workflow=workflow_file(run),
+        failed_step=selected.failed_step,
     )
     policy = (
         FixPolicy.BACKPORT

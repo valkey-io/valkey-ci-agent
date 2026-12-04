@@ -588,15 +588,17 @@ def to_the_end(plan: VerifyPlan, repo_dir: str) -> VerifyPlan:
 
 
 def build_plan(job: JobCommands) -> VerifyPlan:
-    """The plan for a failure no test names: the failed job's own build.
+    """The plan for a failure no test names: the failed job's own setup, from the step it failed in.
 
-    A job that broke in its ``make`` step names no test, so there is nothing
-    to loop: the build failing on the unfixed code is the failure, and the
-    build passing with a change is its fix.
+    A job that broke in its setup (its ``make`` step, a check after it)
+    names no test, so there is nothing to loop: that step failing on the
+    unfixed code is the failure, and the job's build and setup from that
+    step on passing with a change is its fix (``JobCommands.build``).
     """
     return VerifyPlan(
         build=_one_line_build(job.build), test="", build_only=True,
-        notes=("No test failed: the job's own build is the check, and its compiler output in the log is the failure.",),
+        notes=(f"No test failed: the job failed in its step `{job.failed_step}`, so the check is the job's build "
+               "and its setup from that step on, and the step's output in the log is the failure.",),
     )
 
 

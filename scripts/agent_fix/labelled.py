@@ -59,7 +59,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, number_from_env, push_repo
+from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, ORG, number_from_env, push_repo
 from scripts.agent_fix.publish import reconcile_draft_pr
 from scripts.agent_fix.upstream import bot_pulls
 from scripts.agent_fix.verification import shows_crash
@@ -301,6 +301,8 @@ def plan_request(
     repo_full_name = str(request.get("repo") or "")
     number = int(request.get("issue") or 0)
     replay = str(request.get("replay") or "")
+    if not repo_full_name.startswith(f"{ORG}/"):
+        raise ValueError(f"only {ORG}'s issues are answered, not {repo_full_name!r}")
     if number <= 0:
         raise ValueError("an explicit positive issue number is required")
     if replay and not is_full_sha(replay):

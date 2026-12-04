@@ -3,6 +3,12 @@ name: Agent Fix Labelled Dispatch
 # Starts agent-fix-labelled.yml once per Valkey issue that carries
 # `needs-agent-fix` and waits for an answer, bugs first, keeping at most
 # max_runs of those runs active at once (scripts/agent_fix/issue_dispatch.py).
+# A run that is not started by hand reads the labelled issues every five
+# minutes for 55 minutes (the App token's lifetime), so a label is picked up
+# within minutes. As soon as it starts it queues its next run, which waits on
+# the concurrency group and takes over the moment this one ends, so GitHub's
+# scheduler is never on the critical path: the schedule only restarts a chain
+# that broke, and runs the upkeep below.
 # Each dispatched run answers one issue. The dispatcher itself writes to
 # valkey-io/valkey once: an issue whose runs all failed, the last without
 # answering it, gets its answer and loses its label.
@@ -30,6 +36,11 @@ on:
         required: false
         type: boolean
         default: true
+      sustained:
+        description: "Set by a run that queues its next one: read the labelled issues for 55 minutes"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -41,15 +52,21 @@ jobs:
     name: "Dispatch labelled issues"
     if: >-
       github.repository == 'valkey-io/valkey-ci-agent'
-      && (github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true')
+      && ((github.event_name == 'workflow_dispatch' && !inputs.sustained) || vars.AGENT_FIX_DISPATCH == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 70
     concurrency:
-      group: agent-fix-labelled-dispatch
+      # A dry run writes nothing, so it does not wait behind the chain of runs.
+      group: agent-fix-labelled-dispatch${{ inputs.dry_run && '-dry-run' || '' }}
       cancel-in-progress: false
+      # Every waiting run is kept: without it a run started by hand, or the
+      # hourly schedule's, would take the one pending place and cancel the
+      # next run of the chain.
+      queue: max
     permissions:
       contents: read
-      # Lists and dispatches agent-fix-labelled.yml runs in this repository.
+      # Lists and dispatches agent-fix-labelled.yml runs in this repository,
+      # and this workflow's own next run.
       actions: write
     steps:
       - name: Check out agent repository
@@ -87,6 +104,9 @@ jobs:
           AGENT_FIX_REVIEWED_THROUGH: ${{ vars.AGENT_FIX_REVIEWED_THROUGH }}
           # A scheduled run has no inputs and dispatches for real.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          # A run started by hand reads the labelled issues once.
+          AGENT_FIX_DISPATCH_INTERVAL_SECONDS: ${{ (github.event_name == 'schedule' || inputs.sustained) && '300' || '0' }}
+          AGENT_FIX_DISPATCH_DURATION_SECONDS: ${{ (github.event_name == 'schedule' || inputs.sustained) && '3300' || '0' }}
         run: |
           set -euo pipefail
           args=(--repo valkey-io/valkey --queue labelled --max-runs "${MAX_RUNS}")

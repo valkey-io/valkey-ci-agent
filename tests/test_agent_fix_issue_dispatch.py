@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -200,7 +201,7 @@ def _dispatch_labelled(listed, workflow, monkeypatch, *, max_runs=3, publish="",
         SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow, bot_login=_BOT, max_runs=max_runs,
         dispatch=lambda issue, label, attempt: dispatched.append((issue, label, attempt)), dry_run=dry_run,
     )
-    return dispatched, {d.issue: d.reason for d in decisions if d.action == "skipped"}
+    return dispatched, {d.issue: d.reason for d in decisions if d.action != "dispatched"}
 
 
 def test_labelled_issues_are_dispatched_bugs_first_until_the_cap_counts_running_ones(monkeypatch):
@@ -347,3 +348,99 @@ def test_a_run_started_by_hand_waits_while_as_many_started_before_it_are_active(
     )
     assert issue_dispatch.deferral(workflow, max_runs=3, run_id=20) == ""
     assert issue_dispatch.deferral(workflow, max_runs=2, run_id=11) == ""
+
+
+def _main_env(monkeypatch, passes, dispatcher_runs=()):
+    """``main`` for the labelled queue, with ``dispatch_labelled`` answering one of ``passes`` each time it is read.
+
+    Returns the inputs the dispatcher's own workflow was started with.
+    """
+    queued = []
+    dispatcher = SimpleNamespace(
+        get_runs=lambda: list(dispatcher_runs),
+        create_dispatch=lambda ref, inputs: queued.append((ref, inputs)) or True,
+    )
+    workflows = {issue_dispatch.DISPATCH_WORKFLOW: dispatcher, issue_dispatch.LABELLED_WORKFLOW: None}
+    repos = {
+        "valkey-io/valkey": SimpleNamespace(),
+        "valkey-io/valkey-ci-agent": SimpleNamespace(get_workflow=workflows.__getitem__),
+    }
+    monkeypatch.setattr(issue_dispatch, "Github", lambda **_kwargs: SimpleNamespace(get_repo=repos.__getitem__))
+    answers = iter(passes)
+    monkeypatch.setattr(issue_dispatch, "dispatch_labelled", lambda *_args, **_kwargs: next(answers))
+    for name, value in (("TARGET_TOKEN", "t"), ("GITHUB_TOKEN", "g"), ("GITHUB_REPOSITORY", "valkey-io/valkey-ci-agent"),
+                        ("GITHUB_REF_NAME", "main")):
+        monkeypatch.setenv(name, value)
+    return queued
+
+
+def test_a_scheduled_run_reads_the_labelled_issues_again_every_interval(monkeypatch, capsys):
+    queued = _main_env(monkeypatch, [
+        [issue_dispatch.Decision(7, "dispatched"), issue_dispatch.Decision(6, "gave up", "the issue is told"),
+         issue_dispatch.Decision(8, "skipped", "a run is active")],
+        [issue_dispatch.Decision(8, "dispatched"), issue_dispatch.Decision(9, "skipped", "a run is active")],
+    ])
+    asked = {}
+
+    def twice(poll_once, *, interval_seconds, duration_seconds, **_kwargs):
+        asked.update(interval=interval_seconds, duration=duration_seconds)
+        return [poll_once(), poll_once()]
+
+    monkeypatch.setattr(issue_dispatch, "run_poll_loop", twice)
+    monkeypatch.setenv(issue_dispatch.POLL_INTERVAL_ENV, "300")
+    monkeypatch.setenv(issue_dispatch.POLL_DURATION_ENV, "99999")
+
+    issue_dispatch.main(["--repo", "valkey-io/valkey", "--queue", "labelled", "--max-runs", "2"])
+
+    # The duration is kept under the hour the App's token lasts.
+    assert asked == {"interval": 300, "duration": 55 * 60}
+    # It queued its next run as it started: that one takes over when this ends, whenever the schedule next fires.
+    assert queued == [("main", {"sustained": "true", "dry_run": "false"})]
+    # What every pass did, which is what it wrote, and what the last one left waiting.
+    assert [(d["issue"], d["action"]) for d in json.loads(capsys.readouterr().out)] == [
+        (7, "dispatched"), (6, "gave up"), (8, "dispatched"), (9, "skipped"),
+    ]
+
+
+def test_a_run_started_by_hand_reads_the_labelled_issues_once(monkeypatch, capsys):
+    queued = _main_env(monkeypatch, [[issue_dispatch.Decision(7, "dispatched")]])
+    monkeypatch.delenv(issue_dispatch.POLL_INTERVAL_ENV, raising=False)
+    monkeypatch.delenv(issue_dispatch.POLL_DURATION_ENV, raising=False)
+
+    issue_dispatch.main(["--repo", "valkey-io/valkey", "--queue", "labelled", "--max-runs", "2"])
+
+    assert [d["issue"] for d in json.loads(capsys.readouterr().out)] == [7]
+    # It reads once and ends: nothing follows it.
+    assert queued == []
+
+
+@pytest.mark.parametrize(("runs", "queues"), [
+    # Only this run, and older ones that finished.
+    ([SimpleNamespace(id=2, status="in_progress"), SimpleNamespace(id=1, status="completed")], True),
+    # The next one already waits, queued by the schedule or by an earlier run.
+    ([SimpleNamespace(id=3, status="pending"), SimpleNamespace(id=2, status="in_progress")], False),
+])
+def test_a_run_queues_the_next_unless_one_already_waits(runs, queues):
+    queued = []
+    dispatcher = SimpleNamespace(
+        get_runs=lambda: runs, create_dispatch=lambda ref, inputs: queued.append((ref, inputs)) or True,
+    )
+
+    assert issue_dispatch.queue_next(dispatcher, "main") is queues
+    assert bool(queued) is queues
+
+
+def test_a_next_run_that_cannot_be_queued_is_an_error():
+    dispatcher = SimpleNamespace(get_runs=lambda: [], create_dispatch=lambda _ref, _inputs: False)
+
+    with pytest.raises(RuntimeError, match="rejected the dispatch of its next run"):
+        issue_dispatch.queue_next(dispatcher, "main")
+
+
+def test_only_the_projects_own_issues_are_dispatched_for(monkeypatch, capsys):
+    monkeypatch.setattr(issue_dispatch, "Github", lambda **_kwargs: pytest.fail("no repository is read"))
+
+    with pytest.raises(SystemExit):
+        issue_dispatch.main(["--repo", "someone/valkey", "--queue", "labelled", "--max-runs", "2"])
+
+    assert "only valkey-io's issues are fixed, not someone/valkey's" in capsys.readouterr().err

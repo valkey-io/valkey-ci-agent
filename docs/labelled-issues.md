@@ -19,7 +19,10 @@ bug, and the preference for fixing the test, are for CI fixes only.
 ## Asking for a change
 
 Put `needs-agent-fix` on the issue. The bot looks for labelled issues every
-hour, bugs before feature requests, and works on two at a time.
+five minutes, bugs before feature requests, and works on two at a time. Only
+issues in `valkey-io` repositories are answered. The run that looks queues its
+own next run as it starts, as the release pull requests' watcher does, so the
+five minutes do not depend on GitHub's schedule.
 
 It is meant for bugs and for small features whose behaviour is agreed in the
 issue. A new command, a breaking change, a refactor and anything whose outcome
@@ -254,7 +257,7 @@ with it.
 An attempt that fails, because the bot crashed or ran out of time, posts
 nothing and is tried once more. If that fails too, the bot says so on the
 issue and takes the label off: the run itself when it gets as far as
-publishing, else the hourly dispatcher, on the tick after it counts the two
+publishing, else the dispatcher, on the pass after it counts the two
 failed runs, which also covers a run that died before it reached the issue
 (a connect timeout at its first request). An attempt the bot ended at a crash nobody
 reported is not a failure: it is answered at once, as above, and not retried.
@@ -409,7 +412,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
+| `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every five minutes, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
 | `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
 | `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published a day. |
