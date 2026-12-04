@@ -41,18 +41,26 @@ def _pulls(*numbers, head="agent/fix/upstream/8cc858e40f9bce3d"):
     return lambda _repo, _bot, _branch, _state: [{"number": number, "headRefName": head} for number in numbers]
 
 
-def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="", runs=(), pulls=None):
-    """One pass over the bot's pull requests ``numbers``; the pull requests a revision was started for."""
+def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="", runs=(), pulls=None, listed=None):
+    """One pass over the bot's pull requests ``numbers``; the pull requests a revision was started for.
+
+    ``runs`` are the runs read for a pull request; ``listed``, when given, is what the workflow lists instead,
+    newest first, for the poller to read itself.
+    """
     monkeypatch.setattr(review_poll.upstream, "bot_pulls", pulls or _pulls(*numbers))
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: not_revisable)
     monkeypatch.setattr(review_poll.review, "unanswered_threads", lambda *_args, **_kwargs: threads)
-    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: list(runs))
+    agent = MagicMock()
+    if listed is None:
+        monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: list(runs))
+    else:
+        agent.get_repo.return_value.get_workflow.return_value.get_runs.side_effect = lambda **_kwargs: iter(listed)
     started: list[tuple[str, int]] = []
     target = MagicMock()
     target.get_repo.return_value = SimpleNamespace(default_branch="unstable", get_pull=lambda number: number)
     count = review_poll.poll_once(
-        target, MagicMock(), MagicMock(), target_repo=_REPO, agent_repo="valkey-io/valkey-ci-agent",
+        target, MagicMock(), agent, target_repo=_REPO, agent_repo="valkey-io/valkey-ci-agent",
         dispatch=lambda repo, number: started.append((repo, number)),
     )
     assert count == len(started)
@@ -107,6 +115,18 @@ def test_a_pull_requests_runs_are_read_from_the_day_before_its_newest_comment() 
     # An unreadable time reads every run, as the count does.
     review_poll._recent_runs(agent, "valkey-io/valkey-ci-agent", since="not a time")
     assert workflow.get_runs.call_args_list[-1].kwargs == {}
+
+
+def test_a_pull_requests_attempts_are_counted_however_many_other_runs_came_after(monkeypatch) -> None:
+    """Its failed attempts are found behind a hundred newer runs of other pull requests, and past the most the
+    poller reads it waits rather than count short and try again."""
+    others = [_run(5437, conclusion="success")] * 101
+
+    assert _poll(monkeypatch, listed=others + [_run(5440)] * MAX_FAILED_ATTEMPTS) == []
+    one_left = others + [_run(5440)] * (MAX_FAILED_ATTEMPTS - 1)
+    assert _poll(monkeypatch, listed=one_left) == [(_REPO, 5440)]
+    monkeypatch.setattr(review_poll, "_MAX_RUNS", 100)
+    assert _poll(monkeypatch, listed=one_left) == []
 
 
 def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypatch) -> None:
