@@ -119,9 +119,20 @@ hard it should think. Each task gets the narrowest set of tools that works:
 
 Some tasks need no tools at all. When Claude decides which PRs belong in the
 release notes, writes them, or judges whether a PR should be backported,
-everything it needs is put straight into the prompt. When Claude has to hand
-back a structured answer, `scripts/common/ai_output.py` pulls it out of
-Claude Code's output.
+everything it needs is put straight into the prompt, and `run_prompt` starts
+the session instead of `run_agent`. When Claude has to hand back a structured
+answer, `scripts/common/ai_output.py` pulls it out of Claude Code's output.
+
+Every session leaves the same evidence, however it was started. A record
+holds a hash of its prompt, the model, effort and tools, when it ran, what it
+cost (none when the CLI reported no cost), the workflow run and job it
+belonged to, and the agent's commit, which says which instructions it ran
+with. A session that could read only the tree it was given, or had no tools,
+also keeps its event stream beside the record: what Claude read, ran and
+concluded. One that could run commands in the job's own account, or read any
+file, keeps only the record, since its stream could hold a credential. Each
+workflow uploads the evidence as an artifact and keeps it 90 days, the most
+GitHub allows.
 
 ## Shared code
 

@@ -65,7 +65,7 @@ if __package__ in {None, ""}:
 
 from github import Auth, Github
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.runtime import run_prompt
 from scripts.backport.eligibility_evidence import (
     BranchEvidence,
     branch_evidence,
@@ -786,7 +786,7 @@ def judge(
     *,
     repo: str,
     repo_dir: str,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     timeout: int = 900,
 ) -> dict[int, Verdict]:
     """Ask Claude, without tools, whether and where each candidate should go.
@@ -835,6 +835,7 @@ def _judge_once(
                 }
         stdout, stderr, code = run_fn(
             _PROMPT_TEMPLATE.format(repo=repo, prs_json=json.dumps(payload, indent=2)),
+            task="backport_eligibility",
             cwd=repo_dir,
             timeout=timeout,
             model=None,
@@ -1087,7 +1088,7 @@ def run(
     token: str,
     days: int = 1,
     dry_run: bool = False,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     pr_numbers: Sequence[int] = (),
     prior: Mapping[int, PriorResult] | None = None,
 ) -> dict[str, Any]:
