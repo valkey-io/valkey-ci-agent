@@ -318,7 +318,8 @@ def test_labelled_issues_are_picked_up_only_while_the_switch_is_on():
     assert steps["Dispatch"]["env"]["AGENT_FIX_DISPATCH_DURATION_SECONDS"] == f"${{{{ {sustained} && '3300' || '0' }}}}"
     # The next run waits for this one, and no run that waits takes its place: one started by hand would end the chain.
     assert job["concurrency"] == {
-        "group": "agent-fix-labelled-dispatch", "cancel-in-progress": "false", "queue": "max",
+        "group": "agent-fix-labelled-dispatch${{ inputs.dry_run && '-dry-run' || '' }}",
+        "cancel-in-progress": "false", "queue": "max",
     }
     # The pull requests are looked after once an hour, not once a run.
     assert "github.event_name == 'schedule'" in workflow["jobs"]["upkeep"]["if"]

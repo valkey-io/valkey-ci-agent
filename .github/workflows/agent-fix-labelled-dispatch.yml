@@ -56,7 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     concurrency:
-      group: agent-fix-labelled-dispatch
+      # A dry run writes nothing, so it does not wait behind the chain of runs.
+      group: agent-fix-labelled-dispatch${{ inputs.dry_run && '-dry-run' || '' }}
       cancel-in-progress: false
       # Every waiting run is kept: without it a run started by hand, or the
       # hourly schedule's, would take the one pending place and cancel the
