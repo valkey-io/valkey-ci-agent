@@ -15,7 +15,7 @@ from scripts.backport.sweep_models import (
     DETAIL_ALREADY_ON_SWEEP_BRANCH,
     CandidateResult,
 )
-from scripts.backport.utils import pr_numbers_from_commit_messages
+from scripts.backport.utils import pr_numbers_from_commit_messages, pr_numbers_from_commit_subjects
 from scripts.common.git_auth import github_https_url
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_OFF
@@ -27,6 +27,10 @@ logger = logging.getLogger(__name__)
 RunGit = Callable[..., Any]
 
 BRANCH_PREFIX = "agent/backport/sweep"
+
+# The subject git gives a revert, and a revert of a revert ("Reapply" since git 2.43), optionally squash-merged
+# as its own pull request.
+_REVERT_SUBJECT_RE = re.compile(r'^(Revert|Reapply) "(.*)"(?:\s*\(#\d+\))?\s*$')
 
 
 def safe_tmp_component(value: str) -> str:
@@ -85,10 +89,12 @@ def push_backport_branch(
 
 
 def list_already_applied(repo_dir: str, base_branch: str, backport_branch: str) -> set[str]:
-    return {
-        str(result.source_pr_number)
-        for result in list_applied_prs_on_branch(repo_dir, base_branch, backport_branch)
-    }
+    """The source pull requests the sweep branch already took, including any reverted on it.
+
+    A change reverted on the branch was taken out on purpose, so the next run does not pick it again.
+    """
+    applied, reverted = _branch_history(repo_dir, base_branch, backport_branch)
+    return {str(result.source_pr_number) for result in applied} | {str(number) for number in reverted}
 
 
 def list_applied_prs_on_branch(
@@ -96,6 +102,15 @@ def list_applied_prs_on_branch(
     base_branch: str,
     backport_branch: str,
 ) -> list[CandidateResult]:
+    """The source pull requests whose changes are on the sweep branch, in the order it took them.
+
+    One reverted later on the branch is not among them.
+    """
+    return _branch_history(repo_dir, base_branch, backport_branch)[0]
+
+
+def _branch_history(repo_dir: str, base_branch: str, backport_branch: str) -> tuple[list[CandidateResult], set[int]]:
+    """The source pull requests on the sweep branch, and those reverted on it."""
     result = subprocess.run(
         [
             "git",
@@ -106,30 +121,46 @@ def list_applied_prs_on_branch(
         ],
         cwd=repo_dir, capture_output=True, text=True, check=True,
     )
-    applied: list[CandidateResult] = []
-    seen: set[int] = set()
+    applied: dict[int, CandidateResult] = {}
+    reverted: set[int] = set()
     for message in result.stdout.split("\x00"):
         message = message.strip()
         if not message:
             continue
-        matched = pr_numbers_from_commit_messages([message])
-        if not matched:
-            continue
         subject = message.splitlines()[0]
-        title = re.sub(r"\s*\(#\d+\)\s*$", "", subject).strip() or subject.strip()
-        for pr_number in sorted(matched):
-            if pr_number in seen:
-                continue
-            seen.add(pr_number)
-            applied.append(
-                CandidateResult(
-                    source_pr_number=pr_number,
-                    source_pr_title=title,
-                    outcome="skipped-existing",
-                    detail=DETAIL_ALREADY_ON_SWEEP_BRANCH,
-                )
-            )
-    return applied
+        for pr_number in sorted(pr_numbers_from_commit_messages([message])):
+            if pr_number not in applied:
+                title = re.sub(r"\s*\(#\d+\)\s*$", "", subject).strip() or subject.strip()
+                applied[pr_number] = _on_branch(pr_number, title)
+        taken_out, undone = _reverts(subject)
+        for pr_number in pr_numbers_from_commit_subjects([undone]):
+            if taken_out:
+                applied.pop(pr_number, None)
+                reverted.add(pr_number)
+            elif pr_number not in applied:
+                reverted.discard(pr_number)
+                applied[pr_number] = _on_branch(pr_number, re.sub(r"\s*\(#\d+\)\s*$", "", undone).strip())
+    return list(applied.values()), reverted
+
+
+def _reverts(subject: str) -> tuple[bool, str]:
+    """Whether ``subject`` takes a change out or puts it back, and the subject of the change; ``(False, "")`` for
+    a commit that is not a revert."""
+    times, undone = 0, ""
+    while match := _REVERT_SUBJECT_RE.match(subject):
+        # A reapply is a revert of a revert.
+        times += 1 if match.group(1) == "Revert" else 2
+        subject = undone = match.group(2)
+    return times % 2 == 1, undone
+
+
+def _on_branch(pr_number: int, title: str) -> CandidateResult:
+    return CandidateResult(
+        source_pr_number=pr_number,
+        source_pr_title=title,
+        outcome="skipped-existing",
+        detail=DETAIL_ALREADY_ON_SWEEP_BRANCH,
+    )
 
 
 RunProcess = Callable[..., subprocess.CompletedProcess[Any]]

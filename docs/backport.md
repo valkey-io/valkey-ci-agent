@@ -284,6 +284,9 @@ gh workflow run manual-revert-commit.yml --repo valkey-io/valkey-ci-agent \
   --field repo=valkey-io/valkey --field branch=agent/backport/sweep/9.0 --field commit_sha=<sha>
 ```
 
+The sweep's description then leaves the reverted pull request out of its
+Applied list, and later runs do not pick it again.
+
 To update the project boards now rather than waiting for the hourly run (this
 always changes the live boards):
 

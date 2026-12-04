@@ -33,6 +33,7 @@ from scripts.backport.sweep import (
 from scripts.backport.sweep_git import (
     changed_paths_in_index_or_worktree,
     clone_target_branch,
+    list_already_applied,
     list_applied_prs_on_branch,
     push_backport_branch,
     safe_tmp_component,
@@ -3401,6 +3402,43 @@ def test_list_applied_prs_on_branch_reads_backport_commit_subjects(tmp_path):
         (1298, "Preserve original fd blocking state"),
         (2915, "Fix CLUSTER SLOTS crash"),
     ]
+
+
+def test_a_change_reverted_on_the_sweep_branch_is_not_listed_as_applied(tmp_path):
+    """valkey-search#1190 listed #1031 as applied after a maintainer reverted it on the sweep branch."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "1.2")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "file.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/1.2", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "agent/backport/sweep/1.2")
+
+    def commit(subject: str) -> None:
+        with (repo / "file.txt").open("a", encoding="utf-8") as handle:
+            handle.write(subject + "\n")
+        _git(repo, "commit", "-q", "-am", subject)
+
+    def applied() -> list[int]:
+        return [r.source_pr_number for r in list_applied_prs_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2")]
+
+    commit("Reimplement TAG field using RAX tree to save space. (#1031)")
+    commit("Fix FT.INFO for an empty index (#1046)")
+    commit('Revert "Reimplement TAG field using RAX tree to save space. (#1031)"')
+    assert applied() == [1046]
+    # Taken out on purpose: the next run does not pick it again.
+    assert list_already_applied(str(repo), "1.2", "agent/backport/sweep/1.2") == {"1031", "1046"}
+
+    # An upstream revert brought in as its own pull request takes the change it reverts out too.
+    commit("Add vector quantization (#1087)")
+    commit('Revert "Add vector quantization (#1087)" (#1099)')
+    assert applied() == [1046, 1099]
+
+    commit('Reapply "Reimplement TAG field using RAX tree to save space. (#1031)"')
+    assert applied() == [1046, 1099, 1031]
 
 
 def test_build_pr_body_lists_already_on_branch_under_applied():
