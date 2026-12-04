@@ -35,6 +35,8 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | How many of the bot's fixes into `unstable` can be open at once. Defaults to 3. While that many are open, a sweep's CI failures wait. |
 | `AGENT_FIX_REVIEWED_THROUGH` | A pull request number: the bot's pull requests for labelled issues up to it no longer count towards its pause. |
 | `LEARNING_WEEKS` | How many weeks back the weekly review of the bot's work reads. Defaults to 12. |
+| `LEARNING_PUBLISH` | Set to `true` to have the weekly review of the bot's work reflect on its own and file its report and points as issues here. |
+| `LEARNING_MAX_ISSUES` | How many new issues the weekly review files a week. Defaults to 3. |
 
 ### The model
 
@@ -94,7 +96,7 @@ securing releases, including the tag ruleset.
 | Restart Release PR Watchers | every six hours at :23 | [Release notes](release-notes.md#applying-review-comments) |
 | Refresh Release Progress | every hour, checking every five minutes | [Release automation](release-automation.md) |
 | CVE Scan | Mondays at 06:00 | [CVE scan](cve-scan.md) |
-| Learning from Review | Mondays at 05:17 | [Learning from review](learning.md) |
+| Learning from Review | Mondays at 05:17; the reflection and the report once switched on | [Learning from review](learning.md) |
 
 These only run when started, by a person or by another workflow: Manual
 Backport, Manual Revert Commit, Agent Fix Bot, Agent Fix Review, Agent Fix CI

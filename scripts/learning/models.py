@@ -69,10 +69,85 @@ class Collection:
 
     ``left_out`` counts the items of workflows the review does not cover:
     release pull requests in other repositories, release trackers, the fuzzer
-    monitor's issues.
+    monitor's issues. ``filed`` are the points earlier weeks filed whose
+    issues changed in the window, open or closed.
     """
 
     since: str
     collected_at: str
     items: tuple[Item, ...]
     left_out: int = 0
+    filed: tuple[FiledPoint, ...] = ()
+
+
+# How the review answers a point that keeps coming back (docs/learning.md).
+ALREADY_DONE = "already done"
+NEEDS_CODE = "needs code"
+NEEDS_DECISION = "needs decision"
+PROPOSE = "propose"
+KEEP = "keep"
+NOT_ENOUGH_EVIDENCE = "not enough evidence"
+ANSWERS = (ALREADY_DONE, NEEDS_CODE, NEEDS_DECISION, PROPOSE, KEEP, NOT_ENOUGH_EVIDENCE)
+# The answers that are filed as issues of their own: work for someone, or a decision.
+FILED = (NEEDS_CODE, NEEDS_DECISION)
+
+
+def slug(workflow: str) -> str:
+    """A workflow's name as it appears in a marker: "CI fixes" is ``ci-fixes``."""
+    return workflow.lower().replace(" ", "-")
+
+
+@dataclass(frozen=True)
+class FiledPoint:
+    """A point an earlier week filed as an issue, and the feedback that issue already cites.
+
+    When the point comes back, an open issue is added to with the feedback
+    it does not cite yet, and only then; a closed one is not filed again:
+    a maintainer closed it.
+    """
+
+    workflow: str
+    key: str
+    title: str
+    url: str
+    open: bool
+    cited: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Point:
+    """Something committers keep saying about one workflow, what would have avoided it, and the feedback behind it.
+
+    ``evidence`` and ``against`` are the URLs of feedback in the collection:
+    what makes the point, and what a committer said to the contrary.
+    """
+
+    workflow: str
+    key: str
+    title: str
+    answer: str
+    summary: str
+    change: str
+    where: str
+    evidence: tuple[str, ...]
+    against: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Reflection:
+    """A week's points, and what of the feedback the reflection set aside or did not account for.
+
+    ``no_point`` is feedback it read that asks nothing of the bot, such as
+    an approval; ``unaccounted`` is feedback it was given and did not place;
+    ``failed`` names the workflows it could not reflect on, and why;
+    ``reached`` names those it was done with, failed or not, so that one it
+    stopped before is not taken for one without points.
+    """
+
+    since: str
+    collected_at: str
+    points: tuple[Point, ...]
+    no_point: tuple[str, ...] = ()
+    unaccounted: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    reached: tuple[str, ...] = ()

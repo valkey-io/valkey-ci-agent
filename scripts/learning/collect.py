@@ -36,6 +36,7 @@ from scripts.agent_fix.state import save
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN, COMMIT_EMAIL, LEGACY_COMMIT_EMAIL
+from scripts.common.issue_dedup import drop_pull_requests
 from scripts.common.logging_utils import configure_logging
 from scripts.learning.models import (
     BACKPORTS,
@@ -43,9 +44,12 @@ from scripts.learning.models import (
     RELEASE_NOTES,
     SOFTWARE_FACTORY,
     TEST_FAILURES,
+    WORKFLOWS,
     Collection,
     Feedback,
+    FiledPoint,
     Item,
+    slug,
 )
 from scripts.release_notes.release_cut import PREP_BRANCH_PREFIX
 from scripts.release_notes.review import ReviewRefused, list_review_threads
@@ -91,6 +95,12 @@ _MARKERS = {
 }
 # A backport's result on its source pull request, from before those comments carried a marker.
 _UNMARKED_BACKPORT_RE = re.compile(r"^(Backport skipped: |Backport failed: |## Backport Result\n)")
+# The marker on an issue that files a point: which workflow it is about, and the point's key.
+POINT_MARKER_NAMESPACE = "valkey-ci-agent:learning"
+POINT_MARKER_RE = re.compile(
+    rf"<!-- {re.escape(POINT_MARKER_NAMESPACE)}:(?P<workflow>[a-z-]+):(?P<key>[a-z0-9-]+) -->"
+)
+_LINK_RE = re.compile(r"https://github\.com/[^\s)>\]]+")
 _MERGE_SUBJECT_RE = re.compile(r"^Merge (branch|remote-tracking branch|pull request) ")
 # Who commits what a person changes on GitHub's own pages.
 _GITHUB_WEB_EMAIL = "noreply@github.com"
@@ -183,15 +193,49 @@ def workflow_of(branch: str, bot_texts: Iterable[str]) -> str:
     return ""
 
 
+def filed_points(gh: Any, agent_repo: str) -> tuple[FiledPoint, ...]:
+    """Every point the bot filed in ``agent_repo``, open or closed, however long ago.
+
+    Each is found by the marker on an issue the bot opened, with every link
+    its body and comments cite: the feedback it already has. An issue
+    anyone else opened with a copied marker is not one of them.
+    """
+    repo = retry_github_call(lambda: gh.get_repo(agent_repo), retries=2, description=f"get {agent_repo}")
+    issues = retry_github_call(
+        lambda: list(repo.get_issues(state="all", creator=f"{APP_LOGIN}[bot]")), retries=3, description="list issues",
+    )
+    workflows = {slug(workflow): workflow for workflow in WORKFLOWS}
+    points = []
+    for issue in drop_pull_requests(issues):
+        body = str(issue.body or "")
+        match = POINT_MARKER_RE.search(body)
+        if not match or match.group("workflow") not in workflows:
+            continue
+        comments = retry_github_call(
+            lambda: [str(comment.body or "") for comment in issue.get_comments()],
+            retries=3, description=f"list comments on #{issue.number}",
+        )
+        points.append(FiledPoint(
+            workflow=workflows[match.group("workflow")], key=match.group("key"), title=str(issue.title),
+            url=str(issue.html_url), open=issue.state == "open",
+            cited=tuple(sorted({link for text in [body, *comments] for link in _LINK_RE.findall(text)})),
+        ))
+    return tuple(points)
+
+
 def collect(
     gh: Any,
     gql: GitHubGraphQLClient,
     *,
     now: datetime,
     weeks: int,
+    agent_repo: str = "",
     is_committer: Callable[[str, str], bool] | None = None,
 ) -> Collection:
-    """What committers said and changed on the bot's work in the ``weeks`` before ``now``."""
+    """What committers said and changed on the bot's work in the ``weeks`` before ``now``.
+
+    With ``agent_repo``, also the points earlier weeks filed there.
+    """
     since = (now - timedelta(weeks=weeks)).date().isoformat()
     committer = is_committer or committers(gh)
     items: list[Item] = []
@@ -207,7 +251,10 @@ def collect(
         "Collected %d item(s) since %s (%d with something unread), left out %d of other workflows",
         len(items), since, sum(1 for item in items if item.unread), left_out,
     )
-    return Collection(since=since, collected_at=now.isoformat(), items=tuple(items), left_out=left_out)
+    return Collection(
+        since=since, collected_at=now.isoformat(), items=tuple(items), left_out=left_out,
+        filed=filed_points(gh, agent_repo) if agent_repo else (),
+    )
 
 
 def committers(gh: Any) -> Callable[[str, str], bool]:
@@ -464,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ["TARGET_TOKEN"]
     collection = collect(
         Github(auth=Auth.Token(token)), GitHubGraphQLClient(token), now=datetime.now(timezone.utc), weeks=weeks,
+        agent_repo=os.environ.get("GITHUB_REPOSITORY", ""),
     )
     save(args.out, collection)
     return 0

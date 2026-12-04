@@ -58,6 +58,13 @@ automation then carries the merged PR through to a tagged, published release,
 with two human approvals on the way. See [Release notes](docs/release-notes.md)
 and [Release automation](docs/release-automation.md).
 
+**Learning from review.** Once a week the agent reads back what committers
+said and changed on its work, finds with Claude what keeps coming back in each
+workflow and what would have avoided it, and files a report: a line for the
+bot's instructions, a change to its code, or a question for the maintainers.
+A maintainer decides what to do with each. See
+[Learning from review](docs/learning.md).
+
 **Container vulnerabilities.** Once a week the agent scans the published
 Valkey container images for known CVEs. When a rebuild would fix one, it builds
 the image itself and scans it to prove the fix before asking valkey-container

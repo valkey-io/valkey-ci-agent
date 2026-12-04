@@ -118,6 +118,7 @@ hard it should think. Each task gets the narrowest set of tools that works:
 | `agent_fix_review` | Read and search, as a separate account | Reviewing a proposed CI fix |
 | `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs |
 | `release_notes_review_edit_only` | Read, search and edit | Applying review comments to release notes |
+| `learning_reflect_readonly` | Read and search the agent's own checkout | Finding what committers keep saying about the bot's work |
 
 Some tasks need no tools at all. When Claude decides which PRs belong in the
 release notes, writes them, or judges whether a PR should be backported,

@@ -222,3 +222,12 @@ def test_evidence_names_its_run_and_keeps_a_stream_that_cannot_hold_a_credential
     written = json.loads(records["release_notes_write"].read_text(encoding="utf-8"))
     assert written["profile"] is None
     assert written["result"]["model"] == "fable" and written["result"]["allowed_tools"] == ""
+
+
+def test_the_learning_reflection_can_only_read_and_only_where_it_is_started() -> None:
+    """It reads committers' comments, which may ask for anything: it can read and search, nothing else."""
+    profile = agent_runtime.AGENT_PROFILES["learning_reflect_readonly"]
+
+    assert profile.allowed_tools == "Read,Grep"
+    assert profile.writes_allowed is False and profile.confined is True
+    assert set(profile.disallowed_tools.split(",")) >= {"Bash", "Glob", "Edit", "MultiEdit", "Write"}

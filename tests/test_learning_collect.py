@@ -11,6 +11,7 @@ from scripts.learning.models import BACKPORTS, CI_FIXES, RELEASE_NOTES, SOFTWARE
 from scripts.release_notes.review import ReviewComment, ReviewRefused, ReviewThread
 
 _REPO = "valkey-io/valkey"
+_PR_URL = f"https://github.com/{_REPO}/pull"
 _BOT = {"__typename": "Bot", "login": "valkeyrie-ops"}
 _COMMITTERS = {"madolson", "JimB123", "zuiderkwast"}
 
@@ -335,3 +336,36 @@ def test_a_network_error_reading_who_can_push_leaves_the_item_unread_and_the_run
     [item] = collect.read_items(_GraphQL({5512: node}), _REPO, 5512, since="2026-11-01", is_committer=unreachable)
 
     assert item.feedback == () and item.unread == "who can push to valkey-io/valkey: Connection reset by peer"
+def test_the_points_earlier_weeks_filed_are_read_back_with_the_feedback_they_cite() -> None:
+    agent = "https://github.com/valkey-io/valkey-ci-agent/issues"
+
+    def issue(number: int, body: str, *, state: str = "open", raw: dict[str, Any] | None = None, comments=()):
+        return SimpleNamespace(number=number, title=f"Issue {number}", body=body, state=state, _rawData=raw or {},
+                               html_url=f"{agent}/{number}",
+                               get_comments=lambda: [SimpleNamespace(body=text) for text in comments])
+
+    issues = [
+        issue(9, f"Stale\n- [valkey#5437]({_PR_URL}/5437#discussion_r3): review comment\n"
+                 "<!-- valkey-ci-agent:learning:ci-fixes:stale-comments -->",
+              comments=[f"Came up again:\n- [valkey#5440]({_PR_URL}/5440#discussion_r5): review comment"]),
+        issue(11, "<!-- valkey-ci-agent:learning:release-notes:closed-point -->", state="closed"),
+        issue(10, "The week\n<!-- valkey-ci-agent:learning:report:2026-11-30 -->"),
+        issue(12, "<!-- valkey-ci-agent:learning:ci-fixes:a-pull-request -->", raw={"pull_request": {}}),
+        issue(13, "Nothing of this workflow's"),
+    ]
+    asked: list[dict[str, Any]] = []
+
+    def get_issues(**kwargs: Any) -> list[SimpleNamespace]:
+        asked.append(kwargs)
+        return issues
+
+    points = collect.filed_points(
+        SimpleNamespace(get_repo=lambda _name: SimpleNamespace(get_issues=get_issues)), "valkey-io/valkey-ci-agent",
+    )
+
+    # However long ago, and only the bot's: an issue anyone opened with a copied marker files no point.
+    assert asked == [{"state": "all", "creator": "valkeyrie-ops[bot]"}]
+    assert [(p.workflow, p.key, p.open, p.cited) for p in points] == [
+        (CI_FIXES, "stale-comments", True, (f"{_PR_URL}/5437#discussion_r3", f"{_PR_URL}/5440#discussion_r5")),
+        (RELEASE_NOTES, "closed-point", False, ()),
+    ]

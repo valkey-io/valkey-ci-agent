@@ -1,13 +1,26 @@
 name: Learning from Review
 
 # Once a week, reads what committers said and changed on the bot's work in
-# valkey-io over the last LEARNING_WEEKS weeks (12 when unset), and keeps it as
-# this run's artifact (scripts/learning/collect.py, docs/learning.md). It
-# writes nothing to GitHub.
+# valkey-io over the last LEARNING_WEEKS weeks (12 when unset), finds with
+# Claude what keeps coming back in each workflow and what would have avoided
+# it, and reports it (scripts/learning/, docs/learning.md).
+#
+# The collection writes nothing. The reflection and the report run on the
+# schedule only while the LEARNING_PUBLISH repository variable is "true", and
+# a scheduled run then files the report as an issue here, with an issue for
+# each point that needs code or a decision (at most LEARNING_MAX_ISSUES new
+# ones a week, else 3). A run started by hand reflects and writes the report
+# to its summary; it files only with the switch on and dry_run off.
 on:
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Write the report to the run's summary without filing anything"
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -43,8 +56,8 @@ jobs:
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
           owner: valkey-io
           # Every repository the App is installed on: search them for the
-          # bot's work, and read its comments, reviews and commits, and who
-          # can push there.
+          # bot's work, read its comments, reviews and commits and who can
+          # push there, and read the points earlier weeks filed here.
           permission-contents: read
           permission-issues: read
           permission-pull-requests: read
@@ -63,3 +76,131 @@ jobs:
           name: learning-collection-${{ github.run_id }}
           path: learning/collection.json
           retention-days: 90
+
+  # Claude reads the collection and the agent's own code, and nothing else:
+  # this job holds no GitHub token.
+  reflect:
+    name: "Find what keeps coming back"
+    needs: collect
+    if: github.event_name == 'workflow_dispatch' || vars.LEARNING_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    # Five sessions of at most half an hour, each asked again at most once.
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      CLAUDE_CODE_USE_BEDROCK: "1"
+      CI_AGENT_EVIDENCE_DIR: agent-evidence
+    steps:
+      - name: Check out agent repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up agent dependencies
+        uses: ./.github/actions/setup-agent
+        with:
+          install-claude: "true"
+
+      - name: Download the collection
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: learning-collection-${{ github.run_id }}
+          path: learning
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: learning-reflect-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Reflect
+        shell: bash
+        run: python -m scripts.learning.reflect --collection learning/collection.json --out learning/reflection.json
+
+      - name: Upload the reflection
+        # It is saved after each workflow: what was found is kept if the job runs out of time.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: learning-reflection-${{ github.run_id }}
+          path: learning/reflection.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Upload agent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: learning-agent-evidence-${{ github.run_id }}
+          path: agent-evidence
+          if-no-files-found: ignore
+          retention-days: 90
+
+  report:
+    name: "Report"
+    needs: reflect
+    # A reflection that ran out of time saved what it found: that is reported, with the workflows it never reached.
+    if: ${{ !cancelled() && needs.reflect.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: learning-report
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      # A scheduled run has no inputs and files for real. One started by
+      # hand files only with the switch on and dry_run off.
+      PUBLISH: ${{ vars.LEARNING_PUBLISH == 'true' && (github.event_name == 'schedule' || inputs.dry_run == false) }}
+    steps:
+      - name: Check out agent repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up agent dependencies
+        uses: ./.github/actions/setup-agent
+
+      - name: Download the collection
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: learning-collection-${{ github.run_id }}
+          path: learning
+
+      - name: Download the reflection
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: learning-reflection-${{ github.run_id }}
+          path: learning
+
+      - name: Generate this repository's token
+        id: agent-token
+        if: env.PUBLISH == 'true'
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
+          private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
+          owner: valkey-io
+          repositories: valkey-ci-agent
+          # File the week's report and its points, and add to points already filed.
+          permission-issues: write
+          permission-metadata: read
+
+      - name: Report
+        shell: bash
+        env:
+          AGENT_TOKEN: ${{ steps.agent-token.outputs.token }}
+          LEARNING_MAX_ISSUES: ${{ vars.LEARNING_MAX_ISSUES }}
+        run: |
+          set -euo pipefail
+          args=(--collection learning/collection.json --reflection learning/reflection.json --out learning/filed.json)
+          if [[ "${PUBLISH}" == "true" ]]; then
+            args+=(--publish)
+          fi
+          python -m scripts.learning.report "${args[@]}"

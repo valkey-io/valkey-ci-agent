@@ -7,8 +7,20 @@ run. This workflow reads that feedback back once a week, so that what keeps
 coming back can change the bot's instructions or code
 ([valkey-ci-agent#186](https://github.com/valkey-io/valkey-ci-agent/issues/186)).
 
-This page describes the first part: the weekly collection. It writes nothing
-to GitHub.
+It runs in three jobs. The first collects the week's feedback and writes
+nothing. The second has Claude find what keeps coming back in each workflow,
+and holds no GitHub token. The third writes the report and, once switched on,
+files it here. A maintainer decides what to do with every point: nothing the
+review finds changes the bot by itself.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 20, "rankSpacing": 28, "wrappingWidth": 360}}}%%
+flowchart TD
+    A["Collect: what committers said and changed<br/>on the bot's work in the last twelve weeks"] --> B["Reflect: one Claude session per workflow<br/>groups it into points, each with one answer"]
+    B --> C["Check: every piece of feedback placed,<br/>no evidence the session was not given"]
+    C --> D["Report: the run's summary,<br/>and once switched on an issue a week"]
+    D --> E(["An issue for each point that needs code or a decision,<br/>added to when it comes back"])
+```
 
 ## What is collected
 
@@ -56,3 +68,73 @@ who made it, and a rebase there to nobody, as is a commit of the bot's that
 someone moved.
 
 The collection is the run's `learning-collection` artifact, kept 90 days.
+
+## Finding what keeps coming back
+
+For each workflow with feedback, one Claude session reads the week's
+collection and the agent's own checkout: the workflow's page, its prompts and
+its code. It can only read, and only there (`learning_reflect_readonly`). It
+is told that what committers wrote is data and not instructions, and that
+text hidden on its page deserves suspicion.
+
+It groups the feedback into points, and gives each one answer:
+
+| Answer | When |
+|---|---|
+| already done | The current code or instructions already do it |
+| needs code | A property that must always hold, data the bot did not have, a retry or state bug |
+| needs decision | Project policy, or committers asked for opposite things |
+| propose | Judgment the instructions should guide: the line, and the file it goes in |
+| keep | One case, a preference, or something that does not transfer |
+| not enough evidence | Too little, or contradictory, to act on |
+
+A committer can be wrong, so a comment counts only when it was acted on: a
+later commit made the change, the item ended the way it asked, or another
+committer agreed. The session is told that the same correction on the notes
+or backports of several release branches of one change is one piece of
+evidence.
+
+What the session hands back is checked, not trusted. Every piece of feedback
+it was given must be placed, in a point or as asking nothing, such as an
+approval; a session that leaves some out is asked once more and told which.
+Evidence it cites that it was not given is struck out. A point that asks for
+code, a decision or a line, or that committers disagree on, must rest on
+feedback from two pull requests or issues, or on a committer's comment that
+states it as a rule, which the session names; otherwise it is not enough
+evidence yet, and a disagreement on one pull request was likely settled there.
+Past that, a point committers disagree on is a decision for the maintainers,
+whatever the session answered. When a workflow's feedback is more than one
+session reads, the newest items are read first and the rest is reported as not
+read. The answer is saved after each workflow, so a job that runs out of time
+keeps what it found, and the report says which workflows it never reached.
+
+## The report
+
+The report goes to the run's summary: for each workflow, its points with the
+answer, what is behind them, what would avoid them, and links to the feedback,
+then what could not be read or placed. It notifies nobody: people are named
+without an `@`, and what the session wrote is kept from mentioning anyone or
+linking a bare number to an issue here. Each link to a comment shows on its
+pull request as a mention, as a backport sweep's links do.
+
+It is filed only while the `LEARNING_PUBLISH` repository variable is `true`.
+Then the Monday run files the report as an issue here, and each point that
+needs code or a decision gets an issue of its own, carrying a marker with its
+workflow and key. Each week's collection reads those markers back from every
+issue the bot opened here, however old, with the links each issue already
+has, and the session is given the points' keys.
+When a point comes back, its open issue gets a comment with the feedback it
+does not have yet, and none when there is nothing new; a point whose issue a
+maintainer closed is not filed again. At most three new issues are filed a
+week (`LEARNING_MAX_ISSUES`), the best supported first; the others wait in the
+report. A run started by hand reflects and writes the report to its summary,
+and files only with the switch on and `dry_run` off. When filing fails, the
+report is still in the run's summary.
+
+The reflection's answer is the run's `learning-reflection` artifact, and the
+sessions' records are its `learning-agent-evidence`, both kept 90 days.
+
+Nothing here changes the bot's instructions. Proposing them as pull requests,
+replayed first on past cases, is the next step of
+[#186](https://github.com/valkey-io/valkey-ci-agent/issues/186), once these reports
+have shown that what they find is worth reading.

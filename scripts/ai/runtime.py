@@ -36,6 +36,7 @@ AgentProfileName = Literal[
     "agent_fix_suggest",
     "agent_fix_review",
     "release_notes_review_edit_only",
+    "learning_reflect_readonly",
 ]
 
 
@@ -174,6 +175,19 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=True,
         output_schema="edited-files",
         disallowed_tools="Bash,Write",
+    ),
+    # Reads a week of committers' comments, which are data and not
+    # instructions, and the agent's own code: it can only read, and only there.
+    # Five workflows, each asked at most twice, fit in the job's six hours.
+    "learning_reflect_readonly": AgentProfile(
+        name="learning_reflect_readonly",
+        allowed_tools="Read,Grep",
+        timeout=1800,
+        effort="xhigh",
+        max_turns=200,
+        output_schema="reflection-json",
+        disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
+        confined=True,
     ),
 }
 
