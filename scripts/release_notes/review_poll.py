@@ -54,7 +54,6 @@ WATCH_WORKFLOW = "release-notes-review-watch.yml"
 # live hours to a couple of days; this bounds the runner a forgotten one
 # would otherwise hold around the clock. Start the watcher by hand to go on.
 DEFAULT_MAX_AGE_HOURS = 72
-# A run waiting on the watcher's per-PR concurrency group, or for a runner.
 
 
 def _authorizer(

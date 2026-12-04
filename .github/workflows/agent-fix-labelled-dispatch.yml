@@ -58,6 +58,10 @@ jobs:
     concurrency:
       group: agent-fix-labelled-dispatch
       cancel-in-progress: false
+      # Every waiting run is kept: without it a run started by hand, or the
+      # hourly schedule's, would take the one pending place and cancel the
+      # next run of the chain.
+      queue: max
     permissions:
       contents: read
       # Lists and dispatches agent-fix-labelled.yml runs in this repository,

@@ -67,7 +67,7 @@ _MAX_ISSUES = 100
 @dataclass(frozen=True)
 class Decision:
     issue: int
-    action: str  # "dispatched", "would dispatch" (dry run) or "skipped"
+    action: str  # "dispatched", "would dispatch" (dry run), "gave up" (the issue was told) or "skipped"
     reason: str = ""
 
 
@@ -229,7 +229,8 @@ def dispatch_labelled(
                 labelled.give_up(issue, applied, attempts)
             told = "would be told" if dry_run else "is told"
             decisions.append(Decision(
-                issue.number, "skipped", f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue {told}",
+                issue.number, "skipped" if dry_run else "gave up",
+                f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue {told}",
             ))
         elif held:
             decisions.append(Decision(issue.number, "skipped", held))
@@ -321,9 +322,9 @@ def main(argv: list[str] | None = None) -> int:
             duration_seconds=duration,
             logger=logger,
         )
-        # What every pass started, and what the last one left waiting.
+        # What every pass did, a run started or an issue told it is given up, and what the last one left waiting.
         decisions = [
-            decision for earlier in passes[:-1] for decision in earlier if decision.action == "dispatched"
+            decision for earlier in passes[:-1] for decision in earlier if decision.action != "skipped"
         ] + passes[-1]
     else:
         decisions = dispatch_issues(

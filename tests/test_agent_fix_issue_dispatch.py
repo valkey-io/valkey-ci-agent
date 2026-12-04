@@ -201,7 +201,7 @@ def _dispatch_labelled(listed, workflow, monkeypatch, *, max_runs=3, publish="",
         SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow, bot_login=_BOT, max_runs=max_runs,
         dispatch=lambda issue, label, attempt: dispatched.append((issue, label, attempt)), dry_run=dry_run,
     )
-    return dispatched, {d.issue: d.reason for d in decisions if d.action == "skipped"}
+    return dispatched, {d.issue: d.reason for d in decisions if d.action != "dispatched"}
 
 
 def test_labelled_issues_are_dispatched_bugs_first_until_the_cap_counts_running_ones(monkeypatch):
@@ -376,7 +376,8 @@ def _main_env(monkeypatch, passes, dispatcher_runs=()):
 
 def test_a_scheduled_run_reads_the_labelled_issues_again_every_interval(monkeypatch, capsys):
     queued = _main_env(monkeypatch, [
-        [issue_dispatch.Decision(7, "dispatched"), issue_dispatch.Decision(8, "skipped", "a run is active")],
+        [issue_dispatch.Decision(7, "dispatched"), issue_dispatch.Decision(6, "gave up", "the issue is told"),
+         issue_dispatch.Decision(8, "skipped", "a run is active")],
         [issue_dispatch.Decision(8, "dispatched"), issue_dispatch.Decision(9, "skipped", "a run is active")],
     ])
     asked = {}
@@ -395,9 +396,9 @@ def test_a_scheduled_run_reads_the_labelled_issues_again_every_interval(monkeypa
     assert asked == {"interval": 300, "duration": 55 * 60}
     # It queued its next run as it started: that one takes over when this ends, whenever the schedule next fires.
     assert queued == [("main", {"sustained": "true", "dry_run": "false"})]
-    # What every pass started, and what the last one left waiting.
+    # What every pass did, which is what it wrote, and what the last one left waiting.
     assert [(d["issue"], d["action"]) for d in json.loads(capsys.readouterr().out)] == [
-        (7, "dispatched"), (8, "dispatched"), (9, "skipped"),
+        (7, "dispatched"), (6, "gave up"), (8, "dispatched"), (9, "skipped"),
     ]
 
 
