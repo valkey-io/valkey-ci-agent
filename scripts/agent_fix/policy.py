@@ -9,6 +9,9 @@ from typing import Literal
 from scripts.agent_fix.models import CandidateAction, FixPolicy, FixTask, TargetKind
 from scripts.common.identity import APP_LOGIN
 
+# The organisation whose issues the bot fixes: a request that names any other
+# repository is refused, whoever started the run.
+ORG = "valkey-io"
 # Where a fix that opens a pull request is pushed: ``issue-<issue>-<labelling>``
 # for a labelled issue's change (labelled.py), ``ci-issue-<issue>-<run>`` for a
 # detector issue's fix (issues.py), and ``upstream/<test>`` for a fix proposed

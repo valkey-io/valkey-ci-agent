@@ -437,6 +437,15 @@ def test_a_labelling_that_is_not_acted_on_loses_its_label_with_the_reason(monkey
     assert labelled.answered(issue, 500, _BOT)
 
 
+def test_only_the_projects_own_issues_are_answered():
+    """Whoever started the run: a request that names a repository outside the organisation is refused."""
+    client = SimpleNamespace(get_repo=lambda _name: pytest.fail("no repository outside the organisation is read"))
+
+    for repo in ("someone/valkey", "valkey-io-fork/valkey", ""):
+        with pytest.raises(ValueError, match="only valkey-io's issues are answered"):
+            labelled.plan_request(client, None, {"repo": repo, "issue": 7}, bot_login=_BOT)
+
+
 def test_an_issue_somebody_is_fixing_is_left_to_them(monkeypatch):
     issue = _issue()
     issue.timeline.append(_linked_pr())

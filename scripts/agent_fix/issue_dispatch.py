@@ -46,16 +46,17 @@ from github import Auth, Github
 from scripts.agent_fix import labelled
 from scripts.agent_fix.issues import IssueFailure, fix_reported, open_detector_issues, validate_issue
 from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS, IssuePublication
+from scripts.agent_fix.policy import ORG
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
 from scripts.common.logging_utils import configure_logging
+from scripts.common.polling import LIVE, env_seconds, lined_up, run_poll_loop
 
 logger = logging.getLogger(__name__)
 
 WORKFLOW = "agent-fix-ci-issues.yml"
 # agent-fix-ci-issues.yml's run-name; the runs API does not return dispatch inputs.
 RUN_NAME = re.compile(r"^Agent fix CI issue #(?P<issue>\d+)(?: \(run (?P<run>\d+)\))?$")
-_ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
 # Recent runs examined for active ones. A run outlives far fewer later runs
 # than this at any realistic cap.
 _RECENT_RUNS = 100
@@ -66,7 +67,7 @@ _MAX_ISSUES = 100
 @dataclass(frozen=True)
 class Decision:
     issue: int
-    action: str  # "dispatched", "would dispatch" (dry run) or "skipped"
+    action: str  # "dispatched", "would dispatch" (dry run), "gave up" (the issue was told) or "skipped"
     reason: str = ""
 
 
@@ -78,6 +79,14 @@ LABELLED_RUN_NAME = re.compile(r"^Agent fix issue #(?P<issue>\d+)(?: \(label (?P
 # The most labelled runs active at once, which a run started by hand keeps to as well (``deferral``).
 MAX_RUNS = 2
 MAX_RUNS_ENV = "AGENT_FIX_MAX_RUNS"
+# The workflow this runs in: a run that reads the labelled queue for most of
+# an hour queues its next run as it starts (``queue_next``).
+DISPATCH_WORKFLOW = "agent-fix-labelled-dispatch.yml"
+# The labelled queue is read again every interval, for the duration. Unset,
+# a run reads it once.
+POLL_INTERVAL_ENV = "AGENT_FIX_DISPATCH_INTERVAL_SECONDS"
+POLL_DURATION_ENV = "AGENT_FIX_DISPATCH_DURATION_SECONDS"
+_MAX_POLL_SECONDS = 55 * 60
 
 
 def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: int = 0) -> list[int]:
@@ -89,7 +98,7 @@ def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: 
     )
     active = []
     for run in runs:
-        if str(getattr(run, "status", "") or "") not in _ACTIVE_STATUSES:
+        if str(getattr(run, "status", "") or "") not in LIVE:
             continue
         if before and int(getattr(run, "id", 0) or 0) >= before:
             continue
@@ -220,7 +229,8 @@ def dispatch_labelled(
                 labelled.give_up(issue, applied, attempts)
             told = "would be told" if dry_run else "is told"
             decisions.append(Decision(
-                issue.number, "skipped", f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue {told}",
+                issue.number, "skipped" if dry_run else "gave up",
+                f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue {told}",
             ))
         elif held:
             decisions.append(Decision(issue.number, "skipped", held))
@@ -233,6 +243,33 @@ def dispatch_labelled(
     return decisions
 
 
+def queue_next(dispatcher: Any, ref: str) -> bool:
+    """Queue the labelled dispatcher's next run unless one already waits; True when it was queued.
+
+    As the release watcher does (:func:`scripts.common.polling.lined_up`):
+    the next run waits on the workflow's concurrency group and takes over
+    the moment this one ends. The workflow's schedule only restarts a chain
+    that broke.
+    """
+    runs = retry_github_call(
+        lambda: list(islice(dispatcher.get_runs(), _RECENT_RUNS)), retries=2, description="list dispatcher runs",
+    )
+    waiting = lined_up(
+        [run for run in runs if str(getattr(run, "status", "") or "") in LIVE], successor=True,
+    )
+    if waiting is not None:
+        logger.info("The next dispatcher run is already waiting (run %s)", getattr(waiting, "id", "?"))
+        return False
+    queued = retry_github_call(
+        lambda: dispatcher.create_dispatch(ref, {"sustained": "true", "dry_run": "false"}),
+        retries=2,
+        description=f"queue the next {DISPATCH_WORKFLOW} run",
+    )
+    if not queued:
+        raise RuntimeError(f"{DISPATCH_WORKFLOW}@{ref} rejected the dispatch of its next run")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="the repository whose issues are fixed")
@@ -242,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.max_runs < 1:
         parser.error("--max-runs must be at least 1")
+    if not args.repo.startswith(f"{ORG}/"):
+        parser.error(f"only {ORG}'s issues are fixed, not {args.repo}'s")
     configure_logging()
 
     # The target token reads the target repository; this repository's own
@@ -249,7 +288,8 @@ def main(argv: list[str] | None = None) -> int:
     target = Github(auth=Auth.Token(os.environ["TARGET_TOKEN"])).get_repo(args.repo)
     agent_repo, ref = os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_REF_NAME", "main")
     name = LABELLED_WORKFLOW if args.queue == "labelled" else WORKFLOW
-    workflow = Github(auth=Auth.Token(os.environ["GITHUB_TOKEN"])).get_repo(agent_repo).get_workflow(name)
+    agent = Github(auth=Auth.Token(os.environ["GITHUB_TOKEN"])).get_repo(agent_repo)
+    workflow = agent.get_workflow(name)
     bot_login = f"{APP_LOGIN}[bot]"
 
     def start(issue: int, inputs: dict[str, str]) -> None:
@@ -264,13 +304,28 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"{agent_repo}/{name}@{ref} rejected the dispatch for #{issue}")
 
     if args.queue == "labelled":
-        decisions = dispatch_labelled(
-            target, workflow, bot_login=bot_login, max_runs=args.max_runs,
-            dispatch=lambda issue, label, attempt: start(
-                issue, {"label_event": str(label), "attempt": str(attempt), "dispatched": "true"},
+        interval = env_seconds(POLL_INTERVAL_ENV, 0, minimum=0)
+        duration = env_seconds(POLL_DURATION_ENV, 0, minimum=0, maximum=_MAX_POLL_SECONDS)
+        if interval > 0 and duration > 0 and not args.dry_run:
+            # Before this run does any work: a failure in it cannot then break the chain.
+            queue_next(agent.get_workflow(DISPATCH_WORKFLOW), ref)
+        # A label is answered within minutes: the queue is read again every interval, for the run's duration.
+        passes = run_poll_loop(
+            lambda: dispatch_labelled(
+                target, workflow, bot_login=bot_login, max_runs=args.max_runs,
+                dispatch=lambda issue, label, attempt: start(
+                    issue, {"label_event": str(label), "attempt": str(attempt), "dispatched": "true"},
+                ),
+                dry_run=args.dry_run,
             ),
-            dry_run=args.dry_run,
+            interval_seconds=interval,
+            duration_seconds=duration,
+            logger=logger,
         )
+        # What every pass did, a run started or an issue told it is given up, and what the last one left waiting.
+        decisions = [
+            decision for earlier in passes[:-1] for decision in earlier if decision.action != "skipped"
+        ] + passes[-1]
     else:
         decisions = dispatch_issues(
             target, workflow, repo_full_name=args.repo, bot_login=bot_login,
