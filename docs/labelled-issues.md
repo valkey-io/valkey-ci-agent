@@ -193,7 +193,7 @@ Claude's own notes follow under "AI generated details". The commit carries
 the bot's DCO sign-off, as every commit the bot makes does, and a committer
 adds their own before it merges.
 
-At most 50 of these pull requests are open at once, or the number in
+At most five of these pull requests are open at once, or the number in
 `AGENT_FIX_MAX_OPEN_PRS`. While that many are open, labelled issues wait, and
 a change that finishes meanwhile is posted on its issue as a patch. The count
 comes from GitHub's search, which can lag a pull request opened moments ago
@@ -373,7 +373,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 | Variable | Default | What it does |
 |---|---|---|
 | `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every five minutes and look after the bot's pull requests. |
-| `AGENT_FIX_MAX_OPEN_PRS` | `50` | How many of the bot's pull requests for labelled issues can be open at once. |
+| `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |

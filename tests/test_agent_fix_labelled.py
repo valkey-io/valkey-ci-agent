@@ -253,20 +253,18 @@ def test_no_more_pull_requests_are_opened_once_as_many_are_open_as_may_be():
     open_ = [_pull(number) for number in range(1, labelled.MAX_OPEN_PRS + 1)]
 
     assert labelled.hold_reason(_repo(pulls=open_[1:]), _BOT) == ""
-    held = labelled.hold_reason(_repo(pulls=open_), _BOT)
-    assert f"{labelled.MAX_OPEN_PRS} of the bot's pull requests for labelled issues are open" in held
+    assert "5 of the bot's pull requests for labelled issues are open" in labelled.hold_reason(_repo(pulls=open_), _BOT)
     # Somebody else's pull requests, and the bot's other ones, do not count.
-    others = [_pull(900, author="mallory"), _pull(901, ref="agent/backport/sweep/9.0")]
+    others = [_pull(20, author="mallory"), _pull(21, ref="agent/backport/sweep/9.0")]
     assert labelled.hold_reason(_repo(pulls=open_[1:] + others), _BOT) == ""
 
 
 def test_how_many_may_be_open_is_a_repository_variable(monkeypatch):
     open_ = [_pull(number) for number in range(1, labelled.MAX_OPEN_PRS + 1)]
-    more = labelled.MAX_OPEN_PRS + 1
-    monkeypatch.setenv(labelled.MAX_OPEN_PRS_ENV, str(more))
+    monkeypatch.setenv(labelled.MAX_OPEN_PRS_ENV, "6")
 
     assert labelled.hold_reason(_repo(pulls=open_), _BOT) == ""
-    assert f"(the most is {more})" in labelled.hold_reason(_repo(pulls=[*open_, _pull(more)]), _BOT)
+    assert "(the most is 6)" in labelled.hold_reason(_repo(pulls=[*open_, _pull(6)]), _BOT)
 
 
 def test_three_closed_without_merging_in_a_row_pause_the_pull_requests():

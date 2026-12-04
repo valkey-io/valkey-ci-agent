@@ -72,7 +72,7 @@ logger = logging.getLogger(__name__)
 # repository variable, so that draft PRs are turned on without a change here.
 PUBLICATION_ENV = "AGENT_FIX_PUBLISH"
 # The most of the bot's pull requests for labelled issues that are open at once.
-MAX_OPEN_PRS = 50
+MAX_OPEN_PRS = 5
 MAX_OPEN_PRS_ENV = "AGENT_FIX_MAX_OPEN_PRS"
 # This many of them closed without merging, in a row, and no more are opened
 # until someone has looked into why and said so: the variable below, set to
