@@ -29,15 +29,23 @@ def _comment(body, login=_BOT, at=None):
     return comment
 
 
+def _labelled(name, at):
+    return SimpleNamespace(
+        id=1, event="labeled", label=SimpleNamespace(name=name), actor=SimpleNamespace(login="triage"), created_at=at,
+    )
+
+
 def _report(
     number, *, title="RESET leaves SCRIPT DEBUG on", body=_BODY, labels=(), comments=(), pull_request=None,
-    repo="valkey",
+    repo="valkey", events=None,
 ):
     report = SimpleNamespace(
         number=number, title=title, body=body, pull_request=pull_request, comments=list(comments),
         labels=[SimpleNamespace(name=name) for name in ("impact:bug", f"repo:{repo}", *labels)],
+        events=[_labelled("impact:bug", _ago(days=8))] if events is None else list(events),
     )
     report.get_comments = lambda: list(report.comments)
+    report.get_events = lambda: list(report.events)
 
     def create_comment(text):
         comment = _comment(text, at=_NOW)
@@ -362,6 +370,28 @@ def test_the_issue_is_created_with_one_request_whatever_github_answers(monkeypat
     retry = built["retry"]
     assert not retry.is_retry("POST", 502) and retry.is_retry("GET", 502)
     assert retry.allowed_methods == Retry.DEFAULT_ALLOWED_METHODS
+
+
+def test_a_report_waits_seven_days_after_it_was_labelled_a_bug():
+    """A label put on by mistake can be taken off before the report is public."""
+    reports = (
+        _report(1, events=[_labelled("impact:bug", _ago(days=6, hours=23))]),
+        # Taken off and put on again: the wait starts again.
+        _report(2, events=[_labelled("impact:bug", _ago(days=30)), _labelled("impact:bug", _ago(days=1))]),
+        _report(3, events=[_labelled("repo:valkey", _ago(days=30))]),
+        _report(4, events=[_labelled("impact:bug", _ago(days=7))]),
+    )
+
+    decisions, created, _asked = _promote(*reports)
+
+    assert decisions == [
+        promote.Decision(1, "skipped", "it was labelled a bug less than 7 days ago"),
+        promote.Decision(2, "skipped", "it was labelled a bug less than 7 days ago"),
+        promote.Decision(3, "skipped", "there is no record of when it was labelled a bug"),
+        promote.Decision(4, "published", "valkey-io/valkey#5001"),
+    ]
+    assert len(created) == 1
+    assert not any(report.comments for report in reports[:3])
 
 
 def test_a_title_mentions_nobody():

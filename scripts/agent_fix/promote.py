@@ -15,10 +15,11 @@ it carries: its labels are read when the reports are listed and again right
 before it would go public. It is passed over without a word, because a
 run's log is public and which reports are vulnerabilities is not.
 
-A report also stays where it is while it is a duplicate, already has a fix
-open or merged, came in by mail (its text is a reporter's own letter),
-already names a public issue or pull request, or holds what looks like a
-credential.
+A report waits seven days after it was labelled a bug, so that a label put
+on by mistake can be taken off first. It also stays where it is while it is
+a duplicate, already has a fix open or merged, came in by mail (its text is
+a reporter's own letter), already names a public issue or pull request, or
+holds what looks like a credential.
 
 What is published is the report's title and text without what belongs to
 the private repository: who reported it, mail addresses, the lines about
@@ -53,7 +54,7 @@ from github import Auth, Github, GithubRetry, RateLimitExceededException
 from github.GithubException import GithubException
 from urllib3.util.retry import Retry
 
-from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
+from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, labelling, utc
 from scripts.agent_fix.publish import secret_in
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
@@ -99,6 +100,8 @@ _PRIVATE_LINE_RE = re.compile(
 # A day's cap is counted over this much: the daily run starts late by a different amount each day, and
 # yesterday's reports must not count against a run that started a little earlier than yesterday's.
 _DAY = timedelta(hours=20)
+# How long a report waits after it was labelled a bug, so that a label put on by mistake can be taken off first.
+_WAIT = timedelta(days=7)
 _MAIL_RE = re.compile(r"<?\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b>?")
 # ``#12`` in the private repository is another report there; in public it would link issue 12.
 _REPORT_RE = re.compile(r"(?<![\w/#&])#(\d+)\b")
@@ -131,6 +134,16 @@ def held(report: Any, public: re.Pattern[str]) -> str:
         return "it already names a public issue or pull request"
     found = secret_in(f"{title}\n{body}")
     return f"its text holds what looks like {found}" if found else ""
+
+
+def waiting(report: Any, now: datetime) -> str:
+    """Why ``report`` is not published yet, for when it was labelled a bug, or ""."""
+    applied = labelling(report, BUG_LABEL)
+    if applied is None:
+        return "there is no record of when it was labelled a bug"
+    if now - applied.at < _WAIT:
+        return f"it was labelled a bug less than {_WAIT.days} days ago"
+    return ""
 
 
 def _cleaned(text: str) -> str:
@@ -215,7 +228,7 @@ def promote(
             if not claims[-1].group("issue"):
                 decisions.append(Decision(number, "skipped", "an earlier run started publishing it and did not finish"))
             continue
-        why = held(report, public) or (
+        why = held(report, public) or waiting(report, now) or (
             "a comment already names a public issue or pull request"
             if any(public.search(str(comment.body or "")) for comment in comments) else ""
         )
