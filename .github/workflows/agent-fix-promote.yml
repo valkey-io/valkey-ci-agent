@@ -4,24 +4,20 @@ name: Agent Fix Promote
 # repository reports are triaged in, as issues in the valkey-io repository
 # each is for (scripts/agent_fix/promote.py). A report is bug-class when it
 # carries `impact:bug` there, and never when it carries `impact:security`.
-# Each run publishes the oldest ones that are not public yet, up to
-# max_issues, and records on each report where it went. One published in
+# Each run publishes the oldest ones that are not public yet, up to a day's
+# cap, and records on each report where it went. One published in
 # valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
 # flow picks it up.
 #
-# The schedule runs only while the AGENT_FIX_DISPATCH repository variable is
-# "true": the switch that turns the label on and off. A run started by hand
-# lists what it would publish unless dry_run is switched off.
+# Nothing is published unless the AGENT_FIX_DISPATCH repository variable is
+# "true", the switch that turns the label on and off: without it the
+# schedule does not run, and a run started by hand only lists what it would
+# publish, whatever dry_run says.
 on:
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
-      max_issues:
-        description: "Most reports published in this run (empty = AGENT_FIX_PROMOTE_MAX_PER_DAY, else 5)"
-        required: false
-        type: string
-        default: ""
       dry_run:
         description: "List what would be published without publishing"
         required: false
@@ -74,12 +70,14 @@ jobs:
         shell: bash
         env:
           PROMOTE_TOKEN: ${{ steps.token.outputs.token }}
-          MAX_ISSUES: ${{ inputs.max_issues || vars.AGENT_FIX_PROMOTE_MAX_PER_DAY || '5' }}
-          # A scheduled run has no inputs and publishes for real.
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          # A day's cap, counted over the last 24 hours whoever started the runs.
+          MAX_PER_DAY: ${{ vars.AGENT_FIX_PROMOTE_MAX_PER_DAY || '5' }}
+          # A scheduled run has no inputs and publishes for real. One started
+          # by hand publishes only with the switch on and dry_run off.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || vars.AGENT_FIX_DISPATCH != 'true') }}
         run: |
           set -euo pipefail
-          args=(--source valkey-io/valkey-security --labelled valkey-io/valkey --max-issues "${MAX_ISSUES}")
+          args=(--source valkey-io/valkey-security --labelled valkey-io/valkey --max-per-day "${MAX_PER_DAY}")
           if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
           fi

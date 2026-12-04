@@ -58,8 +58,8 @@ the bot produces is public.
 
 Some reports reach the project in private, in `valkey-io/valkey-security`. One
 that is labelled `impact:bug` there is a defect and not a vulnerability, and
-belongs in public. Once a day the bot publishes up to five of them, oldest
-first, each as an issue in the `valkey-io` repository its `repo:` label names
+belongs in public. Once a day the bot publishes some of them, oldest first,
+each as an issue in the `valkey-io` repository its `repo:` label names
 (`scripts/agent_fix/promote.py`). A label can name no repository outside
 `valkey-io`. A report for a repository the bot's App cannot open issues in
 stays where it is until it can.
@@ -70,21 +70,27 @@ made, and that stands in for a committer's label. It stands only on an issue
 the bot itself wrote and labelled.
 
 A report labelled `impact:security` is never published, whatever else it is
-labelled: its labels are read again right before it would go public. A report
+labelled: its labels are read again right before it would go public, and the
+run's log, which is public, does not say which reports these are. A report
 also stays private while it is a `duplicate`, already has a fix open or merged
 (`status:pr-open`, `status:needs-release`), came in by mail (`email`: its text
 is a reporter's own letter), already names a public issue or pull request, or
 holds what looks like a credential.
 
-The public issue has the report's text without what belongs to the private
-repository: who reported it, mail addresses, the lines about the archive it
-came with, and its references to other private reports. The report's comments
-are not published. The report gets a comment with the public issue's number,
-and is never published twice.
+The public issue has the report's title and text without what belongs to the
+private repository: who reported it, mail addresses, the lines about the
+archive and the files it came with, links into the private repository, and
+its references to other private reports. The report's comments are not
+published. The report gets a comment with the public issue's number, and is
+never published twice.
 
-It runs only while `AGENT_FIX_DISPATCH` is `true`, like the rest of the
-label's flow. **Agent Fix Promote** run by hand lists what it would publish
-and writes nothing, unless `dry_run` is switched off.
+At most five reports are published in any 24 hours, or the number in
+`AGENT_FIX_PROMOTE_MAX_PER_DAY`, whoever started the runs.
+
+Nothing is published unless `AGENT_FIX_DISPATCH` is `true`, like the rest of
+the label's flow. Without it the schedule does not run, and **Agent Fix
+Promote** run by hand only lists the numbers of the reports it would publish.
+With it, a run started by hand publishes when `dry_run` is switched off.
 
 ## What the bot does
 
@@ -404,7 +410,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 | `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
 | `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
-| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published in a day. |
+| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published in any 24 hours. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_REVIEWED_THROUGH` | unset | A pull request number. The bot's pull requests up to it no longer count towards the pause after three closed unmerged. |
