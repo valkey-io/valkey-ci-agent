@@ -272,11 +272,12 @@ def test_the_cap_is_on_the_last_day_whoever_started_the_runs():
             _comment(f"Published.\n<!-- valkey-ci-agent:promoted issue={number} -->", at=_ago(hours=hours)),
         ])
 
-    earlier = [claimed(1, 30), claimed(2, 20), claimed(3, 1)]
+    # Yesterday's run, 22 hours ago, does not count: the daily run starts late by a different amount each day.
+    earlier = [claimed(1, 22), claimed(2, 19), claimed(3, 1)]
 
     decisions, created, _asked = _promote(*earlier, _report(4), _report(5), max_per_day=3)
 
-    # Two went out in the last 24 hours, so one is left of three.
+    # Two went out in the last 20 hours, so one is left of three.
     assert decisions == [promote.Decision(4, "published", "valkey-io/valkey#5001")] and len(created) == 1
     # With the day used up, no report is even listed.
     source, client, created, asked = _repos(*earlier, _report(4))
@@ -310,6 +311,10 @@ def test_what_belongs_to_the_private_repository_is_not_published():
         "Reported by Jane Roe of Example Corp\n"
         "> Credit: J. Roe\n"
         "From: Jane Roe\n"
+        "**Reporter**: Roe\n"
+        "| Reporter | Roe |\n"
+        "Co-authored-by: Roe <roe@example.com>\n"
+        "Thanks, Roe\n"
         "- Write-up: `low/X/` in the encrypted archive `findings.tar.gz.gpg` (passphrase in the mail)\n"
         "> In the archive, X/: REPORT.md\n"
         f"See https://github.com/{_PRIVATE}/issues/541#issuecomment-1 for the thread.\n"
@@ -341,6 +346,22 @@ def test_what_belongs_to_the_private_repository_is_not_published():
 ])
 def test_the_title_is_written_as_a_bugs_and_cleaned_as_the_text_is(title, public):
     assert undefused(promote.public_title(title)) == public
+
+
+def test_the_issue_is_created_with_one_request_whatever_github_answers(monkeypatch):
+    """PyGithub's default retry repeats a POST on a 5xx: the bot's client must not, or one report opens two issues."""
+    from urllib3.util.retry import Retry
+
+    built = {}
+    monkeypatch.setattr(promote, "Github", lambda **kwargs: built.update(kwargs) or SimpleNamespace(get_repo=lambda _name: None))
+    monkeypatch.setattr(promote, "promote", lambda *_args, **_kwargs: [])
+    monkeypatch.setenv("PROMOTE_TOKEN", "x")
+
+    promote.main(["--source", _PRIVATE, "--labelled", "valkey-io/valkey", "--max-per-day", "5"])
+
+    retry = built["retry"]
+    assert not retry.is_retry("POST", 502) and retry.is_retry("GET", 502)
+    assert retry.allowed_methods == Retry.DEFAULT_ALLOWED_METHODS
 
 
 def test_a_title_mentions_nobody():

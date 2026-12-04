@@ -49,8 +49,9 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from github import Auth, Github, RateLimitExceededException
+from github import Auth, Github, GithubRetry, RateLimitExceededException
 from github.GithubException import GithubException
+from urllib3.util.retry import Retry
 
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
 from scripts.agent_fix.publish import secret_in
@@ -87,13 +88,17 @@ _FOOTER = (
 _FOLD_RE = re.compile(r"</?details>|<summary>.*?</summary>", re.IGNORECASE | re.DOTALL)
 # The lines that say who reported it, and the ones about the archive and the files a report came with.
 _PRIVATE_LINE_RE = re.compile(
-    r"^(?:\W*(?:Reporter|From|Credits?|Signed-off-by)\s*:"
+    # "Reporter: x", "**Reporter**: x", "| Reporter | x |", "Co-authored-by: x"
+    r"^(?:\W*(?:Reporter|From|Credits?|Signed-off-by|Co-authored-by)\W*[:|]"
     r"|\W*(?:Reported|Discovered|Found|Credited)[- ]by\b"
-    r"|\W*(?:Credit|Thanks) to\b"
+    r"|\W*(?:Credit to|Thanks)\b"
     r"|.*\b(?:archive|passphrase)\b"
     r"|.*(?:user-attachments/|private-user-images\.)).*\n?",
     re.IGNORECASE | re.MULTILINE,
 )
+# A day's cap is counted over this much: the daily run starts late by a different amount each day, and
+# yesterday's reports must not count against a run that started a little earlier than yesterday's.
+_DAY = timedelta(hours=20)
 _MAIL_RE = re.compile(r"<?\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b>?")
 # ``#12`` in the private repository is another report there; in public it would link issue 12.
 _REPORT_RE = re.compile(r"(?<![\w/#&])#(\d+)\b")
@@ -173,10 +178,10 @@ def promote(
     A report's ``repo:`` label names the repository of ``source``'s
     organisation it is published in, which ``client`` opens. Only an issue
     in ``labelled``, the repository whose issues the bot fixes, gets the
-    bot's label. The day is the last 24 hours, whoever started the runs in it.
+    bot's label. The day is the last 20 hours (``_DAY``), whoever started the runs in it.
     """
     now = now or datetime.now(timezone.utc)
-    left = max_per_day - published_since(source, bot_login, now - timedelta(days=1))
+    left = max_per_day - published_since(source, bot_login, now - _DAY)
     if left <= 0:
         logger.info("%d reports were published in the last day (the most is %d)", max_per_day - left, max_per_day)
         return []
@@ -305,7 +310,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"only {ORG}'s repositories are read and published to, not {', '.join(outside)}")
     configure_logging()
 
-    client = Github(auth=Auth.Token(os.environ["PROMOTE_TOKEN"]))
+    # PyGithub retries a POST on a 5xx by default: one issue could then be opened two or more times.
+    client = Github(
+        auth=Auth.Token(os.environ["PROMOTE_TOKEN"]), retry=GithubRetry(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS),
+    )
     decisions = promote(
         client.get_repo(args.source), client, labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]",
         max_per_day=args.max_per_day, dry_run=args.dry_run,

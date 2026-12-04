@@ -84,8 +84,10 @@ its references to other private reports. The report's comments are not
 published. The report gets a comment with the public issue's number, and is
 never published twice.
 
-At most five reports are published in any 24 hours, or the number in
-`AGENT_FIX_PROMOTE_MAX_PER_DAY`, whoever started the runs.
+At most five reports are published a day, or the number in
+`AGENT_FIX_PROMOTE_MAX_PER_DAY`, whoever started the runs. The day is counted
+as the last 20 hours, because the daily run starts late by a different amount
+each day.
 
 Nothing is published unless `AGENT_FIX_DISPATCH` is `true`, like the rest of
 the label's flow. Without it the schedule does not run, and **Agent Fix
@@ -410,7 +412,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 | `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every hour, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
 | `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
 | `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
-| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published in any 24 hours. |
+| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published a day. |
 | `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_REVIEWED_THROUGH` | unset | A pull request number. The bot's pull requests up to it no longer count towards the pause after three closed unmerged. |
