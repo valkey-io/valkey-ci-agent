@@ -46,6 +46,7 @@ scripts/
   release_notes/         Release notes and review comments on release PRs
   release/               Release preparation, tracking and publication
   cve_scan/              Container CVE scan, verification and rebuilds
+  learning/              What committers say about the bot's work, read back weekly
   parsers/               Reading Trivy's output
   ai/                    Starting Claude Code, and what each session may do
   common/                Code shared between workflows
@@ -93,6 +94,7 @@ cut and release automation are built the same way.
 | Release notes | [release-notes.md](release-notes.md) | `scripts/release_notes/main.py` |
 | Release automation | [release-automation.md](release-automation.md) | `scripts/release/main.py` |
 | CVE scan | [cve-scan.md](cve-scan.md) | `scripts/cve_scan/sweep.py` |
+| Learning from review | [learning.md](learning.md) | `scripts/learning/collect.py` |
 
 Two more are planned: a PR reviewer with a second, skeptical pass, and
 detection of flaky tests across Daily runs.

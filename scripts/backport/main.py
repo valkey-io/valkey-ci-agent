@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 # author follows the token identity, so a fork run using a personal PAT sets
 # CI_AGENT_DIFF_COMMENT_LOGIN to that user so the ownership gate still matches.
 DIFF_COMMENT_LOGIN = os.environ.get("CI_AGENT_DIFF_COMMENT_LOGIN") or BOT_NAME
+# Ends a backport's result on its source pull request: which workflow wrote it, for the weekly review of the bot's
+# work (docs/learning.md).
+RESULT_MARKER = "<!-- valkey-ci-agent:backport-result -->"
 
 
 def build_summary(result: BackportResult) -> str:
@@ -509,7 +512,7 @@ def _post_comment(repo: object, pr_number: int, body: str) -> None:
             description=f"get PR #{pr_number} for comment",
         )
         retry_github_call(
-            lambda: pr.create_issue_comment(body),
+            lambda: pr.create_issue_comment(f"{body}\n\n{RESULT_MARKER}"),
             retries=3,
             description=f"post comment on PR #{pr_number}",
         )

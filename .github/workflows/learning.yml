@@ -1,0 +1,65 @@
+name: Learning from Review
+
+# Once a week, reads what committers said and changed on the bot's work in
+# valkey-io over the last LEARNING_WEEKS weeks (12 when unset), and keeps it as
+# this run's artifact (scripts/learning/collect.py, docs/learning.md). It
+# writes nothing to GitHub.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  collect:
+    name: "Collect committers' feedback"
+    if: github.repository == 'valkey-io/valkey-ci-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: learning-collect
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out agent repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up agent dependencies
+        uses: ./.github/actions/setup-agent
+
+      - name: Generate organization token
+        id: org-token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
+          private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
+          owner: valkey-io
+          # Every repository the App is installed on: search them for the
+          # bot's work, and read its comments, reviews and commits, and who
+          # can push there.
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-metadata: read
+
+      - name: Collect
+        shell: bash
+        env:
+          TARGET_TOKEN: ${{ steps.org-token.outputs.token }}
+          LEARNING_WEEKS: ${{ vars.LEARNING_WEEKS }}
+        run: python -m scripts.learning.collect --out learning/collection.json
+
+      - name: Upload the collection
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: learning-collection-${{ github.run_id }}
+          path: learning/collection.json
+          retention-days: 90

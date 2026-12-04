@@ -118,6 +118,7 @@ scripts/
   release_notes/          Release notes and review comments on release PRs
   release/                Release preparation and publication
   cve_scan/               Container CVE scan and verified rebuilds
+  learning/               What committers say about the bot's work, read back weekly
   ai/                     Running Claude Code, and what each session may do
   common/                 Shared git, GitHub, artifact and isolation code
 .github/workflows/        The workflows themselves
