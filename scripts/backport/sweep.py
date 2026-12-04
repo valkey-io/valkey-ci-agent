@@ -36,6 +36,7 @@ from scripts.backport.sweep_git import (
     has_unsigned_commits,
     list_already_applied,
     list_applied_prs_on_branch,
+    list_reverted_on_branch,
     push_backport_branch,
     safe_tmp_component,
 )
@@ -45,6 +46,7 @@ from scripts.backport.sweep_models import (
     DETAIL_ALREADY_ON_TARGET,
     DETAIL_EMPTY_ON_TARGET,
     DETAIL_RESOLVED_BY_AI,
+    DETAIL_REVERTED_ON_SWEEP_BRANCH,
     BranchSweepResult,
     CandidateResult,
     PreparedBranchSweep,
@@ -507,6 +509,11 @@ def _prepare_branch(
                 target_branch,
                 backport_branch,
             )
+            reverted = list_reverted_on_branch(
+                tmpdir,
+                target_branch,
+                backport_branch,
+            )
             # The board lags a merged sweep until the next reconcile, so the
             # release branch history, not the board, decides what is missing.
             on_target = prs_present_in_history(
@@ -522,7 +529,7 @@ def _prepare_branch(
             source_plans, plan_errors = _prepare_source_plans(
                 tmpdir,
                 candidates,
-                already_applied | {str(number) for number in on_target},
+                already_applied | reverted | {str(number) for number in on_target},
                 git_env,
             )
 
@@ -553,6 +560,23 @@ def _prepare_branch(
                     len(candidates) - index,
                 )
                 break
+
+            if str(candidate.source_pr_number) in reverted:
+                logger.info(
+                    "BACKPORT SKIPPED: PR #%d | %s | reverted on %s",
+                    candidate.source_pr_number,
+                    compact_log_value(candidate.source_pr_title),
+                    backport_branch,
+                )
+                result.results.append(
+                    CandidateResult(
+                        source_pr_number=candidate.source_pr_number,
+                        source_pr_title=candidate.source_pr_title,
+                        outcome="skipped-existing",
+                        detail=DETAIL_REVERTED_ON_SWEEP_BRANCH,
+                    )
+                )
+                continue
 
             if str(candidate.source_pr_number) in already_applied:
                 logger.info(

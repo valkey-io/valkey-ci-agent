@@ -89,12 +89,18 @@ def push_backport_branch(
 
 
 def list_already_applied(repo_dir: str, base_branch: str, backport_branch: str) -> set[str]:
-    """The source pull requests the sweep branch already took, including any reverted on it.
+    return {
+        str(result.source_pr_number)
+        for result in list_applied_prs_on_branch(repo_dir, base_branch, backport_branch)
+    }
 
-    A change reverted on the branch was taken out on purpose, so the next run does not pick it again.
+
+def list_reverted_on_branch(repo_dir: str, base_branch: str, backport_branch: str) -> set[str]:
+    """The source pull requests reverted on the sweep branch and not put back.
+
+    One was taken out on purpose, so the run does not pick it again.
     """
-    applied, reverted = _branch_history(repo_dir, base_branch, backport_branch)
-    return {str(result.source_pr_number) for result in applied} | {str(number) for number in reverted}
+    return {str(number) for number in _branch_history(repo_dir, base_branch, backport_branch)[1]}
 
 
 def list_applied_prs_on_branch(
@@ -123,24 +129,34 @@ def _branch_history(repo_dir: str, base_branch: str, backport_branch: str) -> tu
     )
     applied: dict[int, CandidateResult] = {}
     reverted: set[int] = set()
+    # A revert names the change by its subject, which may not carry the number: a pull request made with GitHub's
+    # revert button, or a backport whose number is only in its trailer.
+    by_title: dict[str, set[int]] = {}
     for message in result.stdout.split("\x00"):
         message = message.strip()
         if not message:
             continue
         subject = message.splitlines()[0]
-        for pr_number in sorted(pr_numbers_from_commit_messages([message])):
+        numbers = pr_numbers_from_commit_messages([message])
+        by_title.setdefault(_title(subject), set()).update(numbers)
+        for pr_number in sorted(numbers):
             if pr_number not in applied:
-                title = re.sub(r"\s*\(#\d+\)\s*$", "", subject).strip() or subject.strip()
-                applied[pr_number] = _on_branch(pr_number, title)
+                applied[pr_number] = _on_branch(pr_number, _title(subject))
         taken_out, undone = _reverts(subject)
-        for pr_number in pr_numbers_from_commit_subjects([undone]):
+        if not undone:
+            continue
+        for pr_number in sorted(pr_numbers_from_commit_subjects([undone]) or by_title.get(_title(undone), set())):
             if taken_out:
                 applied.pop(pr_number, None)
                 reverted.add(pr_number)
             elif pr_number not in applied:
                 reverted.discard(pr_number)
-                applied[pr_number] = _on_branch(pr_number, re.sub(r"\s*\(#\d+\)\s*$", "", undone).strip())
+                applied[pr_number] = _on_branch(pr_number, _title(undone))
     return list(applied.values()), reverted
+
+
+def _title(subject: str) -> str:
+    return re.sub(r"\s*\(#\d+\)\s*$", "", subject).strip() or subject.strip()
 
 
 def _reverts(subject: str) -> tuple[bool, str]:

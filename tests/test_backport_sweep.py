@@ -35,6 +35,7 @@ from scripts.backport.sweep_git import (
     clone_target_branch,
     list_already_applied,
     list_applied_prs_on_branch,
+    list_reverted_on_branch,
     push_backport_branch,
     safe_tmp_component,
     sync_target_branch_to_source,
@@ -44,6 +45,7 @@ from scripts.backport.sweep_models import (
     DETAIL_ALREADY_ON_TARGET,
     DETAIL_EMPTY_ON_TARGET,
     DETAIL_RESOLVED_BY_AI,
+    DETAIL_REVERTED_ON_SWEEP_BRANCH,
 )
 from scripts.backport.sweep_prs import upsert_pr
 from scripts.backport.sweep_reporting import (
@@ -51,6 +53,7 @@ from scripts.backport.sweep_reporting import (
     build_summary,
     parse_previous_applied,
     parse_previous_failed,
+    result_is_on_backport_branch,
 )
 from scripts.backport.sweep_validation import (
     ValidationOutcome,
@@ -1844,6 +1847,7 @@ def test_prepare_prefetches_before_token_free_validation(monkeypatch, tmp_path):
     monkeypatch.setattr(backport_sweep, "find_existing_pr", lambda *_a, **_k: None)
     monkeypatch.setattr(backport_sweep, "_remote_branch_sha", lambda *_a, **_k: None)
     monkeypatch.setattr(backport_sweep, "list_already_applied", lambda *_a, **_k: set())
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set())
     monkeypatch.setattr(backport_sweep, "branch_has_changes", lambda *_a, **_k: True)
 
     monkeypatch.setattr(
@@ -2036,6 +2040,7 @@ def test_process_branch_applied_cap_ignores_skipped_candidates(monkeypatch):
     monkeypatch.setattr(backport_sweep, "_run_git", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "find_existing_pr", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "list_already_applied", lambda *_args, **_kwargs: {"2"})
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set())
     monkeypatch.setattr(backport_sweep, "list_applied_prs_on_branch", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(sweep_validation, "changed_paths_since_base", lambda *_args, **_kwargs: [], raising=False)
     monkeypatch.setattr(backport_sweep, "run_test_commands", lambda *_args, **_kwargs: (True, ""))
@@ -2110,6 +2115,7 @@ def test_process_branch_push_failure_reconciles_applied(monkeypatch):
     monkeypatch.setattr(backport_sweep, "_run_git", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "find_existing_pr", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "list_already_applied", lambda *_args, **_kwargs: set())
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set())
     monkeypatch.setattr(backport_sweep, "run_test_commands", lambda *_args, **_kwargs: (True, ""))
     monkeypatch.setattr(backport_sweep, "head_sha", lambda _repo: "pre-candidate-head")
     monkeypatch.setattr(
@@ -2152,6 +2158,7 @@ def _green_only_process_branch(
     apply_fn,
     validate_fn,
     already_applied=None,
+    reverted=None,
     max_applied=1,
     max_conflicting_files=100,
     head_shas=None,
@@ -2183,6 +2190,7 @@ def _green_only_process_branch(
         "list_already_applied",
         lambda *_a, **_k: set(already_applied or set()),
     )
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set(reverted or set()))
     monkeypatch.setattr(backport_sweep, "list_applied_prs_on_branch", lambda *_a, **_k: [])
     monkeypatch.setattr(backport_sweep, "branch_has_changes", lambda *_a, **_k: True)
     monkeypatch.setattr(backport_sweep, "run_test_commands", lambda *_a, **_k: (True, ""))
@@ -2668,6 +2676,28 @@ def test_process_branch_skips_already_applied_without_reapplying(monkeypatch):
     assert result.results[0].outcome == "skipped-existing"
     assert result.results[1].outcome == "applied"
     assert pushed == [("agent/backport/sweep/8.1", True)]
+
+
+def test_process_branch_skips_a_change_reverted_on_the_sweep_branch(monkeypatch):
+    """A change a maintainer reverted on the sweep branch is not picked again, nor counted as on the branch."""
+    attempted: list[int] = []
+
+    def fake_apply(_repo_dir, candidate, *_args, **_kwargs):
+        attempted.append(candidate.source_pr_number)
+        return CandidateResult(candidate.source_pr_number, candidate.source_pr_title, "applied")
+
+    result, _pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(40), _candidate(41)],
+        apply_fn=fake_apply,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, ""),
+        reverted={"40"},
+        max_applied=1,
+    )
+
+    assert attempted == [41]
+    assert result.results[0].detail == DETAIL_REVERTED_ON_SWEEP_BRANCH
+    assert not result_is_on_backport_branch(result.results[0])
 
 
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -3417,20 +3447,24 @@ def test_a_change_reverted_on_the_sweep_branch_is_not_listed_as_applied(tmp_path
     _git(repo, "update-ref", "refs/remotes/origin/1.2", "HEAD")
     _git(repo, "checkout", "-q", "-b", "agent/backport/sweep/1.2")
 
-    def commit(subject: str) -> None:
+    def commit(subject: str, *body: str) -> None:
         with (repo / "file.txt").open("a", encoding="utf-8") as handle:
             handle.write(subject + "\n")
-        _git(repo, "commit", "-q", "-am", subject)
+        _git(repo, "commit", "-q", "-a", "-m", subject, *(arg for line in body for arg in ("-m", line)))
 
     def applied() -> list[int]:
         return [r.source_pr_number for r in list_applied_prs_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2")]
+
+    def reverted() -> set[str]:
+        return list_reverted_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2")
 
     commit("Reimplement TAG field using RAX tree to save space. (#1031)")
     commit("Fix FT.INFO for an empty index (#1046)")
     commit('Revert "Reimplement TAG field using RAX tree to save space. (#1031)"')
     assert applied() == [1046]
-    # Taken out on purpose: the next run does not pick it again.
-    assert list_already_applied(str(repo), "1.2", "agent/backport/sweep/1.2") == {"1031", "1046"}
+    assert list_already_applied(str(repo), "1.2", "agent/backport/sweep/1.2") == {"1046"}
+    # Taken out on purpose: the run does not pick it again.
+    assert reverted() == {"1031"}
 
     # An upstream revert brought in as its own pull request takes the change it reverts out too.
     commit("Add vector quantization (#1087)")
@@ -3439,6 +3473,15 @@ def test_a_change_reverted_on_the_sweep_branch_is_not_listed_as_applied(tmp_path
 
     commit('Reapply "Reimplement TAG field using RAX tree to save space. (#1031)"')
     assert applied() == [1046, 1099, 1031]
+
+    # A revert that names the change only by its title, as GitHub's revert button does.
+    commit("Fix a crash in FT.SEARCH (#1110)")
+    commit('Revert "Fix a crash in FT.SEARCH" (#1112)')
+    # A revert of a backport whose number is only in its trailer.
+    commit("Fix a leak in the index", "Backport-Source-PR: #1120")
+    commit('Revert "Fix a leak in the index"')
+    assert applied() == [1046, 1099, 1031, 1112]
+    assert reverted() == {"1087", "1110", "1120"}
 
 
 def test_build_pr_body_lists_already_on_branch_under_applied():

@@ -285,7 +285,9 @@ gh workflow run manual-revert-commit.yml --repo valkey-io/valkey-ci-agent \
 ```
 
 The sweep's description then leaves the reverted pull request out of its
-Applied list, and later runs do not pick it again.
+Applied list, and later runs do not pick it again while the sweep is open. The
+project board still lists it, so once the sweep merges, the next sweep picks it
+again unless it is taken off the board.
 
 To update the project boards now rather than waiting for the hourly run (this
 always changes the live boards):
