@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from scripts.agent_fix import ci_job
-from scripts.agent_fix.ci_job import ActionStep, Checkout, JobCommands, JobSpec, Step, Unsupported
+from scripts.agent_fix.ci_job import Checkout, JobCommands, JobSpec, NothingToFix, Step, Unsupported
 
 # Valkey's own workflows, as of unstable 0704408 (2026-10).
 FIXTURES = Path(__file__).parent / "fixtures" / "valkey_workflows"
@@ -203,12 +203,22 @@ def test_a_job_that_failed_in_a_setup_step_is_fixed_from_that_step_on():
     assert commands.runtest == "./runtest --accurate --dump-logs"
 
 
-def test_a_step_before_make_that_failed_is_replayed_with_make_and_what_follows():
+def test_a_step_before_make_that_failed_has_nothing_to_fix():
+    """It sets the runner up: its `sudo make install` cannot run as the isolated account, and its `cd` carries on."""
     # A step without a name, as GitHub names it in the run's jobs.
-    commands = _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=f"Run {_LIBBACKTRACE_BUILD}").commands
+    with pytest.raises(NothingToFix, match="which sets the runner up before the build") as raised:
+        _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=f"Run {_LIBBACKTRACE_BUILD}")
+    assert not isinstance(raised.value, Unsupported)  # the bot's runner is no fallback
 
-    assert commands.failed_step == _LIBBACKTRACE_BUILD
-    assert commands.build == f"{_LIBBACKTRACE_BUILD}\nmake MALLOC=system-jemalloc\nldd src/valkey-server | grep libjemalloc"
+
+def test_a_step_after_make_that_only_installs_has_nothing_to_fix():
+    """Make alone would be the check, and it passes on the unfixed code: any change would be verified."""
+    testprep = _CHECKED.replace(
+        "      - name: test\n", "      - name: testprep\n        run: sudo apt-get install tcl8.6 tclx\n      - name: test\n",
+    )
+
+    with pytest.raises(NothingToFix, match="step `testprep`, which only installs packages"):
+        _resolve(testprep, "test-ubuntu-jemalloc", failed_step="testprep")
 
 
 @pytest.mark.parametrize("failed_step", [
@@ -217,7 +227,7 @@ def test_a_step_before_make_that_failed_is_replayed_with_make_and_what_follows()
     "Upload test failures",  # the repository's own action, after the tests
 ])
 def test_a_job_that_failed_in_an_action_step_has_nothing_to_fix(failed_step):
-    with pytest.raises(ActionStep, match=f"step `{failed_step}`, which runs an action") as raised:
+    with pytest.raises(NothingToFix, match=f"step `{failed_step}`, which runs an action") as raised:
         _resolve(_CHECKED, "test-ubuntu-jemalloc", failed_step=failed_step)
     assert not isinstance(raised.value, Unsupported)  # the bot's runner is no fallback
 

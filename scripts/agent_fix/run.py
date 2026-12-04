@@ -51,7 +51,7 @@ from github import Auth, Github, GithubException
 from scripts.agent_fix import comment, issue_dispatch, issues, labelled, review, upkeep, upstream
 from scripts.agent_fix import main as pr_command
 from scripts.agent_fix.change import UnexpectedCrash, prepare_change, prepare_own_fix, prepare_review
-from scripts.agent_fix.ci_job import ActionStep, JobSpec, Unsupported, resolve, setup_script, workflow_source
+from scripts.agent_fix.ci_job import JobSpec, NothingToFix, Unsupported, resolve, setup_script, workflow_source
 from scripts.agent_fix.engine import (
     failed_tests,
     prepare_fix,
@@ -145,7 +145,7 @@ def plan(
     save(out / PLAN_FILE, planned)
     try:
         return _plan_job(gh, artifact_client, planned, out)
-    except ActionStep as exc:
+    except NothingToFix as exc:
         # Nothing in the repository for the fix engine to change. Refused
         # like a fix the engine declines, so that the front door retires the job.
         logger.info("%s is not fixed: %s", planned.task.failure.job_name, exc)
@@ -314,7 +314,7 @@ def job_for(gh: Any, task: FixTask) -> JobSpec | None:
     try:
         sha = checked_out(task)
         source = workflow_source(gh, failure.repo_full_name, workflow, failure.workflow_sha or sha)
-        # An ActionStep is not caught: the bot's runner cannot fix it either (plan refuses it).
+        # NothingToFix is not caught: the bot's runner cannot fix it either (plan refuses it).
         return resolve(source, failure.job_name, scheduled=failure.scheduled,
                        repository=failure.repo_full_name, sha=sha, ref=ref, failed_step=failure.failed_step)
     except (Unsupported, GithubException) as exc:

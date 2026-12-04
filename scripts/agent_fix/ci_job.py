@@ -21,10 +21,12 @@ reads secrets or another step's outputs, a matrix it cannot enumerate) raises
 bot's own runner instead. A job is never run in a way GitHub would not run it.
 
 The step the job failed in is the failure to fix, whichever it is: a test
-step's failure is in the job log, and a setup step's (``make``, or a check or
-an install before the tests) is tolerated by the replay and is what the fix
-has to make pass (``JobCommands.build``). A step that runs an action rather
-than the repository's code (``uses:``) leaves nothing to fix (:class:`ActionStep`).
+step's failure is in the job log, and a setup step's (``make``, or a check
+after it and before the tests) is tolerated by the replay and is what the fix
+has to make pass (``JobCommands.build``). A step that leaves nothing in the
+repository to fix is :class:`NothingToFix`: one that runs an action
+(``uses:``), one before ``make``, which sets the runner up, and one that
+only installs packages.
 """
 
 from __future__ import annotations
@@ -47,8 +49,8 @@ class Unsupported(ValueError):
     """The workflow does something a fix job cannot repeat exactly."""
 
 
-class ActionStep(ValueError):
-    """The job failed in a step that runs an action (``uses:``), not the repository's code: nothing to fix.
+class NothingToFix(ValueError):
+    """The job failed in a step that is not the repository's code, so there is nothing for a fix to change.
 
     Not :class:`Unsupported`: the bot's own runner could not fix it either.
     """
@@ -128,8 +130,8 @@ def resolve(
 
     ``failed_step`` is the job's first failed step, as GitHub names it, when
     the run's jobs snapshot told it. A setup step the fix job replays is
-    the failure to fix (``JobCommands.failed_step``); a step that runs an
-    action is :class:`ActionStep`. Unknown, the job's ``make`` step is taken
+    the failure to fix (``JobCommands.failed_step``); one with nothing in the
+    repository to fix is :class:`NothingToFix`. Unknown, the job's ``make`` step is taken
     to be what failed in its setup, if anything did.
     """
 
@@ -253,7 +255,7 @@ def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any], 
     if any("run" in (step.get("with") or {}) for step in steps):
         raise Unsupported("the job runs its tests in a VM")
     if failed_step and any("uses" in step and _is_named(step, failed_step) for step in steps):
-        raise ActionStep(
+        raise NothingToFix(
             f"the job failed in its step `{failed_step}`, which runs an action, not the repository's code; "
             "there is nothing for a fix to change"
         )
@@ -285,10 +287,23 @@ def _spec(job_id: str, name: str, job: dict[str, Any], context: dict[str, Any], 
     if builds[0] not in steps[:first_test] or not any(item.name == "make" for item in setup):
         raise Unsupported("the job's make step does not run before its tests")
     # The setup the fix has to make pass: the make step, or, when the job
-    # failed in its setup, from the earlier of the failed step and make on.
+    # failed in its setup, from make to the end of it.
     make_index = next(index for index, item in enumerate(setup) if item.name == "make")
     failed = next((index for index, item in enumerate(setup) if _is_named(item, failed_step)), None)
-    replayed = setup[min(failed, make_index):] if failed is not None else [setup[make_index]]
+    if failed is not None and failed < make_index:
+        # It sets the runner up (a library built and installed as root): the
+        # isolated account cannot run it, and its `cd` would carry into make.
+        raise NothingToFix(
+            f"the job failed in its step `{failed_step}`, which sets the runner up before the build, not the "
+            "repository's code; there is nothing for a fix to change"
+        )
+    if failed is not None and not _own_lines(setup[failed].run):
+        # The check would be make alone, which passes on the unfixed code: any change would pass it.
+        raise NothingToFix(
+            f"the job failed in its step `{failed_step}`, which only installs packages; "
+            "there is nothing in the repository for a fix to change"
+        )
+    replayed = setup[make_index:] if failed is not None else [setup[make_index]]
     # A test step that also sets up (installs Tcl, builds the test modules)
     # keeps that setup: the agent's own runs need it just as the job's tests do.
     # Any other script between the tests is setup the fix would not replay,
@@ -442,12 +457,17 @@ def _build_command(exports: dict[str, str], script: str) -> str:
     as an unprivileged account. A line continued with a backslash is one
     line, so that a dropped install does not leave its packages as a command.
     """
+    lines = _own_lines(script)
+    return "\n".join([*(f"export {key}={_quoted(item)}" for key, item in exports.items()), *lines]) if lines else ""
+
+
+def _own_lines(script: str) -> list[str]:
+    """``script``'s lines that the fix runs: not a comment, and not system setup the job already did as root."""
     joined = re.sub(r"\s*\\\n\s*", " ", script.strip())
-    return "\n".join([
-        *(f"export {key}={_quoted(item)}" for key, item in exports.items()),
-        *(stripped for line in joined.splitlines()
-          if not _SYSTEM_SETUP_RE.match(line.lstrip()) and (stripped := _without_comment(line))),
-    ])
+    return [
+        stripped for line in joined.splitlines()
+        if not _SYSTEM_SETUP_RE.match(line.lstrip()) and (stripped := _without_comment(line))
+    ]
 
 
 def _suite_command(tests: list[tuple[str, str]], suite: str, command: str) -> str:
