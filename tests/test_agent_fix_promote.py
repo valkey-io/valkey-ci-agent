@@ -372,26 +372,49 @@ def test_the_issue_is_created_with_one_request_whatever_github_answers(monkeypat
     assert retry.allowed_methods == Retry.DEFAULT_ALLOWED_METHODS
 
 
-def test_a_report_waits_seven_days_after_it_was_labelled_a_bug():
+def test_a_report_waits_seven_days_after_it_was_last_judged_a_bug():
     """A label put on by mistake can be taken off before the report is public."""
+    unlabelled = _labelled("impact:security", _ago(hours=1))
+    unlabelled.event = "unlabeled"
     reports = (
         _report(1, events=[_labelled("impact:bug", _ago(days=6, hours=23))]),
         # Taken off and put on again: the wait starts again.
         _report(2, events=[_labelled("impact:bug", _ago(days=30)), _labelled("impact:bug", _ago(days=1))]),
         _report(3, events=[_labelled("repo:valkey", _ago(days=30))]),
-        _report(4, events=[_labelled("impact:bug", _ago(days=7))]),
+        # A bug for a month, but a vulnerability until an hour ago: it waits as a new bug does.
+        _report(4, events=[_labelled("impact:bug", _ago(days=30)), unlabelled]),
+        _report(5, events=[_labelled("impact:bug", _ago(days=7))]),
     )
 
     decisions, created, _asked = _promote(*reports)
 
     assert decisions == [
-        promote.Decision(1, "skipped", "it was labelled a bug less than 7 days ago"),
-        promote.Decision(2, "skipped", "it was labelled a bug less than 7 days ago"),
+        promote.Decision(1, "skipped", "it was judged a bug less than 7 days ago"),
+        promote.Decision(2, "skipped", "it was judged a bug less than 7 days ago"),
         promote.Decision(3, "skipped", "there is no record of when it was labelled a bug"),
-        promote.Decision(4, "published", "valkey-io/valkey#5001"),
+        promote.Decision(4, "skipped", "it was judged a bug less than 7 days ago"),
+        promote.Decision(5, "published", "valkey-io/valkey#5001"),
     ]
     assert len(created) == 1
-    assert not any(report.comments for report in reports[:3])
+    assert not any(report.comments for report in reports[:4])
+
+
+def test_the_public_log_gives_a_skipped_report_by_its_number_alone():
+    """Why a report stays private says something about it, and the run's log is public."""
+    assert promote.public_decision(promote.Decision(3, "skipped", "it came in by mail")) == {
+        "report": 3, "action": "skipped",
+    }
+    assert promote.public_decision(promote.Decision(4, "published", "valkey-io/valkey#5001")) == {
+        "report": 4, "action": "published", "detail": "valkey-io/valkey#5001",
+    }
+
+
+def test_only_a_line_of_thanks_to_someone_is_taken_out():
+    text = promote.public_text(
+        "Thanks for the quick triage, the repro is below.\nThanks to Jane Roe for the find.\nThanks, Roe\n", _PRIVATE,
+    )
+
+    assert "Thanks for the quick triage, the repro is below." in text and "Roe" not in text
 
 
 def test_a_title_mentions_nobody():

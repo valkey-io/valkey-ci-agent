@@ -54,7 +54,7 @@ from github import Auth, Github, GithubRetry, RateLimitExceededException
 from github.GithubException import GithubException
 from urllib3.util.retry import Retry
 
-from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, labelling, utc
+from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
 from scripts.agent_fix.publish import secret_in
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
@@ -92,7 +92,7 @@ _PRIVATE_LINE_RE = re.compile(
     # "Reporter: x", "**Reporter**: x", "| Reporter | x |", "Co-authored-by: x"
     r"^(?:\W*(?:Reporter|From|Credits?|Signed-off-by|Co-authored-by)\W*[:|]"
     r"|\W*(?:Reported|Discovered|Found|Credited)[- ]by\b"
-    r"|\W*(?:Credit to|Thanks)\b"
+    r"|\W*(?:Credit to\b|Thanks to\b|Thanks,)"
     r"|.*\b(?:archive|passphrase)\b"
     r"|.*(?:user-attachments/|private-user-images\.)).*\n?",
     re.IGNORECASE | re.MULTILINE,
@@ -137,12 +137,28 @@ def held(report: Any, public: re.Pattern[str]) -> str:
 
 
 def waiting(report: Any, now: datetime) -> str:
-    """Why ``report`` is not published yet, for when it was labelled a bug, or ""."""
-    applied = labelling(report, BUG_LABEL)
-    if applied is None:
+    """Why ``report`` is not published yet, for when it was last judged a bug and not a vulnerability, or "".
+
+    That is the newest of its labelling a bug and of a vulnerability label
+    coming off: a report that stopped being a vulnerability an hour ago
+    waits as long as one labelled a bug an hour ago.
+    """
+    events = retry_github_call(
+        lambda: list(report.get_events()), retries=2, description=f"read report #{report.number} events",
+    )
+
+    def times(kind: str, label: str) -> list[datetime]:
+        return [
+            utc(event.created_at) for event in events
+            if str(getattr(event, "event", "") or "") == kind
+            and str(getattr(getattr(event, "label", None), "name", "") or "") == label
+        ]
+
+    labelled = times("labeled", BUG_LABEL)
+    if not labelled:
         return "there is no record of when it was labelled a bug"
-    if now - applied.at < _WAIT:
-        return f"it was labelled a bug less than {_WAIT.days} days ago"
+    if now - max(labelled + times("unlabeled", SECURITY_LABEL)) < _WAIT:
+        return f"it was judged a bug less than {_WAIT.days} days ago"
     return ""
 
 
@@ -331,8 +347,19 @@ def main(argv: list[str] | None = None) -> int:
         client.get_repo(args.source), client, labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]",
         max_per_day=args.max_per_day, dry_run=args.dry_run,
     )
-    print(json.dumps([asdict(decision) for decision in decisions], indent=2))
+    print(json.dumps([public_decision(decision) for decision in decisions], indent=2))
     return 0
+
+
+def public_decision(decision: Decision) -> dict[str, Any]:
+    """``decision`` as the run's log shows it, which is public: a skipped report by its number alone.
+
+    Why a report stays private says something about it.
+    """
+    shown = asdict(decision)
+    if decision.action == "skipped":
+        del shown["detail"]
+    return shown
 
 
 if __name__ == "__main__":

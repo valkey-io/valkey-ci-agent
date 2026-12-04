@@ -74,9 +74,11 @@ the bot itself wrote and labelled.
 
 A report labelled `impact:security` is never published, whatever else it is
 labelled: its labels are read again right before it would go public, and the
-run's log, which is public, does not say which reports these are. A report
-waits seven days after it was labelled `impact:bug`, so that a label put on by
-mistake can be taken off first. It also stays private while it is a
+run's log, which is public, does not say which reports these are. That log
+gives any report it skips by its number alone, without the reason. A report
+waits seven days after it was last judged a bug, labelled `impact:bug` or with
+`impact:security` taken off, so that a label put on by mistake can be taken
+off first. It also stays private while it is a
 `duplicate`, already has a fix open or merged (`status:pr-open`,
 `status:needs-release`), came in by mail (`email`: its text is a reporter's own
 letter), already names a public issue or pull request, or holds what looks like
