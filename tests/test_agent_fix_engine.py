@@ -1277,7 +1277,7 @@ def test_a_backport_that_broke_the_build_may_be_repaired_by_hand(tmp_path, monke
 
     candidate = engine_mod.prepare_fix(
         _backport(_task(head_sha)), "make: *** [Makefile:6: all] Error 2", agent_func=agent,
-        job=JobCommands(build="true", runtest="./runtest"),
+        job=JobCommands(build="true", runtest="./runtest", failed_step="make"),
     )
 
     assert not agent.contexts[0].upstream_first
@@ -1730,7 +1730,7 @@ def test_in_a_jobs_checkout_only_what_the_agent_left_is_removed_before_verificat
 
 
 def test_a_build_break_no_test_names_is_fixed_and_verified_by_the_jobs_build(tmp_path, monkeypatch):
-    """#5077: the job failed in make. The job's build is the check."""
+    """#5077: the job failed in make. The job's build, from the step it failed in, is the check."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
@@ -1743,15 +1743,16 @@ def test_a_build_break_no_test_names_is_fixed_and_verified_by_the_jobs_build(tmp
 
     candidate = engine_mod.prepare_fix(
         _task(head_sha), "make: *** [Makefile:6: all] Error 2", agent_func=agent,
-        job=JobCommands(build=build, runtest="./runtest"),
+        job=JobCommands(build=build, runtest="./runtest", failed_step="make"),
     )
 
     assert candidate.action is CandidateAction.PATCH
-    assert f"`{build}`: the build must pass." in seen[0].verification
-    assert f"With the fix, `{build}` builds." in candidate.verification
+    assert f"`{build}`: it must pass." in seen[0].verification
+    assert "the job failed in its step `make`" in seen[0].verification
+    assert f"With the fix, `{build}` passes." in candidate.verification
 
 
-def test_a_job_that_did_not_break_in_make_gets_no_build_plan(tmp_path, monkeypatch):
+def test_a_job_that_did_not_fail_in_its_setup_gets_no_build_plan(tmp_path, monkeypatch):
     """A reply-schema validator failure names no test either, but its build passed (#5306)."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
@@ -1851,7 +1852,7 @@ def test_a_change_that_does_not_build_is_told_so(tmp_path):
     feedback = engine_mod._verify_with_plan(plan, str(tmp_path), run, time.monotonic() + 600, [])
 
     assert seen == ["make"]
-    assert "`make` does not build" in feedback and "unknown type name bool" in feedback
+    assert "`make` does not pass" in feedback and "unknown type name bool" in feedback
 
 
 def test_a_fix_under_deps_makes_the_build_rebuild_them(tmp_path):

@@ -271,7 +271,7 @@ setup_job() {
   fi
   run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}"
   write_failure_outcome \
-    "the failed job's setup and build replay failed before the fix agent ran (see ${run_url})"
+    "the replay of the failed job's setup stopped in a step other than the one the job failed in, before the fix agent ran (see ${run_url})"
   return "${status}"
 }
 

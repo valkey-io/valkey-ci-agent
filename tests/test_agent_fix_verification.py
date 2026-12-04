@@ -351,11 +351,23 @@ def test_in_a_valgrind_job_its_own_options_are_kept(checkout):
     (TestRun(passed=False, output="killed", timed_out=True), False),
 ])
 def test_a_build_break_is_checked_by_the_jobs_build_alone_and_once(result, failed):
-    plan = build_plan(JobCommands(build="export CC=gcc\nmake MALLOC=libc", runtest="./runtest"))
+    plan = build_plan(JobCommands(build="export CC=gcc\nmake MALLOC=libc", runtest="./runtest", failed_step="make"))
 
     assert plan.command(10) == 'export CC=gcc && make -j"$(getconf _NPROCESSORS_ONLN)" MALLOC=libc'  # no runtest, no loops
     assert plan.loops == 1 and plan.failed(result) is failed
     assert plan.ran(TestRun(passed=True, output="")) and not plan.tests
+    assert plan.notes == ("No test failed: the job failed in its step `make`, so the check is the job's build and "
+                          "its setup from that step on, and the step's output in the log is the failure.",)
+
+
+def test_a_setup_step_that_failed_after_make_is_checked_with_the_rebuild_before_it():
+    """7.2's `check allocator`: make passed, the check did not. A fix is a rebuild that passes the check."""
+    job = JobCommands(build="make MALLOC=system-jemalloc\nldd src/valkey-server | grep libjemalloc",
+                      runtest="./runtest", failed_step="check allocator")
+    plan = build_plan(job)
+
+    assert plan.command(1) == 'make -j"$(getconf _NPROCESSORS_ONLN)" MALLOC=system-jemalloc && ldd src/valkey-server | grep libjemalloc'
+    assert plan.build_only and "its step `check allocator`" in plan.notes[0]
 
 
 _FILE_WITH_SETUP_BETWEEN_TESTS = """\

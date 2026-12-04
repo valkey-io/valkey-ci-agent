@@ -192,7 +192,7 @@ def _build(
         return (
             jobs
             if jobs is not None
-            else [FailedJob("test-ubuntu", 11)]
+            else [FailedJob("test-ubuntu", 11, failed_step="make")]
         )
 
     _patch_failed_jobs(monkeypatch, jobs_for_run)
@@ -231,6 +231,7 @@ def test_bot_backport_branch_uses_backport_update_policy(monkeypatch) -> None:
     assert result.target.expected_sha == _SHA
     assert result.failure.job_id == 11
     assert result.failure.run_attempt == 2
+    assert result.failure.failed_step == "make"  # the step the fix is for, from the run's jobs
     assert result.policy is FixPolicy.BACKPORT
     # A sweep PR carries only backports: a maintainer's fix goes to its CI-sweep PR, as the follow-up's does.
     assert result.target.fix_branch == "agent/backport/ci-sweep/8.0"

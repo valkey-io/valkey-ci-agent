@@ -40,8 +40,12 @@ _ENGINE: dict = {}
 
 
 def _raw(*jobs):
-    """The jobs as GitHub lists them: failed, with their names and ids."""
-    return tuple(SimpleNamespace(name=job.name, id=job.id, conclusion="failure") for job in jobs)
+    """The jobs as GitHub lists them: failed, with their names and ids, and the step that failed."""
+    return tuple(
+        SimpleNamespace(name=job.name, id=job.id, conclusion="failure",
+                        steps=[SimpleNamespace(name=job.failed_step, conclusion="failure")] if job.failed_step else [])
+        for job in jobs
+    )
 
 
 def run_issue_fix(gh, artifact_client, repo_full_name, *, issue_number, bot_login, git_env, ignored_jobs=()):
@@ -589,11 +593,12 @@ def test_job_level_issue_reaches_shared_engine(monkeypatch):
     result, seen = _run(
         monkeypatch,
         issue,
-        jobs=(FailedJob("test-valgrind-test (unit)", 77),),
+        jobs=(FailedJob("test-valgrind-test (unit)", 77, failed_step="make"),),
     )
     task = seen[0]
     assert result["action"] == "opened"
     assert task.failure.job_id == 77
+    assert task.failure.failed_step == "make"  # the step the fix is for, from the run's jobs
     assert "without a recorded test failure" in task.failure.description
 
 
