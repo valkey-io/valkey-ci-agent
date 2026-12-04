@@ -36,8 +36,9 @@ logger = logging.getLogger(__name__)
 
 REVIEW_WORKFLOW = "agent-fix-review.yml"
 # The most of the workflow's runs read for one pull request, from the day before its newest comment. They are
-# every pull request's runs, and the pull request's own can be behind any number of the others.
-_MAX_RUNS = 1000
+# every pull request's runs, and the pull request's own can be behind any number of the others. GitHub lists at most
+# 1,000 runs for a query by date, so one more than this must fit in that to show that some were left out.
+_MAX_RUNS = 999
 
 DispatchFn = Callable[[str, int], None]
 """(repo_full_name, pr_number) -> None."""

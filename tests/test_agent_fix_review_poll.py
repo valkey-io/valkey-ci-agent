@@ -118,15 +118,14 @@ def test_a_pull_requests_runs_are_read_from_the_day_before_its_newest_comment() 
 
 
 def test_a_pull_requests_attempts_are_counted_however_many_other_runs_came_after(monkeypatch) -> None:
-    """Its failed attempts are found behind a hundred newer runs of other pull requests, and past the most the
-    poller reads it waits rather than count short and try again."""
+    """Its failed attempts are found behind a hundred newer runs of other pull requests, and when GitHub lists as
+    many runs as it ever does, the poller waits rather than count short and try again."""
     others = [_run(5437, conclusion="success")] * 101
 
     assert _poll(monkeypatch, listed=others + [_run(5440)] * MAX_FAILED_ATTEMPTS) == []
     one_left = others + [_run(5440)] * (MAX_FAILED_ATTEMPTS - 1)
     assert _poll(monkeypatch, listed=one_left) == [(_REPO, 5440)]
-    monkeypatch.setattr(review_poll, "_MAX_RUNS", 100)
-    assert _poll(monkeypatch, listed=one_left) == []
+    assert _poll(monkeypatch, listed=[_run(5437, conclusion="success")] * 1000) == []
 
 
 def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypatch) -> None:
