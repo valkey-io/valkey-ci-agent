@@ -906,6 +906,20 @@ def test_a_labelled_issues_change_is_prepared_from_a_test_not_a_log(monkeypatch,
     assert seen == {"task": _label_plan().task, "repo_dir": "/checkout", "job": None}
 
 
+def test_a_published_reports_change_is_written_without_a_link_to_an_issue_of_a_private_reports_number(monkeypatch, tmp_path):
+    plan = _label_plan()
+    save(tmp_path / run.PLAN_FILE, replace(plan, task=replace(plan.task, request=replace(plan.task.request, promoted=True))))
+    written = replace(_CANDIDATE, summary="Rejects a negative epoch, as #12 found.", title="Reject it (#12)")
+    monkeypatch.setattr(run, "prepare_change", lambda *_a, **_k: written)
+
+    outcome = run.fix(tmp_path, tmp_path / "out", repo_dir="/checkout")
+
+    assert outcome.candidate == replace(written, summary="Rejects a negative epoch, as #\u200b12 found.", title="Reject it (#\u200b12)")
+    # An issue a committer wrote and labelled: the agent's ``#12`` is that issue, and links.
+    save(tmp_path / run.PLAN_FILE, plan)
+    assert run.fix(tmp_path, tmp_path / "out", repo_dir="/checkout").candidate == written
+
+
 def test_a_crash_nobody_reported_ends_the_attempt_and_answers_the_issue(monkeypatch, tmp_path, caplog):
     """A [BUG] issue whose test crashes the server: the labelling is answered, in words that say nothing of it."""
     save(tmp_path / run.PLAN_FILE, _label_plan())

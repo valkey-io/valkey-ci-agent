@@ -822,10 +822,15 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
         lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
     else:
         lines += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True)
+    # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
+    labelled = (
+        "which it published from a report classed a bug in private" if request.promoted
+        else "which a committer labelled for it"
+    )
     lines += [
         "---",
         "",
-        f"<sub>Written by the CI agent for #{request.number}, which a committer labelled for it. The bot never "
+        f"<sub>Written by the CI agent for #{request.number}, {labelled}. The bot never "
         "merges: this PR's CI and a committer's review decide. Its commit carries the bot's DCO sign-off: a "
         "committer adds their own before it merges.</sub>",
     ]

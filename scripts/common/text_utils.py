@@ -32,7 +32,8 @@ _ACTIVE_RE = re.compile(
     r"|(?P<www>\bwww)(?=\.)"
     r"|(?<![A-Za-z0-9])(?P<at>@)(?=[A-Za-z0-9])"
     r"|(?P<tag><)(?=[A-Za-z/!?])"
-    r"|(?P<entity>&)(?=[#A-Za-z])"
+    # A numeric entity breaks after its ``#`` (``&#<break>64;``): broken after the ``&``, its ``#64`` would link issue 64.
+    r"|(?P<entity>&#?)(?=[A-Za-z0-9])"
     # A link _LINK_RE does not read as one: a space before its destination, brackets in its text, or a
     # reference with its definition somewhere else.
     r"|(?P<text>\])(?=[(\[:])"
@@ -50,7 +51,7 @@ def defused(text: str) -> str:
     Published as it is, a mention notifies someone, a link leads anywhere,
     and "fixes #12" in a pull request's description or a commit message
     closes that issue on merge. A zero-width space after the ``@``, the
-    URL's scheme, a tag's or a comment's ``<``, an entity's ``&``, a link
+    URL's scheme, a tag's or a comment's ``<``, an entity's ``&`` (or ``&#``), a link
     text's ``]`` or the reference's ``#`` leaves the text reading the same
     and GitHub with nothing to act on. No markup is added, so none can be
     played against the text's own:
@@ -59,6 +60,22 @@ def defused(text: str) -> str:
     """
     text = _LINK_RE.sub(r"\1 (\2)", text)
     return _ACTIVE_RE.sub(lambda match: match[0] + _BREAK, text)
+
+
+# ``#12`` on its own, which GitHub links to issue 12. ``defused`` leaves it: the agent may mean that issue.
+_REFERENCE_RE = re.compile(r"(?<![\w/#&])#(?=\d)")
+
+
+def unlinked(text: str) -> str:
+    """``text`` with no ``#12`` that links issue 12: a zero-width space after the ``#``, as :func:`defused` puts.
+
+    For a report made in private and what is written about it in public.
+    Its ``#12`` is another private report; in public it would link an
+    unrelated issue of the same number, and tell that issue's readers that
+    a private report 12 exists. Whether ``#12`` is a report or the twelfth
+    step cannot be told, so it is left to read as it does.
+    """
+    return _REFERENCE_RE.sub(f"#{_BREAK}", text)
 
 
 def undefused(text: str) -> str:

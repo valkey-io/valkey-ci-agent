@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterable
 from scripts.agent_fix import issues, labelled
 from scripts.agent_fix.comment import render_revision, sentence
 from scripts.agent_fix.gate import is_authorized
+from scripts.agent_fix.issue_state import PROMOTED_MARKER
 from scripts.agent_fix.models import (
     MAX_REVIEW_THREADS,
     Failure,
@@ -223,6 +224,7 @@ def _issue_request(repo: Any, pr: Any) -> IssueRequest | None:
     return IssueRequest(
         number=number, title=title, body=body, label_event=label_event, crash_report=labelled.is_crash_report(title),
         reports_crash=labelled.reports_crash(f"{title}\n{body}"), decision_approved=labelled.decision_approved(repo, issue),
+        promoted=PROMOTED_MARKER in body,
     )
 
 

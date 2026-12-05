@@ -4,8 +4,8 @@ name: Agent Fix Promote
 # repository reports are triaged in, as issues in the valkey-io repository
 # each is for (scripts/agent_fix/promote.py). A report is bug-class when it
 # carries `impact:bug` there, and never when it carries `impact:security`.
-# Each run publishes the oldest ones that are not public yet, up to a day's
-# cap, and records on each report where it went. One published in
+# Each run publishes every one that is not public yet, oldest first, and
+# records on each report where it went. One published in
 # valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
 # flow picks it up.
 #
@@ -70,14 +70,12 @@ jobs:
         shell: bash
         env:
           PROMOTE_TOKEN: ${{ steps.token.outputs.token }}
-          # A day's cap, counted over the last 20 hours whoever started the runs.
-          MAX_PER_DAY: ${{ vars.AGENT_FIX_PROMOTE_MAX_PER_DAY || '5' }}
           # A scheduled run has no inputs and publishes for real. One started
           # by hand publishes only with the switch on and dry_run off.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || vars.AGENT_FIX_DISPATCH != 'true') }}
         run: |
           set -euo pipefail
-          args=(--source valkey-io/valkey-security --labelled valkey-io/valkey --max-per-day "${MAX_PER_DAY}")
+          args=(--source valkey-io/valkey-security --labelled valkey-io/valkey)
           if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
           fi

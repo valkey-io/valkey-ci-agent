@@ -30,7 +30,6 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_DISPATCH` | Set to `true` to have the bot pick up issues labelled `needs-agent-fix`. |
 | `AGENT_FIX_MAX_OPEN_PRS` | How many of the bot's pull requests for labelled issues can be open at once. Defaults to 5. |
 | `AGENT_FIX_MAX_RUNS` | How many labelled issues are worked on at once. Defaults to 2. |
-| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | How many of the private security repository's `impact:bug` reports the bot publishes a day, while `AGENT_FIX_DISPATCH` is `true`. Defaults to 5. |
 | `AGENT_FIX_PUBLISH` | How a labelled issue's change is shared: `comment` (the default) or `draft-pr`. |
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | How many of the bot's fixes into `unstable` can be open at once. Defaults to 3. While that many are open, a sweep's CI failures wait. |

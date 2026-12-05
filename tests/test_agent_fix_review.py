@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from scripts.agent_fix import review as review_mod
-from scripts.agent_fix.issue_state import DECISION_LABEL
+from scripts.agent_fix.issue_state import DECISION_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.models import (
     MAX_REVIEW_THREADS,
     CandidateAction,
@@ -406,8 +406,15 @@ def test_a_labelled_issues_pull_request_is_revised_under_its_issues_crash_rule(
     assert (task.request.number, task.request.label_event, task.request.crash_report) == (7, 500, crash)
     assert (task.request.body, task.request.reports_crash) == (body, reports)
     assert task.request.decision_approved is False
+    assert task.request.promoted is False
     # Any other fix of the bot's has no issue behind it.
     assert _asked_for(monkeypatch)[0].request is None
+
+
+def test_a_published_reports_pull_request_is_revised_without_a_link_to_a_private_reports_number(monkeypatch) -> None:
+    task, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), body=f"Same as #\u200b12.\n{PROMOTED_MARKER}")
+
+    assert task.request.promoted is True
 
 
 @pytest.mark.parametrize(("actor", "approved"), [("committer", True), ("triager", False)])
