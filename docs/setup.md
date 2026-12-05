@@ -93,6 +93,7 @@ securing releases, including the tag ruleset.
 | Restart Release PR Watchers | every six hours at :23 | [Release notes](release-notes.md#applying-review-comments) |
 | Refresh Release Progress | every hour, checking every five minutes | [Release automation](release-automation.md) |
 | CVE Scan | Mondays at 06:00 | [CVE scan](cve-scan.md) |
+| Learning from Review | Mondays at 05:17; the reflection, the changes and the report once switched on | [Learning from review](learning.md) |
 
 These only run when started, by a person or by another workflow: Manual
 Backport, Manual Revert Commit, Agent Fix Bot, Agent Fix Review, Agent Fix CI

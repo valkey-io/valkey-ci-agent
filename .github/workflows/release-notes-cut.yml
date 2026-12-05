@@ -150,6 +150,7 @@ jobs:
     env:
       AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
       CLAUDE_CODE_USE_BEDROCK: "1"
+      CI_AGENT_EVIDENCE_DIR: agent-evidence
       # secrets.* is not readable in step `if:` expressions; surface presence
       # here so the token steps can be skipped when the release-control App
       # credentials are absent.
@@ -376,6 +377,15 @@ jobs:
           path: ${{ runner.temp }}/triage-verdicts.json
           # A dry run that fails before triage, or a cut with no candidates,
           # legitimately writes nothing.
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Upload agent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-notes-cut-agent-evidence-${{ github.run_id }}
+          path: agent-evidence
           if-no-files-found: ignore
           retention-days: 90
 
