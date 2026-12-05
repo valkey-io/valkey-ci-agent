@@ -69,8 +69,8 @@ class Collection:
 
     ``left_out`` counts the items of workflows the review does not cover:
     release pull requests in other repositories, release trackers, the fuzzer
-    monitor's issues. ``filed`` are the points earlier weeks filed whose
-    issues changed in the window, open or closed.
+    monitor's issues. ``filed`` are the points earlier weeks filed, as
+    issues or pull requests, open or closed.
     """
 
     since: str
@@ -90,6 +90,11 @@ NOT_ENOUGH_EVIDENCE = "not enough evidence"
 ANSWERS = (ALREADY_DONE, NEEDS_CODE, NEEDS_DECISION, PROPOSE, KEEP, NOT_ENOUGH_EVIDENCE)
 # The answers that are filed as issues of their own: work for someone, or a decision.
 FILED = (NEEDS_CODE, NEEDS_DECISION)
+# The answers the bot tries to make the change for, as a pull request, before filing anything.
+FIXED = (NEEDS_CODE, PROPOSE)
+# Where such a change may go: the bot's code and instructions, its tests and its documentation. Never
+# ``.github/``, whose workflows run with this repository's credentials: a person changes those.
+CHANGEABLE = ("scripts/", "tests/", "docs/")
 
 
 def slug(workflow: str) -> str:
@@ -97,13 +102,19 @@ def slug(workflow: str) -> str:
     return workflow.lower().replace(" ", "-")
 
 
+def point_branch(workflow: str, key: str) -> str:
+    """The branch of a point's pull request in this repository: ``agent/learning/ci-fixes/<key>``."""
+    return f"agent/learning/{slug(workflow)}/{key}"
+
+
 @dataclass(frozen=True)
 class FiledPoint:
-    """A point an earlier week filed as an issue, and the feedback that issue already cites.
+    """A point an earlier week filed as an issue or a pull request, and the feedback it already cites.
 
-    When the point comes back, an open issue is added to with the feedback
-    it does not cite yet, and only then; a closed one is not filed again:
-    a maintainer closed it.
+    When the point comes back, an open one is added to with the feedback it
+    does not cite yet, and only then; a closed one is not filed again: a
+    maintainer closed it. ``head`` is an open pull request's head commit,
+    which a new commit for the point goes on top of.
     """
 
     workflow: str
@@ -112,6 +123,9 @@ class FiledPoint:
     url: str
     open: bool
     cited: tuple[str, ...] = ()
+    number: int = 0
+    pull_request: bool = False
+    head: str = ""
 
 
 @dataclass(frozen=True)
@@ -151,3 +165,34 @@ class Reflection:
     unaccounted: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     reached: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """The change the bot made for a point, checked and reviewed, or why there is none.
+
+    ``base`` is the commit it was made on: this repository's, or the head of
+    the point's open pull request. ``tests`` are the test files it changed,
+    which fail without it. ``refused`` says why the session, a check or the
+    review turned it down: the point is then filed as it would have been
+    without a change. ``failed`` says why the attempt itself stopped, such
+    as a session that crashed: the point is tried again the next week.
+    """
+
+    workflow: str
+    key: str
+    base: str
+    patch: str = ""
+    title: str = ""
+    summary: str = ""
+    tests: tuple[str, ...] = ()
+    review: str = ""
+    refused: str = ""
+    failed: str = ""
+
+
+@dataclass(frozen=True)
+class Fixes:
+    """The week's attempts, one for each point the fix step reached."""
+
+    attempts: tuple[Attempt, ...] = ()

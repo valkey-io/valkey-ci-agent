@@ -231,3 +231,15 @@ def test_the_learning_reflection_can_only_read_and_only_where_it_is_started() ->
     assert profile.allowed_tools == "Read,Grep"
     assert profile.writes_allowed is False and profile.confined is True
     assert set(profile.disallowed_tools.split(",")) >= {"Bash", "Glob", "Edit", "MultiEdit", "Write"}
+
+
+def test_the_learning_fix_cannot_run_anything_and_runs_as_the_isolated_account() -> None:
+    """It changes the agent's own code from committers' comments; code runs the checks, not the session."""
+    edit = agent_runtime.AGENT_PROFILES["learning_fix_edit"]
+    review = agent_runtime.AGENT_PROFILES["learning_fix_review"]
+
+    assert edit.writes_allowed is True and review.writes_allowed is False
+    assert set(review.disallowed_tools.split(",")) >= {"Bash", "Glob", "Edit", "MultiEdit", "Write"}
+    for profile in (edit, review):
+        assert "Bash" not in profile.allowed_tools and "Bash" in profile.disallowed_tools
+        assert profile.confined is True and profile.isolated is True

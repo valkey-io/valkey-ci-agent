@@ -3,14 +3,17 @@ name: Learning from Review
 # Once a week, reads what committers said and changed on the bot's work in
 # valkey-io over the last LEARNING_WEEKS weeks (12 when unset), finds with
 # Claude what keeps coming back in each workflow and what would have avoided
-# it, and reports it (scripts/learning/, docs/learning.md).
+# it, makes the change where code can, and reports it (scripts/learning/,
+# docs/learning.md).
 #
-# The collection writes nothing. The reflection and the report run on the
-# schedule only while the LEARNING_PUBLISH repository variable is "true", and
-# a scheduled run then files the report as an issue here, with an issue for
-# each point that needs code or a decision (at most LEARNING_MAX_ISSUES new
-# ones a week, else 3). A run started by hand reflects and writes the report
-# to its summary; it files only with the switch on and dry_run off.
+# The collection writes nothing. The rest runs on the schedule only while the
+# LEARNING_PUBLISH repository variable is "true", and a scheduled run then
+# proposes each change as a draft pull request here (at most
+# LEARNING_MAX_FIXES tried a week, else 3), and files the report as an issue,
+# with an issue for each point that needs code and got no change, or needs a
+# decision (at most LEARNING_MAX_ISSUES new ones a week, else 3). A run
+# started by hand makes the changes and writes the report to its summary; it
+# publishes only with the switch on and dry_run off.
 on:
   schedule:
     - cron: "17 5 * * 1"
@@ -84,8 +87,8 @@ jobs:
     needs: collect
     if: github.event_name == 'workflow_dispatch' || vars.LEARNING_PUBLISH == 'true'
     runs-on: ubuntu-latest
-    # Five sessions of at most half an hour, each asked again at most once.
-    timeout-minutes: 330
+    # Five sessions of at most half an hour, each asked again at most once, in one AWS session.
+    timeout-minutes: 300
     permissions:
       contents: read
       id-token: write
@@ -117,6 +120,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           role-session-name: learning-reflect-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 18000
 
       - name: Reflect
         shell: bash
@@ -141,10 +145,94 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
+  # Claude changes a copy of this repository for each point that asks for a
+  # change. It cannot run anything; the checks run as an unprivileged account,
+  # off the network. This job holds no GitHub token: the report publishes.
+  fix:
+    name: "Make the changes"
+    needs: reflect
+    # A reflection that ran out of time saved what it found: its points are tried.
+    if: ${{ !cancelled() && needs.reflect.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    # At most three changes, each two edit sessions of half an hour, a review
+    # of a quarter of an hour and the checks, in one AWS session.
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      CLAUDE_CODE_USE_BEDROCK: "1"
+      CI_AGENT_EVIDENCE_DIR: agent-evidence
+    steps:
+      - name: Check out agent repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up agent dependencies
+        uses: ./.github/actions/setup-agent
+        with:
+          # The checks run ruff, mypy and pytest.
+          install-mode: dev
+          install-claude: "true"
+
+      - name: Download the collection
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: learning-collection-${{ github.run_id }}
+          path: learning
+
+      - name: Download the reflection
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: learning-reflection-${{ github.run_id }}
+          path: learning
+
+      - name: Create the account the sessions and checks run as
+        run: |
+          sudo useradd --create-home --shell /bin/bash learning-fix
+          echo "AGENT_FIX_USER=learning-fix" >> "${GITHUB_ENV}"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: learning-fix-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 18000
+
+      - name: Make the changes
+        shell: bash
+        env:
+          LEARNING_MAX_FIXES: ${{ vars.LEARNING_MAX_FIXES }}
+        run: python -m scripts.learning.fix --collection learning/collection.json --reflection learning/reflection.json --out learning/fixes.json
+
+      - name: Upload the changes
+        # They are saved after each point: what was made is kept if the job runs out of time.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: learning-fixes-${{ github.run_id }}
+          path: learning/fixes.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Upload agent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: learning-fix-evidence-${{ github.run_id }}
+          path: agent-evidence
+          if-no-files-found: ignore
+          retention-days: 90
+
   report:
     name: "Report"
-    needs: reflect
+    needs: [reflect, fix]
     # A reflection that ran out of time saved what it found: that is reported, with the workflows it never reached.
+    # So is a fix step that did not finish, with the changes it made.
     if: ${{ !cancelled() && needs.reflect.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -179,6 +267,14 @@ jobs:
           name: learning-reflection-${{ github.run_id }}
           path: learning
 
+      - name: Download the changes
+        # A fix step that saved none leaves no artifact: the points are then filed as they are.
+        continue-on-error: true
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: learning-fixes-${{ github.run_id }}
+          path: learning
+
       - name: Generate this repository's token
         id: agent-token
         if: env.PUBLISH == 'true'
@@ -188,7 +284,11 @@ jobs:
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
           owner: valkey-io
           repositories: valkey-ci-agent
-          # File the week's report and its points, and add to points already filed.
+          # Push each change to its own branch and propose it as a pull
+          # request, file the week's report and its points, and add to points
+          # already filed. Not workflows: a change to .github/ is refused.
+          permission-contents: write
+          permission-pull-requests: write
           permission-issues: write
           permission-metadata: read
 
@@ -199,7 +299,8 @@ jobs:
           LEARNING_MAX_ISSUES: ${{ vars.LEARNING_MAX_ISSUES }}
         run: |
           set -euo pipefail
-          args=(--collection learning/collection.json --reflection learning/reflection.json --out learning/filed.json)
+          args=(--collection learning/collection.json --reflection learning/reflection.json
+                --fixes learning/fixes.json --out learning/filed.json)
           if [[ "${PUBLISH}" == "true" ]]; then
             args+=(--publish)
           fi

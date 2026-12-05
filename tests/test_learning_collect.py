@@ -350,7 +350,9 @@ def test_the_points_earlier_weeks_filed_are_read_back_with_the_feedback_they_cit
               comments=[f"Came up again:\n- [valkey#5440]({_PR_URL}/5440#discussion_r5): review comment"]),
         issue(11, "<!-- valkey-ci-agent:learning:release-notes:closed-point -->", state="closed"),
         issue(10, "The week\n<!-- valkey-ci-agent:learning:report:2026-11-30 -->"),
-        issue(12, "<!-- valkey-ci-agent:learning:ci-fixes:a-pull-request -->", raw={"pull_request": {}}),
+        issue(12, "<!-- valkey-ci-agent:learning:ci-fixes:a-change -->", raw={"pull_request": {}}),
+        issue(14, "<!-- valkey-ci-agent:learning:backports:moved-branch -->", raw={"pull_request": {}}),
+        issue(15, "<!-- valkey-ci-agent:learning:backports:merged-change -->", state="closed", raw={"pull_request": {}}),
         issue(13, "Nothing of this workflow's"),
     ]
     asked: list[dict[str, Any]] = []
@@ -359,13 +361,24 @@ def test_the_points_earlier_weeks_filed_are_read_back_with_the_feedback_they_cit
         asked.append(kwargs)
         return issues
 
+    def head(ref: str, repo: str = "valkey-io/valkey-ci-agent") -> SimpleNamespace:
+        return SimpleNamespace(head=SimpleNamespace(ref=ref, sha="a" * 40, repo=SimpleNamespace(full_name=repo)))
+
+    pulls = {12: head("agent/learning/ci-fixes/a-change"), 14: head("someone-elses-branch")}
+
     points = collect.filed_points(
-        SimpleNamespace(get_repo=lambda _name: SimpleNamespace(get_issues=get_issues)), "valkey-io/valkey-ci-agent",
+        SimpleNamespace(get_repo=lambda _name: SimpleNamespace(get_issues=get_issues, get_pull=pulls.__getitem__)),
+        "valkey-io/valkey-ci-agent",
     )
 
-    # However long ago, and only the bot's: an issue anyone opened with a copied marker files no point.
+    # However long ago, and only the bot's: one anyone opened with a copied marker files no point.
     assert asked == [{"state": "all", "creator": "valkeyrie-ops[bot]"}]
-    assert [(p.workflow, p.key, p.open, p.cited) for p in points] == [
-        (CI_FIXES, "stale-comments", True, (f"{_PR_URL}/5437#discussion_r3", f"{_PR_URL}/5440#discussion_r5")),
-        (RELEASE_NOTES, "closed-point", False, ()),
+    assert [(p.workflow, p.key, p.number, p.open, p.cited, p.pull_request, p.head) for p in points] == [
+        (CI_FIXES, "stale-comments", 9, True, (f"{_PR_URL}/5437#discussion_r3", f"{_PR_URL}/5440#discussion_r5"),
+         False, ""),
+        (RELEASE_NOTES, "closed-point", 11, False, (), False, ""),
+        # A new commit goes on an open pull request only while it is the point's own branch here.
+        (CI_FIXES, "a-change", 12, True, (), True, "a" * 40),
+        (BACKPORTS, "moved-branch", 14, True, (), True, ""),
+        (BACKPORTS, "merged-change", 15, False, (), True, ""),
     ]

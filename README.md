@@ -59,10 +59,11 @@ with two human approvals on the way. See [Release notes](docs/release-notes.md)
 and [Release automation](docs/release-automation.md).
 
 **Learning from review.** Once a week the agent reads back what committers
-said and changed on its work, finds with Claude what keeps coming back in each
-workflow and what would have avoided it, and files a report: a line for the
-bot's instructions, a change to its code, or a question for the maintainers.
-A maintainer decides what to do with each. See
+said and changed on its work, and finds with Claude what keeps coming back in
+each workflow and what would have avoided it. Where that is a change to its
+code or instructions, it makes the change, checks it with a test that fails
+without it, and proposes it as a draft pull request; a question for the
+maintainers is filed as an issue. A maintainer decides on each. See
 [Learning from review](docs/learning.md).
 
 **Container vulnerabilities.** Once a week the agent scans the published

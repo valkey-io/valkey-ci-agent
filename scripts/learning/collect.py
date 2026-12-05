@@ -36,7 +36,6 @@ from scripts.agent_fix.state import save
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN, COMMIT_EMAIL, LEGACY_COMMIT_EMAIL
-from scripts.common.issue_dedup import drop_pull_requests
 from scripts.common.logging_utils import configure_logging
 from scripts.learning.models import (
     BACKPORTS,
@@ -49,6 +48,7 @@ from scripts.learning.models import (
     Feedback,
     FiledPoint,
     Item,
+    point_branch,
     slug,
 )
 from scripts.release_notes.release_cut import PREP_BRANCH_PREFIX
@@ -194,11 +194,13 @@ def workflow_of(branch: str, bot_texts: Iterable[str]) -> str:
 
 
 def filed_points(gh: Any, agent_repo: str) -> tuple[FiledPoint, ...]:
-    """Every point the bot filed in ``agent_repo``, open or closed, however long ago.
+    """Every point the bot filed in ``agent_repo``, as an issue or a pull request, open or closed, however long ago.
 
-    Each is found by the marker on an issue the bot opened, with every link
-    its body and comments cite: the feedback it already has. An issue
-    anyone else opened with a copied marker is not one of them.
+    Each is found by the marker on an issue or pull request the bot opened,
+    with every link its body and comments cite: the feedback it already
+    has. One anyone else opened with a copied marker is not one of them. An
+    open pull request's head is kept only while it is the point's own branch
+    here, which is the one a new commit for the point may go on.
     """
     repo = retry_github_call(lambda: gh.get_repo(agent_repo), retries=2, description=f"get {agent_repo}")
     issues = retry_github_call(
@@ -206,19 +208,29 @@ def filed_points(gh: Any, agent_repo: str) -> tuple[FiledPoint, ...]:
     )
     workflows = {slug(workflow): workflow for workflow in WORKFLOWS}
     points = []
-    for issue in drop_pull_requests(issues):
+    for issue in issues:
         body = str(issue.body or "")
         match = POINT_MARKER_RE.search(body)
         if not match or match.group("workflow") not in workflows:
             continue
+        workflow, key = workflows[match.group("workflow")], match.group("key")
         comments = retry_github_call(
             lambda: [str(comment.body or "") for comment in issue.get_comments()],
             retries=3, description=f"list comments on #{issue.number}",
         )
+        # As issue_dedup reads it: the ``pull_request`` attribute would fetch the issue again.
+        is_pull_request, head = "pull_request" in issue._rawData, ""
+        if is_pull_request and issue.state == "open":
+            pull = retry_github_call(
+                lambda: repo.get_pull(issue.number), retries=3, description=f"get pull request #{issue.number}",
+            )
+            if pull.head.repo is not None and pull.head.repo.full_name == agent_repo \
+                    and pull.head.ref == point_branch(workflow, key):
+                head = str(pull.head.sha)
         points.append(FiledPoint(
-            workflow=workflows[match.group("workflow")], key=match.group("key"), title=str(issue.title),
-            url=str(issue.html_url), open=issue.state == "open",
+            workflow=workflow, key=key, title=str(issue.title), url=str(issue.html_url), open=issue.state == "open",
             cited=tuple(sorted({link for text in [body, *comments] for link in _LINK_RE.findall(text)})),
+            number=int(issue.number), pull_request=is_pull_request, head=head,
         ))
     return tuple(points)
 

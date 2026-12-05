@@ -293,11 +293,11 @@ def _render_item(item: Item) -> str:
     if item.unread:
         lines.append(f"Not read: {item.unread}.")
     for feedback in item.feedback:
-        lines.append(_render_feedback(feedback))
+        lines.append(render_feedback(feedback))
     return "\n".join(lines) + "\n"
 
 
-def _render_feedback(feedback: Feedback) -> str:
+def render_feedback(feedback: Feedback) -> str:
     what = feedback.kind + (f" ({feedback.state.lower().replace('_', ' ')})" if feedback.state else "")
     where = f" on {feedback.path}:{feedback.line}" if feedback.path else ""
     marks = "".join([" [hidden text]" if feedback.hidden else "", " [cut]" if feedback.truncated else ""])

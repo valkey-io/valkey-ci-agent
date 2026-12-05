@@ -37,6 +37,8 @@ AgentProfileName = Literal[
     "agent_fix_review",
     "release_notes_review_edit_only",
     "learning_reflect_readonly",
+    "learning_fix_edit",
+    "learning_fix_review",
 ]
 
 
@@ -178,7 +180,7 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
     ),
     # Reads a week of committers' comments, which are data and not
     # instructions, and the agent's own code: it can only read, and only there.
-    # Five workflows, each asked at most twice, fit in the job's six hours.
+    # Five workflows, each asked at most twice, fit in the job's five-hour AWS session.
     "learning_reflect_readonly": AgentProfile(
         name="learning_reflect_readonly",
         allowed_tools="Read,Grep",
@@ -188,6 +190,33 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         output_schema="reflection-json",
         disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
         confined=True,
+    ),
+    # Changes the agent's own code for a point the reflection found, as the
+    # fix agent changes a repository: it cannot run anything, code runs the
+    # checks as the isolated account, and the review below judges the result.
+    "learning_fix_edit": AgentProfile(
+        name="learning_fix_edit",
+        allowed_tools="Read,Edit,MultiEdit,Write,Grep",
+        timeout=1800,
+        effort="xhigh",
+        max_turns=200,
+        writes_allowed=True,
+        output_schema="change-json",
+        disallowed_tools="Bash,Glob",
+        confined=True,
+        isolated=True,
+    ),
+    "learning_fix_review": AgentProfile(
+        name="learning_fix_review",
+        allowed_tools="Read,Grep",
+        timeout=900,
+        effort="xhigh",
+        max_turns=120,
+        output_schema="review-json",
+        disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
+        confined=True,
+        # It reads a tree the isolated account just ran tests in.
+        isolated=True,
     ),
 }
 
