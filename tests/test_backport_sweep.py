@@ -33,7 +33,9 @@ from scripts.backport.sweep import (
 from scripts.backport.sweep_git import (
     changed_paths_in_index_or_worktree,
     clone_target_branch,
+    list_already_applied,
     list_applied_prs_on_branch,
+    list_reverted_on_branch,
     push_backport_branch,
     safe_tmp_component,
     sync_target_branch_to_source,
@@ -43,6 +45,7 @@ from scripts.backport.sweep_models import (
     DETAIL_ALREADY_ON_TARGET,
     DETAIL_EMPTY_ON_TARGET,
     DETAIL_RESOLVED_BY_AI,
+    DETAIL_REVERTED_ON_SWEEP_BRANCH,
 )
 from scripts.backport.sweep_prs import upsert_pr
 from scripts.backport.sweep_reporting import (
@@ -50,6 +53,7 @@ from scripts.backport.sweep_reporting import (
     build_summary,
     parse_previous_applied,
     parse_previous_failed,
+    result_is_on_backport_branch,
 )
 from scripts.backport.sweep_validation import (
     ValidationOutcome,
@@ -1843,6 +1847,7 @@ def test_prepare_prefetches_before_token_free_validation(monkeypatch, tmp_path):
     monkeypatch.setattr(backport_sweep, "find_existing_pr", lambda *_a, **_k: None)
     monkeypatch.setattr(backport_sweep, "_remote_branch_sha", lambda *_a, **_k: None)
     monkeypatch.setattr(backport_sweep, "list_already_applied", lambda *_a, **_k: set())
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set())
     monkeypatch.setattr(backport_sweep, "branch_has_changes", lambda *_a, **_k: True)
 
     monkeypatch.setattr(
@@ -2035,6 +2040,7 @@ def test_process_branch_applied_cap_ignores_skipped_candidates(monkeypatch):
     monkeypatch.setattr(backport_sweep, "_run_git", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "find_existing_pr", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "list_already_applied", lambda *_args, **_kwargs: {"2"})
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set())
     monkeypatch.setattr(backport_sweep, "list_applied_prs_on_branch", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(sweep_validation, "changed_paths_since_base", lambda *_args, **_kwargs: [], raising=False)
     monkeypatch.setattr(backport_sweep, "run_test_commands", lambda *_args, **_kwargs: (True, ""))
@@ -2109,6 +2115,7 @@ def test_process_branch_push_failure_reconciles_applied(monkeypatch):
     monkeypatch.setattr(backport_sweep, "_run_git", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "find_existing_pr", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backport_sweep, "list_already_applied", lambda *_args, **_kwargs: set())
+    monkeypatch.setattr(backport_sweep, "list_reverted_on_branch", lambda *_a, **_k: set())
     monkeypatch.setattr(backport_sweep, "run_test_commands", lambda *_args, **_kwargs: (True, ""))
     monkeypatch.setattr(backport_sweep, "head_sha", lambda _repo: "pre-candidate-head")
     monkeypatch.setattr(
@@ -2151,6 +2158,7 @@ def _green_only_process_branch(
     apply_fn,
     validate_fn,
     already_applied=None,
+    reverted=None,
     max_applied=1,
     max_conflicting_files=100,
     head_shas=None,
@@ -2181,6 +2189,11 @@ def _green_only_process_branch(
         backport_sweep,
         "list_already_applied",
         lambda *_a, **_k: set(already_applied or set()),
+    )
+    monkeypatch.setattr(
+        backport_sweep,
+        "list_reverted_on_branch",
+        reverted if callable(reverted) else lambda *_a, **_k: set(reverted or set()),
     )
     monkeypatch.setattr(backport_sweep, "list_applied_prs_on_branch", lambda *_a, **_k: [])
     monkeypatch.setattr(backport_sweep, "branch_has_changes", lambda *_a, **_k: True)
@@ -2666,6 +2679,85 @@ def test_process_branch_skips_already_applied_without_reapplying(monkeypatch):
     assert attempted == [41]  # 40 skipped as already-applied, not re-applied
     assert result.results[0].outcome == "skipped-existing"
     assert result.results[1].outcome == "applied"
+    assert pushed == [("agent/backport/sweep/8.1", True)]
+
+
+def test_process_branch_skips_a_change_reverted_on_the_sweep_branch(monkeypatch):
+    """A change a maintainer reverted on the sweep branch is not picked again, nor counted as on the branch."""
+    attempted: list[int] = []
+
+    def fake_apply(_repo_dir, candidate, *_args, **_kwargs):
+        attempted.append(candidate.source_pr_number)
+        return CandidateResult(candidate.source_pr_number, candidate.source_pr_title, "applied")
+
+    result, _pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(40), _candidate(41)],
+        apply_fn=fake_apply,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, ""),
+        reverted={"40"},
+        max_applied=1,
+    )
+
+    assert attempted == [41]
+    assert result.results[0].detail == DETAIL_REVERTED_ON_SWEEP_BRANCH
+    assert not result_is_on_backport_branch(result.results[0])
+    # What the board does after the merge depends on how the sweep is merged; the reason says both.
+    assert result.results[0].skip_reason == (
+        "Reverted on this branch, so it was not picked again. The board still lists it: take it off, or "
+        "the next sweep after a squash merge of this one picks it again; a merge commit marks it done instead."
+    )
+
+
+@pytest.mark.parametrize("already_applied", [{"40"}, set()], ids=["on the branch before", "applied in this run"])
+def test_process_branch_reports_a_change_a_swept_revert_takes_out_in_the_same_run(
+    monkeypatch, caplog, already_applied
+):
+    """A revert picked as a candidate takes a change off the branch: that run says so, not the next one."""
+    reverted_reads: list[set[str]] = [set(), {"40"}]
+    attempted: list[int] = []
+
+    def fake_apply(_repo_dir, candidate, *_args, **_kwargs):
+        attempted.append(candidate.source_pr_number)
+        return CandidateResult(candidate.source_pr_number, candidate.source_pr_title, "applied")
+
+    caplog.set_level(logging.INFO, logger=backport_sweep.__name__)
+    result, pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(40), _candidate(41)],
+        apply_fn=fake_apply,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, ""),
+        already_applied=already_applied,
+        reverted=lambda *_a, **_k: reverted_reads.pop(0),
+        max_applied=2,
+    )
+
+    assert attempted == ([41] if already_applied else [40, 41])
+    assert not reverted_reads  # the branch history was read again after the apply loop
+    taken_out, revert = result.results
+    assert (taken_out.outcome, taken_out.detail) == ("skipped-existing", DETAIL_REVERTED_ON_SWEEP_BRANCH)
+    assert taken_out.skip_reason.startswith("Reverted on this branch")
+    assert not result_is_on_backport_branch(taken_out)
+    assert revert.outcome == "applied"
+    assert "BACKPORT SKIPPED: PR #40 | PR 40 | reverted on agent/backport/sweep/8.1" in caplog.messages
+    assert pushed == [("agent/backport/sweep/8.1", True)]
+
+
+def test_process_branch_reads_the_branch_history_once_when_nothing_is_applied(monkeypatch):
+    """With no candidate applied the branch cannot have changed, so it is not read again."""
+    reverted_reads: list[set[str]] = [set()]
+
+    result, pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(40)],
+        apply_fn=_applied,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, ""),
+        already_applied={"40"},
+        reverted=lambda *_a, **_k: reverted_reads.pop(0),
+    )
+
+    assert not reverted_reads
+    assert result.results[0].detail == DETAIL
     assert pushed == [("agent/backport/sweep/8.1", True)]
 
 
@@ -3403,6 +3495,155 @@ def test_list_applied_prs_on_branch_reads_backport_commit_subjects(tmp_path):
     ]
 
 
+def test_a_change_reverted_on_the_sweep_branch_is_not_listed_as_applied(tmp_path):
+    """valkey-search#1190 listed #1031 as applied after a maintainer reverted it on the sweep branch."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "1.2")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "file.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/1.2", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "agent/backport/sweep/1.2")
+
+    def commit(subject: str, *body: str) -> None:
+        with (repo / "file.txt").open("a", encoding="utf-8") as handle:
+            handle.write(subject + "\n")
+        _git(repo, "commit", "-q", "-a", "-m", subject, *(arg for line in body for arg in ("-m", line)))
+
+    def applied() -> list[int]:
+        return [r.source_pr_number for r in list_applied_prs_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2")]
+
+    def reverted() -> set[str]:
+        return list_reverted_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2")
+
+    commit("Reimplement TAG field using RAX tree to save space. (#1031)")
+    commit("Fix FT.INFO for an empty index (#1046)")
+    commit('Revert "Reimplement TAG field using RAX tree to save space. (#1031)"')
+    assert applied() == [1046]
+    assert list_already_applied(str(repo), "1.2", "agent/backport/sweep/1.2") == {"1046"}
+    # Taken out on purpose: the run does not pick it again.
+    assert reverted() == {"1031"}
+
+    # An upstream revert brought in as its own pull request takes the change it reverts out too.
+    commit("Add vector quantization (#1087)")
+    commit('Revert "Add vector quantization (#1087)" (#1099)')
+    assert applied() == [1046, 1099]
+
+    commit('Reapply "Reimplement TAG field using RAX tree to save space. (#1031)"')
+    assert applied() == [1046, 1099, 1031]
+
+    # A revert that names the change only by its title, as GitHub's revert button does.
+    commit("Fix a crash in FT.SEARCH (#1110)")
+    commit('Revert "Fix a crash in FT.SEARCH" (#1112)')
+    # A revert of a backport whose number is only in its trailer.
+    commit("Fix a leak in the index", "Backport-Source-PR: #1120")
+    commit('Revert "Fix a leak in the index"')
+    assert applied() == [1046, 1099, 1031, 1112]
+    assert reverted() == {"1087", "1110", "1120"}
+
+
+def test_a_revert_takes_out_one_commit_and_what_it_carried(tmp_path, caplog):
+    """A revert names a commit, not every commit with that title; what it takes out is all that commit carried;
+    a change picked again by hand after its revert is on the branch; a revert that names nothing is said."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "1.2")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "file.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "file.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/1.2", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "agent/backport/sweep/1.2")
+
+    def commit(subject: str, *body: str) -> None:
+        with (repo / "file.txt").open("a", encoding="utf-8") as handle:
+            handle.write(subject + "\n")
+        _git(repo, "commit", "-q", "-a", "-m", subject, *(arg for line in body for arg in ("-m", line)))
+
+    def state() -> tuple[list[int], set[str]]:
+        return (
+            [r.source_pr_number for r in list_applied_prs_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2")],
+            list_reverted_on_branch(str(repo), "1.2", "agent/backport/sweep/1.2"),
+        )
+
+    # Reverted, then picked again by hand: on the branch, and not reverted.
+    commit("Fix a crash in FT.SEARCH (#10)")
+    commit('Revert "Fix a crash in FT.SEARCH (#10)"')
+    commit("Fix a crash in FT.SEARCH (#10)")
+    assert state() == ([10], set())
+
+    # Two commits with one title: a revert by title (GitHub's button) takes out the newest still on the branch.
+    commit("Fix a typo (#20)")
+    commit("Fix a typo (#21)")
+    commit('Revert "Fix a typo" (#22)')
+    assert state() == ([10, 20, 22], {"21"})
+    # One by number takes out the commit with that number, whichever is newer.
+    commit('Revert "Fix a typo (#20)" (#23)')
+    assert state() == ([10, 22, 23], {"20", "21"})
+    # Reapplied by title: the newest one not on the branch comes back.
+    commit('Reapply "Fix a typo"')
+    assert state() == ([10, 22, 23, 21], {"20"})
+
+    # A commit that carried two pull requests: its revert takes out both.
+    commit("Fix a leak in the index (#30)", "Backport-Source-PR: #31")
+    commit('Revert "Fix a leak in the index (#30)"')
+    assert state() == ([10, 22, 23, 21], {"20", "30", "31"})
+
+    # A revert of a change that was never on the branch, swept in from upstream, is counted by its number.
+    commit('Revert "Add vector quantization (#40)" (#41)')
+    assert state() == ([10, 22, 23, 21, 41], {"20", "30", "31", "40"})
+
+    # A revert written by hand that names nothing on the branch and no number changes nothing, and is said.
+    with caplog.at_level(logging.WARNING, logger="scripts.backport.sweep_git"):
+        commit('Revert "Fix a crash in FT.SEARCH."')
+        assert state() == ([10, 22, 23, 21, 41], {"20", "30", "31", "40"})
+    assert "names no commit on the branch and no pull request" in caplog.text
+    assert 'Revert "Fix a crash in FT.SEARCH."' in caplog.text
+
+    # A revert of a commit from no pull request, made by hand on the branch, changes nothing and is not a warning.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="scripts.backport.sweep_git"):
+        commit("Bump the version")
+        commit('Revert "Bump the version"')
+        assert state() == ([10, 22, 23, 21, 41], {"20", "30", "31", "40"})
+    # state() reads the history twice; each read says it once.
+    assert {
+        (record.levelno, record.getMessage()) for record in caplog.records if "Bump the version" in record.getMessage()
+    } == {(
+        logging.INFO,
+        '\'Revert "Bump the version"\' on agent/backport/sweep/1.2 names a commit from no pull request; '
+        "it changes nothing in what is applied",
+    )}
+
+
+def test_build_pr_body_lists_a_reverted_change_under_skipped():
+    """A change reverted on the sweep branch is in the body, under Skipped, with what to do about it."""
+    result = BranchSweepResult(
+        target_branch="8.0",
+        candidates_found=1,
+        results=[
+            CandidateResult(
+                source_pr_number=1031,
+                source_pr_title="Reimplement TAG field using RAX tree to save space.",
+                outcome="skipped-existing",
+                detail=DETAIL_REVERTED_ON_SWEEP_BRANCH,
+                skip_reason="Reverted on this branch, so it was not picked again.",
+            ),
+        ],
+    )
+
+    body = build_pr_body(result)
+
+    assert "## Applied" not in body
+    skipped = body.split("## Skipped", 1)[1]
+    assert "| #1031 |" in skipped
+    assert "Reverted on this branch" in skipped
+
+
 def test_build_pr_body_lists_already_on_branch_under_applied():
     """Applied table reflects cumulative state of the backport branch.
 
@@ -3778,7 +4019,47 @@ def test_build_pr_body_uses_friendly_detail_for_bare_branch_commit():
 
     assert "#4200" in body
     assert DETAIL not in body
-    assert "cherry-picked in a prior sweep" in body
+    assert "| #4200 | Preserved feature | already on this branch, not from a sweep (picked by hand, or picked again after a revert) |" in body
+    assert "prior sweep" not in body
+
+
+def test_build_pr_body_says_a_hand_re_pick_after_a_revert_is_not_from_a_sweep():
+    """A change reverted (so under Skipped last run) and picked again by hand is
+    Applied again, and its detail says the pick was not a sweep's."""
+    previous_body = "\n".join(
+        [
+            "## Applied",
+            "",
+            "| Source PR | Title | Detail |",
+            "|---|---|---|",
+            "| #866 | Control change | cherry-picked cleanly |",
+            "",
+            "## Skipped",
+            "",
+            "| Source PR | Title | Reason |",
+            "|---|---|---|",
+            "| #863 | Note in README | Reverted on this branch, so it was not picked again. |",
+            "",
+        ]
+    )
+    on_branch = [
+        CandidateResult(866, "Control change", "skipped-existing", DETAIL),
+        CandidateResult(863, "Note in README", "skipped-existing", DETAIL),
+    ]
+    body = build_pr_body(
+        BranchSweepResult("8.0", 2, results=list(on_branch)),
+        branch_applied=on_branch,
+        previous_body=previous_body,
+    )
+
+    applied = body.split("## Applied", 1)[1]
+    assert "| #866 | Control change | cherry-picked cleanly |" in applied
+    assert (
+        "| #863 | Note in README | already on this branch, not from a sweep "
+        "(picked by hand, or picked again after a revert) |"
+    ) in applied
+    assert "## Skipped" not in body
+    assert "prior sweep" not in body
 
 
 def test_build_summary_counts_applied_candidates():
@@ -4098,6 +4379,27 @@ def test_sweep_outcome_sentence_and_level():
                     "(errored: #2); no PR change")
     result.results[0] = CandidateResult(1, "ok", "error", "x")
     assert sweep_mod.sweep_outcome(result)[0] == logging.ERROR
+
+
+def test_sweep_outcome_counts_reverted_changes_apart_from_those_on_the_branch():
+    """A change reverted on the sweep branch is "reverted", not "already on the branch"."""
+    from scripts.backport import sweep as sweep_mod
+    from scripts.backport.sweep_models import BranchSweepResult
+
+    result = BranchSweepResult(
+        target_branch="8.1", candidates_found=4,
+        pr_url="https://example.test/pull/9",
+        results=[
+            CandidateResult(1, "new", "applied"),
+            CandidateResult(2, "present", "skipped-existing", DETAIL),
+            CandidateResult(3, "undone", "skipped-existing", DETAIL_REVERTED_ON_SWEEP_BRANCH),
+            CandidateResult(4, "undone too", "skipped-existing", DETAIL_REVERTED_ON_SWEEP_BRANCH),
+        ],
+    )
+    level, text = sweep_mod.sweep_outcome(result)
+    assert level == logging.INFO
+    assert text == ("Backport sweep of 8.1: 4 candidate(s), 1 applied, 1 already on the branch, "
+                    "2 reverted on the branch; PR https://example.test/pull/9")
 
 
 def test_the_sweep_pr_names_its_open_ci_sweep_pr_even_without_a_plan(monkeypatch, tmp_path):
