@@ -8,6 +8,7 @@ import pytest
 from github.GithubException import GithubException
 
 from scripts.agent_fix import publish as publish_mod
+from scripts.agent_fix.labelled import unlinked_candidate
 from scripts.agent_fix.models import (
     CandidateAction,
     Failure,
@@ -1073,6 +1074,24 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     assert body.startswith("GET now replies with an error. Fixes #\u200b1.\n\nFixes #9\n\n## AI generated details\n")
     assert "- It replies with an error." in body and "- Before any change, it failed 3 of 3 runs." in body
     assert "Its commit carries the bot's DCO sign-off: a committer adds their own before it merges." in body
+    assert "Written by the CI agent for #9, which a committer labelled for it." in body
+
+
+def test_the_footer_says_the_bot_itself_labelled_an_issue_it_published_from_a_report() -> None:
+    body = publish_mod._draft_body(_request_task(promoted=True), _candidate())
+
+    assert "Written by the CI agent for #9, which it published from a report classed a bug in private." in body
+    assert "committer labelled" not in body
+
+
+def test_a_published_reports_pull_request_body_links_no_private_report_the_reviewer_named() -> None:
+    """The reviewer's words in the checks reach the body too: a private report's ``#12`` in them links nothing."""
+    candidate = replace(_candidate(), verification="Ran `make test`: passed.\nReview: fixes the frame the issue assigns to #12.")
+
+    body = publish_mod._draft_body(_request_task(promoted=True), unlinked_candidate(candidate))
+
+    assert "Review: fixes the frame the issue assigns to #\u200b12." in body
+    assert "#12" not in body and "Fixes #9" in body
 
 
 def test_a_change_made_again_is_checked_against_the_head_it_replaces(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,7 +9,7 @@ import pytest
 from github.GithubException import GithubException
 
 from scripts.agent_fix import issue_state, labelled
-from scripts.agent_fix.issue_state import AGENT_LABEL, DECISION_LABEL
+from scripts.agent_fix.issue_state import AGENT_LABEL, DECISION_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.models import (
     MAX_FAILED_ATTEMPTS,
     CandidateAction,
@@ -20,6 +20,7 @@ from scripts.agent_fix.models import (
     IssuePublication,
     ResultKind,
     TargetKind,
+    ThreadReply,
 )
 
 _BOT = "valkeyrie-ops[bot]"
@@ -435,6 +436,56 @@ def test_a_labelling_that_is_not_acted_on_loses_its_label_with_the_reason(monkey
     assert issue.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="refused"))
     # The answer is the labelling's: the same run is not planned again.
     assert labelled.answered(issue, 500, _BOT)
+
+
+def test_the_bots_own_label_stands_only_on_a_report_it_published(monkeypatch):
+    """A report classed a bug where it was made in private: that stands in for a committer's label."""
+    # GitHub answers `none` for the App's own account.
+    monkeypatch.delitem(_PERMISSIONS, _BOT)
+
+    def labelled_by_the_bot(author, body):
+        issue = _issue(events=[_event(actor=_BOT)], body=body)
+        issue.user = SimpleNamespace(login=author)
+        return _plan(issue, monkeypatch)
+
+    published = f"It says before.\n{PROMOTED_MARKER}"
+    assert isinstance(labelled_by_the_bot(_BOT, published), FixPlan)
+    # The marker is text anyone can write, and the bot's label alone is nobody's word.
+    for author, body in (("stranger", published), (_BOT, "It says before.")):
+        refused = labelled_by_the_bot(author, body)
+        assert refused["action"] == ResultKind.REFUSED.value and "does not have write access" in refused["summary"]
+
+
+def test_what_the_agent_writes_about_a_published_report_links_no_issue_of_a_private_reports_number(monkeypatch):
+    """The issue's ``#12`` is another private report, kept from linking; the agent repeats it as ``#12``."""
+    monkeypatch.delitem(_PERMISSIONS, _BOT)
+    issue = _issue(events=[_event(actor=_BOT)], body=f"Same as #\u200b12.\n{PROMOTED_MARKER}")
+    issue.user = SimpleNamespace(login=_BOT)
+
+    plan = _plan(issue, monkeypatch)
+
+    assert plan.task.request.promoted is True
+    assert labelled.issue_request(_repo(_issue()), _issue(), 500, _BOT).promoted is False
+    candidate = FixCandidate(
+        action=CandidateAction.PATCH, title="Fix the epoch check, as #12 found", summary="Rejects it; see #12.",
+        root_cause="Report #12 names the same frame #3.", reasoning="Checks the sign, as #12 says.",
+        validation="Ran it 3 times.", criteria=("Rejects a negative epoch (#12)",), questions=("Is #12 the same?",),
+        replies=(ThreadReply("T1", True, "As #12 says."),), patch="diff --git a/x b/x\n+#12\n",
+        # Code assembles the checks, but the review line quotes the reviewer session's words.
+        verification="Ran `./runtest --single unit/x`: passed.\nReview: fixes the frame which the issue assigns to #12.",
+    )
+
+    unlinked = labelled.unlinked_candidate(candidate)
+
+    assert "#12" not in " ".join([
+        unlinked.title, unlinked.summary, unlinked.root_cause, unlinked.reasoning, unlinked.validation,
+        unlinked.verification, *unlinked.criteria, *unlinked.questions, *(reply.reply for reply in unlinked.replies),
+    ])
+    assert unlinked.summary == "Rejects it; see #\u200b12." and unlinked.root_cause == "Report #\u200b12 names the same frame #\u200b3."
+    assert unlinked.replies == (ThreadReply("T1", True, "As #\u200b12 says."),)
+    assert unlinked.verification.endswith("Review: fixes the frame which the issue assigns to #\u200b12.")
+    # A diff links nothing, and is not touched.
+    assert unlinked.patch == candidate.patch
 
 
 def test_only_the_projects_own_issues_are_answered():

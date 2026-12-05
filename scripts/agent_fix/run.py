@@ -346,6 +346,9 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
         else:
             own = labelled.is_change_branch(fix_plan.task.target.branch)
             candidate = (prepare_own_fix if own else prepare_fix)(fix_plan.task, fix_plan.job_log, repo_dir=repo_dir, job=job)
+        if fix_plan.task.request is not None and fix_plan.task.request.promoted:
+            # The issue's ``#12`` is a private report: what the agent wrote about it must not link issue 12.
+            candidate = labelled.unlinked_candidate(candidate)
         outcome = FixOutcome(candidate=candidate, started=True)
     except UnexpectedCrash as exc:
         # Ended by a rule, not failed: publish answers the request, and says no more than this.

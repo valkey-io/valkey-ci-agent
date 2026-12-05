@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from dataclasses import replace
 from datetime import datetime
 from itertools import islice
 from typing import Any, Callable, Iterable, Iterator
@@ -37,6 +38,7 @@ from scripts.agent_fix.comment import render_change
 from scripts.agent_fix.issue_state import (
     AGENT_LABEL,
     DECISION_LABEL,
+    PROMOTED_MARKER,
     Labelling,
     labelling,
     labels_of,
@@ -47,6 +49,7 @@ from scripts.agent_fix.issue_state import (
 from scripts.agent_fix.models import (
     MAX_FAILED_ATTEMPTS,
     Failure,
+    FixCandidate,
     FixPlan,
     FixPolicy,
     FixResult,
@@ -64,7 +67,7 @@ from scripts.agent_fix.upstream import bot_pulls
 from scripts.agent_fix.verification import shows_crash
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
-from scripts.common.text_utils import compact_text
+from scripts.common.text_utils import compact_text, unlinked
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +177,28 @@ def is_crash_report(title: str) -> bool:
     a test has crashed the unchanged code (:func:`reports_crash`).
     """
     return bool(_CRASH_TITLE_RE.match(title))
+
+
+def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
+    """``candidate`` with no ``#12`` in what the agent wrote that would link issue 12.
+
+    For an issue the bot published from a private report
+    (``IssueRequest.promoted``): the issue's text keeps its references to
+    other private reports from linking, and the agent, which read them,
+    repeats them in what the bot then writes on the pull request, on the
+    issue and in the commit message. ``verification`` too: code assembles
+    it, but from the reviewer session's words among the checks. Not the
+    patch: a diff links nothing.
+    """
+    return replace(
+        candidate,
+        title=unlinked(candidate.title), summary=unlinked(candidate.summary),
+        root_cause=unlinked(candidate.root_cause), reasoning=unlinked(candidate.reasoning),
+        validation=unlinked(candidate.validation), verification=unlinked(candidate.verification),
+        criteria=tuple(unlinked(item) for item in candidate.criteria),
+        questions=tuple(unlinked(item) for item in candidate.questions),
+        replies=tuple(replace(reply, reply=unlinked(reply.reply)) for reply in candidate.replies),
+    )
 
 
 def reports_crash(text: str) -> bool:
@@ -357,7 +382,7 @@ def give_up(issue: Any, applied: Labelling, attempts: int) -> None:
 
 def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str) -> str:
     """Why this labelling is not acted on, or ""."""
-    if not has_write_access(repo, applied.actor):
+    if not (_published_by_bot(issue, applied, bot_login) or has_write_access(repo, applied.actor)):
         return (
             f"The `{AGENT_LABEL}` label was applied by {applied.actor or 'someone'}, who does not have write "
             "access to this repository. A committer applies it."
@@ -374,6 +399,18 @@ def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str)
             "label again."
         )
     return ""
+
+
+def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
+    """Whether the bot published ``issue`` from a private report and labelled it itself.
+
+    Such a report was classed a bug where it was made
+    (:mod:`scripts.agent_fix.promote`), and that stands in for a committer's
+    label. Who wrote an issue and who labelled it are GitHub's word. The
+    marker in its text, which anyone can write, is not enough by itself.
+    """
+    author = str(getattr(getattr(issue, "user", None), "login", "") or "")
+    return applied.actor == bot_login == author and PROMOTED_MARKER in str(getattr(issue, "body", "") or "")
 
 
 def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:
@@ -424,6 +461,7 @@ def issue_request(repo: Any, issue: Any, label_event: int, bot_login: str, *, re
         crash_report=is_crash_report(title), reports_crash=reports_crash(f"{title}\n{body}"),
         decision_approved=decision_approved(repo, issue),
         comments=() if replay else committer_comments(repo, issue, bot_login), replay=replay,
+        promoted=PROMOTED_MARKER in body,
     )
 
 
