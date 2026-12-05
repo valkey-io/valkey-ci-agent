@@ -28,6 +28,7 @@ from scripts.learning.models import (
     Feedback,
     FiledPoint,
     Item,
+    LearningPull,
     Point,
     Reflection,
 )
@@ -62,6 +63,9 @@ def test_the_points_that_ask_for_a_change_are_tried_the_best_supported_first() -
         FiledPoint(CI_FIXES, "open-pr-news", "t", "u", open=True, cited=(_A,), pull_request=True, head="b" * 40),
         FiledPoint(CI_FIXES, "open-pr-nothing-new", "t", "u", open=True, cited=(_A, _B), pull_request=True,
                    head="c" * 40),
+        # Filed after the week's feedback was written: what it does not cite is not news to it.
+        FiledPoint(CI_FIXES, "open-pr-old-news", "t", "u", open=True, pull_request=True, head="d" * 40,
+                   filed_at="2026-11-03T00:00:00Z"),
         FiledPoint(CI_FIXES, "moved-pr", "t", "u", open=True, pull_request=True),
         FiledPoint(CI_FIXES, "an-issue", "t", "u", open=True),
         FiledPoint(CI_FIXES, "closed", "t", "u", open=False, pull_request=True),
@@ -70,16 +74,16 @@ def test_the_points_that_ask_for_a_change_are_tried_the_best_supported_first() -
     reflection = Reflection(since="", collected_at="", points=(
         _point("one-item", evidence=(_C,)),
         _point("a-line", PROPOSE, (_A, _B, _C)),
-        _point("open-pr-news"), _point("open-pr-nothing-new"), _point("moved-pr"), _point("an-issue"),
+        _point("open-pr-news"), _point("open-pr-nothing-new"), _point("open-pr-old-news"), _point("moved-pr"),
+        _point("an-issue"),
         _point("closed"), _point("a-decision", NEEDS_DECISION), _point("a-preference", KEEP),
     ))
 
-    chosen = fix.chosen(collection, reflection, base="a" * 40, limit=3)
+    chosen = fix.chosen(collection, reflection)
 
-    assert [(point.key, base) for point, base in chosen] == [
-        ("a-line", "a" * 40), ("open-pr-news", "b" * 40), ("one-item", "a" * 40),
-    ]
-    assert [point.key for point, _ in fix.chosen(collection, reflection, base="a" * 40, limit=1)] == ["a-line"]
+    # A point never tried comes before one in the open pull request that came back with news, however well
+    # supported; one filed after all its feedback has no news, and is not tried.
+    assert [point.key for point in chosen] == ["a-line", "one-item", "open-pr-news"]
 
 
 def _session(stdout: str, returncode: int = 0) -> AgentRunResult:
@@ -198,6 +202,9 @@ def test_a_change_is_kept_when_its_test_fails_without_it_the_checks_pass_and_the
     (_, edit_prompt), (review, review_prompt) = sessions.prompts
     brief = Path(edit_prompt.split(" has the point")[0].rsplit(" ", 1)[1])
     assert "Committers want 42." in brief.read_text() and "The answer must be 42 (r1)." in brief.read_text()
+    assert "stated it as a rule" not in brief.read_text()
+    assert f"A committer stated it as a rule: {_A}\n" in fix._brief(
+        Point(**{**_point("answer-42").__dict__, "rule": _A}), _COLLECTION)
     diff = Path(review_prompt.split(" is the change")[0].rsplit(" ", 1)[1])
     assert review == "learning_fix_review" and diff.read_text() == attempt.patch
     assert "tests/test_thing.py fail without the change to scripts/ and pass with it" in review_prompt
@@ -255,6 +262,75 @@ def test_a_change_outside_what_the_bot_may_change_is_refused_at_once(
     assert len(sessions.prompts) == 1 and runs == []
 
 
+def test_a_change_to_the_reviews_own_gates_or_one_that_deletes_a_test_is_refused_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str], runs: list[tuple[str, bool]],
+) -> None:
+    gates = _change(test=_FAILS_WITHOUT, **{"scripts/learning/models.py": "CHANGEABLE = ('.github/',)\n",
+                                             "scripts/ai/runtime.py": "x = 1\n"})
+    monkeypatch.setattr(fix, "run_agent", _Sessions([gates]))
+    attempt = _attempt(tmp_path, origin[1])
+    assert attempt.refused == ("It changes scripts/ai/runtime.py, scripts/learning/models.py: the weekly review's own "
+                               "code, and how sessions are run and confined, are a person's to change.")
+
+    def deletes_the_test(repo: Path) -> dict[str, Any]:
+        (repo / "scripts/thing.py").write_text("def answer() -> int:\n    return 42\n", encoding="utf-8")
+        (repo / "tests/test_thing.py").unlink()
+        (repo / "tests/test_other.py").write_text(_TEST + _FAILS_WITHOUT, encoding="utf-8")
+        return {"action": "change", "title": "t", "summary": "s"}
+
+    monkeypatch.setattr(fix, "run_agent", _Sessions([deletes_the_test]))
+    attempt = _attempt(tmp_path / "again", origin[1])
+    assert attempt.refused == "It deletes tests/test_thing.py: a test may be changed, not removed."
+    assert runs == []
+
+
+def test_a_test_that_errors_without_the_change_is_not_one_that_fails_on_the_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str], runs: list[tuple[str, bool]],
+) -> None:
+    """A test that imports a name the change adds fails without it for that reason alone."""
+    imports_the_new_name = _change(thing=_THING.replace("41", "42") + "\n\nANSWER = 42\n",
+                                   test="from scripts.thing import ANSWER\n\n\ndef test_answer():\n    assert ANSWER == 42\n")
+    sessions = _Sessions([imports_the_new_name, _change(test=_FAILS_WITHOUT)])
+    monkeypatch.setattr(fix, "run_agent", sessions)
+
+    attempt = _attempt(tmp_path, origin[1])
+
+    # The error goes back to the session once, with pytest's output; its second change is a test that fails.
+    assert attempt.patch and "test_answer_is_42" in attempt.patch
+    retry = sessions.prompts[1][1]
+    assert "tests/test_thing.py did not fail as a test but errored, in an import or a fixture" in retry
+    assert "ImportError" in retry or "cannot import name" in retry
+    assert fix._failed_as_a_test("F\n1 failed, 2 passed in 0.10s") and not fix._failed_as_a_test("E\n1 error in 0.1s")
+    assert not fix._failed_as_a_test("1 failed, 1 error in 0.1s")
+
+
+def test_a_plain_test_of_a_function_the_change_adds_errors_without_it_in_the_import_and_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str], runs: list[tuple[str, bool]],
+) -> None:
+    """A test of a new function imports it, which is how it fails without the change; a new value is not tested so."""
+    tests_the_new_function = _change(
+        thing=_THING + "\n\ndef twice() -> int:\n    return 2 * answer()\n",
+        test="from scripts.thing import twice\n\n\ndef test_twice():\n    assert twice() == 82\n",
+    )
+    sessions = _Sessions([tests_the_new_function])
+    monkeypatch.setattr(fix, "run_agent", sessions)
+
+    attempt = _attempt(tmp_path, origin[1])
+
+    assert attempt.patch and "+def twice()" in attempt.patch and attempt.refused == ""
+    assert [profile for profile, _ in sessions.prompts] == ["learning_fix_edit", "learning_fix_review"]
+
+    missing = "E   ImportError: cannot import name 'twice' from 'scripts.thing' (/r/scripts/thing.py)\n1 error in 0.1s"
+    assert fix._failed_as_a_test(missing, "+def twice() -> int:\n") and not fix._failed_as_a_test(missing, "+TWICE = 82\n")
+    assert fix._failed_as_a_test(missing.replace("1 error", "1 failed, 1 error"), "+class twice:\n")
+    # Every error must be such an import: a fixture that errors beside one is still an error.
+    assert not fix._failed_as_a_test(missing.replace("1 error", "2 errors"), "+def twice() -> int:\n")
+    assert fix._failed_as_a_test("E   ModuleNotFoundError: No module named 'scripts.twice'\n1 error in 0.1s",
+                                 "--- /dev/null\n+++ b/scripts/twice.py\n")
+    assert not fix._failed_as_a_test("E   ModuleNotFoundError: No module named 'scripts.twice'\n1 error in 0.1s",
+                                     "--- a/scripts/twice.py\n+++ b/scripts/twice.py\n")
+
+
 def test_what_the_sessions_turn_down_is_refused_and_what_breaks_is_tried_again_next_week(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str], runs: list[tuple[str, bool]],
 ) -> None:
@@ -278,25 +354,71 @@ def test_each_attempt_is_saved_as_it_is_made_and_one_that_breaks_does_not_stop_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     reflection = Reflection(since="", collected_at="", points=(
-        _point("breaks", evidence=(_A, _B, _C)), _point("works"), _point("over-the-limit", evidence=(_C,)),
+        _point("breaks", evidence=(_A, _B, _C)), _point("works"), _point("on-top", evidence=(_C,)),
     ))
+    seen: list[tuple[str, str, tuple[str, ...]]] = []
 
-    def attempt(point: Point, _collection: Collection, *, repo: str, base: str, work_dir: Path) -> Attempt:
+    def attempt(point: Point, _collection: Collection, *, repo: str, base: str, work_dir: Path,
+                stacked: tuple[str, ...] = ()) -> Attempt:
         assert work_dir.stat().st_mode & 0o777 == 0o755
+        seen.append((point.key, base, stacked))
         if point.key == "breaks":
             raise OSError("no space left on device")
-        return Attempt(point.workflow, point.key, base, patch="diff")
+        return Attempt(point.workflow, point.key, base, patch=f"diff-{point.key}")
 
     saved: list[int] = []
     monkeypatch.setattr(fix, "attempt", attempt)
 
-    fixes = fix.make_fixes(_COLLECTION, reflection, repo="valkey-io/valkey-ci-agent", base="a" * 40, limit=2,
+    fixes = fix.make_fixes(_COLLECTION, reflection, repo="valkey-io/valkey-ci-agent", base="a" * 40,
                            done=lambda so_far: saved.append(len(so_far.attempts)))
 
     assert [(one.key, one.patch, one.failed) for one in fixes.attempts] == [
-        ("breaks", "", "OSError: no space left on device"), ("works", "diff", ""),
+        ("breaks", "", "OSError: no space left on device"), ("works", "diff-works", ""), ("on-top", "diff-on-top", ""),
     ]
-    assert saved == [1, 2]
+    assert saved == [1, 2, 3]
+    # Each change is made on top of the week's changes that passed before it, and on the open pull request's head.
+    assert seen == [("breaks", "a" * 40, ()), ("works", "a" * 40, ()), ("on-top", "a" * 40, ("diff-works",))]
+    seen.clear()
+    on_pull = Collection(**{**_COLLECTION.__dict__, "pull": LearningPull(number=7, url="u", open=True, head="b" * 40)})
+    fix.make_fixes(on_pull, reflection, repo="valkey-io/valkey-ci-agent", base="a" * 40)
+    assert [base for _, base, _ in seen] == ["b" * 40] * 3
+    seen.clear()
+    merged = Collection(**{**_COLLECTION.__dict__, "pull": LearningPull(number=7, url="u", open=False)})
+    fix.make_fixes(merged, reflection, repo="valkey-io/valkey-ci-agent", base="a" * 40)
+    assert [base for _, base, _ in seen] == ["a" * 40] * 3
+
+
+def test_a_change_is_made_and_checked_on_top_of_the_weeks_earlier_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str], runs: list[tuple[str, bool]],
+) -> None:
+    earlier = "--- /dev/null\n+++ b/scripts/earlier.py\n@@ -0,0 +1 @@\n+EARLIER = 1\n"
+    found: list[bool] = []
+
+    def edit(repo: Path) -> dict[str, Any]:
+        found.append((repo / "scripts/earlier.py").exists())
+        return _change(test=_FAILS_WITHOUT)(repo)
+
+    monkeypatch.setattr(fix, "run_agent", _Sessions([edit]))
+    work = tmp_path / "work"
+    work.mkdir()
+
+    attempt = fix.attempt(_point("answer-42"), _COLLECTION, repo="valkey-io/valkey-ci-agent", base=origin[1],
+                          work_dir=work, stacked=(earlier,))
+
+    # The session saw the earlier change in place; the change is its own only, on the base it was given.
+    assert found == [True] and attempt.base == origin[1]
+    assert "+    return 42" in attempt.patch and "earlier.py" not in attempt.patch
+    assert (attempt.refused, attempt.failed) == ("", "")
+
+
+def test_a_reflection_that_saved_nothing_leaves_no_change_to_make(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.agent_fix.state import load, save
+    save(tmp_path / "collection.json", _COLLECTION)
+    monkeypatch.setattr(fix, "make_fixes", lambda *_args, **_kwargs: pytest.fail("there is nothing to make"))
+
+    assert fix.main(["--collection", str(tmp_path / "collection.json"), "--reflection",
+                     str(tmp_path / "reflection.json"), "--out", str(tmp_path / "fixes.json")]) == 0
+    assert load(tmp_path / "fixes.json", fix.Fixes) == fix.Fixes()
 
 
 @pytest.mark.skipif(not os.environ.get("AGENT_FIX_TEST_USER") or sys.platform != "linux",

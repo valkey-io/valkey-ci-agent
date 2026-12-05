@@ -1,17 +1,17 @@
 name: Learning from Review
 
 # Once a week, reads what committers said and changed on the bot's work in
-# valkey-io over the last LEARNING_WEEKS weeks (12 when unset), finds with
+# valkey-io over the last twelve weeks, finds with
 # Claude what keeps coming back in each workflow and what would have avoided
 # it, makes the change where code can, and reports it (scripts/learning/,
 # docs/learning.md).
 #
 # The collection writes nothing. The rest runs on the schedule only while the
-# LEARNING_PUBLISH repository variable is "true", and a scheduled run then
-# proposes each change as a draft pull request here (at most
-# LEARNING_MAX_FIXES tried a week, else 3), and files the report as an issue,
-# with an issue for each point that needs code and got no change, or needs a
-# decision (at most LEARNING_MAX_ISSUES new ones a week, else 3). A run
+# AGENT_FIX_DISPATCH repository variable is "true", the one switch the
+# agent-fix workflows follow, and a scheduled run then
+# commits each change to the review's one draft pull request here, opening it
+# when none is open, with an issue for each point that needs code and got no
+# change, or needs a decision. The report goes to the run's summary. A run
 # started by hand makes the changes and writes the report to its summary; it
 # publishes only with the switch on and dry_run off.
 on:
@@ -70,7 +70,6 @@ jobs:
         shell: bash
         env:
           TARGET_TOKEN: ${{ steps.org-token.outputs.token }}
-          LEARNING_WEEKS: ${{ vars.LEARNING_WEEKS }}
         run: python -m scripts.learning.collect --out learning/collection.json
 
       - name: Upload the collection
@@ -85,7 +84,7 @@ jobs:
   reflect:
     name: "Find what keeps coming back"
     needs: collect
-    if: github.event_name == 'workflow_dispatch' || vars.LEARNING_PUBLISH == 'true'
+    if: github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true'
     runs-on: ubuntu-latest
     # Five sessions of at most half an hour, each asked again at most once, in one AWS session.
     timeout-minutes: 300
@@ -124,6 +123,8 @@ jobs:
 
       - name: Reflect
         shell: bash
+        # Short of the job's own limit, so that what was found is uploaded before the job is cancelled.
+        timeout-minutes: 280
         run: python -m scripts.learning.reflect --collection learning/collection.json --out learning/reflection.json
 
       - name: Upload the reflection
@@ -185,6 +186,8 @@ jobs:
           path: learning
 
       - name: Download the reflection
+        # A reflect step that saved nothing leaves no artifact: there is then no point to make a change for.
+        continue-on-error: true
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: learning-reflection-${{ github.run_id }}
@@ -205,8 +208,8 @@ jobs:
 
       - name: Make the changes
         shell: bash
-        env:
-          LEARNING_MAX_FIXES: ${{ vars.LEARNING_MAX_FIXES }}
+        # Short of the job's own limit, so that what was made is uploaded before the job is cancelled.
+        timeout-minutes: 280
         run: python -m scripts.learning.fix --collection learning/collection.json --reflection learning/reflection.json --out learning/fixes.json
 
       - name: Upload the changes
@@ -244,7 +247,7 @@ jobs:
     env:
       # A scheduled run has no inputs and files for real. One started by
       # hand files only with the switch on and dry_run off.
-      PUBLISH: ${{ vars.LEARNING_PUBLISH == 'true' && (github.event_name == 'schedule' || inputs.dry_run == false) }}
+      PUBLISH: ${{ vars.AGENT_FIX_DISPATCH == 'true' && (github.event_name == 'schedule' || inputs.dry_run == false) }}
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -262,6 +265,8 @@ jobs:
           path: learning
 
       - name: Download the reflection
+        # A reflect step that saved nothing leaves no artifact: there is then no point to make a change for.
+        continue-on-error: true
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: learning-reflection-${{ github.run_id }}
@@ -284,9 +289,9 @@ jobs:
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
           owner: valkey-io
           repositories: valkey-ci-agent
-          # Push each change to its own branch and propose it as a pull
-          # request, file the week's report and its points, and add to points
-          # already filed. Not workflows: a change to .github/ is refused.
+          # Push the week's changes to the review's branch and open or add to
+          # its pull request, file the week's points, and add to points already
+          # filed. Not workflows: a change to .github/ is refused.
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
@@ -296,11 +301,12 @@ jobs:
         shell: bash
         env:
           AGENT_TOKEN: ${{ steps.agent-token.outputs.token }}
-          LEARNING_MAX_ISSUES: ${{ vars.LEARNING_MAX_ISSUES }}
+          # How the fix step ended: a point it never reached is not filed as an issue, it waits for next week.
+          FIX_RESULT: ${{ needs.fix.result }}
         run: |
           set -euo pipefail
           args=(--collection learning/collection.json --reflection learning/reflection.json
-                --fixes learning/fixes.json --out learning/filed.json)
+                --fixes learning/fixes.json --fix-result "${FIX_RESULT}" --out learning/filed.json)
           if [[ "${PUBLISH}" == "true" ]]; then
             args+=(--publish)
           fi

@@ -62,7 +62,7 @@ and [Release automation](docs/release-automation.md).
 said and changed on its work, and finds with Claude what keeps coming back in
 each workflow and what would have avoided it. Where that is a change to its
 code or instructions, it makes the change, checks it with a test that fails
-without it, and proposes it as a draft pull request; a question for the
+without it, and adds it to its one draft pull request; a question for the
 maintainers is filed as an issue. A maintainer decides on each. See
 [Learning from review](docs/learning.md).
 
@@ -92,7 +92,8 @@ do want something:
 ## Why it is safe to leave running
 
 The agent only ever writes to its own branches: `backport/...`,
-`agent/backport/...`, `agent/fix/...` and `agent/release-cut/...`. It opens
+`agent/backport/...`, `agent/fix/...`, `agent/release-cut/...` and
+`agent/learning/weekly`. It opens
 pull requests from those branches and leaves the merge to a maintainer. It
 never pushes to a release branch and never rewrites a backport branch that has
 already been published.

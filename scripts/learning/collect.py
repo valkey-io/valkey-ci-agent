@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterable
 from github import Auth, Github, GithubException
 
 from scripts.agent_fix.labelled import committer_check
-from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX, ORG, number_from_env
+from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX, ORG
 from scripts.agent_fix.state import save
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
@@ -40,6 +40,7 @@ from scripts.common.logging_utils import configure_logging
 from scripts.learning.models import (
     BACKPORTS,
     CI_FIXES,
+    LEARNING_BRANCH,
     RELEASE_NOTES,
     SOFTWARE_FACTORY,
     TEST_FAILURES,
@@ -48,7 +49,7 @@ from scripts.learning.models import (
     Feedback,
     FiledPoint,
     Item,
-    point_branch,
+    LearningPull,
     slug,
 )
 from scripts.release_notes.release_cut import PREP_BRANCH_PREFIX
@@ -56,10 +57,8 @@ from scripts.release_notes.review import ReviewRefused, list_review_threads
 
 logger = logging.getLogger(__name__)
 
-# How many weeks back the review reads, unless the LEARNING_WEEKS repository variable says otherwise: a point
-# that keeps coming back takes more than a week to show.
+# How many weeks back the review reads: a point that keeps coming back takes more than a week to show.
 WEEKS = 12
-WEEKS_ENV = "LEARNING_WEEKS"
 
 # A comment is kept whole up to this, and cut to it beyond.
 _TEXT_CHARS = 4_000
@@ -95,11 +94,17 @@ _MARKERS = {
 }
 # A backport's result on its source pull request, from before those comments carried a marker.
 _UNMARKED_BACKPORT_RE = re.compile(r"^(Backport skipped: |Backport failed: |## Backport Result\n)")
-# The marker on an issue that files a point: which workflow it is about, and the point's key.
+# The marker on an issue that files a point, and on each point's section of the review's pull request: which
+# workflow it is about, and the point's key.
 POINT_MARKER_NAMESPACE = "valkey-ci-agent:learning"
 POINT_MARKER_RE = re.compile(
     rf"<!-- {re.escape(POINT_MARKER_NAMESPACE)}:(?P<workflow>[a-z-]+):(?P<key>[a-z0-9-]+) -->"
 )
+# The marker on the review's pull request itself; a point's section of it is headed by the point's title and
+# says the week the point was added in.
+PULL_MARKER = f"<!-- {POINT_MARKER_NAMESPACE}:pull-request -->"
+_HEADING_RE = re.compile(r"^### (?P<title>.+)$", re.MULTILINE)
+_ADDED_RE = re.compile(r"Added in the week of (?P<week>\d{4}-\d{2}-\d{2})(?: by commit (?P<commit>[0-9a-f]+))?")
 _LINK_RE = re.compile(r"https://github\.com/[^\s)>\]]+")
 _MERGE_SUBJECT_RE = re.compile(r"^Merge (branch|remote-tracking branch|pull request) ")
 # Who commits what a person changes on GitHub's own pages.
@@ -125,7 +130,7 @@ query($owner: String!, $name: String!, $number: Int!) {
         %(comments)s
         reviews(last: 100) {
           pageInfo { hasPreviousPage }
-          nodes { url body state submittedAt author { __typename login } }
+          nodes { url body state submittedAt author { __typename login } comments { totalCount } }
         }
         commits(last: 100) {
           pageInfo { hasPreviousPage }
@@ -153,21 +158,23 @@ def bot_logins() -> frozenset[str]:
 def search_items(gh: Any, since: str) -> list[Any]:
     """Every issue and pull request in the organization the bot opened or wrote on, changed since ``since``.
 
-    GitHub's search names an App ``app/<slug>``. An item it both opened and
-    commented on is found once.
+    GitHub's search names an App ``app/<slug>``, and refuses some tokens a
+    query that says neither ``is:issue`` nor ``is:pull-request``: each query
+    is made once for each. An item found more than once is kept once.
     """
     found: dict[str, Any] = {}
     for query in (
         f"org:{ORG} author:app/{APP_LOGIN} updated:>={since}",
         f"org:{ORG} commenter:app/{APP_LOGIN} -author:app/{APP_LOGIN} updated:>={since}",
     ):
-        results = retry_github_call(
-            lambda: list(gh.search_issues(query, sort="updated", order="desc")),
-            retries=3,
-            description=f"search {query}",
-        )
-        for issue in results:
-            found.setdefault(str(issue.html_url), issue)
+        for kind in ("is:issue", "is:pull-request"):
+            results = retry_github_call(
+                lambda: list(gh.search_issues(f"{kind} {query}", sort="updated", order="desc")),
+                retries=3,
+                description=f"search {kind} {query}",
+            )
+            for issue in results:
+                found.setdefault(str(issue.html_url), issue)
     return list(found.values())
 
 
@@ -193,46 +200,70 @@ def workflow_of(branch: str, bot_texts: Iterable[str]) -> str:
     return ""
 
 
-def filed_points(gh: Any, agent_repo: str) -> tuple[FiledPoint, ...]:
-    """Every point the bot filed in ``agent_repo``, as an issue or a pull request, open or closed, however long ago.
+def filed_points(gh: Any, agent_repo: str) -> tuple[tuple[FiledPoint, ...], LearningPull | None]:
+    """Every point the bot filed in ``agent_repo``, open or closed, however long ago, and the review's pull request.
 
-    Each is found by the marker on an issue or pull request the bot opened,
-    with every link its body and comments cite: the feedback it already
-    has. One anyone else opened with a copied marker is not one of them. An
-    open pull request's head is kept only while it is the point's own branch
-    here, which is the one a new commit for the point may go on.
+    A point is found by its marker on an issue the bot opened, or on its
+    section of a pull request the bot opened with :data:`PULL_MARKER`, with
+    every link the body and comments cite, the feedback it already has, and
+    when it was filed: the issue's opening, or the week its section says it
+    was added in. One anyone else opened with a copied marker is not one of
+    them. The pull request is the last such one the bot opened; its head is
+    kept while it is open and from :data:`~scripts.learning.models.LEARNING_BRANCH`
+    here, which is what a new commit may go on.
     """
     repo = retry_github_call(lambda: gh.get_repo(agent_repo), retries=2, description=f"get {agent_repo}")
     issues = retry_github_call(
         lambda: list(repo.get_issues(state="all", creator=f"{APP_LOGIN}[bot]")), retries=3, description="list issues",
     )
     workflows = {slug(workflow): workflow for workflow in WORKFLOWS}
-    points = []
+    points: list[FiledPoint] = []
+    pull: LearningPull | None = None
     for issue in issues:
         body = str(issue.body or "")
-        match = POINT_MARKER_RE.search(body)
-        if not match or match.group("workflow") not in workflows:
+        # The points' markers, not the publisher's own (occurrences, last-key) beside them, wherever each sits.
+        matches = [m for m in POINT_MARKER_RE.finditer(body) if m.group("workflow") in workflows]
+        # As issue_dedup reads it: the ``pull_request`` attribute would fetch the issue again.
+        is_pull_request = "pull_request" in issue._rawData
+        is_learning_pull = is_pull_request and PULL_MARKER in body
+        if not matches and not is_learning_pull:
             continue
-        workflow, key = workflows[match.group("workflow")], match.group("key")
         comments = retry_github_call(
             lambda: [str(comment.body or "") for comment in issue.get_comments()],
             retries=3, description=f"list comments on #{issue.number}",
         )
-        # As issue_dedup reads it: the ``pull_request`` attribute would fetch the issue again.
-        is_pull_request, head = "pull_request" in issue._rawData, ""
-        if is_pull_request and issue.state == "open":
-            pull = retry_github_call(
+        head = ""
+        if is_learning_pull and issue.state == "open":
+            found = retry_github_call(
                 lambda: repo.get_pull(issue.number), retries=3, description=f"get pull request #{issue.number}",
             )
-            if pull.head.repo is not None and pull.head.repo.full_name == agent_repo \
-                    and pull.head.ref == point_branch(workflow, key):
-                head = str(pull.head.sha)
-        points.append(FiledPoint(
-            workflow=workflow, key=key, title=str(issue.title), url=str(issue.html_url), open=issue.state == "open",
-            cited=tuple(sorted({link for text in [body, *comments] for link in _LINK_RE.findall(text)})),
-            number=int(issue.number), pull_request=is_pull_request, head=head,
-        ))
-    return tuple(points)
+            if found.head.repo is not None and found.head.repo.full_name == agent_repo \
+                    and found.head.ref == LEARNING_BRANCH:
+                head = str(found.head.sha)
+        if is_learning_pull and (pull is None or issue.number > pull.number):
+            pull = LearningPull(number=int(issue.number), url=str(issue.html_url), open=issue.state == "open",
+                                head=head)
+        # As the feedback's times read: GitHub's, to the second, in UTC.
+        opened = issue.created_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        sections = matches if is_learning_pull else matches[:1]
+        for index, match in enumerate(sections):
+            title, filed_at, commit = str(issue.title), opened, ""
+            if is_learning_pull:
+                # The point's section is headed by its title, and runs from its marker to the next point's; the
+                # week it was added in and the commit that added it are in it.
+                headings = [m for m in _HEADING_RE.finditer(body, 0, match.start())]
+                end = sections[index + 1].start() if index + 1 < len(sections) else len(body)
+                added = _ADDED_RE.search(body, match.end(), end)
+                title = headings[-1].group("title").strip() if headings else title
+                filed_at = added.group("week") if added else opened
+                commit = (added.group("commit") or "") if added else ""
+            points.append(FiledPoint(
+                workflow=workflows[match.group("workflow")], key=match.group("key"), title=title,
+                url=str(issue.html_url), open=issue.state == "open",
+                cited=tuple(sorted({link for text in [body, *comments] for link in _LINK_RE.findall(text)})),
+                number=int(issue.number), pull_request=is_pull_request, head=head, filed_at=filed_at, commit=commit,
+            ))
+    return tuple(points), pull
 
 
 def collect(
@@ -263,9 +294,9 @@ def collect(
         "Collected %d item(s) since %s (%d with something unread), left out %d of other workflows",
         len(items), since, sum(1 for item in items if item.unread), left_out,
     )
+    filed, pull = filed_points(gh, agent_repo) if agent_repo else ((), None)
     return Collection(
-        since=since, collected_at=now.isoformat(), items=tuple(items), left_out=left_out,
-        filed=filed_points(gh, agent_repo) if agent_repo else (),
+        since=since, collected_at=now.isoformat(), items=tuple(items), left_out=left_out, filed=filed, pull=pull,
     )
 
 
@@ -346,9 +377,12 @@ def read_items(
         said += [
             (_login(review["author"]), _feedback("review", review, review["submittedAt"], state=str(review["state"])))
             for review in reviews["nodes"]
-            # A pending review is a draft only its author sees; a comment-only review with no text says nothing.
+            # A pending review is a draft only its author sees. A review with no text says nothing of its own: it is
+            # kept only as the verdict over its comments, not as a comment-only review, nor as a plain approval or
+            # request with no comments, whose item's outcome tells how it ended.
             if _is_person(review["author"], bots) and review["state"] != "PENDING"
-            and (str(review["body"] or "").strip() or review["state"] != "COMMENTED")
+            and (str(review["body"] or "").strip()
+                 or (review["state"] != "COMMENTED" and review["comments"]["totalCount"]))
         ]
         said += _review_comments(gql, repo_full_name, number, str(node["url"]), bots, unread)
         commits = node["commits"]
@@ -517,12 +551,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="where to write the collection, as JSON")
     args = parser.parse_args(argv)
     configure_logging()
-    weeks = number_from_env(WEEKS_ENV, WEEKS)
-    if weeks < 1:
-        parser.error(f"{WEEKS_ENV} must be at least 1")
     token = os.environ["TARGET_TOKEN"]
     collection = collect(
-        Github(auth=Auth.Token(token)), GitHubGraphQLClient(token), now=datetime.now(timezone.utc), weeks=weeks,
+        Github(auth=Auth.Token(token)), GitHubGraphQLClient(token), now=datetime.now(timezone.utc), weeks=WEEKS,
         agent_repo=os.environ.get("GITHUB_REPOSITORY", ""),
     )
     save(args.out, collection)

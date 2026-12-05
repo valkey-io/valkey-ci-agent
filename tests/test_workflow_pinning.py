@@ -53,6 +53,33 @@ def test_automation_yaml_files_parse():
         assert yaml.safe_load(path.read_text(encoding="utf-8")) is not None
 
 
+# A key GitHub reads as a mapping or a sequence; left with no value (`env:` and
+# nothing under it) GitHub refuses the whole workflow file at parse, and the
+# only way to learn that is a run that never starts.
+_STRUCTURAL_KEYS = {"env", "with", "inputs", "outputs", "secrets", "permissions", "defaults", "jobs", "steps"}
+
+
+def _null_structural_keys(node, trail=""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            here = f"{trail}.{key}" if trail else str(key)
+            if key in _STRUCTURAL_KEYS and value is None:
+                yield here
+            yield from _null_structural_keys(value, here)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _null_structural_keys(value, f"{trail}[{index}]")
+
+
+def test_no_structural_key_is_left_without_a_value():
+    offenders = []
+    for path in _workflow_files():
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        offenders.extend(f"{path}: {key}" for key in _null_structural_keys(workflow))
+
+    assert offenders == []
+
+
 def test_external_actions_are_pinned_to_shas():
     offenders = []
     for path in _automation_yaml_files():
@@ -367,6 +394,22 @@ def test_agent_fix_issue_runs_are_named_for_the_dispatcher():
     without = name.replace("${{ inputs.run_id && format(' (run {0})', inputs.run_id) || '' }}", "")
     assert RUN_NAME.match(with_run).group("issue", "run") == ("123", "456")
     assert RUN_NAME.match(without).group("issue", "run") == ("123", None)
+
+
+def test_the_weekly_review_publishes_only_while_the_one_dispatch_switch_is_on():
+    """The learning run follows AGENT_FIX_DISPATCH like the other agent-fix workflows; it has no switch of its own."""
+    text = Path(".github/workflows/learning.yml").read_text(encoding="utf-8")
+    workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    assert workflow["on"]["schedule"] == [{"cron": "17 5 * * 1"}]
+    # A scheduled run reflects and fixes only with the switch on; one started by hand does either way.
+    assert workflow["jobs"]["reflect"]["if"] == (
+        "github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true'"
+    )
+    # It publishes only with the switch on: on the schedule as is, by hand only with dry_run off.
+    assert workflow["jobs"]["report"]["env"]["PUBLISH"] == (
+        "${{ vars.AGENT_FIX_DISPATCH == 'true' && (github.event_name == 'schedule' || inputs.dry_run == false) }}"
+    )
+    assert "LEARNING_PUBLISH" not in text
 
 
 # --- agent-fix-run.yml: every fix is plan -> fix -> [plan-upstream -> fix-upstream] -> publish,
