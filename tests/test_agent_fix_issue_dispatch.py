@@ -48,10 +48,10 @@ def _workflow(*runs, failed=()):
     return SimpleNamespace(get_runs=get_runs)
 
 
-def _dispatch(listed, workflow, *, max_runs=3):
+def _dispatch(listed, workflow, *, max_runs=3, other=None):
     dispatched = []
     decisions = issue_dispatch.dispatch_issues(
-        SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow,
+        SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow, other=other or _workflow(),
         repo_full_name="o/r", bot_login=_BOT, max_runs=max_runs,
         dispatch=lambda issue, run_id: dispatched.append(issue),
     )
@@ -87,11 +87,29 @@ def test_nothing_is_listed_when_the_cap_is_already_reached():
         raise AssertionError("listed issues with no free run")
 
     decisions = issue_dispatch.dispatch_issues(
-        SimpleNamespace(get_issues=unlisted), _workflow(("in_progress", "Agent fix CI issue #9")),
+        SimpleNamespace(get_issues=unlisted), _workflow(("in_progress", "Agent fix CI issue #9")), other=_workflow(),
         repo_full_name="o/r", bot_login=_BOT, max_runs=1, dispatch=lambda _n, _r: None,
     )
 
     assert decisions == []
+
+
+def test_the_two_queues_share_the_bound_on_runs_at_once():
+    """Both queues' runs hold runners from the one pool: the other queue's live runs count, its finished ones not."""
+    labelled_runs = _workflow(("in_progress", "Agent fix issue #20 (label 500)"), ("queued", "Agent fix issue #21 (label 501)"),
+                              ("completed", "Agent fix issue #22 (label 502)"))
+    detector_runs = _workflow(("queued", "Agent fix CI issue #9"), ("completed", "Agent fix CI issue #8"))
+
+    dispatched, _skipped = _dispatch([_detector_issue(n) for n in (8, 7, 6)], detector_runs, max_runs=4, other=labelled_runs)
+    assert dispatched == [8]  # one detector run and two labelled runs are active: one of four is free
+
+    def unlisted(**_kwargs):
+        raise AssertionError("listed issues with no free run")
+
+    assert issue_dispatch.dispatch_labelled(
+        SimpleNamespace(get_issues=unlisted), labelled_runs, other=detector_runs, bot_login=_BOT, max_runs=3,
+        dispatch=lambda *_args: None,
+    ) == []
 
 
 def test_issues_that_need_no_run_are_skipped_with_their_reason():
@@ -139,7 +157,7 @@ def test_a_failed_attempt_posts_nothing_and_its_failed_run_counts_instead():
 
     seen = []
     issue_dispatch.dispatch_issues(
-        SimpleNamespace(get_issues=lambda **_kwargs: [issue]), _workflow(),
+        SimpleNamespace(get_issues=lambda **_kwargs: [issue]), _workflow(), other=_workflow(),
         repo_full_name="o/r", bot_login=_BOT, max_runs=3,
         dispatch=lambda number, run_id: seen.append((number, run_id)),
     )
@@ -193,12 +211,11 @@ def _labelled_issue(number, *, title="[BUG] wrong reply", event=500):
     return issue
 
 
-def _dispatch_labelled(listed, workflow, monkeypatch, *, max_runs=3, publish="", held="", dry_run=False):
-    monkeypatch.setenv(labelled.PUBLICATION_ENV, publish)
-    monkeypatch.setattr(labelled, "hold_reason", lambda _repo, _bot: held)
+def _dispatch_labelled(listed, workflow, monkeypatch, *, max_runs=3, dry_run=False):
     dispatched = []
     decisions = issue_dispatch.dispatch_labelled(
-        SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow, bot_login=_BOT, max_runs=max_runs,
+        SimpleNamespace(get_issues=lambda **_kwargs: listed), workflow, other=_workflow(), bot_login=_BOT,
+        max_runs=max_runs,
         dispatch=lambda issue, label, attempt: dispatched.append((issue, label, attempt)), dry_run=dry_run,
     )
     return dispatched, {d.issue: d.reason for d in decisions if d.action != "dispatched"}
@@ -221,7 +238,8 @@ def test_no_labelled_issue_is_listed_when_the_cap_is_already_reached(monkeypatch
 
     workflow = _workflow(("queued", "Agent fix issue #9 (label 500)"))
     decisions = issue_dispatch.dispatch_labelled(
-        SimpleNamespace(get_issues=unlisted), workflow, bot_login=_BOT, max_runs=1, dispatch=lambda *_args: None,
+        SimpleNamespace(get_issues=unlisted), workflow, other=_workflow(), bot_login=_BOT, max_runs=1,
+        dispatch=lambda *_args: None,
     )
 
     assert decisions == []
@@ -258,36 +276,11 @@ def test_a_dry_run_tells_no_issue_its_attempts_are_used_up(monkeypatch):
     assert issue.comments == [] and issue.removed == []
 
 
-def test_labelled_issues_wait_while_no_more_pull_requests_may_be_opened(monkeypatch):
-    listed = [_labelled_issue(7), _labelled_issue(6)]
-    held = "5 of the bot's pull requests for labelled issues are open (the most is 5)"
-
-    dispatched, skipped = _dispatch_labelled(listed, _workflow(), monkeypatch, publish="draft-pr", held=held)
-
-    assert dispatched == [] and skipped == {7: held, 6: held}
-    # A change posted as a comment opens no pull request, so nothing holds it.
-    assert _dispatch_labelled(listed, _workflow(), monkeypatch, held=held)[0] == [(7, 500, 1), (6, 500, 1)]
-    assert _dispatch_labelled(listed, _workflow(), monkeypatch, publish="draft-pr")[0] == [(7, 500, 1), (6, 500, 1)]
-
-
-def test_a_labelling_whose_attempts_are_used_up_is_told_while_publication_is_held(monkeypatch):
-    """A hold lasts until a pull request merges or someone looks: the label must not stay on that long, unanswered."""
-    failed = ["Agent fix issue #7 (label 500)"] * MAX_FAILED_ATTEMPTS
-    given_up, waiting = _labelled_issue(7), _labelled_issue(6)
-    held = "5 of the bot's pull requests for labelled issues are open (the most is 5)"
-
-    dispatched, skipped = _dispatch_labelled(
-        [given_up, waiting], _workflow(failed=failed), monkeypatch, publish="draft-pr", held=held,
-    )
-
-    assert dispatched == [] and skipped[6] == held
-    assert len(given_up.comments) == 1 and given_up.removed == [AGENT_LABEL] and waiting.comments == []
-
-
 def test_the_dispatcher_starts_the_labelled_workflow_with_inputs_it_declares(monkeypatch):
     started = []
     workflow = SimpleNamespace(create_dispatch=lambda ref, inputs: started.append((ref, inputs)) or True)
-    agent_repo = SimpleNamespace(get_workflow=lambda name: {issue_dispatch.LABELLED_WORKFLOW: workflow}[name])
+    workflows = {issue_dispatch.LABELLED_WORKFLOW: workflow, issue_dispatch.WORKFLOW: _workflow()}
+    agent_repo = SimpleNamespace(get_workflow=workflows.__getitem__)
     repos = {"valkey-io/valkey": SimpleNamespace(), "valkey-io/valkey-ci-agent": agent_repo}
     monkeypatch.setattr(issue_dispatch, "Github", lambda **_kwargs: SimpleNamespace(get_repo=repos.__getitem__))
     monkeypatch.setattr(
@@ -342,12 +335,22 @@ def test_a_run_started_by_hand_waits_while_as_many_started_before_it_are_active(
         (10, "in_progress", 1), (11, "queued", 2), (12, "completed", 3), (20, "in_progress", 4), (30, "queued", 5),
     )
 
+    none = SimpleNamespace(get_runs=lambda **_kwargs: [])
+
     # Of the runs started at once, the first ones go on: those after this one do not count, nor finished ones.
-    assert issue_dispatch.deferral(workflow, max_runs=2, run_id=20) == (
-        "2 agent-fix-labelled.yml runs started before this one are active (the most is 2)"
+    assert issue_dispatch.deferral(workflow, none, max_runs=2, run_id=20) == (
+        "2 fix runs started before this one are active (the most is 2)"
     )
-    assert issue_dispatch.deferral(workflow, max_runs=3, run_id=20) == ""
-    assert issue_dispatch.deferral(workflow, max_runs=2, run_id=11) == ""
+    assert issue_dispatch.deferral(workflow, none, max_runs=3, run_id=20) == ""
+    assert issue_dispatch.deferral(workflow, none, max_runs=2, run_id=11) == ""
+    # A detector run started before it holds a runner from the same pool.
+    detector = SimpleNamespace(get_runs=lambda **_kwargs: [
+        SimpleNamespace(id=15, status="in_progress", display_title="Agent fix CI issue #9"),
+    ])
+    assert issue_dispatch.deferral(workflow, detector, max_runs=3, run_id=20) == (
+        "3 fix runs started before this one are active (the most is 3)"
+    )
+    assert issue_dispatch.deferral(workflow, detector, max_runs=2, run_id=11) == ""
 
 
 def _main_env(monkeypatch, passes, dispatcher_runs=()):
@@ -360,7 +363,8 @@ def _main_env(monkeypatch, passes, dispatcher_runs=()):
         get_runs=lambda: list(dispatcher_runs),
         create_dispatch=lambda ref, inputs: queued.append((ref, inputs)) or True,
     )
-    workflows = {issue_dispatch.DISPATCH_WORKFLOW: dispatcher, issue_dispatch.LABELLED_WORKFLOW: None}
+    workflows = {issue_dispatch.DISPATCH_WORKFLOW: dispatcher, issue_dispatch.LABELLED_WORKFLOW: None,
+                 issue_dispatch.WORKFLOW: None}
     repos = {
         "valkey-io/valkey": SimpleNamespace(),
         "valkey-io/valkey-ci-agent": SimpleNamespace(get_workflow=workflows.__getitem__),
@@ -412,6 +416,20 @@ def test_a_run_started_by_hand_reads_the_labelled_issues_once(monkeypatch, capsy
     assert [d["issue"] for d in json.loads(capsys.readouterr().out)] == [7]
     # It reads once and ends: nothing follows it.
     assert queued == []
+
+
+def test_a_run_not_told_a_bound_keeps_to_the_constant(monkeypatch, capsys):
+    """The scheduled dispatchers pass ``--max-runs`` only when the ``max_runs`` input is set: without it, ``MAX_RUNS``."""
+    _main_env(monkeypatch, [[]])
+    monkeypatch.delenv(issue_dispatch.POLL_INTERVAL_ENV, raising=False)
+    monkeypatch.delenv(issue_dispatch.POLL_DURATION_ENV, raising=False)
+    asked = {}
+    monkeypatch.setattr(issue_dispatch, "dispatch_labelled", lambda *_args, **kwargs: asked.update(kwargs) or [])
+
+    issue_dispatch.main(["--repo", "valkey-io/valkey", "--queue", "labelled"])
+
+    assert asked["max_runs"] == issue_dispatch.MAX_RUNS == 10
+    assert json.loads(capsys.readouterr().out) == []
 
 
 @pytest.mark.parametrize(("runs", "queues"), [

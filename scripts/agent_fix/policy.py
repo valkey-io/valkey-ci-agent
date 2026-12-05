@@ -120,14 +120,6 @@ def is_own_repo(head_repo: str, base_repo: str) -> bool:
     return head_repo == base_repo or bool(head_repo) and head_repo == push_repo()
 
 
-def number_from_env(variable: str, default: int) -> int:
-    """The number the environment variable ``variable`` holds, ``default`` when it is unset."""
-    value = os.environ.get(variable, "").strip()
-    if value and not value.isdigit():
-        raise ValueError(f"{variable} must be a number, not {value!r}")
-    return int(value) if value else default
-
-
 def allows_ci_changes(task: FixTask) -> bool:
     """Whether ``task``'s fix may change ``.github/``.
 

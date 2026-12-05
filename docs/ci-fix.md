@@ -230,17 +230,22 @@ Patches suggested on contributor PRs are reviewed but not run.
 
 When the Test Failure Detector files an issue, the bot can attempt a fix. You
 can start it for one issue with the **Agent Fix CI Issues** workflow. An hourly
-dispatcher also starts it for every open detector issue that is eligible.
-Setting the repository variable `AGENT_FIX_CI_ISSUES_AUTO_DISPATCH` to `false`
-turns the dispatcher off.
+dispatcher also starts it for every open detector issue that is eligible,
+while the repository variable `AGENT_FIX_DISPATCH` is `true`: the one switch
+for everything the bot does on its own schedule, labelled issues and detector
+issues alike. To stop this queue alone, disable the **Agent Fix CI Issue
+Dispatch** workflow in the Actions tab.
 
 An issue is eligible when it is open, unassigned and no open PR says it
 closes or addresses it (`Fixes #1234`, also as one of a list; a PR that only
 mentions the issue doesn't count),
 and when the bot hasn't already posted a fix, declined, or failed twice for
 the failure it currently records. A newer failure makes the issue
-eligible again. At most two of these fixes run at once, which
-`AGENT_FIX_CI_ISSUES_MAX_RUNS` can change. Right before starting, the bot checks
+eligible again. At most ten fix runs are active at once, these and the ones
+for [labelled issues](labelled-issues.md) together, since both hold runners
+from the one pool (`MAX_RUNS` in `scripts/agent_fix/issue_dispatch.py`; the
+workflow's `max_runs` input sets another number for one run). Right before
+starting, the bot checks
 again that it hasn't already reported on that failure, so a dispatch that is
 retried can never post a second patch.
 
@@ -249,15 +254,14 @@ normally `unstable`, using the original log and commit as evidence. Only the
 issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
-By default the bot posts the tested patch on the issue, together with the root
-cause and what it checked. Nothing is pushed and no PR is opened. A maintainer
-can apply the patch or ignore it, and the issue isn't tried again until the
-test fails again. If the test fails again while a fix is being prepared, the
-fix is still posted, and it covers that newer failure too.
+The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
+draft PR that says `Fixes #<issue>`, with the root cause and what it checked.
+The issue isn't tried again until the test fails again. If the test fails
+again while a fix is being prepared, the fix is still published, and it covers
+that newer failure too. A patch the bot could not run here is never pushed: it
+is posted on the issue instead, for a maintainer to apply or ignore.
 
-If `AGENT_FIX_CI_ISSUES_PUBLISH` is set to `draft-pr`, the bot instead pushes a
-branch named `agent/fix/ci-issue-<issue>-<run>` and opens a draft PR that says
-`Fixes #<issue>`. One test file often has several open issues, so if the patch
+One test file often has several open issues, so if the patch
 touches the test of another open detector issue, the bot runs that test as
 well and mentions the issue in the PR, without closing it. Once the draft's
 CI is green, the hourly upkeep of the bot's pull requests marks it ready for
@@ -421,10 +425,7 @@ behaviour can be adjusted with these repository variables:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AGENT_FIX_CI_ISSUES_AUTO_DISPATCH` | unset | Set to `false` to stop the hourly dispatcher from starting fixes for detector issues. |
-| `AGENT_FIX_CI_ISSUES_MAX_RUNS` | `2` | How many detector issue fixes can run at once. |
-| `AGENT_FIX_CI_ISSUES_PUBLISH` | `comment` | `comment` posts the patch on the issue; `draft-pr` opens a draft PR. |
-| `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | `3` | How many of the bot's fixes into `unstable` can be open at once. While that many are open, a sweep's CI failures wait. |
+| `AGENT_FIX_DISPATCH` | unset | Set to `true` for the hourly dispatcher to start fixes for detector issues: the same switch as for [labelled issues](labelled-issues.md#configuration). |
 | `CI_AGENT_CLAUDE_MODEL` | unset | Use a different model, for example `opus`. |
 
 Fix branches were under `agent/ci-fix/` before the bot's code was renamed from

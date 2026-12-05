@@ -34,7 +34,6 @@ from dataclasses import dataclass, replace
 from itertools import islice
 from typing import Any
 
-from scripts.agent_fix import upstream
 from scripts.agent_fix.comment import render_ci_sweep_fix, render_result
 from scripts.agent_fix.github_runs import (
     FailedJob,
@@ -366,18 +365,10 @@ def plan_request(
     upstream_branch = ""
     if fix_branch:
         # A sweep's own fix that applies to the default branch is a pull
-        # request into it (scripts/agent_fix/upstream.py). While the bot has as
-        # many of those open as it may, the sweep's failures wait.
+        # request into it (scripts/agent_fix/upstream.py).
         upstream_branch = str(retry_github_call(
             lambda: gh.get_repo(repo_entry.repo).default_branch, retries=2, description=f"get {repo_entry.repo}",
         ))
-        if upstream.cap_reached(gh, repo_entry.repo, upstream_branch):
-            return {
-                "repo": repo_entry.repo,
-                "branch": target_branch,
-                "action": "skipped",
-                "reason": "upstream-pr-cap-reached",
-            }
     run_attempt = int(getattr(target.run, "run_attempt", 1) or 1)
     job_name, described = selected_job.name, f"the failure in job `{selected_job.name}`"
     if target.release_run:

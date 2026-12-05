@@ -4,9 +4,9 @@ A committer can hand a Valkey issue to the bot by putting the
 `needs-agent-fix` label on it. The bot writes a test that shows the bug, or
 that encodes the behaviour a small feature should have, checks that the test
 fails on `unstable`, and then makes the change that passes it. What comes back
-is one comment on the issue: the change as a patch, or a draft pull request
-that carries it, or the reason there is none. A committer reviews and merges.
-The bot never merges.
+is one comment on the issue: a draft pull request that carries the change (a
+patch, when the change could not be run here), or the reason there is none. A
+committer reviews and merges. The bot never merges.
 
 This is the general case of what the bot does: it makes a change from
 evidence, checks it, has it reviewed and proposes it. A [CI fix](ci-fix.md)
@@ -61,11 +61,12 @@ the bot produces is public.
 
 Some reports reach the project in private, in `valkey-io/valkey-security`. One
 that is labelled `impact:bug` there is a defect and not a vulnerability, and
-belongs in public. Once a day the bot publishes some of them, oldest first,
-each as an issue in the `valkey-io` repository its `repo:` label names
+belongs in public. Once a day the bot publishes every one that is ready, oldest
+first, each as an issue in the `valkey-io` repository its `repo:` label names
 (`scripts/agent_fix/promote.py`). A label can name no repository outside
 `valkey-io`. A report for a repository the bot's App cannot open issues in
-stays where it is until it can.
+stays where it is until it can, and so does one whose labels name two
+repositories, until a person takes one off.
 
 An issue published in `valkey-io/valkey` has `needs-agent-fix` already on it.
 The label is the bot's own here: the report was classed a bug where it was
@@ -85,16 +86,22 @@ letter), already names a public issue or pull request, or holds what looks like
 a credential.
 
 The public issue has the report's title and text without what belongs to the
-private repository: who reported it, mail addresses, the lines about the
-archive and the files it came with, links into the private repository, and
-its references to other private reports. The report's comments are not
-published. The report gets a comment with the public issue's number, and is
-never published twice.
+private repository: who reported it (the usual lines, and a whole section
+headed by it), mail addresses, the lines about the archive and the files it
+came with, and the lines that name the private repository, on any host;
+`(line removed)` or `(section removed)` stands where each was. Its
+references to other private reports are kept from linking a public issue of
+the same number, in the issue and in what the bot then writes about it (its
+pull request, its comment, its commit message). A report whose title is such a line stays private. The
+report's comments are not published. The report gets a comment with the
+public issue's number, and is never published twice. A report GitHub refused
+to open an issue for (the bot may not open issues in that repository, the text
+is too long) gets that comment once, saying why; each run tries again and
+edits the same comment, so that the report's watchers are told once.
 
-At most five reports are published a day, or the number in
-`AGENT_FIX_PROMOTE_MAX_PER_DAY`, whoever started the runs. The day is counted
-as the last 20 hours, because the daily run starts late by a different amount
-each day.
+A run publishes every report that is ready, so the first run publishes the
+whole backlog of bug-class reports that have waited their seven days. To see
+how many that is first, run **Agent Fix Promote** by hand with `dry_run` on.
 
 Nothing is published unless `AGENT_FIX_DISPATCH` is `true`, like the rest of
 the label's flow. Without it the schedule does not run, and **Agent Fix
@@ -219,9 +226,15 @@ the unchanged code when the issue's own test did not.
 
 ## What you get back
 
-By default the bot posts the tested change on the issue as a patch, with the
-root cause, the acceptance criteria if there were any, and what it checked.
-Nothing is pushed.
+The bot pushes a branch named `agent/fix/issue-<issue>-<labelling>` and opens
+a draft pull request, and one comment on the issue names it. The pull
+request's description starts with a short summary fit for the squash commit
+and the line that closes the issue. The root cause, the acceptance criteria
+if there were any, the checks and Claude's own notes follow under "AI
+generated details". The commit carries the bot's DCO sign-off, as every
+commit the bot makes does, and a committer adds their own before it merges.
+A change the bot could not run here is never pushed: it is posted on the
+issue as a patch instead, with the root cause and what it checked.
 
 When there is no change, the comment says why in a line, and names what
 stopped the last round (a reviewer's rejection, a build that broke). What
@@ -229,26 +242,11 @@ that round was told, and the last 40 lines of its output, are folded below
 it; every word of them is in the run's `agent-fix-result` artifact, which
 the comment links.
 
-If `AGENT_FIX_PUBLISH` is set to `draft-pr`, the bot pushes a branch named
-`agent/fix/issue-<issue>-<labelling>` and opens a draft pull request. Its
-description starts with a short summary fit for the squash commit and the
-line that closes the issue. The root cause, the criteria, the checks and
-Claude's own notes follow under "AI generated details". The commit carries
-the bot's DCO sign-off, as every commit the bot makes does, and a committer
-adds their own before it merges.
-
-At most five of these pull requests are open at once, or the number in
-`AGENT_FIX_MAX_OPEN_PRS`. While that many are open, labelled issues wait, and
-a change that finishes meanwhile is posted on its issue as a patch. The count
-comes from GitHub's search, which can lag a pull request opened moments ago
-by a minute, so runs that publish together can open a few more. The bot's
-fixes into `unstable` for a sweep's CI failures have a limit of their own and
-are not counted here, nor these there. And when the last three were closed without merging,
-the bot stops opening more until someone has looked into why. It starts again
-when one of its pull requests merges, or when `AGENT_FIX_REVIEWED_THROUGH` is
-set to the number of the newest of those three. A pull request that was
-merged and later reverted is not noticed: turn the label off with
-`AGENT_FIX_DISPATCH` while that is looked into.
+Every labelled issue gets its pull request: a committer's label is what asks
+for one, and one labelling is answered once, with at most
+`MAX_FAILED_ATTEMPTS` runs. There is no cap on how many are open at once and
+no pause after closed ones. If the bot's changes are not wanted, turn the
+label off with `AGENT_FIX_DISPATCH` while that is looked into.
 
 If `AGENT_FIX_PUSH_REPO` names a fork, the branch is pushed there and the
 pull request comes from the fork. Its CI then runs with an outside
@@ -374,18 +372,20 @@ next is turned on.
    the bot would have done, to compare with what was merged. A replay reads
    the issue's text and none of its comments, which would say how it was
    fixed. The commit has to be one of `unstable`'s own.
-2. **Comments.** Create the `needs-agent-fix` label in `valkey-io/valkey` and
-   set `AGENT_FIX_DISPATCH` to `true`.
-3. **Pull requests.** Set `AGENT_FIX_PUBLISH` to `draft-pr`, and
-   `AGENT_FIX_PUSH_REPO` if the pull requests should come from a fork.
-4. **Review loop.** `@valkeyrie-ops address` works on the bot's pull requests
+2. **Pull requests.** Create the `needs-agent-fix` label in `valkey-io/valkey`,
+   set `AGENT_FIX_PUSH_REPO` if the pull requests should come from a fork, and
+   set `AGENT_FIX_DISPATCH` to `true`. That is the one switch for everything
+   the bot does on its own schedule, the fixes for detector issues included
+   ([Fixing detector issues](ci-fix.md#fixing-detector-issues)).
+3. **Review loop.** `@valkeyrie-ops address` works on the bot's pull requests
    as soon as they exist.
 
 Setting `AGENT_FIX_DISPATCH` to anything else stops the bot from picking up
-labels and from looking after its pull requests, and a labelled run started
-by hand then stops at once too: only a replay, which writes nothing, runs with
-the switch off. Runs that have started still finish and publish: cancel them
-in the Actions tab to stop them.
+labels, from starting fixes for detector issues and from looking after its
+pull requests, and a labelled run started by hand then stops at once too: only
+a replay, which writes nothing, runs with the switch off. Runs that have
+started still finish and publish: cancel them in the Actions tab to stop them.
+To stop one queue and keep the others, disable its workflow in the Actions tab.
 
 ## Running it by hand
 
@@ -395,9 +395,16 @@ To answer one labelled issue now instead of waiting for the next hour:
 gh workflow run agent-fix-labelled.yml --repo valkey-io/valkey-ci-agent --field issue=1234
 ```
 
-A run started this way keeps to `AGENT_FIX_MAX_RUNS` too: while that many
-labelled runs started before it are active, it stops at once and leaves the
-label on, for the dispatcher to start later.
+A run started this way keeps to the bound on fix runs at once too
+(`MAX_RUNS` in `scripts/agent_fix/issue_dispatch.py`, ten): while that many
+runs started before it are active, labelled runs and detector issues' fixes
+together, it stops at once and leaves the label on, for the dispatcher to
+start later. The dispatcher kept to the bound when it started its runs, and
+says so with the workflow's `dispatched` input; a run without it checks for
+itself (`issue_dispatch.deferral`). The bound is one for both queues because
+hosted runners are one pool for the whole organization, shared with Valkey's
+own CI: ten runs hold half of the smallest pool GitHub offers, whatever the
+mix of labelled and detector work, so the other workflows keep theirs.
 
 To replay an issue on a commit, writing nothing to Valkey:
 
@@ -417,12 +424,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 | Variable | Default | What it does |
 |---|---|---|
 | `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every five minutes, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
-| `AGENT_FIX_MAX_OPEN_PRS` | `5` | How many of the bot's pull requests for labelled issues can be open at once. |
-| `AGENT_FIX_MAX_RUNS` | `2` | How many labelled issues are worked on at once. |
-| `AGENT_FIX_PROMOTE_MAX_PER_DAY` | `5` | How many reports are published a day. |
-| `AGENT_FIX_PUBLISH` | `comment` | `comment` posts the change on the issue; `draft-pr` opens a draft PR. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
-| `AGENT_FIX_REVIEWED_THROUGH` | unset | A pull request number. The bot's pull requests up to it no longer count towards the pause after three closed unmerged. |
 
 The label is currently read on `valkey-io/valkey` only. The engine's checks
 follow Valkey's `make`, `runtest`, `clang-format` and `commands.def`
