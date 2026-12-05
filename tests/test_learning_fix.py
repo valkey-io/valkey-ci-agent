@@ -153,7 +153,7 @@ def runs(monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str]) -> list[tupl
         ran.append((command, offline))
         for part in command.split(" && "):
             argv = shlex.split(part)
-            if argv[:3] == [sys.executable, "-m", "pytest"]:
+            if argv[:4] == [sys.executable, "-B", "-m", "pytest"]:
                 done = subprocess.run(argv, cwd=repo_dir, capture_output=True, text=True)
                 if done.returncode != 0:
                     return TestRun(passed=False, output=done.stdout[-500:])
@@ -190,9 +190,9 @@ def test_a_change_is_kept_when_its_test_fails_without_it_the_checks_pass_and_the
     # interpreter's path: switching accounts may replace PATH.
     python = shlex.quote(sys.executable)
     assert runs == [
-        (f"{python} -m pytest -q -p no:cacheprovider tests/test_thing.py", True),
+        (f"{python} -B -m pytest -q -p no:cacheprovider tests/test_thing.py", True),
         (f"{python} -m ruff check scripts/ tests/ && {python} -m mypy scripts/ && "
-         f"{python} -m pytest -q -p no:cacheprovider tests/test_thing.py", True),
+         f"{python} -B -m pytest -q -p no:cacheprovider tests/test_thing.py", True),
     ]
     # The session reads the point and its feedback; the review, the change it judges.
     (_, edit_prompt), (review, review_prompt) = sessions.prompts

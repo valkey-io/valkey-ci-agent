@@ -266,7 +266,9 @@ def _checks(tests: tuple[str, ...]) -> str:
 
 
 def _pytest(tests: tuple[str, ...]) -> str:
-    return f"{_PYTHON} -m pytest -q -p no:cacheprovider " + " ".join(shlex.quote(test) for test in tests)
+    # -B: the run without the change writes no bytecode, which the run with it could otherwise load in its place
+    # when the two versions of a file are the same size and written in the same second.
+    return f"{_PYTHON} -B -m pytest -q -p no:cacheprovider " + " ".join(shlex.quote(test) for test in tests)
 
 
 def _brief(point: Point, collection: Collection) -> str:
