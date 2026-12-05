@@ -130,22 +130,42 @@ def _branch_history(repo_dir: str, base_branch: str, backport_branch: str) -> tu
     applied: dict[int, CandidateResult] = {}
     reverted: set[int] = set()
     # A revert names the change by its subject, which may not carry the number: a pull request made with GitHub's
-    # revert button, or a backport whose number is only in its trailer.
-    by_title: dict[str, set[int]] = {}
+    # revert button, or a backport whose number is only in its trailer. The commits with each title, oldest first,
+    # each with every pull request it carries: a revert takes out one commit, the newest of them still on the branch.
+    by_title: dict[str, list[set[int]]] = {}
+    # The titles of the commits from no pull request, such as one a maintainer made on the branch: a revert of one
+    # changes nothing in what is applied, and is not a revert that names nothing.
+    without_pr: set[str] = set()
     for message in result.stdout.split("\x00"):
         message = message.strip()
         if not message:
             continue
         subject = message.splitlines()[0]
         numbers = pr_numbers_from_commit_messages([message])
-        by_title.setdefault(_title(subject), set()).update(numbers)
+        taken_out, undone = _reverts(subject)
+        if numbers:
+            by_title.setdefault(_title(subject), []).append(numbers)
+        elif not undone:
+            without_pr.add(_title(subject))
         for pr_number in sorted(numbers):
+            # Picked again by hand after a revert: on the branch, however it was taken out.
+            reverted.discard(pr_number)
             if pr_number not in applied:
                 applied[pr_number] = _on_branch(pr_number, _title(subject))
-        taken_out, undone = _reverts(subject)
         if not undone:
             continue
-        for pr_number in sorted(pr_numbers_from_commit_subjects([undone]) or by_title.get(_title(undone), set())):
+        undone_numbers = _undone_numbers(undone, by_title, applied, taken_out=taken_out)
+        if not undone_numbers and _title(undone) in without_pr:
+            logger.info(
+                "%r on %s names a commit from no pull request; it changes nothing in what is applied",
+                subject, backport_branch,
+            )
+        elif not undone_numbers:
+            logger.warning(
+                "%r on %s names no commit on the branch and no pull request; it is counted as nothing",
+                subject, backport_branch,
+            )
+        for pr_number in sorted(undone_numbers):
             if taken_out:
                 applied.pop(pr_number, None)
                 reverted.add(pr_number)
@@ -153,6 +173,24 @@ def _branch_history(repo_dir: str, base_branch: str, backport_branch: str) -> tu
                 reverted.discard(pr_number)
                 applied[pr_number] = _on_branch(pr_number, _title(undone))
     return list(applied.values()), reverted
+
+
+def _undone_numbers(
+    undone: str, by_title: dict[str, list[set[int]]], applied: dict[int, CandidateResult], *, taken_out: bool
+) -> set[int]:
+    """The pull requests of the commit a revert of ``undone`` takes out (or a reapply puts back).
+
+    The commit on the branch with that title, with every pull request it carried: the one that carries the number
+    in the subject, or, when the subject has none, the newest that is still applied (or, for a reapply, is not).
+    When no commit on the branch matches, the number in the subject: a revert brought in from upstream of a change
+    that was never on the branch.
+    """
+    named = pr_numbers_from_commit_subjects([undone])
+    for numbers in reversed(by_title.get(_title(undone), [])):
+        matches = bool(named & numbers) if named else any((pr_number in applied) == taken_out for pr_number in numbers)
+        if matches:
+            return numbers
+    return named
 
 
 def _title(subject: str) -> str:
