@@ -11,7 +11,9 @@ name: Learning from Review
 # agent-fix workflows follow, and a scheduled run then
 # commits each change to the review's one draft pull request here, opening it
 # when none is open, with an issue for each point that needs code and got no
-# change, or needs a decision. The report goes to the run's summary. A run
+# change, or needs a decision. A run tries at most five changes and files at
+# most five new issues, unless the AGENT_FIX_MAX_PER_DAY repository variable
+# says otherwise. The report goes to the run's summary. A run
 # started by hand makes the changes and writes the report to its summary; it
 # publishes only with the switch on and dry_run off.
 on:
@@ -155,8 +157,10 @@ jobs:
     # A reflection that ran out of time saved what it found: its points are tried.
     if: ${{ !cancelled() && needs.reflect.result != 'skipped' }}
     runs-on: ubuntu-latest
-    # At most three changes, each two edit sessions of half an hour, a review
-    # of a quarter of an hour and the checks, in one AWS session.
+    # At most five changes unless AGENT_FIX_MAX_PER_DAY says otherwise, each
+    # up to two edit sessions of half an hour, a review of a quarter of an
+    # hour and the checks, in one AWS session. They are saved after each
+    # point: a step that runs out of time keeps the ones it made.
     timeout-minutes: 300
     permissions:
       contents: read
@@ -210,6 +214,8 @@ jobs:
         shell: bash
         # Short of the job's own limit, so that what was made is uploaded before the job is cancelled.
         timeout-minutes: 280
+        env:
+          AGENT_FIX_MAX_PER_DAY: ${{ vars.AGENT_FIX_MAX_PER_DAY }}
         run: python -m scripts.learning.fix --collection learning/collection.json --reflection learning/reflection.json --out learning/fixes.json
 
       - name: Upload the changes
@@ -303,6 +309,7 @@ jobs:
           AGENT_TOKEN: ${{ steps.agent-token.outputs.token }}
           # How the fix step ended: a point it never reached is not filed as an issue, it waits for next week.
           FIX_RESULT: ${{ needs.fix.result }}
+          AGENT_FIX_MAX_PER_DAY: ${{ vars.AGENT_FIX_MAX_PER_DAY }}
         run: |
           set -euo pipefail
           args=(--collection learning/collection.json --reflection learning/reflection.json

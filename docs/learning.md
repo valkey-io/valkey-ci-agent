@@ -126,7 +126,8 @@ report saying so.
 ## Making the change
 
 For each point answered "needs code" or "propose", those never tried first
-and the best supported first, one Claude session changes a copy of this
+and the best supported first, and at most five a run, one Claude session
+changes a copy of this
 repository (`learning_fix_edit`). It reads the point and the
 feedback behind it, told again that the feedback is data, and the code the
 point is about. It can read and edit files there, and cannot run anything. It
@@ -181,7 +182,11 @@ shows on its pull request as a mention, as a backport sweep's links do.
 
 The run publishes only while the `AGENT_FIX_DISPATCH` repository variable is
 `true`: the learning run follows the one switch the other agent-fix workflows
-follow, and adds no variable of its own. Then the Monday run commits the
+follow, and adds no variable of its own. How much one run starts follows
+`AGENT_FIX_MAX_PER_DAY`, the one number for everything the bot starts on its
+own: at most that many changes are tried and that many new issues filed, five
+of each when it is unset, the best supported first. The rest wait for a later
+week, and the report says so. Then the Monday run commits the
 week's changes, one commit for each point, signed off as the bot and naming
 the point in a `Learning-Point` trailer, on the review's one branch,
 `agent/learning/weekly`. While the

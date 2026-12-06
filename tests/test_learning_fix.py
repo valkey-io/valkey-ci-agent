@@ -411,6 +411,36 @@ def test_a_change_is_made_and_checked_on_top_of_the_weeks_earlier_changes(
     assert (attempt.refused, attempt.failed) == ("", "")
 
 
+def test_no_more_changes_are_tried_in_a_run_than_the_repository_variable_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The best supported first: the rest wait for the next run, as a point the step never reached does."""
+    from scripts.agent_fix.state import save
+    reflection = Reflection(since="", collected_at="", points=(
+        _point("third", evidence=(_C,)), _point("first", evidence=(_A, _B, _C)), _point("second"),
+    ))
+    monkeypatch.setattr(fix, "attempt", lambda point, _collection, *, base, **_kwargs: Attempt(
+        point.workflow, point.key, base, patch=f"diff-{point.key}"))
+
+    fixes = fix.make_fixes(_COLLECTION, reflection, repo="valkey-io/valkey-ci-agent", base="a" * 40, limit=2)
+
+    assert [one.key for one in fixes.attempts] == ["first", "second"]
+    # The run is given the one number for everything the bot starts on its own: five when the variable is unset.
+    given: list[int] = []
+    save(tmp_path / "collection.json", _COLLECTION)
+    save(tmp_path / "reflection.json", reflection)
+    monkeypatch.setattr(fix, "agent_commit", lambda: "a" * 40)
+    monkeypatch.setattr(fix, "make_fixes", lambda *_args, **kwargs: given.append(kwargs["limit"]) or fix.Fixes())
+    monkeypatch.setenv("GITHUB_REPOSITORY", "valkey-io/valkey-ci-agent")
+    arguments = ["--collection", str(tmp_path / "collection.json"), "--reflection",
+                 str(tmp_path / "reflection.json"), "--out", str(tmp_path / "fixes.json")]
+    monkeypatch.delenv("AGENT_FIX_MAX_PER_DAY", raising=False)
+    fix.main(arguments)
+    monkeypatch.setenv("AGENT_FIX_MAX_PER_DAY", "2")
+    fix.main(arguments)
+    assert given == [5, 2]
+
+
 def test_a_reflection_that_saved_nothing_leaves_no_change_to_make(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from scripts.agent_fix.state import load, save
     save(tmp_path / "collection.json", _COLLECTION)

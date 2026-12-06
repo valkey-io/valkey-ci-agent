@@ -2,6 +2,8 @@
 
 For each point the reflection answered "needs code" or "propose"
 (docs/learning.md), those never tried first and the best supported first,
+and at most five a run unless the ``AGENT_FIX_MAX_PER_DAY`` repository
+variable says otherwise,
 one Claude session changes a copy of this repository and writes a test for
 the change (``learning_fix_edit``). It
 cannot run anything. Code then checks the change, running it as the isolated
@@ -34,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from scripts.agent_fix.engine import run_test_command
+from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, number_from_env
 from scripts.agent_fix.state import load, save
 from scripts.ai.runtime import AgentProfileName, AgentRunResult, agent_commit, run_agent
 from scripts.common.ai_output import extract_json_object
@@ -146,10 +149,13 @@ def chosen(collection: Collection, reflection: Reflection) -> list[Point]:
 
 
 def make_fixes(
-    collection: Collection, reflection: Reflection, *, repo: str, base: str,
+    collection: Collection, reflection: Reflection, *, repo: str, base: str, limit: int = MAX_PER_DAY,
     done: Callable[[Fixes], None] | None = None,
 ) -> Fixes:
-    """An attempt for each point :func:`chosen` picks; ``done`` is given the attempts so far after each one.
+    """An attempt for each of the first ``limit`` points :func:`chosen` picks.
+
+    ``done`` is given the attempts so far after each one. A point past
+    ``limit`` waits for the next run, as one the step never reached does.
 
     The changes are made on the head of the review's open pull request when
     there is one, else on ``base``, this repository's commit, each on top of
@@ -160,7 +166,7 @@ def make_fixes(
         base = pull.head
     attempts: list[Attempt] = []
     stacked: list[str] = []
-    for point in chosen(collection, reflection):
+    for point in chosen(collection, reflection)[:limit]:
         # The isolated account must reach the checkout through it; nothing in it is secret.
         with tempfile.TemporaryDirectory(prefix="learning-fix-", ignore_cleanup_errors=True) as work:
             os.chmod(work, 0o755)
@@ -368,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("the agent's own commit is not known: there is nothing to make a change on")
     fixes = make_fixes(
         load(args.collection, Collection), load(args.reflection, Reflection),
-        repo=os.environ["GITHUB_REPOSITORY"], base=base,
+        repo=os.environ["GITHUB_REPOSITORY"], base=base, limit=number_from_env(MAX_PER_DAY_ENV, MAX_PER_DAY),
         done=lambda so_far: save(args.out, so_far),
     )
     save(args.out, fixes)

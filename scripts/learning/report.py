@@ -7,7 +7,9 @@ says too. With ``--publish``, the changes the fix step made
 commit for each point: on top of the open one, or on a new one from the
 commit the changes were made on once a maintainer merged or closed the
 last. Its body lists every point in it, one section each; a point that needs
-code and got no change, or that needs a decision, gets an issue of its own. A
+code and got no change, or that needs a decision, gets an issue of its own,
+at most five new ones a run unless the ``AGENT_FIX_MAX_PER_DAY`` repository
+variable says otherwise. A
 point is found again by the key in its marker
 (:data:`scripts.learning.collect.POINT_MARKER_NAMESPACE`), on its issue or
 its section. When it comes back, its open issue gets a comment with the
@@ -37,6 +39,7 @@ from typing import Any
 
 from github import Auth, Github
 
+from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, number_from_env
 from scripts.agent_fix.push import fit_subject
 from scripts.agent_fix.state import load
 from scripts.common.git_auth import GitAuth, github_https_url
@@ -226,6 +229,7 @@ def _standing(point: Point, feedback: _Feedback, filed: tuple[str, str] | None, 
             "skipped-duplicate": f"; already in {url}",
             "closed": f"; closed earlier in {url}, and not filed again",
             "waiting": "; waits for the fix step to try it, next week",
+            "later": "; waits for a later week: this week's new issues are filed",
         }.get(action, f"; {action}")
     return standing + "."
 
@@ -275,7 +279,7 @@ def _unread(collection: Collection, reflection: Reflection, fix_result: str = ""
 def publish(
     gh: Any, agent_repo: str, collection: Collection, reflection: Reflection, *, week: str, run_id: str,
     earlier: Sequence[FiledPoint], pull: LearningPull | None = None, fixes: Fixes | None = None, token: str = "",
-    filed: dict[str, tuple[str, str]] | None = None,
+    filed: dict[str, tuple[str, str]] | None = None, max_new: int = MAX_PER_DAY,
 ) -> dict[str, tuple[str, str]]:
     """Propose the week's changes, and file the points that need code or a decision.
 
@@ -283,7 +287,9 @@ def publish(
     the review's pull request, when one was ever opened. The changes the fix
     step made are pushed with ``token`` to the pull request while it is
     open, else to a new one, one commit each. A point with no change to
-    propose is filed as an issue when it needs code or a decision. What was
+    propose is filed as an issue when it needs code or a decision, at most
+    ``max_new`` new ones, the best supported first; a point filed before is
+    not counted, and the rest wait for a later week. What was
     done with each point, by :func:`fingerprint`, goes into ``filed`` as it
     is done, so a failure part way leaves it saying what was filed; it is
     returned.
@@ -295,6 +301,7 @@ def publish(
     filed = {} if filed is None else filed
     ready: dict[str, tuple[Point, Attempt]] = {}
     news: dict[str, tuple[Point, list[str]]] = {}
+    created = 0
     for point in ranked([point for point in reflection.points if point.answer in FILED + FIXED], collection):
         name = fingerprint(point)
         before, tried = previous.get(name), attempts.get(name)
@@ -342,6 +349,9 @@ def publish(
             continue
         if point.answer not in FILED:
             continue
+        if created >= max_new:
+            filed[name] = ("later", "")
+            continue
         filed[name] = publisher.upsert(
             agent_repo,
             fingerprint=name,
@@ -352,6 +362,8 @@ def publish(
             ),
             idempotency_key=run_id,
         )
+        # Counted whether this attempt filed it or an earlier attempt of the same run did.
+        created += 1
     if ready or news:
         # The changes go on the branch in the order they were made: each was made on top of the ones before it.
         changes = [ready[name] for name in attempts if name in ready]
@@ -612,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
             publish(
                 gh, agent_repo, collection, reflection, week=week, run_id=os.environ.get("GITHUB_RUN_ID", ""),
                 earlier=earlier, pull=pull, fixes=fixes, token=token, filed=filed,
+                max_new=number_from_env(MAX_PER_DAY_ENV, MAX_PER_DAY),
             )
     finally:
         # The report is kept in the run whatever filing it did, or failed to do.

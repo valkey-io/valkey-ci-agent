@@ -235,6 +235,48 @@ def test_a_week_files_its_new_points_and_adds_only_new_feedback_to_open_ones() -
     assert len(repo.issues) == 6 and len(open_with_news.comments) == 1
 
 
+def test_no_more_new_issues_are_filed_in_a_run_than_the_repository_variable_says(tmp_path, monkeypatch) -> None:
+    """The best supported first; a point filed before is not counted, and the rest wait for a later week."""
+    before = _filed_issue(9, "ci-fixes", "stale-comments")
+    repo = _Repo([before])
+    collection = Collection(**{**_COLLECTION.__dict__, "filed": (
+        FiledPoint(CI_FIXES, "stale-comments", "Stale comments", before.html_url, open=True, cited=(_C,),
+                   filed_at="2026-09-01T00:00:00Z"),
+    )})
+    reflection = Reflection(since=collection.since, collected_at=collection.collected_at, points=(
+        _point("least", NEEDS_DECISION, _A),
+        _point("stale-comments", NEEDS_DECISION, _C, _D, _E, workflow=CI_FIXES),
+        _point("most", NEEDS_DECISION, _A, _B),
+    ))
+
+    filed = report.publish(
+        SimpleNamespace(get_repo=lambda _name: repo), "valkey-io/valkey-ci-agent", collection, reflection,
+        week="2026-12-07", run_id="47179739608", earlier=collection.filed, max_new=1,
+    )
+
+    assert filed["release-notes:most"] == ("created", repo.issues[1].html_url)
+    assert filed["ci-fixes:stale-comments"] == ("updated", before.html_url) and len(before.comments) == 1
+    assert filed["release-notes:least"] == ("later", "") and len(repo.issues) == 2
+    text = report.render_report(collection, reflection, week="2026-12-07", filed=filed)
+    assert "waits for a later week: this week's new issues are filed." in text
+    # The run is given the one number for everything the bot starts on its own: five when the variable is unset.
+    given: list[int] = []
+    save(tmp_path / "collection.json", collection)
+    save(tmp_path / "reflection.json", reflection)
+    monkeypatch.setenv("AGENT_TOKEN", "t")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "valkey-io/valkey-ci-agent")
+    monkeypatch.setattr(report, "Github", lambda **_kwargs: SimpleNamespace(get_repo=lambda _name: repo))
+    monkeypatch.setattr(report, "filed_points", lambda *_args: ((), None))
+    monkeypatch.setattr(report, "publish", lambda *_args, **kwargs: given.append(kwargs["max_new"]) or {})
+    arguments = ["--collection", str(tmp_path / "collection.json"), "--reflection", str(tmp_path / "reflection.json"),
+                 "--out", str(tmp_path / "filed.json"), "--publish"]
+    monkeypatch.delenv("AGENT_FIX_MAX_PER_DAY", raising=False)
+    report.main(arguments)
+    monkeypatch.setenv("AGENT_FIX_MAX_PER_DAY", "2")
+    report.main(arguments)
+    assert given == [5, 2]
+
+
 def test_a_report_longer_than_github_takes_is_cut_and_says_where_the_rest_is() -> None:
     body = report._capped("line\n" * 20_000, "<!-- marker -->")
 
