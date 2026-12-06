@@ -3,8 +3,9 @@
 Reports arrive in a private repository. One that carries ``impact:bug`` is a
 defect and not a vulnerability, and gets a public issue in the repository
 of the project's organisation that its ``repo:`` label names. Each run
-publishes the oldest open ones that are not public yet, up to ``MAX_PER_DAY``
-a day: a backlog goes out over days, not in the first run. In the
+publishes the oldest open ones that are not public yet, up to five a day
+unless the ``AGENT_FIX_MAX_PER_DAY`` repository variable says otherwise: a
+backlog goes out over days, not in the first run. In the
 repository whose issues the bot fixes they carry
 ``needs-agent-fix``, so that the labelled-issue flow
 (:mod:`scripts.agent_fix.labelled`) picks them up. Nothing outside that
@@ -61,6 +62,7 @@ from github.GithubException import GithubException
 from urllib3.util.retry import Retry
 
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
+from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, number_from_env
 from scripts.agent_fix.publish import secret_in
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
@@ -128,9 +130,6 @@ _PRIVATE_SECTION_RE = re.compile(
 # What stands where a line was taken out, so that the text does not read as if nothing was there.
 _REMOVED = "(line removed)"
 _SECTION_REMOVED = "(section removed)"
-# The most reports published a day: each one in the repository whose issues the bot fixes becomes a draft pull
-# request for a maintainer to read.
-MAX_PER_DAY = 5
 # The day is counted over this much: the daily run starts late by a different amount each day, and
 # yesterday's reports must not count against a run that started a little earlier than yesterday's.
 _DAY = timedelta(hours=20)
@@ -274,10 +273,14 @@ def promote(
     *,
     labelled: str,
     bot_login: str,
+    max_per_day: int = MAX_PER_DAY,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[Decision]:
-    """Publish ``source``'s bug-class reports, oldest first, each in its own repository, up to ``MAX_PER_DAY`` a day.
+    """Publish ``source``'s bug-class reports, oldest first, each in its own repository, up to ``max_per_day`` a day.
+
+    Each one in the repository whose issues the bot fixes becomes a draft
+    pull request for a maintainer to read.
 
     A report's ``repo:`` label names the repository of ``source``'s
     organisation it is published in, which ``client`` opens. Only an issue
@@ -285,9 +288,9 @@ def promote(
     bot's label. The day is the last 20 hours (``_DAY``), whoever started the runs in it.
     """
     now = now or datetime.now(timezone.utc)
-    left = MAX_PER_DAY - published_since(source, bot_login, now - _DAY)
+    left = max_per_day - published_since(source, bot_login, now - _DAY)
     if left <= 0:
-        logger.info("%d reports were published in the last day (the most is %d)", MAX_PER_DAY - left, MAX_PER_DAY)
+        logger.info("%d reports were published in the last day (the most is %d)", max_per_day - left, max_per_day)
         return []
     full_name = str(source.full_name)
     owner, private = full_name.split("/", 1)
@@ -457,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     decisions = promote(
         client.get_repo(args.source), client, labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]",
-        dry_run=args.dry_run,
+        max_per_day=number_from_env(MAX_PER_DAY_ENV, MAX_PER_DAY), dry_run=args.dry_run,
     )
     print(json.dumps([public_decision(decision) for decision in decisions], indent=2))
     return 0

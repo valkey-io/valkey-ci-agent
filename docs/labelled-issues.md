@@ -99,11 +99,12 @@ to open an issue for (the bot may not open issues in that repository, the text
 is too long) gets that comment once, saying why; each run tries again and
 edits the same comment, so that the report's watchers are told once.
 
-At most five reports are published a day, whoever started the runs, so a
-backlog of bug-class reports goes out over days and not in the first run. The
-day is counted as the last 20 hours, because the daily run starts late by a
-different amount each day. To see which five are next, run **Agent Fix
-Promote** by hand with `dry_run` on.
+At most five reports are published a day, or the number the
+`AGENT_FIX_MAX_PER_DAY` repository variable holds, whoever started the runs,
+so a backlog of bug-class reports goes out over days and not in the first
+run. The day is counted as the last 20 hours, because the daily run starts
+late by a different amount each day. To see which ones are next, run **Agent
+Fix Promote** by hand with `dry_run` on.
 
 Nothing is published unless `AGENT_FIX_DISPATCH` is `true`, like the rest of
 the label's flow. Without it the schedule does not run, and **Agent Fix
@@ -427,6 +428,7 @@ gh workflow run agent-fix-labelled-dispatch.yml --repo valkey-io/valkey-ci-agent
 |---|---|---|
 | `AGENT_FIX_DISPATCH` | unset | Set to `true` to pick up labelled issues every five minutes, look after the bot's pull requests, and publish the private repository's `impact:bug` reports every day. |
 | `AGENT_FIX_PUSH_REPO` | unset | The bot's own fork, `owner/name`, to push branches to. Unset, they are pushed to `valkey-io/valkey`. |
+| `AGENT_FIX_MAX_PER_DAY` | `5` | The most of anything the bot starts on its own in a day: here, how many `impact:bug` reports it publishes. `0` publishes none. |
 
 The label is currently read on `valkey-io/valkey` only. The engine's checks
 follow Valkey's `make`, `runtest`, `clang-format` and `commands.def`

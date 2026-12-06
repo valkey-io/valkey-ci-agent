@@ -379,6 +379,33 @@ def test_no_more_are_published_in_a_run_than_a_days_worth_oldest_first():
     assert [decision.report for decision in listed] == list(backlog[:promote.MAX_PER_DAY]) and created == []
 
 
+def test_a_days_worth_is_what_the_repository_variable_says(monkeypatch):
+    """One variable sets it, so that changing it takes no commit: unset or empty, it is five."""
+    given = []
+    monkeypatch.setattr(promote, "Github", lambda **_kwargs: SimpleNamespace(get_repo=lambda _name: None))
+    monkeypatch.setattr(promote, "promote", lambda *_args, **kwargs: given.append(kwargs["max_per_day"]) or [])
+    monkeypatch.setenv("PROMOTE_TOKEN", "x")
+    arguments = ["--source", _PRIVATE, "--labelled", "valkey-io/valkey"]
+
+    monkeypatch.delenv("AGENT_FIX_MAX_PER_DAY", raising=False)
+    promote.main(arguments)
+    for value in ("", "2"):
+        monkeypatch.setenv("AGENT_FIX_MAX_PER_DAY", value)
+        promote.main(arguments)
+    assert given == [5, 5, 2]
+    monkeypatch.setenv("AGENT_FIX_MAX_PER_DAY", "many")
+    with pytest.raises(ValueError, match="AGENT_FIX_MAX_PER_DAY must be a number"):
+        promote.main(arguments)
+
+
+def test_no_more_are_published_a_day_than_the_run_was_given():
+    source, client, created, _asked = _repos(*(_report(number) for number in range(1, 5)))
+
+    decisions = promote.promote(source, client, labelled="valkey-io/valkey", bot_login=_BOT, max_per_day=2, now=_NOW)
+
+    assert [decision.report for decision in decisions] == [1, 2] and len(created) == 2
+
+
 def test_the_days_worth_is_counted_over_the_last_day_whoever_started_the_runs():
     def published(number, hours, written=None):
         return _report(number, comments=[_comment(

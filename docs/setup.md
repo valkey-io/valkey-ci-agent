@@ -26,6 +26,7 @@ These repository variables adjust its behaviour:
 | `CI_AGENT_CLAUDE_MODEL` | Use a different model, for example `opus`. Unset means the default. |
 | `AGENT_FIX_DISPATCH` | Set to `true` to have the bot pick up issues labelled `needs-agent-fix`. |
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
+| `AGENT_FIX_MAX_PER_DAY` | The most of anything the bot starts on its own in a day. Defaults to 5. |
 
 `AGENT_FIX_DISPATCH` is the one switch for everything the bot does on its own
 schedule: picking up labelled issues, starting fixes for detector issues,

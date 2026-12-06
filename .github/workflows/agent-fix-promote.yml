@@ -5,7 +5,8 @@ name: Agent Fix Promote
 # each is for (scripts/agent_fix/promote.py). A report is bug-class when it
 # carries `impact:bug` there, and never when it carries `impact:security`.
 # Each run publishes the oldest ones that are not public yet, up to five a
-# day, and records on each report where it went. One published in
+# day unless the AGENT_FIX_MAX_PER_DAY repository variable says otherwise,
+# and records on each report where it went. One published in
 # valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
 # flow picks it up.
 #
@@ -73,6 +74,7 @@ jobs:
           # A scheduled run has no inputs and publishes for real. One started
           # by hand publishes only with the switch on and dry_run off.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || vars.AGENT_FIX_DISPATCH != 'true') }}
+          AGENT_FIX_MAX_PER_DAY: ${{ vars.AGENT_FIX_MAX_PER_DAY }}
         run: |
           set -euo pipefail
           args=(--source valkey-io/valkey-security --labelled valkey-io/valkey)
