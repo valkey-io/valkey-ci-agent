@@ -30,6 +30,7 @@ from github import Auth, Github
 
 from scripts.agent_fix import review_poll
 from scripts.agent_fix.gate import ParsedCommand, is_authorized, parse_command
+from scripts.agent_fix.policy import AUTH_TEAM, ORG
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging, log_outcome
@@ -357,8 +358,6 @@ def main() -> int:
     agent_repo = os.environ.get("AGENT_FIX_POLL_AGENT_REPO", "valkey-io/valkey-ci-agent")
     workflow = os.environ.get("AGENT_FIX_POLL_WORKFLOW", "agent-fix.yml")
     ref = os.environ.get("AGENT_FIX_POLL_REF", "main")
-    org = os.environ.get("AGENT_FIX_AUTH_ORG", "valkey-io")
-    team_slug = os.environ.get("AGENT_FIX_AUTH_TEAM", "contributors")
     # The App slug (from the token-mint action) identifies our own claim
     # reaction. The installation token cannot reliably call GET /user, so the
     # bot login is derived from the slug rather than looked up.
@@ -369,7 +368,7 @@ def main() -> int:
     logger.info(
         "Agent fix comment poll on %s: dispatching %s@%s in %s for members of %s/%s "
         "(bot %s, lookback %dm, %s)",
-        target_repo, workflow, ref, agent_repo, org, team_slug, bot_login, _lookback_minutes(),
+        target_repo, workflow, ref, agent_repo, ORG, AUTH_TEAM, bot_login, _lookback_minutes(),
         f"every {interval}s for {duration}s" if interval and duration else "one pass",
     )
 
@@ -386,8 +385,8 @@ def main() -> int:
         commands = poll_once(
             gh,
             target_repo=target_repo,
-            org=org,
-            team_slug=team_slug,
+            org=ORG,
+            team_slug=AUTH_TEAM,
             bot_login=bot_login,
             lookback_minutes=_lookback_minutes(),
             dispatch=dispatch,

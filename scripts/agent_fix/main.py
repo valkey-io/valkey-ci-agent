@@ -35,8 +35,6 @@ from scripts.common.logging_utils import log_outcome
 
 logger = logging.getLogger(__name__)
 
-_AUTH_ORG = os.environ.get("AGENT_FIX_AUTH_ORG", "valkey-io")
-_AUTH_TEAM = os.environ.get("AGENT_FIX_AUTH_TEAM", "contributors")
 # agent-fix.yml's App token covers this repository only.
 _SCOPE = "valkey-io/valkey"
 # Ends the bot's answer to a command on a pull request.
@@ -80,7 +78,7 @@ def plan_request(
         )
     task = build_fix_task(
         gh, command=command, pr_repo_full_name=repo_full_name, pr_number=pr_number,
-        commenter=commenter, org=_AUTH_ORG, auth_team=_AUTH_TEAM,
+        commenter=commenter,
     )
     if isinstance(task, GateError):
         kind, body = ResultKind.FAILED, ""

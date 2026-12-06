@@ -34,10 +34,6 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | How many of the bot's fixes into `unstable` can be open at once. Defaults to 3. While that many are open, a sweep's CI failures wait. |
 | `AGENT_FIX_REVIEWED_THROUGH` | A pull request number: the bot's pull requests for labelled issues up to it no longer count towards its pause. |
-| `LEARNING_WEEKS` | How many weeks back the weekly review of the bot's work reads. Defaults to 12. |
-| `LEARNING_PUBLISH` | Set to `true` to have the weekly review of the bot's work run on its own, propose its changes as draft pull requests here, and file its report and points as issues. |
-| `LEARNING_MAX_FIXES` | How many changes the weekly review tries to make a week. Defaults to 3. |
-| `LEARNING_MAX_ISSUES` | How many new issues the weekly review files a week. Defaults to 3. |
 
 ### The model
 

@@ -46,10 +46,6 @@ from scripts.common.logging_utils import configure_logging, log_outcome
 
 logger = logging.getLogger(__name__)
 
-# Login that authors the AI-diff comments. Defaults to the bot, but the comment
-# author follows the token identity, so a fork run using a personal PAT sets
-# CI_AGENT_DIFF_COMMENT_LOGIN to that user so the ownership gate still matches.
-DIFF_COMMENT_LOGIN = os.environ.get("CI_AGENT_DIFF_COMMENT_LOGIN") or BOT_NAME
 # Ends a backport's result on its source pull request: which workflow wrote it, for the weekly review of the bot's
 # work (docs/learning.md).
 RESULT_MARKER = "<!-- valkey-ci-agent:backport-result -->"
@@ -557,7 +553,7 @@ def _reconcile_diff_comments_best_effort(
             source_title=pr_context.source_pr_title,
             cherry_pick_sha=cherry_result.conflicting_commit_sha,
             resolved_commit_sha=resolved_commit_sha,
-            bot_login=DIFF_COMMENT_LOGIN,
+            bot_login=BOT_NAME,
         )
         logger.info("Reconciled AI-diff comments on PR #%d.", pr_number)
     except Exception as exc:

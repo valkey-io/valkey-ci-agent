@@ -56,8 +56,6 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
 
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
-    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", raising=False)
-    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", raising=False)
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
 
     with caplog.at_level(logging.INFO, logger="scripts.ai.claude_code"):
@@ -219,7 +217,7 @@ def test_run_claude_code_respects_explicit_empty_disallowed_tools(monkeypatch):
     assert "--disallowedTools" not in captured["cmd"]
 
 
-def test_run_claude_code_honors_model_env_overrides(monkeypatch):
+def test_run_claude_code_honors_the_model_alias_override_only(monkeypatch):
     captured = {}
 
     def fake_popen(cmd, **kwargs):
@@ -230,26 +228,17 @@ def test_run_claude_code_honors_model_env_overrides(monkeypatch):
         )
 
     monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", "custom-opus")
-    monkeypatch.setenv(
-        "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL",
-        "global.anthropic.claude-fable-5-2",
-    )
-    monkeypatch.setenv(
-        "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL",
-        "global.anthropic.claude-opus-4-7",
-    )
+    # The inference profiles behind the aliases are constants: no environment variable moves them.
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", "global.anthropic.claude-fable-5-2")
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", "global.anthropic.claude-opus-4-7")
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
 
     stdout, stderr, rc = claude_code.run_claude_code("prompt", model="ignored")
 
     assert (stdout, stderr, rc) == ('{"type":"result","result":"ok"}\n', "", 0)
     assert captured["cmd"][captured["cmd"].index("--model") + 1] == "custom-opus"
-    assert captured["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == (
-        "global.anthropic.claude-fable-5-2"
-    )
-    assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == (
-        "global.anthropic.claude-opus-4-7"
-    )
+    assert captured["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "us.anthropic.claude-fable-5-2"
+    assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "us.anthropic.claude-opus-4-8"
 
 
 def test_run_claude_code_reports_timeout(monkeypatch):

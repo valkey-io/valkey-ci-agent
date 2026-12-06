@@ -49,7 +49,7 @@ from scripts.agent_fix.models import (
     TargetKind,
     ThreadComment,
 )
-from scripts.agent_fix.policy import can_update_branch, is_backport_branch, is_own_repo
+from scripts.agent_fix.policy import AUTH_TEAM, ORG, can_update_branch, is_backport_branch, is_own_repo
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import log_outcome
@@ -57,8 +57,6 @@ from scripts.release_notes import review as release_review
 
 logger = logging.getLogger(__name__)
 
-_AUTH_ORG = os.environ.get("AGENT_FIX_AUTH_ORG", "valkey-io")
-_AUTH_TEAM = os.environ.get("AGENT_FIX_AUTH_TEAM", "contributors")
 # agent-fix-review.yml's App token covers this repository only.
 _SCOPE = "valkey-io/valkey"
 
@@ -113,7 +111,7 @@ def team_member(gh: Any) -> Callable[[str], bool]:
 
     def member(login: str) -> bool:
         if login not in known:
-            known[login] = is_authorized(gh, _AUTH_ORG, _AUTH_TEAM, login)
+            known[login] = is_authorized(gh, ORG, AUTH_TEAM, login)
         return known[login]
 
     return member

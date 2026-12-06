@@ -15,11 +15,6 @@ on:
         description: "Target release branch to cherry-pick onto (e.g. 8.1)"
         required: true
         type: string
-      aws_region:
-        description: "AWS region where Bedrock is available"
-        required: false
-        type: string
-        default: "us-east-1"
       push_repo:
         description: "Override different-owner fork for the backport branch"
         required: false
@@ -35,6 +30,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
   CLAUDE_CODE_USE_BEDROCK: "1"
   CI_AGENT_EVIDENCE_DIR: agent-evidence
 
@@ -108,11 +104,10 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           role-session-name: valkey-backport-agent-${{ github.run_id }}
-          aws-region: ${{ inputs.aws_region }}
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Run backport pipeline
         env:
-          AWS_DEFAULT_REGION: ${{ inputs.aws_region }}
           BACKPORT_GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
           REPO_FULL_NAME: ${{ inputs.repo_full_name }}
           SOURCE_PR_NUMBER: ${{ inputs.source_pr_number }}

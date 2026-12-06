@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 
 # The workflows whose work is reviewed, named as the report names them.
 SOFTWARE_FACTORY = "software factory"
@@ -70,7 +71,8 @@ class Collection:
     ``left_out`` counts the items of workflows the review does not cover:
     release pull requests in other repositories, release trackers, the fuzzer
     monitor's issues. ``filed`` are the points earlier weeks filed, as
-    issues or pull requests, open or closed.
+    issues or in the review's pull request, open or closed; ``pull`` is that
+    pull request, the last one the bot opened, when there is one.
     """
 
     since: str
@@ -78,6 +80,7 @@ class Collection:
     items: tuple[Item, ...]
     left_out: int = 0
     filed: tuple[FiledPoint, ...] = ()
+    pull: LearningPull | None = None
 
 
 # How the review answers a point that keeps coming back (docs/learning.md).
@@ -95,6 +98,28 @@ FIXED = (NEEDS_CODE, PROPOSE)
 # Where such a change may go: the bot's code and instructions, its tests and its documentation. Never
 # ``.github/``, whose workflows run with this repository's credentials: a person changes those.
 CHANGEABLE = ("scripts/", "tests/", "docs/")
+# What a change may not touch even there: this review's own code and gates, and how every session is run and
+# confined. A change there could widen what the next week's change may do; a person makes it.
+GUARDED = ("scripts/learning/", "scripts/ai/", "scripts/common/isolation.py")
+
+
+def misplaced(paths: Iterable[str], deleted: Iterable[str] = ()) -> str:
+    """Why a change to ``paths``, of which ``deleted`` are removed, may not go in; "" when it may.
+
+    It goes only in :data:`CHANGEABLE`, never in :data:`GUARDED`, and it
+    may change a test but not remove one: a deleted test fails nothing.
+    """
+    outside = [path for path in paths if not path.startswith(CHANGEABLE)]
+    if outside:
+        return f"It changes {', '.join(outside)}: a change goes only in {', '.join(CHANGEABLE)}."
+    guarded = [path for path in paths if path.startswith(GUARDED)]
+    if guarded:
+        return (f"It changes {', '.join(guarded)}: the weekly review's own code, and how sessions are run and "
+                "confined, are a person's to change.")
+    removed = [path for path in deleted if path.startswith("tests/")]
+    if removed:
+        return f"It deletes {', '.join(removed)}: a test may be changed, not removed."
+    return ""
 
 
 def slug(workflow: str) -> str:
@@ -102,19 +127,39 @@ def slug(workflow: str) -> str:
     return workflow.lower().replace(" ", "-")
 
 
-def point_branch(workflow: str, key: str) -> str:
-    """The branch of a point's pull request in this repository: ``agent/learning/ci-fixes/<key>``."""
-    return f"agent/learning/{slug(workflow)}/{key}"
+# The one branch the review's changes go to, and the draft pull request from it (docs/learning.md): every change
+# is a commit on it, and a new pull request is opened against the default branch once a maintainer merged or closed
+# the last.
+LEARNING_BRANCH = "agent/learning/weekly"
+
+
+@dataclass(frozen=True)
+class LearningPull:
+    """The review's pull request as it stood when read: the last one the bot opened from :data:`LEARNING_BRANCH`.
+
+    While it is open, the week's changes are made on ``head`` and pushed on
+    top of it; once a maintainer merged or closed it, the next change opens a
+    new one.
+    """
+
+    number: int
+    url: str
+    open: bool
+    head: str = ""
 
 
 @dataclass(frozen=True)
 class FiledPoint:
-    """A point an earlier week filed as an issue or a pull request, and the feedback it already cites.
+    """A point an earlier week filed as an issue or in the review's pull request, and the feedback it already cites.
 
     When the point comes back, an open one is added to with the feedback it
     does not cite yet, and only then; a closed one is not filed again: a
-    maintainer closed it. ``head`` is an open pull request's head commit,
-    which a new commit for the point goes on top of.
+    maintainer closed it. ``head`` is the open pull request's head commit,
+    which a new commit for the point goes on top of, and ``commit`` the
+    commit its section says added it. ``filed_at`` is when it was filed, as
+    GitHub writes a time, or the week's date for a point in the pull request:
+    feedback from before it is not news to it, however the week's reflection
+    grouped it.
     """
 
     workflow: str
@@ -126,6 +171,8 @@ class FiledPoint:
     number: int = 0
     pull_request: bool = False
     head: str = ""
+    filed_at: str = ""
+    commit: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,7 +180,9 @@ class Point:
     """Something committers keep saying about one workflow, what would have avoided it, and the feedback behind it.
 
     ``evidence`` and ``against`` are the URLs of feedback in the collection:
-    what makes the point, and what a committer said to the contrary.
+    what makes the point, and what a committer said to the contrary. ``rule``
+    is the URL of the comment, among the evidence, in which a committer
+    stated the point as a rule: what lets one item's feedback carry it.
     """
 
     workflow: str
@@ -145,6 +194,7 @@ class Point:
     where: str
     evidence: tuple[str, ...]
     against: tuple[str, ...] = ()
+    rule: str = ""
 
 
 @dataclass(frozen=True)
@@ -155,7 +205,10 @@ class Reflection:
     an approval; ``unaccounted`` is feedback it was given and did not place;
     ``failed`` names the workflows it could not reflect on, and why;
     ``reached`` names those it was done with, failed or not, so that one it
-    stopped before is not taken for one without points.
+    stopped before is not taken for one without points; ``shown`` counts
+    the feedback each workflow's session was given, which is what its
+    ``no_point`` share is of: a session that set nearly all of it aside is
+    not taken at its word.
     """
 
     since: str
@@ -165,6 +218,7 @@ class Reflection:
     unaccounted: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     reached: tuple[str, ...] = ()
+    shown: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -172,7 +226,8 @@ class Attempt:
     """The change the bot made for a point, checked and reviewed, or why there is none.
 
     ``base`` is the commit it was made on: this repository's, or the head of
-    the point's open pull request. ``tests`` are the test files it changed,
+    the review's open pull request, with the week's changes before it on
+    top. ``tests`` are the test files it changed,
     which fail without it. ``refused`` says why the session, a check or the
     review turned it down: the point is then filed as it would have been
     without a change. ``failed`` says why the attempt itself stopped, such

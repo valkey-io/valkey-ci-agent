@@ -82,18 +82,18 @@ def test_one_items_feedback_asks_nobody_to_act_unless_a_committer_stated_it_as_a
     shown = _shown(_item(4717, _feedback(comment), Feedback(kind="commit", url=commit, author="madolson",
                                                             created_at="2026-09-16T21:00:00Z", text="Fix the notes")))
 
-    def answer(rule: str) -> str:
+    def answer(rule: str) -> tuple[str, str]:
         points, _, _ = reflect.check({"points": [
             {"key": "a-rule", "title": "A rule", "answer": "needs code", "evidence": [comment, commit], "rule": rule},
         ]}, RELEASE_NOTES, shown)
-        return points[0].answer
+        return points[0].answer, points[0].rule
 
-    assert answer("") == NOT_ENOUGH_EVIDENCE
-    # Stated in words, by a committer: enough on its own.
-    assert answer(comment) == "needs code"
+    assert answer("") == (NOT_ENOUGH_EVIDENCE, "")
+    # Stated in words, by a committer: enough on its own, and the point keeps which comment, for the report.
+    assert answer(comment) == ("needs code", comment)
     # A commit states nothing, and a rule must be among the point's own feedback.
-    assert answer(commit) == NOT_ENOUGH_EVIDENCE
-    assert answer(f"{_PR}/9999#elsewhere") == NOT_ENOUGH_EVIDENCE
+    assert answer(commit) == (NOT_ENOUGH_EVIDENCE, "")
+    assert answer(f"{_PR}/9999#elsewhere") == (NOT_ENOUGH_EVIDENCE, "")
 
 
 def test_two_points_under_one_key_are_one_and_feedback_left_out_is_named() -> None:
@@ -141,6 +141,39 @@ def test_a_session_that_leaves_feedback_unplaced_is_asked_again_and_told_which()
     assert "[hidden text]" in first and "  > Not a behavior change, a bug." in first
     assert "- bug-fix-in-any-release: A fix is a bug fix (https://x/1, open)" in first and "stale-comments" not in first
     assert "docs/release-notes.md" in first
+
+
+def test_an_answer_with_no_points_is_asked_again_and_the_share_set_aside_is_kept() -> None:
+    """Every URL in no_point places everything and says nothing: the check must not take it the first time."""
+    a, b = f"{_PR}/4717#discussion_r1", f"{_PR}/5278#discussion_r3"
+    collection = Collection(since="2026-09-11", collected_at="2026-12-07T05:17:00+00:00",
+                            items=(_item(4717, _feedback(a)), _item(5278, _feedback(b))))
+    prompts: list[str] = []
+    answers = iter([
+        _answer(points=[], no_point=[a, b]),
+        _answer(points=[{"key": "a-fix-is-a-bug-fix", "title": "A fix is a bug fix", "answer": "propose",
+                         "evidence": [a]}], no_point=[b]),
+    ])
+
+    def run(prompt: str) -> AgentRunResult:
+        prompts.append(prompt)
+        return AgentRunResult(profile="learning_reflect_readonly", stdout=next(answers), stderr="", returncode=0,
+                              prompt_sha256="", cwd="", allowed_tools="", model="", started_at="", finished_at="")
+
+    reflection = reflect.reflect(collection, run=run)
+
+    # The second answer, with a point, is kept over the first, which placed everything and made nothing of it.
+    assert [p.key for p in reflection.points] == ["a-fix-is-a-bug-fix"] and reflection.no_point == (b,)
+    assert reflection.shown == {RELEASE_NOTES: 2} and reflection.unaccounted == ()
+    assert len(prompts) == 2 and prompts[1].endswith(
+        "Your earlier answer made no point of any of the feedback, and set it all aside as asking nothing of the bot. "
+        "Answer again, in full.")
+
+    # Asked twice, a session that stands by it is believed, and the share it set aside goes with the reflection.
+    answers = iter([_answer(points=[], no_point=[a, b]), _answer(points=[], no_point=[a, b])])
+    reflection = reflect.reflect(collection, run=run)
+    assert reflection.points == () and reflection.no_point == (a, b) and reflection.shown == {RELEASE_NOTES: 2}
+    assert reflection.failed == () and len(prompts) == 4
 
 
 def test_a_workflow_whose_session_fails_leaves_its_feedback_unaccounted() -> None:

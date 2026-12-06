@@ -36,7 +36,7 @@ from scripts.agent_fix.models import (
     FixTask,
     TargetKind,
 )
-from scripts.agent_fix.policy import can_update_branch, is_backport_branch, is_own_repo
+from scripts.agent_fix.policy import AUTH_TEAM, ORG, can_update_branch, is_backport_branch, is_own_repo
 from scripts.backport import ci_sweep
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN, BOT_LOGIN
@@ -57,7 +57,6 @@ _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]\n]*\]\((?P<url>[^)\s]+)\)")
 _ANGLE_LINK_RE = re.compile(r"<(?P<url>[^>\s]+)>")
 _BARE_LINK_RE = re.compile(r"\S*(?:://|github\.com/)\S*", re.IGNORECASE)
-_DEFAULT_AUTH_TEAM = "contributors"
 
 
 @dataclass(frozen=True)
@@ -163,9 +162,10 @@ def is_authorized(
     ``raise_on_error`` raises a read error other than "not a member" instead,
     for a caller that reports it as retryable.
 
-    ``AGENT_FIX_AUTH_ALLOWLIST``, a comma-separated list of logins that is empty
-    by default, also authorizes, for testing the gate in a fork that cannot
-    read the production team.
+    Outside ``ORG``'s repositories only, ``AGENT_FIX_AUTH_ALLOWLIST``, a
+    comma-separated list of logins, also authorizes: a fork testing the gate
+    cannot read the production team. Under ``ORG`` no environment variable
+    widens who the bot obeys.
     """
     if not username:
         return False
@@ -192,6 +192,10 @@ def is_authorized(
 
 
 def _auth_allowlist() -> frozenset[str]:
+    """The allowlisted logins, read outside ``ORG``'s repositories and off Actions
+    (``GITHUB_REPOSITORY`` unset); empty under ``ORG`` whatever the environment holds."""
+    if os.environ.get("GITHUB_REPOSITORY", "").startswith(f"{ORG}/"):
+        return frozenset()
     raw = os.environ.get("AGENT_FIX_AUTH_ALLOWLIST", "")
     return frozenset(login.strip() for login in raw.split(",") if login.strip())
 
@@ -203,8 +207,8 @@ def build_fix_task(
     pr_repo_full_name: str,
     pr_number: int,
     commenter: str,
-    org: str = "valkey-io",
-    auth_team: str = _DEFAULT_AUTH_TEAM,
+    org: str = ORG,
+    auth_team: str = AUTH_TEAM,
     retries: int = 2,
 ) -> FixTask | GateRejection | GateError:
     """Return a fully bound task or a reason the request is not actionable."""
