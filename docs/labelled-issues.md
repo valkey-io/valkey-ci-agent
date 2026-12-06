@@ -61,8 +61,8 @@ the bot produces is public.
 
 Some reports reach the project in private, in `valkey-io/valkey-security`. One
 that is labelled `impact:bug` there is a defect and not a vulnerability, and
-belongs in public. Once a day the bot publishes every one that is ready, oldest
-first, each as an issue in the `valkey-io` repository its `repo:` label names
+belongs in public. Once a day the bot publishes the oldest of them that are
+ready, each as an issue in the `valkey-io` repository its `repo:` label names
 (`scripts/agent_fix/promote.py`). A label can name no repository outside
 `valkey-io`. A report for a repository the bot's App cannot open issues in
 stays where it is until it can, and so does one whose labels name two
@@ -99,9 +99,11 @@ to open an issue for (the bot may not open issues in that repository, the text
 is too long) gets that comment once, saying why; each run tries again and
 edits the same comment, so that the report's watchers are told once.
 
-A run publishes every report that is ready, so the first run publishes the
-whole backlog of bug-class reports that have waited their seven days. To see
-how many that is first, run **Agent Fix Promote** by hand with `dry_run` on.
+At most five reports are published a day, whoever started the runs, so a
+backlog of bug-class reports goes out over days and not in the first run. The
+day is counted as the last 20 hours, because the daily run starts late by a
+different amount each day. To see which five are next, run **Agent Fix
+Promote** by hand with `dry_run` on.
 
 Nothing is published unless `AGENT_FIX_DISPATCH` is `true`, like the rest of
 the label's flow. Without it the schedule does not run, and **Agent Fix

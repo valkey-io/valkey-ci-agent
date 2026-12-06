@@ -3,8 +3,9 @@
 Reports arrive in a private repository. One that carries ``impact:bug`` is a
 defect and not a vulnerability, and gets a public issue in the repository
 of the project's organisation that its ``repo:`` label names. Each run
-publishes every open one that is not public yet, oldest first: the first
-run publishes the whole backlog. In the repository whose issues the bot fixes they carry
+publishes the oldest open ones that are not public yet, up to ``MAX_PER_DAY``
+a day: a backlog goes out over days, not in the first run. In the
+repository whose issues the bot fixes they carry
 ``needs-agent-fix``, so that the labelled-issue flow
 (:mod:`scripts.agent_fix.labelled`) picks them up. Nothing outside that
 organisation is read or published to: a label can name no repository
@@ -127,6 +128,12 @@ _PRIVATE_SECTION_RE = re.compile(
 # What stands where a line was taken out, so that the text does not read as if nothing was there.
 _REMOVED = "(line removed)"
 _SECTION_REMOVED = "(section removed)"
+# The most reports published a day: each one in the repository whose issues the bot fixes becomes a draft pull
+# request for a maintainer to read.
+MAX_PER_DAY = 5
+# The day is counted over this much: the daily run starts late by a different amount each day, and
+# yesterday's reports must not count against a run that started a little earlier than yesterday's.
+_DAY = timedelta(hours=20)
 # How long a report waits after it was labelled a bug, so that a label put on by mistake can be taken off first.
 _WAIT = timedelta(days=7)
 _MAIL_RE = re.compile(r"<?\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b>?")
@@ -244,6 +251,23 @@ def public_title(title: str, private: str) -> str:
     return title if title.startswith("[") else f"[BUG] {title}"
 
 
+def published_since(source: Any, bot_login: str, since: datetime) -> int:
+    """How many reports the bot has published, or started to, since ``since``.
+
+    By when its comment on the report was last written, not created: a
+    report GitHub refused is published later in the comment it already has.
+    """
+    comments = retry_github_call(
+        lambda: list(source.get_issues_comments(since=since)), retries=2,
+        description=f"list {source.full_name}'s recent comments",
+    )
+    return sum(
+        1 for comment in comments
+        if str(getattr(getattr(comment, "user", None), "login", "") or "") == bot_login
+        and utc(comment.updated_at) >= since and _CLAIM_RE.search(str(comment.body or ""))
+    )
+
+
 def promote(
     source: Any,
     client: Any,
@@ -253,14 +277,18 @@ def promote(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[Decision]:
-    """Publish every one of ``source``'s bug-class reports that is ready, oldest first, each in its own repository.
+    """Publish ``source``'s bug-class reports, oldest first, each in its own repository, up to ``MAX_PER_DAY`` a day.
 
     A report's ``repo:`` label names the repository of ``source``'s
     organisation it is published in, which ``client`` opens. Only an issue
     in ``labelled``, the repository whose issues the bot fixes, gets the
-    bot's label.
+    bot's label. The day is the last 20 hours (``_DAY``), whoever started the runs in it.
     """
     now = now or datetime.now(timezone.utc)
+    left = MAX_PER_DAY - published_since(source, bot_login, now - _DAY)
+    if left <= 0:
+        logger.info("%d reports were published in the last day (the most is %d)", MAX_PER_DAY - left, MAX_PER_DAY)
+        return []
     full_name = str(source.full_name)
     owner, private = full_name.split("/", 1)
     # In the same organisation and not in the private repository itself.
@@ -272,10 +300,13 @@ def promote(
     )
     targets: dict[str, Any] = {}
     decisions: list[Decision] = []
+    published = 0
     for report in reports:
         # A vulnerability is passed over without a word: this run's log is public.
         if getattr(report, "pull_request", None) is not None or SECURITY_LABEL in _labels(report):
             continue
+        if published >= left:
+            break
         number = int(report.number)
         comments = retry_github_call(
             lambda: list(report.get_comments()), retries=2, description=f"read report #{number}'s comments",
@@ -308,6 +339,7 @@ def promote(
         name = str(target.full_name)
         if dry_run:
             # By its number alone: this run's log is public, and the report is not yet.
+            published += 1
             decisions.append(Decision(number, "would publish", name))
             continue
         # A claim before the issue is created; after a refusal, the notice of it becomes the claim again: a comment
@@ -356,6 +388,7 @@ def promote(
             lambda: claim.edit(_PUBLISHED.format(target=name, issue=issue.number)), retries=2,
             description=f"record where report #{number} was published",
         )
+        published += 1
         logger.info("Published report #%d as %s#%d", number, name, issue.number)
         decisions.append(Decision(number, "published", f"{name}#{issue.number}"))
     return decisions

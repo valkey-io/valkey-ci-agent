@@ -23,9 +23,14 @@ def _ago(**age):
     return _NOW - timedelta(**age)
 
 
-def _comment(body, login=_BOT, at=None):
-    comment = SimpleNamespace(user=SimpleNamespace(login=login), body=body, created_at=at or _ago(days=20))
-    comment.edit = lambda text: setattr(comment, "body", text)
+def _comment(body, login=_BOT, at=None, edited=None):
+    at = at or _ago(days=20)
+    comment = SimpleNamespace(user=SimpleNamespace(login=login), body=body, created_at=at, updated_at=edited or at)
+
+    def edit(text):
+        comment.body, comment.updated_at = text, _NOW
+
+    comment.edit = edit
     return comment
 
 
@@ -76,6 +81,9 @@ def _repos(*reports):
     source = SimpleNamespace(
         full_name=_PRIVATE, get_issues=get_issues,
         get_issue=lambda number: next(report for report in reports if report.number == number),
+        get_issues_comments=lambda since: [
+            comment for report in reports for comment in report.comments if comment.updated_at >= since
+        ],
     )
     # The organisation's repositories, as the bot's token opens them.
     repos = {f"valkey-io/{name}": target(name) for name in ("valkey", "valkey-json")}
@@ -356,14 +364,42 @@ def test_a_report_github_refused_is_tried_again_each_run_and_its_watchers_are_to
     assert report.comments[0].body.startswith("Published as valkey-io/valkey#5001.")
 
 
-def test_every_report_that_is_ready_is_published_in_one_run_oldest_first():
-    """No ration: the first run publishes the whole backlog."""
-    decisions, created, _asked = _promote(*(_report(number) for number in (1, 2, 3)))
+def test_no_more_are_published_in_a_run_than_a_days_worth_oldest_first():
+    """A backlog goes out over days: each published report becomes a pull request for a maintainer to read."""
+    backlog = range(1, promote.MAX_PER_DAY + 3)
+
+    decisions, created, _asked = _promote(*(_report(number) for number in backlog))
 
     assert [(decision.report, decision.action) for decision in decisions] == [
-        (1, "published"), (2, "published"), (3, "published"),
+        (number, "published") for number in backlog[:promote.MAX_PER_DAY]
     ]
-    assert len(created) == 3
+    assert len(created) == promote.MAX_PER_DAY
+    # A dry run lists the same ones, and no more.
+    listed, created, _asked = _promote(*(_report(number) for number in backlog), dry_run=True)
+    assert [decision.report for decision in listed] == list(backlog[:promote.MAX_PER_DAY]) and created == []
+
+
+def test_the_days_worth_is_counted_over_the_last_day_whoever_started_the_runs():
+    def published(number, hours, written=None):
+        return _report(number, comments=[_comment(
+            f"Published.\n<!-- valkey-ci-agent:promoted issue={number} -->", at=_ago(hours=hours),
+            edited=_ago(hours=written or hours),
+        )])
+
+    # Yesterday's run, 22 hours ago, does not count: the daily run starts late by a different amount each day.
+    # One refused last week and published an hour ago does: its comment is as old as the refusal.
+    earlier = [published(1, 22), published(2, 19), published(3, 7 * 24, written=1)]
+    waiting = [_report(number) for number in range(4, 4 + promote.MAX_PER_DAY)]
+
+    decisions, created, _asked = _promote(*earlier, *waiting)
+
+    # Two went out in the last 20 hours, so two fewer than a day's worth are left.
+    assert [decision.report for decision in decisions] == [report.number for report in waiting[:-2]]
+    assert len(created) == promote.MAX_PER_DAY - 2
+    # With the day used up, no report is even listed.
+    today = [published(number, 1) for number in range(1, 1 + promote.MAX_PER_DAY)]
+    source, client, created, asked = _repos(*today, _report(99))
+    assert _run(source, client) == [] and created == [] and asked == {}
 
 
 def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():

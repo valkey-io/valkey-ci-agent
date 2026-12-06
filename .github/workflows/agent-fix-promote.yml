@@ -4,8 +4,8 @@ name: Agent Fix Promote
 # repository reports are triaged in, as issues in the valkey-io repository
 # each is for (scripts/agent_fix/promote.py). A report is bug-class when it
 # carries `impact:bug` there, and never when it carries `impact:security`.
-# Each run publishes every one that is not public yet, oldest first, and
-# records on each report where it went. One published in
+# Each run publishes the oldest ones that are not public yet, up to five a
+# day, and records on each report where it went. One published in
 # valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
 # flow picks it up.
 #
