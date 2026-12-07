@@ -33,6 +33,7 @@ def decide(
     job_commented: bool = False,
 ) -> CandidateDecision:
     """Return whether PR *number* is due for review under *policy*."""
+    labels = tuple(labels)
     last_code = activity.last_code_at or opened_at
     last_comment = _newest(activity.last_author_at, activity.last_maintainer_at) or opened_at
     last_activity = max(last_code, last_comment)

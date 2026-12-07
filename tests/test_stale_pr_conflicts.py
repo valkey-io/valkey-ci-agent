@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.common.proc import GitCommandError
 from scripts.stale_pr.conflicts import conflict_evidence, count_conflict_markers
 
 ORIGINAL = "".join(f"line {i}\n" for i in range(1, 21))
@@ -85,8 +86,8 @@ def test_merge_does_not_touch_worktree_or_index(repo: Path) -> None:
     assert _git(repo, "status", "--porcelain") == ""
 
 
-def test_bad_revision_raises(repo: Path) -> None:
-    with pytest.raises(subprocess.CalledProcessError):
+def test_bad_revision_raises_with_gits_reason(repo: Path) -> None:
+    with pytest.raises(GitCommandError, match="git merge-tree exited 1: merge-tree: no-such-branch - not something we can merge"):
         conflict_evidence(str(repo), "unstable", "no-such-branch")
 
 

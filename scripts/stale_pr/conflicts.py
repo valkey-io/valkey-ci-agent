@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import subprocess
 
-from scripts.common.proc import LOCKED_GIT_CONFIG, PROCESS_BASICS, filter_env, git_output
+from scripts.common.proc import LOCKED_GIT_CONFIG, PROCESS_BASICS, GitCommandError, filter_env, git_output
 from scripts.stale_pr.models import ConflictEvidence, ConflictFile
 
 _TIMEOUT_S = 5 * 60
@@ -31,7 +31,7 @@ def conflict_evidence(repo_dir: str, base_sha: str, head_sha: str) -> ConflictEv
     # Exit 0 is a clean merge and 1 a merge with conflicts. Git also exits 1
     # for a revision it cannot merge, but then it prints no tree.
     if result.returncode not in (0, 1) or not lines:
-        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+        raise GitCommandError(result.returncode, result.args, result.stdout, result.stderr)
     if result.returncode == 0 or len(lines) < 2:
         return ConflictEvidence(clean=result.returncode == 0, files=())
     tree, paths = lines[0], list(dict.fromkeys(lines[1:]))

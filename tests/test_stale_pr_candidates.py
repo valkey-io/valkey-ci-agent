@@ -92,6 +92,12 @@ def test_skip_labels_can_be_replaced() -> None:
     assert not _decide(old, labels=["keep"], policy=policy).due
 
 
+def test_labels_given_as_a_generator_are_all_checked() -> None:
+    decision = _decide(_activity(code=900, author=900), labels=(name for name in ["bug", "ai-triage:still-relevant"]))
+    assert not decision.due
+    assert decision.reason == "the job already reviewed it and kept it open"
+
+
 def test_pr_the_job_kept_open_is_skipped() -> None:
     decision = _decide(_activity(code=900, author=900), labels=["AI-Triage:Still-Relevant"])
     assert not decision.due

@@ -40,8 +40,9 @@ def _reviewed(day: str, login: str, state: str, association: str = "MEMBER") -> 
     }
 
 
-def _xref(number: int, *, pr: bool, state: str, merged: bool = False) -> dict:
-    issue = {"number": number, "title": f"#{number}", "state": state}
+def _xref(number: int, *, pr: bool, state: str, merged: bool = False, repo: str = REPO) -> dict:
+    issue = {"number": number, "title": f"#{number}", "state": state,
+             "repository_url": f"https://api.github.com/repos/{repo}"}
     if pr:
         issue["pull_request"] = {"merged_at": "2025-01-01T00:00:00Z" if merged else None}
     return {"event": "cross-referenced", "source": {"type": "issue", "issue": issue}}
@@ -85,6 +86,15 @@ def test_cross_references() -> None:
     refs = {r.number: r for r in build_facts(_pr(), TIMELINE, repo=REPO).cross_references}
     assert refs[4356].is_pr and refs[4356].merged
     assert not refs[77].is_pr
+
+
+def test_cross_references_from_other_repositories_are_left_out() -> None:
+    timeline = [*TIMELINE, _xref(673, pr=True, state="open", repo="valkey-io/valkey-io.github.io")]
+    assert 673 not in {r.number for r in build_facts(_pr(), timeline, repo=REPO).cross_references}
+    issue_timelines = {10: [_xref(99, pr=True, state="open", repo="valkey-io/valkey-io.github.io")]}
+    issues = {10: {"number": 10, "title": "Need stats", "state": "open"}}
+    [issue] = build_facts(_pr(), TIMELINE, repo=REPO, issues=issues, issue_timelines=issue_timelines).linked_issues
+    assert issue.other_open_prs == ()
 
 
 def test_linked_issue_with_other_open_prs() -> None:

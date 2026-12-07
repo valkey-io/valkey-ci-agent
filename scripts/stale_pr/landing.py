@@ -12,9 +12,8 @@ Three checks, cheapest first:
 * Partly present: the same check, one hunk at a time.
 
 The checks keep the diff's usual three lines of context. Context that changed
-on the base branch makes a hunk look absent when it is present, never the
-other way round, so the result can under-count what landed but does not
-over-count it.
+on the base branch can hide a hunk that landed. In code that repeats, a hunk
+can match the wrong copy and look landed when it is not.
 
 The PR head is fetched as data only, into a ref under ``refs/valkey-ci-agent/``.
 Nothing is checked out, and every git command runs with hooks, credential

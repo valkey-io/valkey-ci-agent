@@ -73,7 +73,7 @@ def build_facts(
         if issue is None or "pull_request" in issue:
             continue
         others = tuple(sorted({
-            ref.number for ref in _cross_references(issue_timelines.get(issue_number, ()))
+            ref.number for ref in _cross_references(issue_timelines.get(issue_number, ()), repo=repo)
             if ref.is_pr and ref.state == "open" and ref.number != number
         }))
         linked.append(LinkedIssue(
@@ -96,7 +96,7 @@ def build_facts(
         comments=comments,
         changes_requested_by=_changes_requested_by(comments),
         linked_issues=tuple(linked),
-        cross_references=tuple(_cross_references(timeline)),
+        cross_references=tuple(_cross_references(timeline, repo=repo)),
         job_comment_url=_job_comment_url(timeline),
     )
 
@@ -194,13 +194,14 @@ def _changes_requested_by(comments: Sequence[Comment]) -> tuple[str, ...]:
     return tuple(sorted((login for login, state in latest.items() if state == "CHANGES_REQUESTED"), key=str.casefold))
 
 
-def _cross_references(timeline: Iterable[Mapping[str, Any]]) -> list[CrossReference]:
+def _cross_references(timeline: Iterable[Mapping[str, Any]], *, repo: str) -> list[CrossReference]:
     refs: dict[int, CrossReference] = {}
     for event in timeline:
         if event.get("event") != "cross-referenced":
             continue
         issue = (event.get("source") or {}).get("issue") or {}
-        if not issue.get("number"):
+        # A mention from another repository can carry the same number as a PR here.
+        if not issue.get("number") or not _in_repo(issue, repo):
             continue
         pull = issue.get("pull_request") or {}
         refs[int(issue["number"])] = CrossReference(
@@ -211,6 +212,11 @@ def _cross_references(timeline: Iterable[Mapping[str, Any]]) -> list[CrossRefere
             merged=bool(pull.get("merged_at")),
         )
     return list(refs.values())
+
+
+def _in_repo(issue: Mapping[str, Any], repo: str) -> bool:
+    url = str(issue.get("repository_url") or "")
+    return url.casefold().endswith(f"/repos/{repo}".casefold())
 
 
 def _job_comment_url(timeline: Iterable[Mapping[str, Any]]) -> str | None:
