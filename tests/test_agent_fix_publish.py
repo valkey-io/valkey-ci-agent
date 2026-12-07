@@ -23,7 +23,7 @@ from scripts.agent_fix.models import (
 from scripts.agent_fix.publish import publish_candidate
 from scripts.agent_fix.push import PushFailed, PushRefused, PushStale
 from scripts.backport import ci_sweep
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_LOGIN, take_ownership
 
 _HEAD = "a" * 40
 _NEW = "b" * 40
@@ -661,8 +661,11 @@ def test_a_daily_draft_closes_its_issue():
     task = FixTask(failure, target, FixPolicy.GENERAL)
     body = publish_mod._draft_body(task, None)
     assert body.startswith("Fixes #9\n\n") and "[See the run](https://github.com/o/r/actions/runs/1)" in body
-    signed = "carries the bot's DCO sign-off: a maintainer adds their own before it merges."
-    assert signed not in body and signed in publish_mod._draft_body(task, _candidate())
+    # How a committer takes it over, whatever is on the branch: the bot's own patch, or an upstream commit.
+    port = publish_mod._draft_body(task, _candidate(CandidateAction.PORT))
+    assert "keeps the upstream commit's author and message." in port
+    for text in (body, port, publish_mod._draft_body(task, _candidate())):
+        assert text.endswith(take_ownership()) and "sign-off" not in text
 
 
 def test_a_draft_closes_only_its_own_issue_and_mentions_the_ones_it_touched():
@@ -1072,7 +1075,7 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     # The summary, for the squash commit, cannot close another issue; the bot's own line closes this one.
     assert body.startswith("GET now replies with an error. Fixes #\u200b1.\n\nFixes #9\n\n## AI generated details\n")
     assert "- It replies with an error." in body and "- Before any change, it failed 3 of 3 runs." in body
-    assert "Its commit carries the bot's DCO sign-off: a committer adds their own before it merges." in body
+    assert body.endswith(take_ownership()) and "sign-off" not in body
 
 
 def test_a_change_made_again_is_checked_against_the_head_it_replaces(monkeypatch: pytest.MonkeyPatch) -> None:

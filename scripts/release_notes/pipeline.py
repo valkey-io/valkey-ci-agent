@@ -74,6 +74,7 @@ class RegenResult:
     consistent_alignments: tuple[int, ...] = ()  # PRs whose generated wording already matched the sibling line
     prior_lines_read: tuple[str, ...] = ()  # sibling release lines whose published notes were indexed
     prior_lines_failed: tuple[tuple[str, str], ...] = ()  # (release line, why its notes could not be read)
+    model: str = ""             # the model that generated the bullets (GenerationResult.model); "" when none were
 
 
 def regenerate_unreleased(
@@ -272,6 +273,7 @@ def regenerate_unreleased(
         consistent_alignments=align.already_consistent,
         prior_lines_read=prior_lines_read,
         prior_lines_failed=prior_lines_failed,
+        model=gen.model,
     )
 
 

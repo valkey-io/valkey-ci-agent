@@ -18,8 +18,7 @@ from scripts.backport.sweep_models import (
 from scripts.backport.utils import pr_numbers_from_commit_messages
 from scripts.common.git_auth import github_https_url
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import SIGN_OFF
-from scripts.common.proc import GitCommandError, git_output
+from scripts.common.proc import GitCommandError
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +44,6 @@ def clone_target_branch(
     if result.returncode != 0:
         # The error's message carries git's reason (auth, missing branch).
         raise GitCommandError(result.returncode, cmd, result.stdout, result.stderr)
-
-
-def has_unsigned_commits(repo_dir: str, base: str) -> bool:
-    """Whether a commit on HEAD since ``base`` lacks the App's sign-off."""
-    return bool(git_output(
-        repo_dir, "log", "--fixed-strings", "--invert-grep", f"--grep={SIGN_OFF}", "--format=%H", f"{base}..HEAD",
-    ).strip())
 
 
 def push_backport_branch(

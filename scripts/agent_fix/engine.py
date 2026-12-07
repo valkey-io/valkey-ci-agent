@@ -306,7 +306,7 @@ def prepare_upstream(
         ))
     return replace(release, upstream=UpstreamRun(
         sha=sha, tests=tests, verification=made.verification, patch=made.patch, changed_paths=made.changed_paths,
-        title=made.title or release.title, reasoning=made.reasoning,
+        title=made.title or release.title, reasoning=made.reasoning, model=made.model,
     ))
 
 

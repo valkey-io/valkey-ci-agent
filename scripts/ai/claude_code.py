@@ -295,6 +295,40 @@ def _resolve_claude_model(model: str | None) -> str | None:
     return model or _DEFAULT_CLAUDE_MODEL
 
 
+def model_id(stdout: str, model: str | None = None) -> str:
+    """The model that ran the session whose event stream is ``stdout``, for a commit's ``identity.assisted_by``.
+
+    The id the CLI gave the session's last message: a session that fell back
+    to another model on a refusal names the one that finished it. Without
+    one, the model that the alias ``model`` is configured to mean, written
+    the same way. Never the alias: "" when that names no model, and a commit
+    is then refused, not mislabelled.
+    """
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        message = event.get("message") if isinstance(event, dict) and event.get("type") == "assistant" else None
+        ran = message.get("model") if isinstance(message, dict) else None
+        # A message the CLI wrote itself (an API error) is from "<synthetic>", which names no model.
+        if isinstance(ran, str) and _named(ran):
+            return _named(ran)
+    alias = _resolve_claude_model(model) or ""
+    # An alias this module sets no model for (sonnet) names none.
+    return _named({"fable": _resolve_bedrock_fable_model(), "opus": _resolve_bedrock_opus_model()}.get(alias, alias))
+
+
+def _named(model: str) -> str:
+    """The model's id as every commit writes it, or "" when ``model`` names no model.
+
+    A Bedrock profile is the id behind a routing prefix (us.anthropic.claude-fable-5-2), and an application
+    profile's ARN names no model at all.
+    """
+    named = model.rpartition("anthropic.")[2]
+    return named if named.startswith("claude-") else ""
+
+
 def _resolve_bedrock_fable_model() -> str:
     """Resolve the Bedrock Fable model/inference profile used by Claude Code."""
     return (

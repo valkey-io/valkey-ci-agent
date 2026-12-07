@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -19,8 +20,11 @@ from scripts.backport.models import (
 )
 from scripts.backport.source_plan import SourceChangePlan
 from scripts.backport.sweep_git import list_applied_prs_on_branch
-from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
+from scripts.backport.utils import pr_numbers_from_commit_messages
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, assisted_by
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
+
+_MODEL = "claude-fable-5-2"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -395,6 +399,7 @@ def test_cleanup_failure_is_contained_as_an_error(tmp_path: Path) -> None:
 def test_automatic_resolution_is_not_reported_as_ai(tmp_path: Path) -> None:
     (tmp_path / "shared.txt").write_text("conflict\n", encoding="utf-8")
     head_shas = iter(("starting-head", "resolved-head", "amended-head"))
+    trailers: list[str] = []
 
     def run_process(cmd, **_kwargs):
         if cmd == ["git", "rev-parse", "HEAD"]:
@@ -447,6 +452,7 @@ def test_automatic_resolution_is_not_reported_as_ai(tmp_path: Path) -> None:
             "--amend",
             "--no-edit",
         ]:
+            trailers.append(cmd[-1])
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         raise AssertionError(cmd)
 
@@ -481,6 +487,8 @@ def test_automatic_resolution_is_not_reported_as_ai(tmp_path: Path) -> None:
     assert result.resolved_by_ai is False
     assert result.resolved_commit_sha == "amended-head"
     assert "Claude Code" not in result.detail
+    # No session wrote any of it: the commit names its source PR, and no model.
+    assert trailers == ["Backport-Source-PR: 42"]
 
 
 @pytest.mark.parametrize("has_staged_changes", [False, True])
@@ -591,6 +599,7 @@ def test_preexisting_untracked_file_is_not_allowed_or_committed(
                 path="shared.txt",
                 resolved_content="resolved\n",
                 resolution_summary="resolved",
+                model=_MODEL,
             )
         ]
 
@@ -615,10 +624,52 @@ def test_preexisting_untracked_file_is_not_allowed_or_committed(
     assert "validation-output.txt" not in _git(
         repo, "show", "--pretty=", "--name-only", "HEAD"
     ).splitlines()
-    # The backport is signed off as the App, after its source PR.
-    assert _git(repo, "log", "-1", "--format=%B").rstrip().endswith(f"Backport-Source-PR: 42\n{SIGN_OFF}")
-    # The App is its committer, not the identity the checkout's config has.
+    # A session resolved its conflict: it names the model, then its source PR, which is still read from it.
+    # Nobody has signed it off.
+    message = _git(repo, "log", "-1", "--format=%B").rstrip()
+    assert message.endswith(f"\n\n{assisted_by(_MODEL)}\nBackport-Source-PR: 42")
+    assert "Signed-off-by" not in message
+    assert pr_numbers_from_commit_messages([message]) == {42}
+    # The App is its committer, not the identity the checkout's config has, and its author is still its author.
     assert _git(repo, "log", "-1", "--format=%cn <%ce>").strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
+    assert _git(repo, "log", "-1", "--format=%an <%ae>").strip() == "Test <test@example.com>"
+
+
+def test_in_a_sweep_only_the_backport_a_session_resolved_names_a_model(tmp_path: Path) -> None:
+    """Two backports on one branch: the one that applied cleanly is its author's alone."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _commit(repo, "shared.txt", "base\n", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "source")
+    clean_sha = _commit(repo, "other.txt", "other\n", "clean change\n\nSigned-off-by: Test <test@example.com>")
+    conflict_sha = _commit(repo, "shared.txt", "source\n", "conflicting change")
+    _git(repo, "checkout", "-q", "-b", "release", base)
+    _commit(repo, "shared.txt", "release\n", "release change")
+
+    for number, sha in ((41, clean_sha), (42, conflict_sha)):
+        result = apply_candidate(
+            str(repo),
+            replace(_candidate(merge_commit_sha=None, commit_shas=[sha]), source_pr_number=number),
+            "example/repo",
+            dict(os.environ),
+            resolve_conflicts=lambda *_args, **_kwargs: [
+                ResolutionResult(
+                    path="shared.txt", resolved_content="resolved\n", resolution_summary="resolved", model=_MODEL,
+                ),
+            ],
+            source_plan=SourceChangePlan(
+                strategy="single", commits=(sha,), merge_commit_sha=None, source_commits=(sha,),
+                aggregate_patch_id="patch",
+            ),
+        )
+        assert result.outcome == "applied"
+
+    clean, resolved = (_git(repo, "log", "-1", "--format=%B", ref).rstrip() for ref in ("HEAD~1", "HEAD"))
+    # The clean cherry-pick is as its author wrote it, with its source PR: no model, and no sign-off but the author's.
+    assert clean == "clean change\n\nSigned-off-by: Test <test@example.com>\nBackport-Source-PR: 41"
+    assert resolved == f"conflicting change\n\n{assisted_by(_MODEL)}\nBackport-Source-PR: 42"
+    assert _git(repo, "log", "-2", "--format=%an").split() == ["Test", "Test"]
 
 
 def test_failed_resolution_removes_only_candidate_created_untracked_files(

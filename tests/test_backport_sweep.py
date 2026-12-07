@@ -59,9 +59,10 @@ from scripts.backport.sweep_validation import (
     validate_backport_branch,
 )
 from scripts.common.git_auth import GitAuth
-from scripts.common.identity import SIGN_OFF
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
 from scripts.common.proc import commit_env
+
+_MODEL = "claude-fable-5-2"
 
 
 def _candidate_apply_process(fake_run):
@@ -1731,30 +1732,6 @@ def test_clone_target_branch_invokes_git_clone_without_destination_cwd(
     assert "cwd" not in calls[0][1]
     # The clone's config is not given an identity: each commit is (proc.commit_env).
     assert len(calls) == 1
-
-
-def test_a_sweep_branch_from_before_sign_offs_is_signed_off_once(tmp_path):
-    """Only a branch with an unsigned commit is rebased with --signoff, which rewrites every commit."""
-    def git(*args: str) -> str:
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, env=commit_env(),
-        ).stdout.strip()
-
-    git("init", "-q", "-b", "8.1")
-    git("commit", "-q", "--allow-empty", "-m", "release")
-    git("checkout", "-q", "-b", "agent/backport/sweep/8.1")
-    git("commit", "-q", "--allow-empty", "-m", f"New backport (#2)\n\nBackport-Source-PR: 2\n{SIGN_OFF}")
-    assert not sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
-
-    git("commit", "-q", "--allow-empty", "-m", "Old backport (#1)\n\nSigned-off-by: A <a@x>\nBackport-Source-PR: 1")
-    assert sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
-
-    git("rebase", "-q", "--signoff", "--keep-empty", "8.1")
-    assert not sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
-    # Each commit has the sign-off once, and still names its source PR.
-    assert git("log", "--format=%B", "8.1..HEAD").count(SIGN_OFF) == 2
-    messages = git("log", "--format=%B%x00", "8.1..HEAD").split("\0")
-    assert sweep_git.pr_numbers_from_commit_messages(messages) == {1, 2}
 
 
 @pytest.mark.parametrize(
@@ -3833,7 +3810,7 @@ def test_the_repair_agent_is_shown_what_the_backport_changed(tmp_path):
     def fake_run_agent(_profile, prompt, *, cwd):  # noqa: ARG001
         path = next(word for word in prompt.split() if word.endswith(".diff"))
         seen.update(prompt=prompt, path=path, changes=Path(path).read_text(encoding="utf-8"))
-        return SimpleNamespace(returncode=0, stderr="")
+        return SimpleNamespace(returncode=0, stderr="", model_id=_MODEL)
 
     repair_validation_failure_with_claude(
         str(tmp_path), "8.1", ["make"], [], "compiler error", base_ref="base",
@@ -3862,7 +3839,7 @@ def test_repair_validation_failure_invokes_edit_only_agent(monkeypatch):
 
     def fake_run_agent(profile, prompt, *, cwd):
         agent_calls.append((profile, prompt, cwd))
-        return SimpleNamespace(returncode=0, stderr="")
+        return SimpleNamespace(returncode=0, stderr="", model_id=_MODEL)
 
     def fake_validate(_repo_dir, _target_branch, commands, _rules, log_path=None):
         validation_calls.append(list(commands))
@@ -3891,16 +3868,31 @@ def test_repair_validation_failure_invokes_edit_only_agent(monkeypatch):
     assert "Read tool" in agent_calls[0][1]
     assert "/tmp/" in agent_calls[0][1] or "backport-validation-" in agent_calls[0][1]
     assert ("add", "src/a.c") in git_calls
+    # The repair is the session's: its commit names the model, and is not signed off.
     assert (
         "commit",
-        "-s",
         "-m",
         "Repair backport validation failure",
+        "--trailer",
+        f"Assisted-by: valkeyrie-ops:{_MODEL}",
     ) in git_calls
     # The failing validation has already happened; repair only revalidates once
     # after Claude edits.
     assert validation_calls == [["make"]]
     assert log_paths == [None]
+    # A repair whose session named no model is not kept: this candidate is refused, with nothing committed.
+    del git_calls[:]
+    refused = repair_validation_failure_with_claude(
+        "/repo", "8.1", ["make"], [], "compiler error",
+        run_git=lambda _repo_dir, *args, **_kwargs: git_calls.append(args),
+        run_agent_func=lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stderr="", model_id=""),
+        validate_func=fake_validate,
+        changed_paths_func=lambda *_args: ("src/a.c",),
+        changed_paths_since_base_func=changed_paths_since_base_func,
+        has_staged_changes_func=lambda *_args: True,
+    )
+    assert refused.ok is False and "names the model" in refused.output
+    assert git_calls == [("reset", "--hard", "HEAD")]
 
 
 def test_worktree_changed_paths_handles_spaces(tmp_path):

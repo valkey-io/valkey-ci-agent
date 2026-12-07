@@ -34,6 +34,7 @@ from scripts.backport.validation import (
     select_validation_commands,
 )
 from scripts.common.build_validator import run_build_commands
+from scripts.common.identity import assisted_by
 from scripts.common.proc import git_output
 
 logger = logging.getLogger(__name__)
@@ -415,6 +416,11 @@ def repair_validation_failure_with_claude(
                 validation_output_with_diagnosis(validation_output, diagnosis),
             )
 
+        try:
+            trailer = assisted_by(agent_result.model_id)
+        except ValueError as exc:
+            run_git(repo_dir, "reset", "--hard", "HEAD")
+            return ValidationOutcome(False, f"Claude Code validation repair is not kept: {exc}")
         run_git(repo_dir, "add", *edited_paths)
         if not has_staged_changes_func(repo_dir):
             return ValidationOutcome(
@@ -424,9 +430,10 @@ def repair_validation_failure_with_claude(
         run_git(
             repo_dir,
             "commit",
-            "-s",
             "-m",
             "Repair backport validation failure",
+            "--trailer",
+            trailer,
         )
 
         validate_kwargs: dict[str, str] = {}
@@ -496,9 +503,10 @@ def repair_validation_failure_with_claude(
                 run_git(
                     repo_dir,
                     "commit",
-                    "-s",
                     "-m",
                     "Repair backport validation failure",
+                    "--trailer",
+                    trailer,
                 )
             retained_paths = tuple(
                 path
@@ -657,6 +665,12 @@ def adapt_added_tests_for_target(
             excluded_test_paths=sandbox_excluded_paths,
             run_git=run_git,
         )
+        trailer = ""
+        if not adaptation.fatal and adaptation.adapted_paths:
+            try:
+                trailer = assisted_by(adaptation.resolutions[-1].model)
+            except (ValueError, IndexError) as exc:
+                adaptation = MissingTestAdaptationResult(summary=f"test adaptation is not kept: {exc}", fatal=True)
         if adaptation.fatal or not adaptation.adapted_paths:
             detail = adaptation.summary or (
                 "test adaptation not applied: no branch-native test changes"
@@ -679,9 +693,10 @@ def adapt_added_tests_for_target(
         run_git(
             repo_dir,
             "commit",
-            "-s",
             "-m",
             "Adapt tests for target branch",
+            "--trailer",
+            trailer,
         )
         ok, output = validate_func(
             repo_dir,

@@ -173,3 +173,18 @@ def test_only_an_agent_fix_session_is_kept_with_its_evidence(tmp_path, monkeypat
     kept = list((tmp_path / "fix").glob("*.stream.jsonl"))
     assert [path.read_text(encoding="utf-8") for path in kept] == ["the event stream"]
     assert not list((tmp_path / "other").glob("*.stream.jsonl"))
+
+
+def test_run_agent_records_the_model_that_ran_beside_the_alias_it_asked_for(tmp_path, monkeypatch) -> None:
+    stream = '{"type":"assistant","message":{"model":"claude-opus-4-8"}}\n{"type":"result","result":"ok"}\n'
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (stream, "", 0))
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
+
+    result = agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", evidence_dir=tmp_path)
+
+    assert (result.model, result.model_id) == ("fable", "claude-opus-4-8")
+    evidence = json.loads(next(tmp_path.glob("*.json")).read_text(encoding="utf-8"))
+    assert evidence["result"]["model_id"] == "claude-opus-4-8"
+    # A session the CLI named no model for still has one: the configured one.
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: ("", "timeout after 1s", 1))
+    assert agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp").model_id == "claude-fable-5-2"

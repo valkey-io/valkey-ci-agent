@@ -28,6 +28,7 @@ from scripts.agent_fix.verification import without_crash_lines
 from scripts.backport import ci_sweep
 from scripts.common.git_auth import github_https_url
 from scripts.common.git_clone import REPO_RE, is_full_sha
+from scripts.common.identity import assisted_by
 from scripts.common.proc import (
     default_branch_ref,
     git_output,
@@ -70,8 +71,9 @@ def push_candidate(
     remote ref not exist. With ``target.fix_branch``, a patch goes to that
     branch instead: on top of its fixes, rebuilt on ``expected_sha``, when it
     is at ``onto``, or as its first commit when ``onto`` is empty, and
-    ``trailers`` end its commit message, before the sign-off every commit
-    here carries. A change under ``.github/`` is refused unless
+    ``trailers`` end its commit message, before the ``Assisted-by`` every
+    patch's commit carries: the agent wrote it. A ported commit keeps its
+    own message. A change under ``.github/`` is refused unless
     ``allow_ci_changes`` (``policy.allows_ci_changes``).
     Returns the new commit SHA.
     """
@@ -132,8 +134,12 @@ def _push_patch(
                     "Refusing to push: the patch staged unexpected paths "
                     f"{staged!r} (expected {expected!r})."
                 )
-            message = commit_message(candidate) + ("\n\n" + "\n".join(trailers) if trailers else "")
-            run_git(str(repo_dir), "commit", "-s", "-m", message)
+            try:
+                trailers = (*trailers, assisted_by(candidate.model))
+            except ValueError as exc:
+                raise PushRefused(f"Refusing to push: {exc}.") from exc
+            message = commit_message(candidate).rstrip("\n") + "\n\n" + "\n".join(trailers)
+            run_git(str(repo_dir), "commit", "-m", message)
             _push(
                 repo_dir,
                 target,
@@ -168,7 +174,7 @@ def _push_port(
             run_git(str(repo_dir), "checkout", "--detach", target.expected_sha)
             check_port(repo_dir, commit, target.expected_sha)
             try:
-                run_git(str(repo_dir), "cherry-pick", "-x", "-s", commit)
+                run_git(str(repo_dir), "cherry-pick", "-x", commit)
             except subprocess.CalledProcessError as exc:
                 reason = cherry_pick_refusal(repo_dir, commit)
                 if reason:

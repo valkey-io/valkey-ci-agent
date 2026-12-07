@@ -13,7 +13,7 @@ import re
 from dataclasses import replace
 from typing import Callable, Sequence
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.claude_code import model_id, run_claude_code
 from scripts.common.ai_output import extract_json_object
 from scripts.release_notes.ai_inputs import (
     PRDiffCollector,
@@ -492,6 +492,7 @@ def generate(
     valid_categories = set(categories)
     all_bullets: list[CategorizedBullet] = []
     all_skipped: list[int] = []
+    model = ""
     collector = diff_collector or PRDiffCollector(repo_dir, prs)
 
     for start in range(0, len(prs), _BATCH_SIZE):
@@ -524,6 +525,7 @@ def generate(
             )
             all_skipped.extend(sorted(batch_numbers))
             continue
+        model = model_id(stdout)
         # Re-stamp each bullet with the factual author from the PR.
         for bullet in bullets:
             reviewed = _review_bullet(
@@ -569,6 +571,7 @@ def generate(
                 retry_stdout, unaccounted, valid_categories
             )
             if retry_ok:
+                model = model_id(retry_stdout)
                 for bullet in retry_bullets:
                     reviewed = _review_bullet(
                         bullet, pr_by_number[bullet.pr_number],
@@ -591,4 +594,4 @@ def generate(
                 )
                 all_skipped.extend(sorted(unaccounted))
 
-    return GenerationResult(bullets=tuple(all_bullets), skipped=tuple(all_skipped))
+    return GenerationResult(bullets=tuple(all_bullets), skipped=tuple(all_skipped), model=model)

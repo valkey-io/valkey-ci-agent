@@ -14,6 +14,7 @@ from typing import Literal
 from scripts.ai.claude_code import (
     DEFAULT_CLAUDE_ENV_ALLOWLIST,
     _resolve_claude_model,
+    model_id,
     run_claude_code,
 )
 from scripts.common.isolation import isolated_user
@@ -81,6 +82,8 @@ class AgentRunResult:
     finished_at: str
     # What the session cost, in dollars, as the CLI's result event reports it (``session_cost``); 0 when it did not.
     cost_usd: float = 0.0
+    # The model that ran the session, where ``model`` is the alias it was asked for (``claude_code.model_id``).
+    model_id: str = ""
 
 
 # Over fourteen failures whose fix is known, Fable 5.2 sessions ran 25
@@ -241,6 +244,7 @@ def run_agent(
         started_at=started_at,
         finished_at=finished_at,
         cost_usd=session_cost(stdout),
+        model_id=model_id(stdout, resolved_model),
     )
     _spent.append(result.cost_usd)
     _write_evidence(result, profile, evidence_dir)

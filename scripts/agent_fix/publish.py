@@ -64,6 +64,7 @@ from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.backport.sweep_prs import delete_stale_backport_branch, find_existing_pr
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
+from scripts.common.identity import take_ownership
 
 logger = logging.getLogger(__name__)
 
@@ -821,8 +822,9 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
         "---",
         "",
         f"<sub>Written by the CI agent for #{request.number}, which a committer labelled for it. The bot never "
-        "merges: this PR's CI and a committer's review decide. Its commit carries the bot's DCO sign-off: a "
-        "committer adds their own before it merges.</sub>",
+        "merges: this PR's CI and a committer's review decide.</sub>",
+        "",
+        take_ownership(),
     ]
     return "\n".join(lines)
 
@@ -852,17 +854,18 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
         lines += [f"**Upstream fix:** `{candidate.port_commit}`", ""]
     if candidate is not None:
         lines += candidate_context(candidate, include_reasoning=True)
+    note = ""
     if candidate is None:
-        sign_off = "An earlier attempt prepared this branch: review its commit before merging."
+        note = " An earlier attempt prepared this branch: review its commit before merging."
     elif candidate.action is CandidateAction.PORT:
-        sign_off = "The cherry-pick keeps the upstream commit message, with the bot's DCO sign-off added."
-    else:
-        sign_off = "Its commit carries the bot's DCO sign-off: a maintainer adds their own before it merges."
+        note = " The cherry-pick keeps the upstream commit's author and message."
     lines += [
         "---",
         "",
         f"<sub>Prepared by the CI agent, which never merges. This PR's CI and a maintainer's "
-        f"review decide. {sign_off}</sub>",
+        f"review decide.{note}</sub>",
+        "",
+        take_ownership(),
     ]
     return "\n".join(lines)
 

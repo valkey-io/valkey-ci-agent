@@ -169,6 +169,26 @@ class TestGenerate:
         assert by_num[40].author == "alice"
         assert by_num[41].author == "bob"
 
+    def test_names_the_model_that_ran_the_last_batch(self, monkeypatch) -> None:
+        monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
+        obj = {"bullets": [{"pr": 40, "category": "Bug Fixes", "text": "fix a"}]}
+        said = json.dumps({"type": "assistant", "message": {"model": "claude-opus-4-8"}}) + "\n" + _stream(obj)
+
+        named = generate([_pr(40)], repo_dir="/c", categories=_CATEGORIES, run_fn=lambda *_a, **_k: (said, "", 0))
+
+        assert named.model == "claude-opus-4-8"
+        # A stream that names none: the configured model. No batch at all: no model.
+        unnamed = generate([_pr(40)], repo_dir="/c", categories=_CATEGORIES, run_fn=_fake_run(obj))
+        assert unnamed.model == "claude-fable-5-2"
+        assert generate([], repo_dir="/c", categories=_CATEGORIES, run_fn=_fake_run(obj)).model == ""
+        # A call that gave no notes (a timeout) wrote none of them: the model is still the first batch's, whose
+        # retry for the PRs it left out and whose second batch both timed out.
+        timeout = ("", "timeout after 3600s", 1)
+        replies = iter([(said, "", 0), timeout, timeout])
+        prs = [_pr(number) for number in range(40, 61)]
+        partly = generate(prs, repo_dir="/c", categories=_CATEGORIES, run_fn=lambda *_a, **_k: next(replies))
+        assert partly.model == "claude-opus-4-8" and len(partly.bullets) == 1 and len(partly.skipped) == 20
+
     def test_drops_bullet_for_unknown_pr(self) -> None:
         obj = {"bullets": [
             {"pr": 40, "category": "Bug Fixes", "text": "ok"},

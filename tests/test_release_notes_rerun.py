@@ -102,7 +102,8 @@ def test_rerun_regenerates_latest_tip_and_updates_same_open_pr(
                     text=f"Process release entry {pr.number}",
                 )
                 for pr in prs
-            )
+            ),
+            model="claude-fable-5-2",
         )
 
     monkeypatch.setattr(pipeline_mod.generate_mod, "generate", _generate)

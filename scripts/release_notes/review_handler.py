@@ -18,6 +18,7 @@ from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.git_auth import GitAuth, github_https_url
 from scripts.common.git_clone import shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
+from scripts.common.identity import assisted_by
 from scripts.common.logging_utils import configure_logging
 from scripts.common.proc import (
     build_approved_patch,
@@ -143,8 +144,8 @@ def run_review_edit(
     batch: LiveBatch,
     *,
     edit_agent: EditAgentFn | None = None,
-) -> tuple[str, str]:
-    """Run one AI edit and return its exact patch and resulting notes."""
+) -> tuple[str, str, str]:
+    """Run one AI edit and return its exact patch, the resulting notes and the model that ran."""
 
     notes_path = batch.release.notes_path
     original = _read_file(repo_dir, notes_path)
@@ -162,7 +163,7 @@ def run_review_edit(
     patch = build_approved_patch(repo_dir, (notes_path,))
     if len(patch) > 50_000:
         raise ReviewRefused("release-note edit is too large")
-    return patch, candidate
+    return patch, candidate, result.model_id
 
 
 def publish_patch(
@@ -170,11 +171,16 @@ def publish_patch(
     *,
     patch: str,
     candidate: str,
+    model: str,
     token: str,
     before_push: BeforePushFn,
 ) -> str:
-    """Apply the approved patch in a clean clone and push it fast-forward."""
+    """Apply the approved patch, which a session on ``model`` wrote, in a clean clone and push it fast-forward."""
 
+    try:
+        trailer = assisted_by(model)
+    except ValueError as exc:
+        raise ReviewRefused(str(exc)) from exc
     with tempfile.TemporaryDirectory(prefix="release-review-publish-") as tmp:
         repo_dir = Path(tmp) / "repo"
         _clone(release, repo_dir)
@@ -209,9 +215,10 @@ def publish_patch(
         run_git(
             str(repo_dir),
             "commit",
-            "-s",
             "-m",
             "Address release note review comments",
+            "--trailer",
+            trailer,
         )
         commit_sha = git_output(str(repo_dir), "rev-parse", "HEAD").strip()
         before_push(commit_sha)
@@ -259,7 +266,7 @@ def handle_review_request(
         with tempfile.TemporaryDirectory(prefix="release-review-edit-") as tmp:
             repo_dir = Path(tmp) / "repo"
             _clone(batch.release, repo_dir)
-            patch, candidate = run_review_edit(
+            patch, candidate, model = run_review_edit(
                 str(repo_dir),
                 batch,
                 edit_agent=edit_agent,
@@ -284,6 +291,7 @@ def handle_review_request(
                 batch.release,
                 patch=patch,
                 candidate=candidate,
+                model=model,
                 token=token,
                 before_push=revalidate,
             )

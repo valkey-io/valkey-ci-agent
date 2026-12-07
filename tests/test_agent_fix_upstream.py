@@ -29,6 +29,7 @@ from scripts.agent_fix.models import (
     UpstreamRun,
 )
 from scripts.agent_fix.verification import TestRun, VerifyPlan
+from scripts.common.identity import take_ownership
 from scripts.common.valkey_ci import Source
 from tests.git_helpers import git
 
@@ -130,7 +131,7 @@ def _adapted(monkeypatch):
         return seen.get("made", FixCandidate(
             action=CandidateAction.PATCH, title="Wait for the shard_id on unstable", reasoning="Same wait.",
             patch="diff --git a/value.txt b/value.txt\n", changed_paths=("value.txt",),
-            verification="It passed 40 loop(s) on unstable.",
+            verification="It passed 40 loop(s) on unstable.", model="claude-opus-4-8",
         ))
 
     monkeypatch.setattr(engine_mod, "_fix_loop", fix_loop)
@@ -153,15 +154,20 @@ def test_a_fix_that_applies_upstream_is_run_there(tmp_path, _no_isolation, _adap
     assert seen and all(value == "after\n" for value, _command in seen)
     assert "passed 40 loop(s)" in run.verification
     assert not _adapted  # no session on unstable
+    # So the commit there is still the release branch's session's.
+    release = replace(candidate, model="claude-fable-5-2")
+    assert not run.model and upstream.on_upstream(release).model == "claude-fable-5-2"
 
 
 def test_a_fix_that_does_not_apply_upstream_is_made_for_its_code(tmp_path, _no_isolation, _adapted) -> None:
     repo, patch = _repo(tmp_path, "other\n")
 
-    candidate = _prepare_upstream(repo, patch, _passing)
+    candidate = _prepare_upstream(repo, patch, _passing, model="claude-fable-5-2")
 
     run = candidate.upstream
     assert run is not None and run.adapted and run.patch == "diff --git a/value.txt b/value.txt\n"
+    # Each branch's commit names the model whose session wrote it.
+    assert (candidate.model, upstream.on_upstream(candidate).model) == ("claude-fable-5-2", "claude-opus-4-8")
     assert run.title == "Wait for the shard_id on unstable" and run.verification == "It passed 40 loop(s) on unstable."
     # The session works on unstable's tree as it is, shown the release branch's fix.
     task = _adapted["task"]
@@ -318,7 +324,7 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
     body = kwargs["body"]
     assert "`Replica keeps its shard_id` failed in `test-ubuntu-jemalloc` on `8.0`" in body
     assert "It passed 40 loops there." in body
-    assert "carries the bot's DCO sign-off: a maintainer adds their own before it merges." in body
+    assert body.endswith(take_ownership()) and "sign-off" not in body
 
 
 def test_the_agents_notes_are_shown_as_the_release_branchs(monkeypatch) -> None:

@@ -35,7 +35,8 @@ def _run(notes, run_fn, *, version="9.2.0", stage="ga", profile=VALKEY_PROFILE):
     )
 
 
-def test_combines_duplicates_and_superseded_changes_with_all_credits():
+def test_combines_duplicates_and_superseded_changes_with_all_credits(monkeypatch):
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
     notes = _notes(
         rc1={"New Features and Enhanced Behavior": [
             "Add experimental `HOTKEYS` INFO fields by @amy (#1)",
@@ -64,6 +65,8 @@ def test_combines_duplicates_and_superseded_changes_with_all_credits():
     assert prompts[0].index('"stage": "rc2"') < prompts[0].index('"stage": "ga"')
     assert result.rc_stages == ("rc1", "rc2")
     assert result.source_count == 4
+    # The model that consolidated them, for the cut's commit: the stream named none, so the configured one.
+    assert result.model == "claude-fable-5-2"
     assert "by @amy, @cara (#1, #3)" in result.notes_text
     assert result.notes_text.count("Add command X by @bob (#2)") == 1
     assert "Valkey 9.2.0  -  Released Wed 18 November 2026" in result.notes_text

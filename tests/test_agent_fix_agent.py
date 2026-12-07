@@ -56,6 +56,7 @@ def _result(payload: dict[str, object], *, returncode: int = 0) -> SimpleNamespa
         stdout=json.dumps(payload),
         stderr="agent error" if returncode else "",
         returncode=returncode,
+        model_id="claude-fable-5-2",
     )
 
 
@@ -304,6 +305,10 @@ def test_the_agent_titles_its_patch(tmp_path, monkeypatch) -> None:
 
     assert candidate.title == "Wait for the save to end"
     assert '"title": "a patch\'s commit subject' in seen["prompt"]
+    # The model is the session's, as code read it: a "model" the agent wrote in its answer is not it.
+    assert candidate.model == "claude-fable-5-2"
+    monkeypatch.setattr(agent_mod, "run_agent", lambda *_a, **_k: _result({"action": "patch", "model": "gpt"}))
+    assert agent_mod.run_fix_agent(_task(), str(tmp_path), "log").model == "claude-fable-5-2"
 
 
 def test_where_an_upstream_change_comes_first_the_agent_is_told_and_its_claim_is_read(

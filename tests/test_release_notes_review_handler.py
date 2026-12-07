@@ -33,6 +33,8 @@ from scripts.release_notes.review_handler import (
     run_review_edit,
 )
 
+_MODEL = "claude-fable-5-2"
+
 _BOT = "valkeyrie-ops[bot]"
 _HEAD = "a" * 40
 
@@ -149,6 +151,7 @@ def _agent_result() -> AgentRunResult:
         cwd="/tmp/repo",
         allowed_tools="Read,Edit,MultiEdit,Grep,Glob",
         model="fable",
+        model_id=_MODEL,
         started_at="2026-08-21T00:00:00+00:00",
         finished_at="2026-08-21T00:00:01+00:00",
     )
@@ -206,7 +209,8 @@ def test_edit_pass_may_only_change_current_notes(
         )
         return _agent_result()
 
-    patch, candidate = run_review_edit(str(repo), batch, edit_agent=edit)
+    patch, candidate, model = run_review_edit(str(repo), batch, edit_agent=edit)
+    assert model == _MODEL
 
     assert "Clearer current fix" in candidate
     assert "00-RELEASENOTES" in patch
@@ -234,7 +238,7 @@ def test_handler_revalidates_complete_batch_before_push(
     monkeypatch.setattr(
         review_handler,
         "run_review_edit",
-        lambda *_args, **_kwargs: ("patch", "candidate"),
+        lambda *_args, **_kwargs: ("patch", "candidate", _MODEL),
     )
 
     def publish(**kwargs) -> str:
@@ -268,7 +272,7 @@ def test_handler_updates_status_replies_and_resolves(
     monkeypatch.setattr(
         review_handler,
         "run_review_edit",
-        lambda *_args, **_kwargs: ("patch", "candidate"),
+        lambda *_args, **_kwargs: ("patch", "candidate", _MODEL),
     )
     monkeypatch.setattr(
         review_handler,
@@ -310,7 +314,7 @@ def test_handler_preserves_recovery_state_when_push_result_is_ambiguous(
     monkeypatch.setattr(
         review_handler,
         "run_review_edit",
-        lambda *_args, **_kwargs: ("patch", "candidate"),
+        lambda *_args, **_kwargs: ("patch", "candidate", _MODEL),
     )
     gh = MagicMock()
     gh.get_repo.return_value.get_pull.return_value = SimpleNamespace(
@@ -413,6 +417,11 @@ def test_existing_bot_reply_is_not_duplicated_during_reconciliation(
     assert resolve.call_args.args[1] == thread.node_id
 
 
+def test_an_edit_whose_session_named_no_model_is_refused_not_retried() -> None:
+    with pytest.raises(ReviewRefused, match="names the model"):
+        publish_patch(_release(), patch="", candidate="", model="", token="token", before_push=MagicMock())
+
+
 def test_publish_applies_patch_in_clean_clone_and_pushes_normally(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -447,6 +456,7 @@ def test_publish_applies_patch_in_clean_clone_and_pushes_normally(
         release,
         patch=patch,
         candidate=candidate,
+        model=_MODEL,
         token="token",
         before_push=before_push,
     )
@@ -466,3 +476,9 @@ def test_publish_applies_patch_in_clean_clone_and_pushes_normally(
     ).stdout
     assert commit_sha != head_sha
     assert "Clearer current fix" in pushed
+    # The edit is a session's: its commit names the model, and nobody has signed it off.
+    message = subprocess.run(
+        ["git", "--git-dir", str(remote), "log", "-1", "--format=%B", commit_sha],
+        text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    assert message == f"Address release note review comments\n\nAssisted-by: valkeyrie-ops:{_MODEL}"

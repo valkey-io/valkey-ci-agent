@@ -128,6 +128,7 @@ class GenerationResult:
 
     bullets: tuple[CategorizedBullet, ...] = ()
     skipped: tuple[int, ...] = ()   # PR numbers the model declined to summarize
+    model: str = ""                 # the model that ran the last batch to give notes (claude_code.model_id), or ""
 
 
 @dataclass(frozen=True)

@@ -40,18 +40,84 @@ was skipped or failed. When Claude resolved a conflict, the PR gets the
 `ai-resolved-conflicts` label so reviewers know to look closely.
 
 Every commit the agent makes, here and in its other pull requests, is
-committed and signed off by `valkeyrie-ops[bot]`, the GitHub App it runs as. A
-backport keeps its upstream author and any sign-off it had, and gets the
-App's as well, so the DCO check passes whatever the upstream commit carried.
-An open sweep branch from before this is signed off the next time it is
-rebased. A CI fix from before this is not: it keeps its unsigned commit when
-its CI-sweep branch is rebuilt.
+committed by `valkeyrie-ops[bot]`, the GitHub App it runs as, and none is
+signed off: a committer signs the pull request's commits before merging it
+([Who signs the bot's commits](#who-signs-the-bots-commits)).
 
 Once a maintainer merges the PR, the work is done. Within the hour, another
 job notices that the commits are now on the release branch and moves their
 cards on the project board from "To be backported" to "Done". It checks the
 whole board every time, so it also catches backports that someone
 cherry-picked by hand.
+
+## Who signs the bot's commits
+
+The bot never signs the DCO. Valkey's maintainers asked for this: a person,
+not the bot, certifies a change and takes ownership of it. The trailer the
+bot writes instead is the one the Linux kernel's guidance for coding
+assistants defines
+([`coding-assistants.rst` at v7.0](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/Documentation/process/coding-assistants.rst?h=v7.0)),
+which says the same of sign-offs: an AI agent adds no `Signed-off-by`, and
+only a person can certify the DCO.
+
+- A commit whose content a Claude session wrote (a CI fix, a labelled issue's
+  change, a backport whose conflict Claude resolved or whose tests it adapted,
+  a validation repair, release notes) carries the trailer
+  `Assisted-by: valkeyrie-ops:<model-id>`. The id is the model that ran, as
+  the Claude CLI names it, such as `claude-fable-5-2`.
+- A commit no session wrote (a clean cherry-pick, a rebase, a revert, a
+  release cut with no notes) has no such line. A backport keeps its upstream
+  author, its message and any sign-off its author gave it.
+
+Before one of the bot's pull requests merges, a committer takes ownership of
+it by signing its commits. Every pull request the bot opens ends with the
+same command, which runs from a checkout at the pull request's head
+(`gh pr checkout <number>`). If the branch has a merge commit, such as one
+from GitHub's "Update branch", rebase it onto its base branch and force-push
+it first: the command stops on one, because it would sign the base branch's
+commits along.
+
+```sh
+first=$(gh pr view --json commits,headRefOid --jq "select(.headRefOid == \"$(git rev-parse HEAD)\") | .commits[0].oid") &&
+if [ -n "$(git rev-list --merges "$first~.." 2>/dev/null)" ]; then echo "stopped: this branch has a merge commit" >&2; false; fi &&
+git rebase --exec 'git commit --amend --no-edit --allow-empty -s $(git log -1 --format=%ae | grep -qxF -e "284117741+valkeyrie-ops[bot]@users.noreply.github.com" -e "3692572+valkeyrie-bot[bot]@users.noreply.github.com" -e "41898282+github-actions[bot]@users.noreply.github.com" && echo --reset-author)' "$first~" &&
+git -c push.default=upstream push --force-with-lease --force-if-includes
+```
+
+It signs every commit from the pull request's first one on, then pushes the
+branch the checkout tracks. The committer becomes the author of each commit
+the bot authored, under any address it commits as. Every other commit keeps
+the author it has: a person's (a backport, or an upstream fix the bot ported
+onto its own pull request) and another App's (a dependency update the bot
+backported). The committer's `Signed-off-by` is the last trailer of each,
+below the `Assisted-by`. When
+GitHub squash-merges such a pull request, both lines stay in the merge
+commit's message, but GitHub puts the `Signed-off-by` after a blank line, or
+after a `---------` rule when the pull request has several commits, so
+`Assisted-by` is no longer in the trailer block git reads on that commit.
+
+The command signs and pushes nothing when the pull request cannot be looked
+up, when the branch has a merge commit, or when the checkout is not at the
+pull request's head: behind it, ahead of it, or rebased. In the last case it
+stops with `invalid upstream`. When it stops part way, run
+`git rebase --abort` and start again, so no commit is left unsigned.
+
+What the bot does after a person has signed depends on the pull request:
+
+| Pull request | After a person signs it |
+|---|---|
+| For a labelled issue (`agent/fix/issue-…`) | The bot stops: it sees a committer other than itself ([Looking after the pull request](labelled-issues.md#looking-after-the-pull-request)). |
+| For a Test Failure Detector issue (`agent/fix/ci-issue-…`) | The bot stops, the same way. |
+| A fix opened into unstable for a sweep (`agent/fix/upstream/…`), registry onboarding | The bot does not push to it again. |
+| Backport sweep | The bot keeps writing: the next sweep rebases the branch and adds backports. |
+| CI-sweep | The bot keeps writing: it rebuilds the branch on the sweep's new head and adds fixes. |
+| Single backport, and any other pull request of the bot's into a release branch | The bot keeps writing: a failed CI job gets a fix commit on top. |
+| Release cut | The bot keeps writing: cutting the release again replaces the branch. |
+
+On the last four, sign right before merging: a commit the bot writes or
+rewrites afterwards has the bot as its committer again and needs the
+commands once more. Pull requests the bot opened before this keep the
+commits they have.
 
 ## Keeping the next pull request coming
 
@@ -120,8 +186,8 @@ Every hour it waits until all the CI runs on a PR's latest commit have
 finished, then picks one failed job it hasn't tried yet and hands it to the
 [CI fix bot](ci-fix.md). On any PR but a sweep PR, the fix is pushed as a new
 commit on top, and the PR's CI runs again. The bot never rewrites that
-branch. Its commit carries the App's DCO sign-off, and a maintainer adds
-their own when they merge it.
+branch. Its commit is not signed off: a committer signs it before merging
+([Who signs the bot's commits](#who-signs-the-bots-commits)).
 
 A sweep PR carries only backports, and its failures are fixed on unstable
 first when they can be. When a PR into unstable already fixes the failure, the
@@ -135,9 +201,8 @@ with its setup and build, or the bot's runner when that job cannot host a fix
 applies and passes, or else the agent's own version of it for unstable's code,
 which is checked and reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
-and is opened as a PR into unstable from `agent/fix/upstream/<test>`. Its
-commit carries the App's DCO sign-off, and a maintainer adds their own before
-it merges. The sweep PR is told to backport it once
+and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
+committer signs its commit before it merges. The sweep PR is told to backport it once
 it merges, and the job is left alone until then. When the agent finds that
 unstable needs no fix, because its code differs, the fix is the release
 branch's own and goes to the CI-sweep PR, which says why. When no fix for

@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.claude_code import model_id, run_claude_code
 from scripts.common.ai_output import extract_json_object
 from scripts.release_notes import projects
 from scripts.release_notes import release_format as rn
@@ -77,6 +77,7 @@ class ConsolidationResult:
     source_count: int
     grouped: dict[str, list[str]]
     security_fixes: tuple[str, ...]
+    model: str = ""  # the model that consolidated the entries (claude_code.model_id); "" when there were none
 
 
 @dataclass(frozen=True)
@@ -260,6 +261,7 @@ def consolidate_release_notes(
         if not entry.prs or not set(entry.prs).issubset(security_prs)
     ]
     grouped: dict[str, list[str]] = {}
+    model = ""
     if entries:
         prompt = _PROMPT.format(
             project=profile.generation_prompt_project, version=version,
@@ -280,6 +282,7 @@ def consolidate_release_notes(
                 raise ValueError(f"Release-note consolidation failed (exit {code})")
             try:
                 grouped = _parse_output(stdout, entries, profile.categories)
+                model = model_id(stdout)
                 break
             except ValueError as exc:
                 if attempt:
@@ -314,7 +317,7 @@ def consolidate_release_notes(
     ).rstrip() + "\n"
     result = ConsolidationResult(
         merged, tuple(source_stage for _index, source_stage in ordered),
-        len(entries), grouped, tuple(security),
+        len(entries), grouped, tuple(security), model,
     )
     logger.info(
         "Consolidated %s RC sections and %d source entries into %d final bullets",

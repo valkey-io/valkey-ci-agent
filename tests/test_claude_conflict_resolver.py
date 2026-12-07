@@ -13,12 +13,17 @@ import pytest
 from scripts.backport.conflict_resolver import resolve_conflicts_with_claude
 from scripts.backport.models import BackportPRContext, ConflictedFile
 
+_MODEL = "claude-fable-5-2"
+
 
 @pytest.fixture(autouse=True)
 def _tmp_path_is_a_git_repo(tmp_path: Path) -> None:
     # The resolver always runs inside a clone, and its out-of-scope-edit
     # check now refuses to run when git cannot list the worktree.
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.com")):
+        subprocess.run(["git", "config", key, value], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=tmp_path, check=True)
 
 
 def _pr_context() -> BackportPRContext:
@@ -33,7 +38,7 @@ def _pr_context() -> BackportPRContext:
 
 
 def _agent_result(stdout: str, stderr: str = "", rc: int = 0):
-    return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=rc)
+    return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=rc, model_id=_MODEL)
 
 
 def test_whitespace_only_conflict_skips_claude(tmp_path: Path) -> None:
@@ -306,6 +311,8 @@ def test_unchanged_file_without_markers_detected(tmp_path: Path) -> None:
     assert len(results) == 1
     assert results[0].resolved_content == "int main() { return 0; }\n"
     assert "auto-merged cleanly" in results[0].resolution_summary
+    # The session wrote none of it, so the commit is not marked as the session's.
+    assert (results[0].source, results[0].model) == ("automatic", "")
 
 
 def test_claude_editing_unlisted_file_is_rejected(tmp_path: Path) -> None:
@@ -357,3 +364,29 @@ def test_failed_worktree_probe_fails_closed(tmp_path: Path) -> None:
     with patch.object(conflict_resolver.subprocess, "run", side_effect=failing_run), \
             pytest.raises(RuntimeError, match="index locked"):
         conflict_resolver._git_changed_paths(str(tmp_path))
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_session_that_commits_has_resolved_nothing(tmp_path: Path, retry: bool) -> None:
+    """Its commit would be pushed as it made it, with none of the trailers code gives the cherry-pick."""
+    conflicted = tmp_path / "cluster.c"
+    conflicted.write_text("<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> abc\n")
+    cf = ConflictedFile(path="cluster.c", target_branch_content="old", source_branch_content="new")
+    sessions = []
+
+    def mock_agent(_profile, prompt, **kw):
+        sessions.append(prompt)
+        # A first session that leaves markers is followed by a second, which is held to the same rule.
+        conflicted.write_text("<<<<<<< HEAD\nold\n=======\nnewer\n>>>>>>> abc\n")
+        if not retry or len(sessions) == 2:
+            conflicted.write_text("new\n")
+            subprocess.run(["git", "add", "cluster.c"], cwd=tmp_path, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "resolved by the session"], cwd=tmp_path, check=True)
+        return _agent_result('{"type":"result","result":"Resolved"}')
+
+    with patch("scripts.backport.conflict_resolver.run_agent", side_effect=mock_agent):
+        results = resolve_conflicts_with_claude(str(tmp_path), [cf], _pr_context())
+
+    assert len(sessions) == 1 + retry
+    assert [result.resolved_content for result in results] == [None]
+    assert "Claude Code committed" in results[0].resolution_summary

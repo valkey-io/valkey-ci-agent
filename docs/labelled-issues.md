@@ -189,9 +189,11 @@ If `AGENT_FIX_PUBLISH` is set to `draft-pr`, the bot pushes a branch named
 `agent/fix/issue-<issue>-<labelling>` and opens a draft pull request. Its
 description starts with a short summary fit for the squash commit and the
 line that closes the issue. The root cause, the criteria, the checks and
-Claude's own notes follow under "AI generated details". The commit carries
-the bot's DCO sign-off, as every commit the bot makes does, and a committer
-adds their own before it merges.
+Claude's own notes follow under "AI generated details". The commit ends with
+`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
+takes the pull request over before it merges, with the commands its
+description ends with
+([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
 
 At most five of these pull requests are open at once, or the number in
 `AGENT_FIX_MAX_OPEN_PRS`. While that many are open, labelled issues wait, and
@@ -213,6 +215,14 @@ write to Valkey's code. The Valkeyrie Bot App has to be installed on the fork,
 with write access to its contents and workflows: the branch is built on
 Valkey's tip, and a fork that is behind takes Valkey's own workflow files
 with it.
+
+To take over a pull request that comes from the bot's fork
+([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)), add
+the fork as a git remote before `gh pr checkout`. Without one the checkout
+tracks no remote branch, so the command signs the commits and its push is
+then refused with `stale info`. Both were run against local repositories set
+up the way the checkout code of `gh` 2.89.0 sets them up, which was read;
+neither was run on a real pull request from a fork.
 
 An attempt that fails, because the bot crashed or ran out of time, posts
 nothing and is tried once more. If that fails too, the bot says so on the

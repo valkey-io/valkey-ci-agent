@@ -20,7 +20,9 @@ from scripts.backport.sweep_validation import (
     validate_branch_with_optional_repair,
 )
 from scripts.backport.validation import UNMAPPED_TEST_PATHS_PREFIX
-from scripts.common.identity import SIGN_OFF
+from scripts.common.identity import assisted_by
+
+_MODEL = "claude-fable-5-2"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -629,6 +631,7 @@ def test_cleanly_added_test_is_ported_to_branch_native_test(tmp_path: Path) -> N
         _git(Path(repo_dir), "add", "tests/unit/networking.tcl")
         return MissingTestAdaptationResult(
             adapted_paths=["tests/unit/networking.tcl"],
+            resolutions=[ResolutionResult("tests/unit/networking.tcl", "ported\n", "ported", model=_MODEL)],
             summary=(
                 "ported target-missing test coverage to: "
                 "tests/unit/networking.tcl"
@@ -674,12 +677,13 @@ def test_cleanly_added_test_is_ported_to_branch_native_test(tmp_path: Path) -> N
     assert _git(tmp_path, "log", "-1", "--format=%s") == (
         "Adapt tests for target branch"
     )
-    # The agent's own commit is signed off as the App, not as the checkout's config has it.
-    assert SIGN_OFF in _git(
+    # The agent's own commit names the model that wrote it, last, and is not signed off.
+    assert "Signed-off-by" not in _git(tmp_path, "log", "-1", "--format=%B")
+    assert assisted_by(_MODEL) == _git(
         tmp_path,
         "log",
         "-1",
-        "--format=%B",
+        "--format=%(trailers:only,unfold)",
     )
 
 
@@ -768,6 +772,7 @@ def test_replaced_test_is_restored_and_adapted_in_branch_native_format(
         _git(Path(repo_dir), "add", "src/unit/test_networking.c")
         return MissingTestAdaptationResult(
             adapted_paths=["src/unit/test_networking.c"],
+            resolutions=[ResolutionResult("src/unit/test_networking.c", "ported\n", "ported", model=_MODEL)],
             summary=(
                 "ported target-missing test coverage to: "
                 "src/unit/test_networking.c"
@@ -805,8 +810,17 @@ def test_replaced_test_is_restored_and_adapted_in_branch_native_format(
     )
 
 
+@pytest.mark.parametrize(("adaptation", "refusal"), [
+    (MissingTestAdaptationResult(summary="test adaptation not applied: no branch-native test changes"),
+     "no branch-native test changes"),
+    # An adaptation whose session named no model is this one candidate's refusal, not the sweep's error.
+    (MissingTestAdaptationResult(
+        adapted_paths=["src/unit/test_networking.c"],
+        resolutions=[ResolutionResult("src/unit/test_networking.c", "ported\n", "ported")],
+    ), "names the model"),
+])
 def test_cleanly_added_test_without_native_adaptation_fails_closed(
-    tmp_path: Path,
+    tmp_path: Path, adaptation: MissingTestAdaptationResult, refusal: str,
 ) -> None:
     _git(tmp_path, "init", "-q", "-b", "main")
     _git(tmp_path, "config", "user.name", "Test")
@@ -838,13 +852,11 @@ def test_cleanly_added_test_without_native_adaptation_fails_closed(
         language="c",
         test_path_patterns=None,
         base_ref=base_sha,
-        adapt_missing_tests_func=lambda *_args, **_kwargs: MissingTestAdaptationResult(
-            summary="test adaptation not applied: no branch-native test changes",
-        ),
+        adapt_missing_tests_func=lambda *_args, **_kwargs: adaptation,
     )
 
     assert outcome.ok is False
-    assert "no branch-native test changes" in outcome.output
+    assert refusal in outcome.output
     assert _git(tmp_path, "rev-parse", "HEAD") == candidate_head
     assert added.exists()
 
@@ -863,7 +875,7 @@ def test_validation_repair_cannot_delete_changed_test_coverage(
 
     def remove_test(_profile, _prompt, *, cwd):
         Path(cwd, "tests/unit/networking.tcl").unlink()
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="", model_id=_MODEL)
 
     outcome = repair_validation_failure_with_claude(
         str(tmp_path),
@@ -905,7 +917,7 @@ def test_validation_repair_carries_unmapped_paths_without_retained_edits(
             "TEST(Networking, GenericRepairRewrite) {}\n",
             encoding="utf-8",
         )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="", model_id=_MODEL)
 
     marker = f'{UNMAPPED_TEST_PATHS_PREFIX}["src/unit/test_networking.cpp"]'
     validation_log = tmp_path.with_suffix(".validation.log")
@@ -971,6 +983,7 @@ def test_validation_repair_retains_commit_when_only_unmapped_test_remains(
             returncode=0,
             stdout='{"type":"result","result":"adapted source API"}\n',
             stderr="",
+            model_id=_MODEL,
         )
 
     marker = f'{UNMAPPED_TEST_PATHS_PREFIX}["src/unit/test_networking.cpp"]'
@@ -1015,12 +1028,13 @@ def test_validation_repair_retains_commit_when_only_unmapped_test_remains(
     assert [resolution.path for resolution in outcome.resolutions] == [
         "src/networking.c"
     ]
-    # The agent's own commit is signed off as the App, not as the checkout's config has it.
-    assert SIGN_OFF in _git(
+    # The agent's own commit names the model that wrote it, last, and is not signed off.
+    assert "Signed-off-by" not in _git(tmp_path, "log", "-1", "--format=%B")
+    assert assisted_by(_MODEL) == _git(
         tmp_path,
         "log",
         "-1",
-        "--format=%B",
+        "--format=%(trailers:only,unfold)",
     )
 
 
@@ -1053,7 +1067,7 @@ def test_validation_repair_ignores_untracked_artifact_from_earlier_build(
             "test deflake {\n\n}\n",
             encoding="utf-8",
         )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="", model_id=_MODEL)
 
     outcome = repair_validation_failure_with_claude(
         str(tmp_path),
@@ -1095,7 +1109,7 @@ def test_validation_repair_rejects_edit_to_preexisting_untracked_artifact(
             "edited by the agent\n",
             encoding="utf-8",
         )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="", model_id=_MODEL)
 
     outcome = repair_validation_failure_with_claude(
         str(tmp_path),

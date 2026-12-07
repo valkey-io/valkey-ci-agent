@@ -49,6 +49,8 @@ class ResolutionResult:
     resolution_diff: str | None = None
     reviewer_diff: str | None = None
     llm_summary: str | None = None
+    # The model that ran the session a resolution is from, for its commit (``identity.assisted_by``).
+    model: str = ""
 
 
 @dataclass

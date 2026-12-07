@@ -411,3 +411,56 @@ def test_an_uncapped_run_passes_no_turn_limit(monkeypatch):
     assert rc == 0
     assert "--max-turns" not in captured["cmd"]
     assert captured["cmd"][captured["cmd"].index("--effort") + 1] == "xhigh"
+
+
+def _assistant(model: str) -> str:
+    return '{"type":"assistant","message":{"model":"%s","content":[]}}' % model
+
+
+def test_the_model_that_ran_is_the_one_the_cli_gave_its_last_message(monkeypatch):
+    """Not the alias it was asked for, nor the Bedrock profile the session started on."""
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
+    init = '{"type":"system","subtype":"init","model":"us.anthropic.claude-fable-5-2"}'
+    result = '{"type":"result","subtype":"success","result":"done"}'
+
+    ran = [init, _assistant("claude-fable-5-2"), result]
+    assert claude_code.model_id("\n".join(ran), "fable") == "claude-fable-5-2"
+    # A refusal moved the session to another model, which wrote what came of it.
+    fell_back = [
+        init, _assistant("claude-fable-5-2"),
+        '{"type":"system","subtype":"model_refusal_fallback","fallback_model":"us.anthropic.claude-opus-4-8"}',
+        _assistant("claude-opus-4-8"), "not json", result,
+    ]
+    assert claude_code.model_id("\n".join(fell_back), "fable") == "claude-opus-4-8"
+    # Should the CLI name the Bedrock profile there, the id is still written the one way.
+    assert claude_code.model_id(_assistant("us.anthropic.claude-opus-4-8")) == "claude-opus-4-8"
+    # The CLI's own message, for an API error, names no model.
+    assert claude_code.model_id("\n".join([init, _assistant("claude-fable-5-2"), _assistant("<synthetic>")])) == (
+        "claude-fable-5-2"
+    )
+
+
+def test_without_one_from_the_cli_the_model_is_the_one_the_alias_is_configured_to_mean(monkeypatch):
+    """Never the alias: ``fable`` names no model."""
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
+    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", raising=False)
+    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", raising=False)
+    silent = '{"type":"system","subtype":"init"}\n{"type":"result","result":"ok"}\n'
+
+    assert claude_code.model_id(silent) == claude_code.model_id("", "fable") == "claude-fable-5-2"
+    assert claude_code.model_id(silent, "opus") == "claude-opus-4-8"
+    # The repository variable wins over what the caller asked for, as it does for the run itself.
+    monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", "opus")
+    assert claude_code.model_id(silent, "fable") == "claude-opus-4-8"
+    profile = "arn:aws:bedrock:us-east-1:1:inference-profile/global.anthropic.claude-opus-4-7"
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", profile)
+    assert claude_code.model_id(silent) == "claude-opus-4-7"
+    # A model named in full is the model.
+    monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", "us.anthropic.claude-sonnet-4-5")
+    assert claude_code.model_id(silent) == "claude-sonnet-4-5"
+    # An alias with no configured model, and a profile that names none, are no id: the commit is refused.
+    for unnamed in ("sonnet", "opus[1m]", "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/abc"):
+        monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", unnamed)
+        assert claude_code.model_id(silent) == ""
+    # And the CLI's word still comes first.
+    assert claude_code.model_id(_assistant("claude-fable-5-2")) == "claude-fable-5-2"
