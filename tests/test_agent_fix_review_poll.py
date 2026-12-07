@@ -45,16 +45,20 @@ def _pulls(*numbers, head="agent/fix/upstream/8cc858e40f9bce3d"):
 def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="", runs=(), pulls=None, listed=None):
     """One pass over the bot's pull requests ``numbers``; the pull requests a revision was started for.
 
-    ``runs`` are the runs read for a pull request; ``listed``, when given, is what the workflow lists instead,
-    newest first, for the poller to read itself, or a callable taking ``get_runs``'s keywords that lists them.
+    ``threads`` wait on each of them, or on each by its number. ``runs`` are the runs read in the pass;
+    ``listed``, when given, is what the workflow lists instead, newest first, for the poller to read itself, or
+    a callable taking ``get_runs``'s keywords that lists them.
     """
     monkeypatch.setattr(review_poll.upstream, "bot_pulls", pulls or _pulls(*numbers))
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: not_revisable)
-    monkeypatch.setattr(review_poll.review, "unanswered_threads", lambda *_args, **_kwargs: threads)
+    monkeypatch.setattr(
+        review_poll.review, "unanswered_threads",
+        lambda _gql, _repo, number, _authorized: threads[number] if isinstance(threads, dict) else threads,
+    )
     agent = MagicMock()
     if listed is None:
-        monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: list(runs))
+        monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: (list(runs), 0.0))
     else:
         agent.get_repo.return_value.get_workflow.return_value.get_runs.side_effect = (
             listed if callable(listed) else lambda **_kwargs: iter(listed)
@@ -104,7 +108,7 @@ def test_a_request_is_tried_a_bounded_number_of_times(monkeypatch) -> None:
     assert _poll(monkeypatch, runs=(answered, cancelled, failed)) == []
 
 
-def test_a_pull_requests_runs_are_read_from_the_hour_before_its_newest_comment() -> None:
+def test_the_runs_are_read_from_before_a_revision_still_running_could_have_started() -> None:
     """Read as the newest 100 of the workflow, a busy pull request's attempts fall out and its cap resets. The window
     is a full timestamp: a date would start it at midnight, and a newer comment on the same day would not move it."""
     workflow = MagicMock()
@@ -112,10 +116,11 @@ def test_a_pull_requests_runs_are_read_from_the_hour_before_its_newest_comment()
     agent = MagicMock()
     agent.get_repo.return_value.get_workflow.return_value = workflow
 
-    runs = review_poll._recent_runs(agent, "valkey-io/valkey-ci-agent", since=_ASKED)
+    runs, _read_after = review_poll._recent_runs(agent, "valkey-io/valkey-ci-agent", since=_ASKED)
 
     assert len(runs) == 1
-    workflow.get_runs.assert_called_once_with(created=">=2026-11-18T04:35:52Z")
+    # A fix job may run 350 minutes, and an hour is for the jobs around it and the queue.
+    workflow.get_runs.assert_called_once_with(created=">=2026-11-17T22:45:52Z")
     # An unreadable time reads every run, as the count does.
     review_poll._recent_runs(agent, "valkey-io/valkey-ci-agent", since="not a time")
     assert workflow.get_runs.call_args_list[-1].kwargs == {}
@@ -136,15 +141,50 @@ def test_a_pull_requests_attempts_are_counted_however_many_other_runs_came_after
     assert f"its newest comment ({_ASKED})" in caplog.text
 
 
+def test_a_revision_that_started_hours_before_the_comment_and_still_runs_is_not_started_twice(monkeypatch) -> None:
+    """A review run may last longer than an hour: one from five hours before the comment is still the pull request's."""
+    running = _run(5440, status="in_progress", created="2026-11-18T00:30:00+00:00")
+
+    def listed_since(created: str = ">=0001-01-01"):
+        return iter([run for run in (running,) if timestamp(run.created_at) >= timestamp(created[2:])])
+
+    assert _poll(monkeypatch, listed=listed_since) == []
+
+
+def test_the_runs_are_read_once_a_pass_for_every_pull_request(monkeypatch) -> None:
+    reads: list[dict] = []
+
+    def listed(**kwargs):
+        reads.append(kwargs)
+        return iter([_run(5437, status="queued")])
+
+    older = {5437: (_thread(),), 5440: (_thread("2026-11-18T09:00:00Z"),), 5443: (_thread(),)}
+    assert _poll(monkeypatch, numbers=(5437, 5440, 5443), threads=older, listed=listed) == [(_REPO, 5440), (_REPO, 5443)]
+    # Once, from before the oldest of the comments that wait.
+    assert reads == [{"created": ">=2026-11-17T22:45:52Z"}]
+    # Not at all when no comment waits.
+    assert _poll(monkeypatch, threads=(), listed=listed) == [] and len(reads) == 1
+
+
+def test_a_pull_request_too_far_back_to_read_does_not_hold_back_the_others(monkeypatch) -> None:
+    """With more runs than GitHub lists, the newest are read: a pull request whose window they cover is not kept waiting
+    by one whose comment is a week old."""
+    many = [_run(5443, conclusion="success", created="2026-11-17T12:00:00+00:00")] * 1000
+    waiting = {5437: (_thread("2026-11-10T00:00:00Z"),), 5440: (_thread(),)}
+
+    assert _poll(monkeypatch, numbers=(5437, 5440), threads=waiting, listed=many) == [(_REPO, 5440)]
+
+
 def test_a_newer_comment_on_the_same_day_moves_the_window_past_the_runs_that_stalled_it(monkeypatch) -> None:
-    """The warning says the pull request waits for a newer comment: one later the same day must be enough."""
+    """The warning says the pull request waits for a newer comment: one later the same day is enough, once the runs
+    are older than a revision could still be running."""
     before = [_run(5437, conclusion="success", created="2026-11-18T06:00:00+00:00")] * 1000
 
     def listed_since(created: str = ">=0001-01-01"):
         return iter([run for run in before if timestamp(run.created_at) >= timestamp(created[2:])])
 
     assert _poll(monkeypatch, listed=listed_since) == []
-    later = _thread("2026-11-18T07:47:33Z")
+    later = _thread("2026-11-18T13:47:33Z")
     assert _poll(monkeypatch, threads=(_thread(), later), listed=listed_since) == [(_REPO, 5440)]
 
 
@@ -158,7 +198,7 @@ def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypat
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: "")
     monkeypatch.setattr(review_poll.review, "unanswered_threads", unanswered)
-    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: [])
+    monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: ([], 0.0))
     started: list[int] = []
 
     review_poll.poll_once(
