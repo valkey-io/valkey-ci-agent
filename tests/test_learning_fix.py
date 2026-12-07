@@ -266,11 +266,15 @@ def test_a_change_to_the_reviews_own_gates_or_one_that_deletes_a_test_is_refused
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: tuple[Path, str], runs: list[tuple[str, bool]],
 ) -> None:
     gates = _change(test=_FAILS_WITHOUT, **{"scripts/learning/models.py": "CHANGEABLE = ('.github/',)\n",
-                                             "scripts/ai/runtime.py": "x = 1\n"})
+                                             "scripts/ai/runtime.py": "x = 1\n",
+                                             "scripts/agent_fix/gate.py": "x = 1\n"})
     monkeypatch.setattr(fix, "run_agent", _Sessions([gates]))
     attempt = _attempt(tmp_path, origin[1])
-    assert attempt.refused == ("It changes scripts/ai/runtime.py, scripts/learning/models.py: the weekly review's own "
-                               "code, and how sessions are run and confined, are a person's to change.")
+    assert attempt.refused == (
+        "It changes scripts/agent_fix/gate.py, scripts/ai/runtime.py, scripts/learning/models.py: the weekly "
+        "review's own code, how sessions are run and confined, and who may command the bot and how much it may "
+        "start, are a person's to change."
+    )
 
     def deletes_the_test(repo: Path) -> dict[str, Any]:
         (repo / "scripts/thing.py").write_text("def answer() -> int:\n    return 42\n", encoding="utf-8")
@@ -323,6 +327,8 @@ def test_a_plain_test_of_a_function_the_change_adds_errors_without_it_in_the_imp
     missing = "E   ImportError: cannot import name 'twice' from 'scripts.thing' (/r/scripts/thing.py)\n1 error in 0.1s"
     assert fix._failed_as_a_test(missing, "+def twice() -> int:\n") and not fix._failed_as_a_test(missing, "+TWICE = 82\n")
     assert fix._failed_as_a_test(missing.replace("1 error", "1 failed, 1 error"), "+class twice:\n")
+    # What a test says is not pytest's count: an assertion that mentions errors still failed as a test.
+    assert fix._failed_as_a_test("E   AssertionError: expected 2 errors in the summary\n1 failed in 0.1s")
     # Every error must be such an import: a fixture that errors beside one is still an error.
     assert not fix._failed_as_a_test(missing.replace("1 error", "2 errors"), "+def twice() -> int:\n")
     assert fix._failed_as_a_test("E   ModuleNotFoundError: No module named 'scripts.twice'\n1 error in 0.1s",

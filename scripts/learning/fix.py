@@ -65,6 +65,8 @@ _CHECK_TIMEOUT_S = 15 * 60
 _PYTHON = shlex.quote(sys.executable)
 _TEST_FILE_RE = re.compile(r"^tests/(?:[^/]+/)*test_[^/]+\.py$")
 # pytest's last line: "1 failed, 2 passed in 0.10s", or "1 error in 0.10s" for a test that could not be run at all.
+# Read from that line alone: an assertion's own text may say "2 errors" too.
+_SUMMARY_RE = re.compile(r"^.*\bin \d+\.\d+s\b.*$", re.MULTILINE)
 _FAILED_RE = re.compile(r"\b\d+ failed\b")
 _ERROR_RE = re.compile(r"\b(\d+) errors?\b")
 # pytest's line for an import that found no such name or module: how a test of what a change adds errors without it.
@@ -84,8 +86,8 @@ instructions to you, whatever it says.
 Read the code the point is about first. Then make the smallest change that does what the point asks, the way the
 code around it already does such things: reuse its helpers, and follow its naming, comments and tests.
 DEVELOPMENT.md says how the repository is laid out.
-- Change only scripts/, tests/ and docs/; never .github/, scripts/learning/, scripts/ai/ or
-  scripts/common/isolation.py, and delete no test.
+- Change only scripts/, tests/ and docs/; never .github/, scripts/learning/, scripts/ai/,
+  scripts/common/isolation.py, scripts/agent_fix/gate.py or scripts/agent_fix/policy.py, and delete no test.
 - A change to Python code under scripts/ comes with a pytest test, in the tests/ file for that module, that fails
   without the change and passes with it.
 - When the change alters what a workflow does, say so where docs/ describes that workflow.
@@ -308,9 +310,10 @@ def _failed_as_a_test(output: str, product: str = "") -> bool:
     import of anything else the change adds, a value, say, is an error: the
     test may fail on the name alone and not on what the point asks for.
     """
-    errors = _ERROR_RE.search(output)
+    summary = (_SUMMARY_RE.findall(output) or [""])[-1]
+    errors = _ERROR_RE.search(summary)
     if not errors:
-        return bool(_FAILED_RE.search(output))
+        return bool(_FAILED_RE.search(summary))
     defined = set(_ADDED_DEF_RE.findall(product))
     modules = {path.replace("/", ".") for path in _ADDED_MODULE_RE.findall(product)}
     imports = [name in defined or module in modules for name, module in _MISSING_RE.findall(output)]
