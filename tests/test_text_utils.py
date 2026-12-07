@@ -34,6 +34,13 @@ def test_defused_text_holds_nothing_github_acts_on():
     )
 
 
+def test_defused_text_that_holds_code_keeps_its_brackets():
+    """A reproducer's ``cb[i](x)`` is not a link: rewritten as one, it is another program."""
+    assert defused("cb[i](x) and [the docs](http://a.b/c)", rewrite_links=False) == (
+        "cb[i]\u200b(x) and [the docs]\u200b(http:\u200b//a.b/c)"
+    )
+
+
 def test_defusing_adds_no_markup_that_the_text_could_turn_against_it():
     """A stray backtick, emphasis or raw HTML around it changes nothing: the break is in the token itself."""
     assert defused("see ` @octocat and _@octocat_") == "see ` @\u200boctocat and _@\u200boctocat_"

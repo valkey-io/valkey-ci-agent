@@ -44,7 +44,7 @@ _ACTIVE_RE = re.compile(
 _BREAK = "\u200b"
 
 
-def defused(text: str) -> str:
+def defused(text: str, *, rewrite_links: bool = True) -> str:
     """``text`` with nothing in it that GitHub acts on.
 
     For text an agent wrote from input anyone can write, such as an issue.
@@ -57,8 +57,14 @@ def defused(text: str) -> str:
     played against the text's own:
     this holds inside a code span and outside one, wherever GitHub thinks
     the span ends.
+
+    A link is rewritten as its text and its destination, unless
+    ``rewrite_links`` is off: for text that holds code someone will run,
+    where ``cb[i](x)`` is a call. It then keeps its brackets and gets the
+    space after its ``]``.
     """
-    text = _LINK_RE.sub(r"\1 (\2)", text)
+    if rewrite_links:
+        text = _LINK_RE.sub(r"\1 (\2)", text)
     return _ACTIVE_RE.sub(lambda match: match[0] + _BREAK, text)
 
 

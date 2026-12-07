@@ -661,6 +661,9 @@ def test_only_a_line_of_thanks_to_someone_is_taken_out():
     # A sentence under it is the report's own: it stays.
     ("Thanks,\nRun it twice.\n", "(line removed)\nRun it twice."),
     ("Thanks,\nIt crashes.\n", "(line removed)\nIt crashes."),
+    # A name of two words, and where they work under it.
+    ("Crash.\n\nThanks,\nJane Roe\nAcme Security Lab\n", "Crash.\n\n(line removed)\n(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe\n\nSteps\n", "(line removed)\n(line removed)\n\nSteps"),
 ])
 def test_the_name_under_a_sign_off_is_taken_out_with_it(body, public):
     assert undefused(promote.public_text(body, _PRIVATE)).startswith(public + "\n\n---")
@@ -671,6 +674,10 @@ def test_the_name_under_a_sign_off_is_taken_out_with_it(body, public):
     "Reported by: @janeroe",
     "Discovered-by **Jane Roe** of Example Corp",
     "credited by J. Roe",
+    # In the middle of a sentence, and a name written small.
+    "The bug was reported by Jane Roe last week.",
+    "The bug was reported by jane roe last week.",
+    "It was found by Ming Roe.",
 ])
 def test_a_line_that_credits_someone_by_name_or_handle_is_taken_out(line):
     text = promote.public_text(f"Before.\n{line}\nAfter.\n", _PRIVATE)
@@ -682,9 +689,31 @@ def test_a_line_that_credits_someone_by_name_or_handle_is_taken_out(line):
     "Found by the nightly fuzzer on two hosts.",
     "Reported by a customer running 8.1.",
     "Found by running the test 100 times.",
+    "The overflow was reported by AddressSanitizer in lpInsert.",
+    "The leak is reported by valgrind on every run.",
+    "It can be found by grepping for the flag.",
 ])
 def test_a_line_that_says_how_it_was_found_is_not_a_credit(line):
     assert f"Before.\n{line}\nAfter." in undefused(promote.public_text(f"Before.\n{line}\nAfter.\n", _PRIVATE))
+
+
+@pytest.mark.parametrize("code", [
+    "```c\ncb[i](x);\nint a[3](void);\n```",
+    "Calling `handlers[type](c->argv[1])` crashes.",
+    "    table[i](ptr/2);",
+])
+def test_code_reads_as_the_report_wrote_it(code):
+    """``cb[i](x)`` is a call and not a link: the bot fixes the bug from this reproducer."""
+    text = promote.public_text(f"Repro:\n\n{code}\n", _PRIVATE)
+
+    assert undefused(text).startswith(f"Repro:\n\n{code}\n\n---")
+
+
+def test_a_link_keeps_its_text_and_links_nothing():
+    text = promote.public_text("See [the spec](https://example.com/x).\n", _PRIVATE)
+
+    assert undefused(text).startswith("See [the spec](https://example.com/x).")
+    assert "](" not in text and "https://" not in text
 
 
 def test_a_title_mentions_nobody():

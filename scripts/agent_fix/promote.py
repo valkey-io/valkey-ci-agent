@@ -104,15 +104,22 @@ _FOOTER = (
 )
 
 _FOLD_RE = re.compile(r"</?details>|<summary>.*?</summary>", re.IGNORECASE | re.DOTALL)
+# What stands after "found by" when it is not who found it: "the nightly fuzzer", "running it twice" (written small:
+# "Ming" is a name), "AddressSanitizer", "valgrind".
+_NOT_A_PERSON = (
+    r"the|an?|our|my|me|us|this|that|(?-i:[a-z]+ing)|\w*sanitizer|(?:a|m|t|ub)san|valgrind|[\w-]*fuzz\w*|ci"
+)
 # The lines that say who reported it, and the ones about the archive and the files a report came with.
 # ``[^\w\n]*`` and not ``\W*`` before the first word: the markup a line starts with, never the blank lines above it.
 _PRIVATE_LINE_RE = re.compile(
-    # "Thanks," and, under it, a sign-off that is one word with no sentence punctuation: the name.
-    r"^(?:[^\w\n]*Thanks,.*\n[ \t]*[\w'’-]{1,30}[ \t]*(?:\n|$)"
+    # "Thanks," and, under it, a sign-off that is one word with no sentence punctuation: the name. Under a "Thanks,"
+    # that is the whole line, every line with none, to the next blank one: the name in full, and where they work.
+    r"^(?:[^\w\n]*Thanks,(?:[ \t]*\n(?:[ \t]*\w[^\n.:;!?]{0,59}(?:\n|$))+|.*\n[ \t]*[\w'’-]{1,30}[ \t]*(?:\n|$))"
     # "Reporter: x", "**Reporter**: x", "| Reporter | x |", "Co-authored-by: x"
     r"|(?:[^\w\n]*(?:Reporter|From|Credits?|Signed-off-by|Co-authored-by)\W*[:|]"
-    # "Reported-by: x" is a field; "Found by Jane Roe" a name or a handle after "by". Not "Found by the nightly fuzzer".
-    r"|[^\w\n]*(?:Reported|Discovered|Found|Credited)[- ]by\b(?::|[^\w\n]*(?-i:[A-Z]|@))"
+    # "Reported-by: x" is a field; "found by Jane Roe" a name or a handle after "by", anywhere in a line. Not "found
+    # by the nightly fuzzer" or "reported by valgrind": what found it is not who.
+    rf"|.*\b(?:Reported|Discovered|Found|Credited)[- ]by\b(?::|[^\w\n]*(?!(?:{_NOT_A_PERSON})\b)(?:[^\W\d_]|@))"
     r"|[^\w\n]*(?:Credit to\b|Thanks to\b|Thanks,)"
     # "attachment: crash.tar.gz", "the attached core dump": a file's name that was not uploaded to GitHub
     r"|.*\b(?:archive|passphrase|attach(?:ments?|ed))\b"
@@ -237,7 +244,7 @@ def public_text(body: str, private: str) -> str:
     """
     text = _PRIVATE_SECTION_RE.sub(f"{_SECTION_REMOVED}\n", _cleaned(_FOLD_RE.sub("", body), private))
     text = _PRIVATE_LINE_RE.sub(_removed, _private_re(private).sub(_removed, text))
-    return f"{defused(text).strip()}\n\n---\n\n{_FOOTER}\n{PROMOTED_MARKER}"
+    return f"{defused(text, rewrite_links=False).strip()}\n\n---\n\n{_FOOTER}\n{PROMOTED_MARKER}"
 
 
 def public_title(title: str, private: str) -> str:
@@ -246,7 +253,7 @@ def public_title(title: str, private: str) -> str:
     A title that is a line :func:`public_text` would take out holds the
     report instead (:func:`held`): there is no title left to publish.
     """
-    title = defused(_cleaned(" ".join(title.split()), private))
+    title = defused(_cleaned(" ".join(title.split()), private), rewrite_links=False)
     return title if title.startswith("[") else f"[BUG] {title}"
 
 
