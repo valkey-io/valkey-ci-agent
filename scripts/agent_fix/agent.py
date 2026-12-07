@@ -585,7 +585,7 @@ def run_fix_agent(
             port_instruction=port_instruction,
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         )
-        return _candidate_from_payload(*_session_result(profile, prompt, repo_dir, log_dir, timeout))
+        return _candidate_from_payload(_session_result(profile, prompt, repo_dir, log_dir, timeout))
 
 
 def write_change(
@@ -613,7 +613,7 @@ def write_change(
             context=_context_prompt(context, Path(log_dir), False),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         )
-        return _candidate_from_payload(*_session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout))
+        return _candidate_from_payload(_session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout))
 
 
 def write_revision(
@@ -630,7 +630,7 @@ def write_revision(
     with _log_dir(repo_dir, "agent-fix-review-") as log_dir:
         prompt = _revision_prompt(task, task.revision, context or FixContext(), Path(log_dir), feedback)
         profile = target_capabilities(task.target.kind).agent_profile
-        candidate = _candidate_from_payload(*_session_result(profile, prompt, repo_dir, log_dir, timeout))
+        candidate = _candidate_from_payload(_session_result(profile, prompt, repo_dir, log_dir, timeout))
     if candidate.action is CandidateAction.PORT:
         raise ValueError("a revision is a patch or a refusal, not a port")
     return replace(candidate, title=candidate.title or _REVISION_TITLE, failing_check=_REVISION_CHECK)
@@ -686,8 +686,8 @@ def review_threads_json(revision: Revision) -> str:
 
 def _session_result(
     profile: AgentProfileName, prompt: str, repo_dir: str, log_dir: str, timeout: int | None, *, quiet: bool = False,
-) -> tuple[dict[str, Any], str]:
-    """Run one edit session and return the JSON object it finished with, and the model that ran it."""
+) -> dict[str, Any]:
+    """Run one edit session and return the JSON object it finished with."""
     result = run_agent(
         profile,
         prompt,
@@ -708,7 +708,7 @@ def _session_result(
     payload = extract_json_object(result.stdout, required_key="action", strict=True)
     if payload is None:
         raise ValueError("The fix agent returned no unambiguous result")
-    return payload, result.model_id
+    return payload
 
 
 def _may_find_a_crash(request: IssueRequest | None) -> bool:
@@ -778,12 +778,10 @@ def write_failing_test(
             context=_context_prompt(context, Path(log_dir), False),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         )
-        payload, model = _session_result(
-            "agent_fix_edit", prompt, repo_dir, log_dir, timeout, quiet=_may_find_a_crash(request),
-        )
+        payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, quiet=_may_find_a_crash(request))
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
-    return _candidate_from_payload(payload, model)
+    return _candidate_from_payload(payload)
 
 
 def _log_dir(repo_dir: str, prefix: str) -> tempfile.TemporaryDirectory[str]:
@@ -822,7 +820,7 @@ def _action_prompt(allows_port: bool) -> tuple[str, str, str]:
     )
 
 
-def _candidate_from_payload(payload: dict[str, Any], model: str = "") -> FixCandidate:
+def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
     try:
         action = CandidateAction(_text(payload.get("action"), 32).lower())
     except ValueError as exc:
@@ -853,7 +851,6 @@ def _candidate_from_payload(payload: dict[str, Any], model: str = "") -> FixCand
         feature=_text(payload.get("kind"), 32).lower() == "feature",
         criteria=_sentences(payload.get("criteria")),
         questions=_sentences(payload.get("questions")),
-        model=model,
     )
 
 

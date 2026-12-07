@@ -52,72 +52,34 @@ cherry-picked by hand.
 
 ## Who signs the bot's commits
 
-The bot never signs the DCO. Valkey's maintainers asked for this: a person,
-not the bot, certifies a change and takes ownership of it. The trailer the
-bot writes instead is the one the Linux kernel's guidance for coding
-assistants defines
-([`coding-assistants.rst` at v7.0](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/Documentation/process/coding-assistants.rst?h=v7.0)),
-which says the same of sign-offs: an AI agent adds no `Signed-off-by`, and
-only a person can certify the DCO.
+The bot never signs the DCO. Valkey's maintainers asked for this: only a
+person can certify a change. A commit whose content a Claude session wrote (a
+CI fix, a labelled issue's change, a backport whose conflict Claude resolved
+or whose tests it adapted, a validation repair, release notes) ends with
+`Assisted-by: valkeyrie-ops:<model-id>`. The id is the model the bot's
+sessions are set to run, such as `claude-fable-5-2`. A commit no session
+wrote (a clean cherry-pick, a rebase, a revert) has no such line, and a
+backport keeps its upstream author, its message and any sign-off it had.
+The description of a fix's pull request ends with the same line: Valkey
+squash-merges with the description as the commit's message.
 
-- A commit whose content a Claude session wrote (a CI fix, a labelled issue's
-  change, a backport whose conflict Claude resolved or whose tests it adapted,
-  a validation repair, release notes) carries the trailer
-  `Assisted-by: valkeyrie-ops:<model-id>`. The id is the model that ran, as
-  the Claude CLI names it, such as `claude-fable-5-2`.
-- A commit no session wrote (a clean cherry-pick, a rebase, a revert, a
-  release cut with no notes) has no such line. A backport keeps its upstream
-  author, its message and any sign-off its author gave it.
-
-Before one of the bot's pull requests merges, a committer takes ownership of
-it by signing its commits. Every pull request the bot opens ends with the
-same command, which runs from a checkout at the pull request's head
-(`gh pr checkout <number>`). If the branch has a merge commit, such as one
-from GitHub's "Update branch", rebase it onto its base branch and force-push
-it first: the command stops on one, because it would sign the base branch's
-commits along.
+Before one of the bot's pull requests merges, a committer signs its commits,
+as every pull request the bot opens says at its end:
 
 ```sh
-first=$(gh pr view --json commits,headRefOid --jq "select(.headRefOid == \"$(git rev-parse HEAD)\") | .commits[0].oid") &&
-if [ -n "$(git rev-list --merges "$first~.." 2>/dev/null)" ]; then echo "stopped: this branch has a merge commit" >&2; false; fi &&
-git rebase --exec 'git commit --amend --no-edit --allow-empty -s $(git log -1 --format=%ae | grep -qxF -e "284117741+valkeyrie-ops[bot]@users.noreply.github.com" -e "3692572+valkeyrie-bot[bot]@users.noreply.github.com" -e "41898282+github-actions[bot]@users.noreply.github.com" && echo --reset-author)' "$first~" &&
-git -c push.default=upstream push --force-with-lease --force-if-includes
+gh pr checkout <number>
+git rebase --signoff origin/<base branch>
+git push --force-with-lease
 ```
 
-It signs every commit from the pull request's first one on, then pushes the
-branch the checkout tracks. The committer becomes the author of each commit
-the bot authored, under any address it commits as. Every other commit keeps
-the author it has: a person's (a backport, or an upstream fix the bot ported
-onto its own pull request) and another App's (a dependency update the bot
-backported). The committer's `Signed-off-by` is the last trailer of each,
-below the `Assisted-by`. When
-GitHub squash-merges such a pull request, both lines stay in the merge
-commit's message, but GitHub puts the `Signed-off-by` after a blank line, or
-after a `---------` rule when the pull request has several commits, so
-`Assisted-by` is no longer in the trailer block git reads on that commit.
-
-The command signs and pushes nothing when the pull request cannot be looked
-up, when the branch has a merge commit, or when the checkout is not at the
-pull request's head: behind it, ahead of it, or rebased. In the last case it
-stops with `invalid upstream`. When it stops part way, run
-`git rebase --abort` and start again, so no commit is left unsigned.
-
-What the bot does after a person has signed depends on the pull request:
-
-| Pull request | After a person signs it |
-|---|---|
-| For a labelled issue (`agent/fix/issue-…`) | The bot stops: it sees a committer other than itself ([Looking after the pull request](labelled-issues.md#looking-after-the-pull-request)). |
-| For a Test Failure Detector issue (`agent/fix/ci-issue-…`) | The bot stops, the same way. |
-| A fix opened into unstable for a sweep (`agent/fix/upstream/…`), registry onboarding | The bot does not push to it again. |
-| Backport sweep | The bot keeps writing: the next sweep rebases the branch and adds backports. |
-| CI-sweep | The bot keeps writing: it rebuilds the branch on the sweep's new head and adds fixes. |
-| Single backport, and any other pull request of the bot's into a release branch | The bot keeps writing: a failed CI job gets a fix commit on top. |
-| Release cut | The bot keeps writing: cutting the release again replaces the branch. |
-
-On the last four, sign right before merging: a commit the bot writes or
-rewrites afterwards has the bot as its committer again and needs the
-commands once more. Pull requests the bot opened before this keep the
-commits they have.
+The DCO check takes that sign-off because the rebase makes the person each
+commit's committer. On a pull request the bot keeps writing to (a backport
+sweep, a CI-sweep, a single backport, a release cut), sign right before
+merging: a commit the bot writes or rewrites afterwards has the bot as its
+committer again. On a pull request for an issue, the bot stops once a person
+is a committer
+([Looking after the pull request](labelled-issues.md#looking-after-the-pull-request)).
+Pull requests the bot opened before this keep the commits they have.
 
 ## Keeping the next pull request coming
 

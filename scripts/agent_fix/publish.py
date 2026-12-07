@@ -59,12 +59,13 @@ from scripts.agent_fix.push import (
     fit_subject,
     push_candidate,
 )
+from scripts.ai.claude_code import assisted_by
 from scripts.backport import ci_sweep
 from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.backport.sweep_prs import delete_stale_backport_branch, find_existing_pr
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import take_ownership
+from scripts.common.identity import SIGN_BEFORE_MERGE
 
 logger = logging.getLogger(__name__)
 
@@ -808,6 +809,13 @@ def _draft_title(task: FixTask, candidate: FixCandidate | None) -> str:
     return fit_subject(f"Fix {failing_check or task.failure.job_name or fallback}")
 
 
+def _assisted(candidate: FixCandidate | None) -> list[str]:
+    """The description's last line when a session wrote the change: the description is the squash commit's message."""
+    if candidate is None or candidate.action is CandidateAction.PORT:
+        return []
+    return ["", assisted_by()]
+
+
 def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
     """A labelled issue's draft PR: a summary fit for the squash commit, then what a reviewer can check it against."""
     lines = []
@@ -824,7 +832,8 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
         f"<sub>Written by the CI agent for #{request.number}, which a committer labelled for it. The bot never "
         "merges: this PR's CI and a committer's review decide.</sub>",
         "",
-        take_ownership(),
+        SIGN_BEFORE_MERGE,
+        *_assisted(candidate),
     ]
     return "\n".join(lines)
 
@@ -865,7 +874,8 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
         f"<sub>Prepared by the CI agent, which never merges. This PR's CI and a maintainer's "
         f"review decide.{note}</sub>",
         "",
-        take_ownership(),
+        SIGN_BEFORE_MERGE,
+        *_assisted(candidate),
     ]
     return "\n".join(lines)
 

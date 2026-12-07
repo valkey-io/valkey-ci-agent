@@ -268,10 +268,9 @@ class UpstreamRun:
     # it applies there and passes, else the agent's adaptation of it.
     patch: str = ""
     changed_paths: tuple[str, ...] = ()
-    # Set for an adaptation: its commit subject, why it is the change, and the model whose session wrote it.
+    # Set for an adaptation: its commit subject, and why it is the change.
     title: str = ""
     reasoning: str = ""
-    model: str = ""
 
     @property
     def adapted(self) -> bool:
@@ -413,9 +412,6 @@ class FixCandidate:
     # The test that code saw fail before any change, as a patch: on a
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
-    # The model that ran the session the candidate is from, for a patch's commit (``identity.assisted_by``).
-    # Never written by the agent.
-    model: str = ""
 
 
 @dataclass(frozen=True)

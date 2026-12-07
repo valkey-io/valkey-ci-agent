@@ -286,7 +286,6 @@ def adapt_target_missing_tests_with_claude(
                             errors="replace",
                         ),
                         result_text,
-                        agent_result.model_id,
                     )
                     for path in changed_paths
                 ],
@@ -513,7 +512,6 @@ def _adaptation_resolution(
     before: str,
     after: str,
     summary: str,
-    model: str,
 ) -> ResolutionResult:
     diff = "".join(
         difflib.unified_diff(
@@ -530,7 +528,6 @@ def _adaptation_resolution(
         resolution_diff=diff or None,
         reviewer_diff=diff or None,
         llm_summary=summary or "Adapted upstream test coverage for the target branch.",
-        model=model,
     )
 
 

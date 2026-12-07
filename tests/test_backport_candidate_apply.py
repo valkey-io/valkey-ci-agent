@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scripts.ai.claude_code import assisted_by
 from scripts.backport import candidate_apply
 from scripts.backport.candidate_apply import apply_candidate
 from scripts.backport.models import (
@@ -21,10 +22,8 @@ from scripts.backport.models import (
 from scripts.backport.source_plan import SourceChangePlan
 from scripts.backport.sweep_git import list_applied_prs_on_branch
 from scripts.backport.utils import pr_numbers_from_commit_messages
-from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, assisted_by
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
-
-_MODEL = "claude-fable-5-2"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -599,7 +598,6 @@ def test_preexisting_untracked_file_is_not_allowed_or_committed(
                 path="shared.txt",
                 resolved_content="resolved\n",
                 resolution_summary="resolved",
-                model=_MODEL,
             )
         ]
 
@@ -627,7 +625,7 @@ def test_preexisting_untracked_file_is_not_allowed_or_committed(
     # A session resolved its conflict: it names the model, then its source PR, which is still read from it.
     # Nobody has signed it off.
     message = _git(repo, "log", "-1", "--format=%B").rstrip()
-    assert message.endswith(f"\n\n{assisted_by(_MODEL)}\nBackport-Source-PR: 42")
+    assert message.endswith(f"\n\n{assisted_by()}\nBackport-Source-PR: 42")
     assert "Signed-off-by" not in message
     assert pr_numbers_from_commit_messages([message]) == {42}
     # The App is its committer, not the identity the checkout's config has, and its author is still its author.
@@ -655,7 +653,7 @@ def test_in_a_sweep_only_the_backport_a_session_resolved_names_a_model(tmp_path:
             dict(os.environ),
             resolve_conflicts=lambda *_args, **_kwargs: [
                 ResolutionResult(
-                    path="shared.txt", resolved_content="resolved\n", resolution_summary="resolved", model=_MODEL,
+                    path="shared.txt", resolved_content="resolved\n", resolution_summary="resolved",
                 ),
             ],
             source_plan=SourceChangePlan(
@@ -668,7 +666,7 @@ def test_in_a_sweep_only_the_backport_a_session_resolved_names_a_model(tmp_path:
     clean, resolved = (_git(repo, "log", "-1", "--format=%B", ref).rstrip() for ref in ("HEAD~1", "HEAD"))
     # The clean cherry-pick is as its author wrote it, with its source PR: no model, and no sign-off but the author's.
     assert clean == "clean change\n\nSigned-off-by: Test <test@example.com>\nBackport-Source-PR: 41"
-    assert resolved == f"conflicting change\n\n{assisted_by(_MODEL)}\nBackport-Source-PR: 42"
+    assert resolved == f"conflicting change\n\n{assisted_by()}\nBackport-Source-PR: 42"
     assert _git(repo, "log", "-2", "--format=%an").split() == ["Test", "Test"]
 
 

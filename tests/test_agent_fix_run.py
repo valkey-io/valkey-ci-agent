@@ -40,10 +40,7 @@ from scripts.common.workflow_artifacts import WorkflowArtifact
 
 _BOT = "valkeyrie-ops[bot]"
 _HEAD = "b" * 40
-# With the model its session ran on: the publish job, which commits it, reads that from the fix job's outcome.
-_CANDIDATE = FixCandidate(
-    action=CandidateAction.PATCH, patch="diff", changed_paths=("src/a.c",), model="claude-fable-5-2",
-)
+_CANDIDATE = FixCandidate(action=CandidateAction.PATCH, patch="diff", changed_paths=("src/a.c",))
 
 
 def _pr_plan(job_name="test-ubuntu-latest") -> FixPlan:
@@ -276,7 +273,6 @@ def _sweep_plan(job_name="test-sanitizer-address (clang)") -> FixPlan:
 
 _RELEASE_FIX = FixCandidate(
     action=CandidateAction.PATCH, patch="diff", changed_paths=(_SHARD_TEST.file,), failing_tests=(_SHARD_TEST,),
-    model="claude-fable-5-2",
 )
 
 

@@ -15,7 +15,8 @@ from functools import partial
 
 import pytest
 
-from scripts.common.identity import take_ownership
+from scripts.ai.claude_code import assisted_by
+from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.release_notes import code_age as code_age_mod
 from scripts.release_notes import pipeline as pipeline_mod
 from scripts.release_notes import projects
@@ -37,7 +38,6 @@ validate_release_progression = partial(
 )
 
 _FIXTURE_CLONE = os.path.join(os.path.dirname(__file__), "fixtures", "valkey_clone")
-_MODEL = "claude-fable-5-2"
 
 
 @pytest.fixture
@@ -572,7 +572,6 @@ class TestCutOrchestration:
                 base_tag="9.0.0", grouped=grouped,
                 included=included,
                 bullet_count=sum(len(v) for v in grouped.values()),
-                model=_MODEL,
                 skipped=tuple(skipped),
                 triage=tuple(triage), had_prs=had_prs,
                 ai_included=tuple(ai_included),
@@ -652,9 +651,9 @@ class TestCutOrchestration:
         assert created[0]["base"] == "9.1"
         # Its commit's notes are a session's: it names the model, and nobody has signed it off.
         assert [call for call in calls if call[:1] == ("commit",)] == [(
-            "commit", "-m", commit_title("9.1.0", "rc1"), "--trailer", f"Assisted-by: valkeyrie-ops:{_MODEL}",
+            "commit", "-m", commit_title("9.1.0", "rc1"), "--trailer", assisted_by(),
         )]
-        assert created[0]["body"].count(take_ownership()) == 1
+        assert created[0]["body"].count(SIGN_BEFORE_MERGE) == 1
 
     def test_a_cut_with_no_notes_names_no_model(self, monkeypatch, clone):
         """A heading and a version bump are code's: no session wrote any of the commit."""
@@ -712,13 +711,10 @@ class TestCutOrchestration:
         from unittest.mock import MagicMock
 
         writes = {}
-        calls = self._setup(
+        self._setup(
             monkeypatch, clone, line_exists={"9.1": True},
             bullets=new_notes, had_prs=new_notes, writes=writes,
         )
-        # The consolidation runs on another model than the generation did.
-        monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", "opus")
-        monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", raising=False)
         prior = rc.rn.render_version_section(
             "9.1.0", "rc1", "LOW", "2026-06-01",
             {"Bug Fixes": ["Earlier fix by @earlier (#1)"]},
@@ -756,8 +752,6 @@ class TestCutOrchestration:
         assert ("* New fix by @a (#40)" in rendered) == new_notes
         body = repo.create_pull.call_args.kwargs["body"]
         assert "Combined the notes from `rc1`" in body
-        # The section is the consolidation's text, so its commit names that session's model.
-        assert [call[-1] for call in calls if call[:1] == ("commit",)] == ["Assisted-by: valkeyrie-ops:claude-opus-4-8"]
         assert "Empty release notes" not in body
         assert "No new release notes" not in body
         assert repo.create_pull.call_args.kwargs["draft"] is False
@@ -814,7 +808,7 @@ class TestCutOrchestration:
             captured["tag_glob"] = tag_glob
             return RegenResult(
                 base_tag=base_ref or "8.1.8", grouped=grouped, included=1,
-                bullet_count=1, skipped=(), triage=(), had_prs=True, model=_MODEL)
+                bullet_count=1, skipped=(), triage=(), had_prs=True)
 
         monkeypatch.setattr(pipeline_mod, "regenerate_unreleased", _spy)
         repo = MagicMock()
@@ -1952,7 +1946,7 @@ class TestDedupAgainstDestination:
             pipeline_mod, "regenerate_unreleased",
             lambda *a, **k: RegenResult(
                 base_tag="unstable", grouped=grouped,
-                included=1, bullet_count=1, skipped=(), triage=(), had_prs=True, model=_MODEL,
+                included=1, bullet_count=1, skipped=(), triage=(), had_prs=True,
             ),
         )
         # Destination line already credits #44 (carried from rc1).
@@ -2022,7 +2016,7 @@ class TestDedupAgainstDestination:
             pipeline_mod, "regenerate_unreleased",
             lambda *a, **k: RegenResult(
                 base_tag="unstable", grouped=grouped,
-                included=1, bullet_count=1, skipped=(), triage=(), had_prs=True, model=_MODEL,
+                included=1, bullet_count=1, skipped=(), triage=(), had_prs=True,
                 prior_lines_read=("9.0",),
                 aligned=(AlignedNote(
                     pr_number=44, release_line="9.0", release_heading="Valkey 9.0.1",
@@ -2447,7 +2441,7 @@ class TestBodyNamesProfileVersionFile:
         )
         assert "`CMakeLists.txt`" in body
         assert "src/version.h" not in body
-        assert take_ownership() in body
+        assert SIGN_BEFORE_MERGE in body
 
     def test_empty_notes_section(self) -> None:
         section = rc._empty_notes_section(self._meta(), self._PLAN, self._JSON)
@@ -2799,7 +2793,7 @@ class TestAlignPriorWordingThreading:
             captured.update(kwargs)
             return RegenResult(
                 base_tag="9.0.0", grouped=grouped, included=1, bullet_count=1,
-                skipped=(), triage=(), had_prs=True, model=_MODEL,
+                skipped=(), triage=(), had_prs=True,
             )
 
         monkeypatch.setattr(pipeline_mod, "regenerate_unreleased", _spy)

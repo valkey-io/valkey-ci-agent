@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 from github.GithubException import GithubException
 
+from scripts.ai.claude_code import assisted_by
 from scripts.backport import candidate_apply, ci_sweep, sweep_git, sweep_graphql, sweep_validation
 from scripts.backport import sweep as backport_sweep
 from scripts.backport.candidate_apply import apply_candidate
@@ -61,8 +62,6 @@ from scripts.backport.sweep_validation import (
 from scripts.common.git_auth import GitAuth
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
 from scripts.common.proc import commit_env
-
-_MODEL = "claude-fable-5-2"
 
 
 def _candidate_apply_process(fake_run):
@@ -3810,7 +3809,7 @@ def test_the_repair_agent_is_shown_what_the_backport_changed(tmp_path):
     def fake_run_agent(_profile, prompt, *, cwd):  # noqa: ARG001
         path = next(word for word in prompt.split() if word.endswith(".diff"))
         seen.update(prompt=prompt, path=path, changes=Path(path).read_text(encoding="utf-8"))
-        return SimpleNamespace(returncode=0, stderr="", model_id=_MODEL)
+        return SimpleNamespace(returncode=0, stderr="")
 
     repair_validation_failure_with_claude(
         str(tmp_path), "8.1", ["make"], [], "compiler error", base_ref="base",
@@ -3839,7 +3838,7 @@ def test_repair_validation_failure_invokes_edit_only_agent(monkeypatch):
 
     def fake_run_agent(profile, prompt, *, cwd):
         agent_calls.append((profile, prompt, cwd))
-        return SimpleNamespace(returncode=0, stderr="", model_id=_MODEL)
+        return SimpleNamespace(returncode=0, stderr="")
 
     def fake_validate(_repo_dir, _target_branch, commands, _rules, log_path=None):
         validation_calls.append(list(commands))
@@ -3874,25 +3873,12 @@ def test_repair_validation_failure_invokes_edit_only_agent(monkeypatch):
         "-m",
         "Repair backport validation failure",
         "--trailer",
-        f"Assisted-by: valkeyrie-ops:{_MODEL}",
+        assisted_by(),
     ) in git_calls
     # The failing validation has already happened; repair only revalidates once
     # after Claude edits.
     assert validation_calls == [["make"]]
     assert log_paths == [None]
-    # A repair whose session named no model is not kept: this candidate is refused, with nothing committed.
-    del git_calls[:]
-    refused = repair_validation_failure_with_claude(
-        "/repo", "8.1", ["make"], [], "compiler error",
-        run_git=lambda _repo_dir, *args, **_kwargs: git_calls.append(args),
-        run_agent_func=lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stderr="", model_id=""),
-        validate_func=fake_validate,
-        changed_paths_func=lambda *_args: ("src/a.c",),
-        changed_paths_since_base_func=changed_paths_since_base_func,
-        has_staged_changes_func=lambda *_args: True,
-    )
-    assert refused.ok is False and "names the model" in refused.output
-    assert git_calls == [("reset", "--hard", "HEAD")]
 
 
 def test_worktree_changed_paths_handles_spaces(tmp_path):

@@ -18,8 +18,9 @@ import subprocess
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Sequence
 
+from scripts.ai.claude_code import assisted_by
 from scripts.common.git_auth import github_https_url
-from scripts.common.identity import assisted_by, take_ownership
+from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.common.job_summary import write_outputs
 from scripts.common.logging_utils import log_outcome
 from scripts.common.proc import git_output, run_git
@@ -1151,11 +1152,8 @@ def _commit_push_release_pr(
     so clearing the flagged items and re-cutting flips a held PR ready on its own.
     """
     run_git(dest_dir, "add", profile.notes_file, profile.bumper.version_file)
-    trailer: tuple[str, ...] = ()
-    if notes_meta.noted_bullet_count:
-        # The section's notes are a session's: the consolidation's, or else the generation's.
-        consolidated = notes_meta.consolidation.model if notes_meta.consolidation else ""
-        trailer = ("--trailer", assisted_by(consolidated or notes_meta.regen.model))
+    # The section's notes are a session's.
+    trailer = ("--trailer", assisted_by()) if notes_meta.noted_bullet_count else ()
     run_git(dest_dir, "commit", "-m", commit_title(version, plan.stage, profile.display_name), *trailer)
     if not prep_branch.startswith(f"{PREP_BRANCH_PREFIX}/"):
         raise RuntimeError(f"Refusing to push to non-namespaced prep branch: {prep_branch!r}")
@@ -1443,7 +1441,7 @@ def _build_pr_body(
         + _unresolved_cherry_picks_section(regen.unresolved_cherry_picks)
         + _collided_section(regen.collided)
         + _reverted_section(regen.reverted)
-        + take_ownership() + "\n\n"
+        + SIGN_BEFORE_MERGE + "\n\n"
         # Last: the alignment reports grow with every shared PR, so an oversized
         # body is clamped here rather than in a section a reviewer must act on.
         # A contradiction still leads the body through the hold banner.

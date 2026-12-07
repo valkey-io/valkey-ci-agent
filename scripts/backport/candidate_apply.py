@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from scripts.ai.claude_code import assisted_by
 from scripts.backport.conflict_resolver import resolve_conflicts_with_claude
 from scripts.backport.git_commands import (
     has_staged_changes,
@@ -44,7 +45,6 @@ from scripts.backport.sweep_git import (
     untracked_paths,
 )
 from scripts.backport.validation import select_validation_commands
-from scripts.common.identity import assisted_by
 from scripts.common.logging_utils import compact_log_value, log_highlight
 from scripts.common.proc import commit_env
 
@@ -645,14 +645,8 @@ def _apply_plan(
                 conflicting_files=state.conflicts,
             )
 
-        written = [
-            resolution
-            for resolution in (*resolutions, *test_adaptation.resolutions)
-            if _has_llm_resolutions([resolution])
-        ]
-        if written:
-            # shortcut: names the last session's model only; name each when sessions on two models feed one commit.
-            _add_trailer(repo_dir, assisted_by(written[-1].model), run_process=run_process)
+        if _has_llm_resolutions([*resolutions, *test_adaptation.resolutions]):
+            _add_trailer(repo_dir, assisted_by(), run_process=run_process)
         last_resolved_sha = head_sha(
             repo_dir,
             run_process=run_process,
@@ -803,7 +797,7 @@ def _add_trailer(
 
     A backport's last commit names its source PR, independently of repository
     merge style, and a commit a session resolved or adapted names the model
-    (``identity.assisted_by``). A message that already has the trailer is
+    (``claude_code.assisted_by``). A message that already has the trailer is
     left as it is.
     """
     result = run_process(

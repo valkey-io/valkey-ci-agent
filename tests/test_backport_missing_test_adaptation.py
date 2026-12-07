@@ -13,8 +13,6 @@ from scripts.backport.missing_test_adaptation import (
 )
 from scripts.backport.models import BackportCandidate
 
-_MODEL = "claude-fable-5-2"
-
 SEARCH_TEST_PATTERNS = (
     "testing/*.cc",
     "vmsdk/testing/*.cc",
@@ -69,7 +67,6 @@ def test_adaptation_rejects_repository_symlink_without_touching_target(
             returncode=0,
             stdout='{"type":"result","result":"adapted"}\n',
             stderr="",
-            model_id=_MODEL,
         )
 
     result = adapt_target_missing_tests_with_claude(
@@ -112,7 +109,6 @@ def test_adaptation_reports_removed_existing_test_without_deleting_it(
             returncode=0,
             stdout='{"type":"result","result":"adapted"}\n',
             stderr="",
-            model_id=_MODEL,
         )
 
     result = adapt_target_missing_tests_with_claude(
@@ -192,7 +188,6 @@ def test_adaptation_hides_cleanly_added_upstream_test_from_editable_sandbox(
             returncode=0,
             stdout='{"type":"result","result":"ported regression"}\n',
             stderr="",
-            model_id=_MODEL,
         )
 
     result = adapt_target_missing_tests_with_claude(

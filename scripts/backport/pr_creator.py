@@ -15,7 +15,7 @@ from scripts.backport.models import (
 )
 from scripts.backport.utils import build_branch_name, build_pr_title
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import take_ownership
+from scripts.common.identity import SIGN_BEFORE_MERGE
 
 logger = logging.getLogger(__name__)
 
@@ -371,7 +371,7 @@ class BackportPRCreator:
                 "match the intent of the original pull request."
             )
 
-        sections.append(take_ownership())
+        sections.append(SIGN_BEFORE_MERGE)
         return "\n\n".join(sections)
 
     def check_duplicate(
