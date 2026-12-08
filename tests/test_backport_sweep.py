@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 from github.GithubException import GithubException
 
+from scripts.ai.claude_code import assisted_by
 from scripts.backport import candidate_apply, ci_sweep, sweep_git, sweep_graphql, sweep_validation
 from scripts.backport import sweep as backport_sweep
 from scripts.backport.candidate_apply import apply_candidate
@@ -59,7 +60,6 @@ from scripts.backport.sweep_validation import (
     validate_backport_branch,
 )
 from scripts.common.git_auth import GitAuth
-from scripts.common.identity import SIGN_OFF
 from scripts.common.logging_utils import LOG_HIGHLIGHT_RULE
 from scripts.common.proc import commit_env
 
@@ -1731,30 +1731,6 @@ def test_clone_target_branch_invokes_git_clone_without_destination_cwd(
     assert "cwd" not in calls[0][1]
     # The clone's config is not given an identity: each commit is (proc.commit_env).
     assert len(calls) == 1
-
-
-def test_a_sweep_branch_from_before_sign_offs_is_signed_off_once(tmp_path):
-    """Only a branch with an unsigned commit is rebased with --signoff, which rewrites every commit."""
-    def git(*args: str) -> str:
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, env=commit_env(),
-        ).stdout.strip()
-
-    git("init", "-q", "-b", "8.1")
-    git("commit", "-q", "--allow-empty", "-m", "release")
-    git("checkout", "-q", "-b", "agent/backport/sweep/8.1")
-    git("commit", "-q", "--allow-empty", "-m", f"New backport (#2)\n\nBackport-Source-PR: 2\n{SIGN_OFF}")
-    assert not sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
-
-    git("commit", "-q", "--allow-empty", "-m", "Old backport (#1)\n\nSigned-off-by: A <a@x>\nBackport-Source-PR: 1")
-    assert sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
-
-    git("rebase", "-q", "--signoff", "--keep-empty", "8.1")
-    assert not sweep_git.has_unsigned_commits(str(tmp_path), "8.1")
-    # Each commit has the sign-off once, and still names its source PR.
-    assert git("log", "--format=%B", "8.1..HEAD").count(SIGN_OFF) == 2
-    messages = git("log", "--format=%B%x00", "8.1..HEAD").split("\0")
-    assert sweep_git.pr_numbers_from_commit_messages(messages) == {1, 2}
 
 
 @pytest.mark.parametrize(
@@ -3891,11 +3867,13 @@ def test_repair_validation_failure_invokes_edit_only_agent(monkeypatch):
     assert "Read tool" in agent_calls[0][1]
     assert "/tmp/" in agent_calls[0][1] or "backport-validation-" in agent_calls[0][1]
     assert ("add", "src/a.c") in git_calls
+    # The repair is the session's: its commit names the model, and is not signed off.
     assert (
         "commit",
-        "-s",
         "-m",
         "Repair backport validation failure",
+        "--trailer",
+        assisted_by(),
     ) in git_calls
     # The failing validation has already happened; repair only revalidates once
     # after Claude edits.

@@ -13,6 +13,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Callable, Iterable, Union
 
+from scripts.ai.claude_code import assisted_by
 from scripts.ai.runtime import run_agent
 from scripts.backport.git_commands import (
     has_staged_changes,
@@ -424,9 +425,10 @@ def repair_validation_failure_with_claude(
         run_git(
             repo_dir,
             "commit",
-            "-s",
             "-m",
             "Repair backport validation failure",
+            "--trailer",
+            assisted_by(),
         )
 
         validate_kwargs: dict[str, str] = {}
@@ -496,9 +498,10 @@ def repair_validation_failure_with_claude(
                 run_git(
                     repo_dir,
                     "commit",
-                    "-s",
                     "-m",
                     "Repair backport validation failure",
+                    "--trailer",
+                    assisted_by(),
                 )
             retained_paths = tuple(
                 path
@@ -679,9 +682,10 @@ def adapt_added_tests_for_target(
         run_git(
             repo_dir,
             "commit",
-            "-s",
             "-m",
             "Adapt tests for target branch",
+            "--trailer",
+            assisted_by(),
         )
         ok, output = validate_func(
             repo_dir,

@@ -33,7 +33,6 @@ from scripts.backport.sweep_git import (
     branch_has_changes,
     clone_target_branch,
     has_changes_since,
-    has_unsigned_commits,
     list_already_applied,
     list_applied_prs_on_branch,
     push_backport_branch,
@@ -475,14 +474,8 @@ def _prepare_branch(
                 _run_git(tmpdir, "fetch", "push_target", backport_branch, env=git_env)
                 _run_git(tmpdir, "checkout", f"push_target/{backport_branch}")
                 _run_git(tmpdir, "checkout", "-B", backport_branch)
-                rebase = ["git", "rebase", f"origin/{target_branch}"]
-                if has_unsigned_commits(tmpdir, f"origin/{target_branch}"):
-                    # A branch from before backports were signed off: its
-                    # commits are signed off once, here. --signoff rewrites
-                    # every commit, so it is not passed to a signed branch.
-                    rebase.insert(2, "--signoff")
                 rebase_result = subprocess.run(
-                    rebase,
+                    ["git", "rebase", f"origin/{target_branch}"],
                     cwd=tmpdir,
                     capture_output=True,
                     text=True,

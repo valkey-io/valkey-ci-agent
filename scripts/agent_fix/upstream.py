@@ -38,9 +38,10 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX, number_from_env
 from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push_candidate
+from scripts.ai.claude_code import assisted_by
 from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
 
 logger = logging.getLogger(__name__)
 
@@ -327,8 +328,12 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
     lines += [
         "---",
         "",
-        "<sub>Prepared by the CI agent, which never merges. This PR's CI and a maintainer's review decide. "
-        "Its commit carries the bot's DCO sign-off: a maintainer adds their own before it merges.</sub>",
+        "<sub>Prepared by the CI agent, which never merges. This PR's CI and a maintainer's review decide.</sub>",
+        "",
+        SIGN_BEFORE_MERGE,
+        "",
+        # Last, where a trailer is: the description is the squash commit's message.
+        assisted_by(),
     ]
     return "\n".join(lines)
 

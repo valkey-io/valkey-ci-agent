@@ -146,9 +146,8 @@ def commit_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 
     A git command that commits runs with it. The checkout's own config may have
     been rewritten by the code a validation ran, so it does not decide whose
-    commit and sign-off it is. A cherry-pick, a rebase and an amend still keep
-    the commit's author. The sign-off is ``commit -s`` and its like for a new
-    commit, ``identity.SIGN_OFF`` as a trailer for an amended one.
+    commit it is. A cherry-pick, a rebase and an amend still keep the
+    commit's author. No commit is signed off: only a person can do that.
     """
     return {
         **(os.environ if env is None else env),

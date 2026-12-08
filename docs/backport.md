@@ -40,18 +40,46 @@ was skipped or failed. When Claude resolved a conflict, the PR gets the
 `ai-resolved-conflicts` label so reviewers know to look closely.
 
 Every commit the agent makes, here and in its other pull requests, is
-committed and signed off by `valkeyrie-ops[bot]`, the GitHub App it runs as. A
-backport keeps its upstream author and any sign-off it had, and gets the
-App's as well, so the DCO check passes whatever the upstream commit carried.
-An open sweep branch from before this is signed off the next time it is
-rebased. A CI fix from before this is not: it keeps its unsigned commit when
-its CI-sweep branch is rebuilt.
+committed by `valkeyrie-ops[bot]`, the GitHub App it runs as, and none is
+signed off: a committer signs the pull request's commits before merging it
+([Who signs the bot's commits](#who-signs-the-bots-commits)).
 
 Once a maintainer merges the PR, the work is done. Within the hour, another
 job notices that the commits are now on the release branch and moves their
 cards on the project board from "To be backported" to "Done". It checks the
 whole board every time, so it also catches backports that someone
 cherry-picked by hand.
+
+## Who signs the bot's commits
+
+The bot never signs the DCO. Valkey's maintainers asked for this: only a
+person can certify a change. A commit whose content a Claude session wrote (a
+CI fix, a labelled issue's change, a backport whose conflict Claude resolved
+or whose tests it adapted, a validation repair, release notes) ends with
+`Assisted-by: valkeyrie-ops:<model-id>`. The id is the model the bot's
+sessions are set to run, such as `claude-fable-5-2`. A commit no session
+wrote (a clean cherry-pick, a rebase, a revert) has no such line, and a
+backport keeps its upstream author, its message and any sign-off it had.
+The description of a fix's pull request ends with the same line: Valkey
+squash-merges with the description as the commit's message.
+
+Before one of the bot's pull requests merges, a committer signs its commits,
+as every pull request the bot opens says:
+
+```sh
+gh pr checkout <number>
+git rebase --signoff origin/<base branch>
+git push --force-with-lease
+```
+
+The DCO check takes that sign-off because the rebase makes the person each
+commit's committer. On a pull request the bot keeps writing to (a backport
+sweep, a CI-sweep, a single backport, a release cut), sign right before
+merging: a commit the bot writes or rewrites afterwards has the bot as its
+committer again. On a pull request for an issue, the bot stops once a person
+is a committer
+([Looking after the pull request](labelled-issues.md#looking-after-the-pull-request)).
+Pull requests the bot opened before this keep the commits they have.
 
 ## Keeping the next pull request coming
 
@@ -120,8 +148,8 @@ Every hour it waits until all the CI runs on a PR's latest commit have
 finished, then picks one failed job it hasn't tried yet and hands it to the
 [CI fix bot](ci-fix.md). On any PR but a sweep PR, the fix is pushed as a new
 commit on top, and the PR's CI runs again. The bot never rewrites that
-branch. Its commit carries the App's DCO sign-off, and a maintainer adds
-their own when they merge it.
+branch. Its commit is not signed off: a committer signs it before merging
+([Who signs the bot's commits](#who-signs-the-bots-commits)).
 
 A sweep PR carries only backports, and its failures are fixed on unstable
 first when they can be. When a PR into unstable already fixes the failure, the
@@ -135,9 +163,8 @@ with its setup and build, or the bot's runner when that job cannot host a fix
 applies and passes, or else the agent's own version of it for unstable's code,
 which is checked and reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
-and is opened as a PR into unstable from `agent/fix/upstream/<test>`. Its
-commit carries the App's DCO sign-off, and a maintainer adds their own before
-it merges. The sweep PR is told to backport it once
+and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
+committer signs its commit before it merges. The sweep PR is told to backport it once
 it merges, and the job is left alone until then. When the agent finds that
 unstable needs no fix, because its code differs, the fix is the release
 branch's own and goes to the CI-sweep PR, which says why. When no fix for

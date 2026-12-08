@@ -15,6 +15,8 @@ from functools import partial
 
 import pytest
 
+from scripts.ai.claude_code import assisted_by
+from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.release_notes import code_age as code_age_mod
 from scripts.release_notes import pipeline as pipeline_mod
 from scripts.release_notes import projects
@@ -647,6 +649,28 @@ class TestCutOrchestration:
         assert len(created) == 1
         assert created[0]["head"].startswith("agent/release-cut/")
         assert created[0]["base"] == "9.1"
+        # Its commit's notes are a session's: it names the model, and nobody has signed it off.
+        assert [call for call in calls if call[:1] == ("commit",)] == [(
+            "commit", "-m", commit_title("9.1.0", "rc1"), "--trailer", assisted_by(),
+        )]
+        assert created[0]["body"].count(SIGN_BEFORE_MERGE) == 1
+
+    def test_a_cut_with_no_notes_names_no_model(self, monkeypatch, clone):
+        """A heading and a version bump are code's: no session wrote any of the commit."""
+        from unittest.mock import MagicMock
+        calls = self._setup(monkeypatch, clone, line_exists={"9.1": True}, bullets=False, had_prs=False)
+        repo = MagicMock()
+        repo.get_pulls.return_value = []
+        repo.create_pull.return_value = MagicMock(number=1, html_url="https://x/1")
+        monkeypatch.setattr(rc.publish_mod, "retry_github_call", lambda op, **k: op())
+
+        assert rc.cut(
+            repo, repo_full_name="valkey-io/valkey", source_clone_dir=clone,
+            profile=projects.VALKEY_PROFILE, version="9.1.0", stage="rc1",
+            urgency="LOW", date="2026-06-25", tag_glob=None, base_ref=None, contrib_base_ref=None,
+            security_fixes=None, token="t", git_env={}, dry_run=False,
+        ) == 0
+        assert [call for call in calls if call[:1] == ("commit",)] == [("commit", "-m", commit_title("9.1.0", "rc1"))]
 
     def test_included_prs_but_no_bullets_aborts_without_pr(self, monkeypatch, clone):
         # The cut()-level guard: PRs were included but generation produced no
@@ -2417,6 +2441,7 @@ class TestBodyNamesProfileVersionFile:
         )
         assert "`CMakeLists.txt`" in body
         assert "src/version.h" not in body
+        assert SIGN_BEFORE_MERGE in body
 
     def test_empty_notes_section(self) -> None:
         section = rc._empty_notes_section(self._meta(), self._PLAN, self._JSON)

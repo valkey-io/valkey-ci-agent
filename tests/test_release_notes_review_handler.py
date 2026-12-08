@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scripts.ai.claude_code import assisted_by
 from scripts.ai.runtime import AgentRunResult
 from scripts.common.proc import build_approved_patch, git_output, run_git
 from scripts.release_notes import release_format as rn
@@ -466,3 +467,9 @@ def test_publish_applies_patch_in_clean_clone_and_pushes_normally(
     ).stdout
     assert commit_sha != head_sha
     assert "Clearer current fix" in pushed
+    # The edit is a session's: its commit names the model, and nobody has signed it off.
+    message = subprocess.run(
+        ["git", "--git-dir", str(remote), "log", "-1", "--format=%B", commit_sha],
+        text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    assert message == f"Address release note review comments\n\n{assisted_by()}"

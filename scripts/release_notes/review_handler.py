@@ -13,6 +13,7 @@ from typing import Any
 from github import Auth, Github
 
 from scripts.agent_fix.gate import is_authorized
+from scripts.ai.claude_code import assisted_by
 from scripts.ai.runtime import AgentRunResult, run_agent
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.git_auth import GitAuth, github_https_url
@@ -209,9 +210,10 @@ def publish_patch(
         run_git(
             str(repo_dir),
             "commit",
-            "-s",
             "-m",
             "Address release note review comments",
+            "--trailer",
+            assisted_by(),
         )
         commit_sha = git_output(str(repo_dir), "rev-parse", "HEAD").strip()
         before_push(commit_sha)

@@ -189,9 +189,11 @@ If `AGENT_FIX_PUBLISH` is set to `draft-pr`, the bot pushes a branch named
 `agent/fix/issue-<issue>-<labelling>` and opens a draft pull request. Its
 description starts with a short summary fit for the squash commit and the
 line that closes the issue. The root cause, the criteria, the checks and
-Claude's own notes follow under "AI generated details". The commit carries
-the bot's DCO sign-off, as every commit the bot makes does, and a committer
-adds their own before it merges.
+Claude's own notes follow under "AI generated details". The commit ends with
+`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
+signs it before the pull request merges, with the commands its description
+ends with
+([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
 
 At most five of these pull requests are open at once, or the number in
 `AGENT_FIX_MAX_OPEN_PRS`. While that many are open, labelled issues wait, and
