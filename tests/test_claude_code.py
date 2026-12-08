@@ -424,6 +424,11 @@ def test_an_uncapped_run_passes_no_turn_limit(monkeypatch):
     # An application profile's ARN names no model, and holds an account's number: the alias stands for it.
     ({"CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/x"},
      "Assisted-by: valkeyrie-ops:fable"),
+    # The variable may hold a model, a profile or an alias this module sets no model for; never an ARN's text.
+    ({"CI_AGENT_CLAUDE_MODEL": "us.anthropic.claude-opus-4-8"}, "Assisted-by: valkeyrie-ops:claude-opus-4-8"),
+    ({"CI_AGENT_CLAUDE_MODEL": "sonnet"}, "Assisted-by: valkeyrie-ops:sonnet"),
+    ({"CI_AGENT_CLAUDE_MODEL": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/x"},
+     "Assisted-by: valkeyrie-ops:claude"),
 ])
 def test_a_sessions_commit_names_the_app_and_the_model_sessions_are_set_to_run(monkeypatch, env, trailer):
     for name in ("CI_AGENT_CLAUDE_MODEL", "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL"):

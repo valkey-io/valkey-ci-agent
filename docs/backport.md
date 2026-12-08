@@ -64,7 +64,7 @@ The description of a fix's pull request ends with the same line: Valkey
 squash-merges with the description as the commit's message.
 
 Before one of the bot's pull requests merges, a committer signs its commits,
-as every pull request the bot opens says at its end:
+as every pull request the bot opens says:
 
 ```sh
 gh pr checkout <number>

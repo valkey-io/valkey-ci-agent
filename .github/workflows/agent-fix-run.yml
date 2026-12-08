@@ -399,6 +399,8 @@ jobs:
           AGENT_FIX_MAX_OPEN_PRS: ${{ vars.AGENT_FIX_MAX_OPEN_PRS }}
           AGENT_FIX_UPSTREAM_MAX_OPEN_PRS: ${{ vars.AGENT_FIX_UPSTREAM_MAX_OPEN_PRS }}
           AGENT_FIX_REVIEWED_THROUGH: ${{ vars.AGENT_FIX_REVIEWED_THROUGH }}
+          # As the fix job has it: the commit names the model its session ran (scripts/ai/claude_code.py).
+          CI_AGENT_CLAUDE_MODEL: ${{ vars.CI_AGENT_CLAUDE_MODEL }}
           PUSH_TOKEN: ${{ steps.push-token.outputs.token }}
         run: |
           set -euo pipefail

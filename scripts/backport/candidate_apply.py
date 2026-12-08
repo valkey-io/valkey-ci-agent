@@ -797,8 +797,8 @@ def _add_trailer(
 
     A backport's last commit names its source PR, independently of repository
     merge style, and a commit a session resolved or adapted names the model
-    (``claude_code.assisted_by``). A message that already has the trailer is
-    left as it is.
+    (``claude_code.assisted_by``). Git leaves out a trailer that is already
+    the message's last one.
     """
     result = run_process(
         [

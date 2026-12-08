@@ -405,6 +405,19 @@ def test_every_fix_front_door_runs_the_shared_fix():
     assert doors == {door.value for door in FrontDoor}
 
 
+def test_the_publish_job_names_the_model_the_fix_job_ran():
+    """The session runs in one job and its commit is made in another: both read the model from the same variable."""
+    model = "${{ vars.CI_AGENT_CLAUDE_MODEL }}"
+    sessions = [
+        step for job in _fix_jobs().values() for step in job["steps"] if "CI_AGENT_CLAUDE_MODEL" in step.get("env", {})
+    ]
+    assert sessions and all(step["env"]["CI_AGENT_CLAUDE_MODEL"] == model for step in sessions)
+    publish = next(
+        step for step in _run_jobs()["publish"]["steps"] if "scripts.agent_fix.run publish" in step.get("run", "")
+    )
+    assert publish["env"]["CI_AGENT_CLAUDE_MODEL"] == model
+
+
 def test_only_the_plan_and_publish_jobs_hold_a_github_token():
     jobs = _run_jobs()
     for job_id, command in (("plan", "python -m scripts.agent_fix.run plan "),

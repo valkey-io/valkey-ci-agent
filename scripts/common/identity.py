@@ -30,7 +30,7 @@ COMMIT_EMAIL = f"284117741+{APP_LOGIN}[bot]@users.noreply.github.com"
 # commits while those pull requests are open. Remove once none is, 2027-03-01 at the latest.
 LEGACY_COMMIT_EMAIL = f"3692572+{BOT_NAME}@users.noreply.github.com"
 
-# The end of every pull request the bot opens. The DCO check takes a sign-off from a commit's author or its
+# Said in every pull request the bot opens. The DCO check takes a sign-off from a commit's author or its
 # committer, and a rebase makes the person who runs it the committer.
 SIGN_BEFORE_MERGE = (
     "**Before merging:** the bot does not sign the DCO, because only a person can. A committer signs this pull "
