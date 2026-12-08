@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any
 
 from github.GithubException import GithubException
@@ -23,9 +22,6 @@ from scripts.common.proc import BOT_NAME
 
 logger = logging.getLogger(__name__)
 
-# See scripts/backport/main.py: the comment author follows the token identity,
-# so a fork run with a personal PAT overrides the ownership-gate login.
-DIFF_COMMENT_LOGIN = os.environ.get("CI_AGENT_DIFF_COMMENT_LOGIN") or BOT_NAME
 
 
 def find_existing_pr(gh: Any, base_repo: str, push_repo: str, branch: str) -> Any | None:
@@ -258,7 +254,7 @@ def _reconcile_sweep_diff_comments(
         )
 
     try:
-        prior_urls = marked_source_pr_urls(pr, bot_login=DIFF_COMMENT_LOGIN)
+        prior_urls = marked_source_pr_urls(pr, bot_login=BOT_NAME)
         prior = set(prior_urls)
     except Exception as exc:
         logger.warning("Could not list prior AI-diff comment groups on sweep PR: %s", exc)
@@ -282,7 +278,7 @@ def _reconcile_sweep_diff_comments(
                 candidate.resolutions if candidate else [],
                 source_title=candidate.source_pr_title if candidate else None,
                 resolved_commit_sha=candidate.resolved_commit_sha if candidate else None,
-                bot_login=DIFF_COMMENT_LOGIN,
+                bot_login=BOT_NAME,
             )
             # All paths for a source PR point at the same grouped comment.
             if links:

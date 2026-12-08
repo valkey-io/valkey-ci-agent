@@ -438,9 +438,8 @@ def _log_run(command: str, result: TestRun) -> None:
 def _ending_at_a_crash() -> Iterator[None]:
     """End the attempt at an :class:`UnexpectedCrash` with nothing kept of it.
 
-    The sessions kept with the run's evidence records go
-    (``AgentProfile.keeps_session``): one of them wrote the test that
-    crashes the server. The exception goes on as it is, without a cause, so
+    The sessions kept with the run's evidence records go: one of them wrote
+    the test that crashes the server. The exception goes on as it is, without a cause, so
     that the caller can tell this ending from an error.
     """
     try:

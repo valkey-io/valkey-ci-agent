@@ -46,7 +46,7 @@ def _mock_gh(open_issues: list | None = None,
 
     repo = MagicMock()
 
-    def _get_issues(state=None, since=None, labels=None):
+    def _get_issues(state=None, since=None, labels=None, creator=None):
         return list(open_issues) if state == "open" else list(closed_issues)
 
     def _get_issue(number):
@@ -570,3 +570,19 @@ def test_closed_lookback_custom_duration():
     assert closed_call.kwargs["since"] == datetime(
         2026, 7, 21, 6, 0, 0, tzinfo=timezone.utc,
     )
+
+
+def test_creator_scopes_both_listings():
+    """With creator set, only that login's issues are matched: one anyone
+    else opens with a copied marker is never listed, so never updated."""
+    mock_gh, mock_repo = _mock_gh()
+    mock_repo.create_issue.return_value = _mock_issue(1)
+
+    publisher = IssueDedupPublisher(
+        mock_gh, marker_namespace=NAMESPACE, creator="the-bot[bot]",
+        closed_lookback=timedelta(days=1),
+    )
+    publisher.upsert("o/r", fingerprint="fp1", render=_render_static())
+
+    assert {c.kwargs["state"] for c in mock_repo.get_issues.call_args_list} == {"open", "closed"}
+    assert all(c.kwargs["creator"] == "the-bot[bot]" for c in mock_repo.get_issues.call_args_list)

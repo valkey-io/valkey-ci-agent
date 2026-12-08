@@ -1,8 +1,9 @@
 """Settings loader for the CVE scan workflow.
 
-Driven by CVE_SCAN_* env vars with defaults (repo house style; no config
-file since valkey-container is the only target). Invalid values raise
-immediately: an env typo must not silently scan nothing.
+What is scanned is fixed here: valkey-container is the only target. How it is
+scanned is driven by CVE_SCAN_* env vars with defaults (repo house style; no
+config file). Invalid values raise immediately: an env typo must not silently
+scan nothing.
 """
 
 from __future__ import annotations
@@ -12,14 +13,14 @@ from dataclasses import dataclass, field
 
 from scripts.cve_scan.models import Severity
 
-_TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
-_FALSY_STRINGS = frozenset({"0", "false", "no", "off", ""})
-
-_DEFAULT_VERSIONS_URL = (
+# The list of published images, the Docker Hub repository their tags belong
+# to, and whether the ``unstable`` images are scanned too.
+VERSIONS_URL = (
     "https://raw.githubusercontent.com/valkey-io/valkey-container"
     "/mainline/versions.json"
 )
-_DEFAULT_REPOSITORY = "valkey/valkey"
+REPOSITORY = "valkey/valkey"
+INCLUDE_UNSTABLE = False
 _DEFAULT_SEVERITY_THRESHOLD = "HIGH"
 
 # Verified published platforms for valkey images (via buildx imagetools inspect).
@@ -55,21 +56,6 @@ def load_settings() -> CveScanSettings:
 
     Raises CveScanConfigError on invalid values.
     """
-    versions_url = os.environ.get("CVE_SCAN_VERSIONS_URL", _DEFAULT_VERSIONS_URL)
-    repository = os.environ.get("CVE_SCAN_REPOSITORY", _DEFAULT_REPOSITORY)
-
-    include_unstable_raw = os.environ.get("CVE_SCAN_INCLUDE_UNSTABLE", "false").strip().lower()
-    if include_unstable_raw in _TRUTHY_STRINGS:
-        include_unstable = True
-    elif include_unstable_raw in _FALSY_STRINGS:
-        include_unstable = False
-    else:
-        raise CveScanConfigError(
-            f"Invalid CVE_SCAN_INCLUDE_UNSTABLE: {include_unstable_raw!r}. "
-            f"Must be one of (case-insensitive): "
-            f"truthy {sorted(_TRUTHY_STRINGS)}, falsy {sorted(_FALSY_STRINGS)}"
-        )
-
     severity_raw = os.environ.get(
         "CVE_SCAN_SEVERITY_THRESHOLD", _DEFAULT_SEVERITY_THRESHOLD
     ).strip()
@@ -91,9 +77,9 @@ def load_settings() -> CveScanSettings:
         )
 
     return CveScanSettings(
-        versions_url=versions_url,
-        repository=repository,
-        include_unstable=include_unstable,
+        versions_url=VERSIONS_URL,
+        repository=REPOSITORY,
+        include_unstable=INCLUDE_UNSTABLE,
         severity_threshold=severity_threshold,
         images=images,
         platforms=platforms,

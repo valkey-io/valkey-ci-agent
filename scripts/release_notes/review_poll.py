@@ -20,6 +20,7 @@ from typing import Any
 from github import Auth, Github
 
 from scripts.agent_fix.gate import is_authorized
+from scripts.agent_fix.policy import AUTH_TEAM, ORG
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging
@@ -108,8 +109,8 @@ def poll_pr(
     bot_login: str,
     dispatch: DispatchFn,
     authorize: Callable[[str], bool] | None = None,
-    org: str = "valkey-io",
-    team_slug: str = "contributors",
+    org: str = ORG,
+    team_slug: str = AUTH_TEAM,
 ) -> tuple[int, bool]:
     """Process one release PR; return (batches dispatched, PR still open)."""
     loaded = load_release_pr(gh, repo_full_name, number)
@@ -135,8 +136,8 @@ def poll_once(
     bot_login: str,
     dispatch: DispatchFn,
     authorize: Callable[[str], bool] | None = None,
-    org: str = "valkey-io",
-    team_slug: str = "contributors",
+    org: str = ORG,
+    team_slug: str = AUTH_TEAM,
 ) -> int:
     """Scan all open PRs and dispatch every complete actionable batch."""
 

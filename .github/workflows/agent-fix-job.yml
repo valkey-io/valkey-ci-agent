@@ -148,7 +148,7 @@ jobs:
           name: ${{ inputs.result }}
           path: ${{ runner.temp }}/agent-fix-out/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
           overwrite: true
 
   # The failed job in its container on its runner, as root; the agent's own
@@ -243,7 +243,7 @@ jobs:
           name: ${{ inputs.result }}
           path: ${{ runner.temp }}/agent-fix-out/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
           overwrite: true
 
   fix-local:
@@ -320,5 +320,5 @@ jobs:
           name: ${{ inputs.result }}
           path: ${{ runner.temp }}/agent-fix-out/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
           overwrite: true

@@ -46,6 +46,7 @@ scripts/
   release_notes/         Release notes and review comments on release PRs
   release/               Release preparation, tracking and publication
   cve_scan/              Container CVE scan, verification and rebuilds
+  learning/              What committers say about the bot's work, read back weekly
   parsers/               Reading Trivy's output
   ai/                    Starting Claude Code, and what each session may do
   common/                Code shared between workflows
@@ -93,6 +94,7 @@ cut and release automation are built the same way.
 | Release notes | [release-notes.md](release-notes.md) | `scripts/release_notes/main.py` |
 | Release automation | [release-automation.md](release-automation.md) | `scripts/release/main.py` |
 | CVE scan | [cve-scan.md](cve-scan.md) | `scripts/cve_scan/sweep.py` |
+| Learning from review | [learning.md](learning.md) | `scripts/learning/collect.py` |
 
 Two more are planned: a PR reviewer with a second, skeptical pass, and
 detection of flaky tests across Daily runs.
@@ -116,12 +118,26 @@ hard it should think. Each task gets the narrowest set of tools that works:
 | `agent_fix_review` | Read and search, as a separate account | Reviewing a proposed CI fix |
 | `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs |
 | `release_notes_review_edit_only` | Read, search and edit | Applying review comments to release notes |
+| `learning_reflect_readonly` | Read and search the agent's own checkout | Finding what committers keep saying about the bot's work |
+| `learning_fix_edit` | Read, search, edit and create files in a copy of the agent's own checkout, but not run commands, as a separate account | Making the change a point of that review asks for |
+| `learning_fix_review` | Read and search that copy, as a separate account | Reviewing that change before it is proposed |
 
 Some tasks need no tools at all. When Claude decides which PRs belong in the
 release notes, writes them, or judges whether a PR should be backported,
-everything it needs is put straight into the prompt. When Claude has to hand
-back a structured answer, `scripts/common/ai_output.py` pulls it out of
-Claude Code's output.
+everything it needs is put straight into the prompt, and `run_prompt` starts
+the session instead of `run_agent`. When Claude has to hand back a structured
+answer, `scripts/common/ai_output.py` pulls it out of Claude Code's output.
+
+Every session leaves the same evidence, however it was started. A record
+holds a hash of its prompt, the model, effort and tools, when it ran, what it
+cost (none when the CLI reported no cost), the workflow run and job it
+belonged to, and the agent's commit, which says which instructions it ran
+with. A session that could read only the tree it was given, or had no tools,
+also keeps its event stream beside the record: what Claude read, ran and
+concluded. One that could run commands in the job's own account, or read any
+file, keeps only the record, since its stream could hold a credential. Each
+workflow uploads the evidence as an artifact and keeps it 90 days, the most
+GitHub allows.
 
 ## Shared code
 

@@ -12,6 +12,9 @@ from scripts.common.identity import APP_LOGIN
 # The organisation whose issues the bot fixes: a request that names any other
 # repository is refused, whoever started the run.
 ORG = "valkey-io"
+# The team whose active members may command the bot: a ``fix`` or ``address``
+# comment, a review comment the bot answers, a release-notes review.
+AUTH_TEAM = "contributors"
 # Where a fix that opens a pull request is pushed: ``issue-<issue>-<labelling>``
 # for a labelled issue's change (labelled.py), ``ci-issue-<issue>-<run>`` for a
 # detector issue's fix (issues.py), and ``upstream/<test>`` for a fix proposed
@@ -126,6 +129,12 @@ def number_from_env(variable: str, default: int) -> int:
     if value and not value.isdigit():
         raise ValueError(f"{variable} must be a number, not {value!r}")
     return int(value) if value else default
+
+
+# The most of anything the bot starts on its own in a day, unless the
+# AGENT_FIX_MAX_PER_DAY repository variable says otherwise.
+MAX_PER_DAY = 5
+MAX_PER_DAY_ENV = "AGENT_FIX_MAX_PER_DAY"
 
 
 def allows_ci_changes(task: FixTask) -> bool:
