@@ -664,6 +664,11 @@ def test_only_a_line_of_thanks_to_someone_is_taken_out():
     # A name of two words, and where they work under it.
     ("Crash.\n\nThanks,\nJane Roe\nAcme Security Lab\n", "Crash.\n\n(line removed)\n(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe\n\nSteps\n", "(line removed)\n(line removed)\n\nSteps"),
+    ("Thanks,\nJane Roe\nSenior Engineer, Acme Inc.\n", "(line removed)\n(line removed)\n(line removed)"),
+    ("Thanks,\nJosé Álvarez\nIBM Research\n", "(line removed)\n(line removed)\n(line removed)"),
+    # A command under it is the report's own, and so is one under the name.
+    ("Thanks,\nmake test\nDEBUG RELOAD\n", "(line removed)\nmake test\nDEBUG RELOAD"),
+    ("Thanks,\nJane Roe\nDEBUG RELOAD\n", "(line removed)\n(line removed)\nDEBUG RELOAD"),
 ])
 def test_the_name_under_a_sign_off_is_taken_out_with_it(body, public):
     assert undefused(promote.public_text(body, _PRIVATE)).startswith(public + "\n\n---")
@@ -678,6 +683,10 @@ def test_the_name_under_a_sign_off_is_taken_out_with_it(body, public):
     "The bug was reported by Jane Roe last week.",
     "The bug was reported by jane roe last week.",
     "It was found by Ming Roe.",
+    # A capital after "by" is a name's, even when the word is an article's.
+    "Found by A. Jane Roe of Acme Security.",
+    "Found by Our customer Jane Roe at Acme.",
+    "Reported by Ci Roe.",
 ])
 def test_a_line_that_credits_someone_by_name_or_handle_is_taken_out(line):
     text = promote.public_text(f"Before.\n{line}\nAfter.\n", _PRIVATE)
@@ -691,6 +700,7 @@ def test_a_line_that_credits_someone_by_name_or_handle_is_taken_out(line):
     "Found by running the test 100 times.",
     "The overflow was reported by AddressSanitizer in lpInsert.",
     "The leak is reported by valgrind on every run.",
+    "Found by ASAN and by CI on the replica.",
     "It can be found by grepping for the flag.",
 ])
 def test_a_line_that_says_how_it_was_found_is_not_a_credit(line):

@@ -104,17 +104,18 @@ _FOOTER = (
 )
 
 _FOLD_RE = re.compile(r"</?details>|<summary>.*?</summary>", re.IGNORECASE | re.DOTALL)
-# What stands after "found by" when it is not who found it: "the nightly fuzzer", "running it twice" (written small:
-# "Ming" is a name), "AddressSanitizer", "valgrind".
+# What stands after "found by" when it is not who found it: "the nightly fuzzer", "running it twice",
+# "AddressSanitizer", "valgrind". The plain words only when written small, and the short ones as they are written:
+# a capital after "by" is a name's ("A. Jane Roe", "Our customer Jane Roe", "Ming", "Ci Roe").
 _NOT_A_PERSON = (
-    r"the|an?|our|my|me|us|this|that|(?-i:[a-z]+ing)|\w*sanitizer|(?:a|m|t|ub)san|valgrind|[\w-]*fuzz\w*|ci"
+    r"(?-i:the|an?|our|my|me|us|this|that|[a-z]+ing|ci|CI|(?:a|m|t|ub)san|(?:A|M|T|UB)SAN)"
+    r"|\w*sanitizer|valgrind|[\w-]*fuzz\w*"
 )
 # The lines that say who reported it, and the ones about the archive and the files a report came with.
 # ``[^\w\n]*`` and not ``\W*`` before the first word: the markup a line starts with, never the blank lines above it.
 _PRIVATE_LINE_RE = re.compile(
-    # "Thanks," and, under it, a sign-off that is one word with no sentence punctuation: the name. Under a "Thanks,"
-    # that is the whole line, every line with none, to the next blank one: the name in full, and where they work.
-    r"^(?:[^\w\n]*Thanks,(?:[ \t]*\n(?:[ \t]*\w[^\n.:;!?]{0,59}(?:\n|$))+|.*\n[ \t]*[\w'’-]{1,30}[ \t]*(?:\n|$))"
+    # "Thanks," and, under it, a sign-off that is one word with no sentence punctuation: the name.
+    r"^(?:[^\w\n]*Thanks,.*\n[ \t]*[\w'’-]{1,30}[ \t]*(?:\n|$)"
     # "Reporter: x", "**Reporter**: x", "| Reporter | x |", "Co-authored-by: x"
     r"|(?:[^\w\n]*(?:Reporter|From|Credits?|Signed-off-by|Co-authored-by)\W*[:|]"
     # "Reported-by: x" is a field; "found by Jane Roe" a name or a handle after "by", anywhere in a line. Not "found
@@ -134,6 +135,11 @@ _PRIVATE_SECTION_RE = re.compile(
     rf".*\n?(?:(?!{_HEADING}).*\n?)*",
     re.IGNORECASE | re.MULTILINE,
 )
+# "Thanks," as a whole line, and the lines under it to the next blank one: a name in full, and where its writer
+# works, are the first of them (:func:`_is_name`).
+_SIGN_OFF_RE = re.compile(r"^([^\w\n]*Thanks,[ \t]*\n)((?:[ \t]*\S.*(?:\n|$))+)", re.IGNORECASE | re.MULTILINE)
+# The small words in the name of where someone works: "University of Example".
+_SMALL_WORDS = frozenset({"of", "and", "at", "the", "for", "de", "van", "von", "der", "&"})
 # What stands where a line was taken out, so that the text does not read as if nothing was there.
 _REMOVED = "(line removed)"
 _SECTION_REMOVED = "(section removed)"
@@ -229,6 +235,37 @@ def waiting(report: Any, now: datetime) -> str:
     return ""
 
 
+def _is_name(line: str) -> bool:
+    """Whether ``line``, under a sign-off, is a name or where its writer works, and not the report's own text.
+
+    One word, or words that each start with a capital and are not all in
+    capitals ("Jane Roe", "Senior Engineer, Acme Inc.", "IBM Research"),
+    with initials and the small words between them; letters that have no
+    case are a name too. A sentence and a command are not: "Run it twice.",
+    ``make test``, ``DEBUG RELOAD``.
+    """
+    words = line.replace(",", " ").split()
+    if not words or len(words) > 8 or words[0] in _SMALL_WORDS:
+        return False
+    capitals = 0
+    for word in words:
+        if word in _SMALL_WORDS:
+            continue
+        letters = word.strip(".").replace("'", "").replace("’", "").replace("-", "")
+        if not letters.isalpha() or (len(words) > 1 and letters.islower()):
+            return False
+        capitals += letters.isupper() and len(letters) > 2
+    return len(words) == 1 or capitals < len(words)
+
+
+def _unsigned(match: re.Match[str]) -> str:
+    """A sign-off with a mark for each line under it that is a name (:func:`_is_name`), up to the first that is not."""
+    lines = match[2].splitlines(keepends=True)
+    names = next((at for at, line in enumerate(lines) if not _is_name(line)), len(lines))
+    marks = "".join(_REMOVED + ("\n" if line.endswith("\n") else "") for line in lines[:names])
+    return match[1] + marks + "".join(lines[names:])
+
+
 def _cleaned(text: str, private: str) -> str:
     """``text`` with no mail address, and no reference that would link a public issue."""
     text = _report_re(private).sub(r"private report \1", _MAIL_RE.sub("(address removed)", text))
@@ -243,7 +280,7 @@ def public_text(body: str, private: str) -> str:
     ``(section removed)``: the text does not read as if nothing was there.
     """
     text = _PRIVATE_SECTION_RE.sub(f"{_SECTION_REMOVED}\n", _cleaned(_FOLD_RE.sub("", body), private))
-    text = _PRIVATE_LINE_RE.sub(_removed, _private_re(private).sub(_removed, text))
+    text = _PRIVATE_LINE_RE.sub(_removed, _SIGN_OFF_RE.sub(_unsigned, _private_re(private).sub(_removed, text)))
     return f"{defused(text, rewrite_links=False).strip()}\n\n---\n\n{_FOOTER}\n{PROMOTED_MARKER}"
 
 
