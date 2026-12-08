@@ -29,7 +29,9 @@ RunGit = Callable[..., Any]
 BRANCH_PREFIX = "agent/backport/sweep"
 
 # The subject git gives a revert, and a revert of a revert ("Reapply" since git 2.43), optionally squash-merged
-# as its own pull request.
+# as its own pull request. Only the subject is read, not the diff: a revert of part of a change (``git revert -n``
+# with one hunk kept) counts as a revert of all of it, so its pull request leaves Applied and is not picked again
+# while the sweep is open.
 _REVERT_SUBJECT_RE = re.compile(r'^(Revert|Reapply) "(.*)"(?:\s*\(#\d+\))?\s*$')
 
 
