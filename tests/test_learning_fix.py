@@ -267,13 +267,14 @@ def test_a_change_to_the_reviews_own_gates_or_one_that_deletes_a_test_is_refused
 ) -> None:
     gates = _change(test=_FAILS_WITHOUT, **{"scripts/learning/models.py": "CHANGEABLE = ('.github/',)\n",
                                              "scripts/ai/runtime.py": "x = 1\n",
-                                             "scripts/agent_fix/gate.py": "x = 1\n"})
+                                             "scripts/agent_fix/gate.py": "x = 1\n",
+                                             "scripts/common/text_utils.py": "x = 1\n"})
     monkeypatch.setattr(fix, "run_agent", _Sessions([gates]))
     attempt = _attempt(tmp_path, origin[1])
     assert attempt.refused == (
-        "It changes scripts/agent_fix/gate.py, scripts/ai/runtime.py, scripts/learning/models.py: the weekly "
-        "review's own code, how sessions are run and confined, and who may command the bot and how much it may "
-        "start, are a person's to change."
+        "It changes scripts/agent_fix/gate.py, scripts/ai/runtime.py, scripts/common/text_utils.py, "
+        "scripts/learning/models.py: the weekly review's own code, and the code that keeps the bot safe, are a "
+        "person's to change."
     )
 
     def deletes_the_test(repo: Path) -> dict[str, Any]:

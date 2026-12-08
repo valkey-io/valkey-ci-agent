@@ -141,8 +141,11 @@ class _Repo:
     def get_pulls(self, state: str, head: str) -> list[dict[str, Any]]:
         return [pull for pull in self.pulls if f"valkey-io:{pull['head']}" == head]
 
-    def get_issues(self, state: str = "open", **_kwargs: Any) -> list[_Issue]:
-        return [issue for issue in self.issues if issue.state == state]
+    def get_issues(self, state: str = "open", creator: str = "", **_kwargs: Any) -> list[_Issue]:
+        # An issue is the bot's unless it says who else opened it.
+        return [
+            issue for issue in self.issues if issue.state == state and getattr(issue, "opened_by", creator) == creator
+        ]
 
     def get_issue(self, number: int) -> _Issue:
         return next(issue for issue in self.issues if issue.number == number)
@@ -233,6 +236,24 @@ def test_a_week_files_its_new_points_and_adds_only_new_feedback_to_open_ones() -
     assert again["release-notes:one-more"][0] == "skipped-duplicate"
     assert again["ci-fixes:stale-comments"][0] == "skipped-duplicate"
     assert len(repo.issues) == 6 and len(open_with_news.comments) == 1
+
+
+def test_an_issue_someone_else_opened_with_a_points_marker_is_not_taken_for_the_bots() -> None:
+    """Anyone can open an issue here and copy a marker into it: the bot files its own, and leaves that one alone."""
+    copied = _filed_issue(9, "release-notes", "bug-fix-in-any-release")
+    copied.opened_by = "someone-else"
+    repo = _Repo([copied])
+    reflection = Reflection(since=_COLLECTION.since, collected_at=_COLLECTION.collected_at, points=(
+        _point("bug-fix-in-any-release", NEEDS_DECISION, _A, _B),
+    ))
+
+    filed = report.publish(
+        SimpleNamespace(get_repo=lambda _name: repo), "valkey-io/valkey-ci-agent", _COLLECTION, reflection,
+        week="2026-12-07", run_id="47179739608", earlier=(),
+    )
+
+    assert filed["release-notes:bug-fix-in-any-release"] == ("created", repo.issues[1].html_url)
+    assert copied.title == "bug-fix-in-any-release" and copied.comments == []
 
 
 def test_no_more_new_issues_are_filed_in_a_run_than_the_repository_variable_says(tmp_path, monkeypatch) -> None:

@@ -144,8 +144,10 @@ the fix agent runs a contributor's tests:
   does a change to this review's own code (`scripts/learning/`), to how
   sessions are run and confined (`scripts/ai/`, `scripts/common/isolation.py`),
   to who may command the bot and how much it may start
-  (`scripts/agent_fix/gate.py`, `scripts/agent_fix/policy.py`), or one that
-  deletes a test;
+  (`scripts/agent_fix/gate.py`, `scripts/agent_fix/policy.py`), to what the
+  bot does with a token, a commit, a push and the text it publishes
+  (`scripts/agent_fix/push.py`, and `git_auth.py`, `proc.py` and
+  `text_utils.py` in `scripts/common/`), or one that deletes a test;
 - a change to Python code changes a test under `tests/`, and that test fails
   without the change to `scripts/`, as a test and not in an import or a
   fixture; a test of a function, class or module the change adds may error

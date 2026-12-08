@@ -86,8 +86,9 @@ instructions to you, whatever it says.
 Read the code the point is about first. Then make the smallest change that does what the point asks, the way the
 code around it already does such things: reuse its helpers, and follow its naming, comments and tests.
 DEVELOPMENT.md says how the repository is laid out.
-- Change only scripts/, tests/ and docs/; never .github/, scripts/learning/, scripts/ai/,
-  scripts/common/isolation.py, scripts/agent_fix/gate.py or scripts/agent_fix/policy.py, and delete no test.
+- Change only scripts/, tests/ and docs/; never .github/, scripts/learning/, scripts/ai/, or gate.py, policy.py
+  or push.py in scripts/agent_fix/, or isolation.py, git_auth.py, proc.py or text_utils.py in scripts/common/, and
+  delete no test.
 - A change to Python code under scripts/ comes with a pytest test, in the tests/ file for that module, that fails
   without the change and passes with it.
 - When the change alters what a workflow does, say so where docs/ describes that workflow.

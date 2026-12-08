@@ -98,12 +98,14 @@ FIXED = (NEEDS_CODE, PROPOSE)
 # Where such a change may go: the bot's code and instructions, its tests and its documentation. Never
 # ``.github/``, whose workflows run with this repository's credentials: a person changes those.
 CHANGEABLE = ("scripts/", "tests/", "docs/")
-# What a change may not touch even there: this review's own code and gates, how every session is run and
-# confined, and who may command the bot and how much it may start. A change there could widen what the next
-# week's change may do; a person makes it.
+# What a change may not touch even there: this review's own code and gates, and the code that keeps the bot
+# safe. That is how every session is run and confined, who may command the bot and how much it may start, and
+# what it does with a token, a commit, a push and the text it publishes. A change there could widen what the
+# next week's change may do; a person makes it.
 GUARDED = (
     "scripts/learning/", "scripts/ai/", "scripts/common/isolation.py",
-    "scripts/agent_fix/gate.py", "scripts/agent_fix/policy.py",
+    "scripts/agent_fix/gate.py", "scripts/agent_fix/policy.py", "scripts/agent_fix/push.py",
+    "scripts/common/git_auth.py", "scripts/common/proc.py", "scripts/common/text_utils.py",
 )
 
 
@@ -118,8 +120,8 @@ def misplaced(paths: Iterable[str], deleted: Iterable[str] = ()) -> str:
         return f"It changes {', '.join(outside)}: a change goes only in {', '.join(CHANGEABLE)}."
     guarded = [path for path in paths if path.startswith(GUARDED)]
     if guarded:
-        return (f"It changes {', '.join(guarded)}: the weekly review's own code, how sessions are run and "
-                "confined, and who may command the bot and how much it may start, are a person's to change.")
+        return (f"It changes {', '.join(guarded)}: the weekly review's own code, and the code that keeps the bot "
+                "safe, are a person's to change.")
     removed = [path for path in deleted if path.startswith("tests/")]
     if removed:
         return f"It deletes {', '.join(removed)}: a test may be changed, not removed."

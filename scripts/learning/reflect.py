@@ -28,6 +28,7 @@ from scripts.agent_fix.state import load, save
 from scripts.ai.runtime import AgentRunResult, run_agent
 from scripts.common.ai_output import extract_json_object
 from scripts.common.logging_utils import configure_logging
+from scripts.common.text_utils import defused
 from scripts.learning.models import (
     ANSWERS,
     BACKPORTS,
@@ -294,7 +295,8 @@ def _prompt(
 def _render_item(item: Item) -> str:
     """An item and its feedback as the session reads them: who said what, where, and how it ended."""
     how = "opened by the bot" if item.opened_by_bot else "the bot wrote on it"
-    lines = [f"## {item.repo}#{item.number}: {item.title}", f"{item.url} ({how}; {item.outcome})"]
+    # Anyone can open an item the bot later writes on: its title is the one text here no committer wrote.
+    lines = [f"## {item.repo}#{item.number}: {defused(item.title)}", f"{item.url} ({how}; {item.outcome})"]
     if item.others:
         lines.append(f"{item.others} comment(s) from people who are not committers, not shown.")
     if item.unread:

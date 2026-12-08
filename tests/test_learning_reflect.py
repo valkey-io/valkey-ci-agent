@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 
 from scripts.ai.runtime import AgentRunResult
@@ -219,3 +220,13 @@ def test_a_disagreement_on_one_pull_request_was_likely_settled_there() -> None:
     ]}, RELEASE_NOTES, _shown(_item(4717, _feedback(yes), _feedback(no))))
 
     assert [p.answer for p in points] == [NOT_ENOUGH_EVIDENCE]
+
+
+def test_an_items_title_which_anyone_may_have_written_holds_nothing_github_acts_on() -> None:
+    """The feedback is committers' own; the title of an item the bot wrote on is whoever opened it."""
+    planted = dataclasses.replace(_item(1), title="Ask @someone, see https://evil.example/x")
+
+    text = reflect._render_item(planted)
+
+    assert "@someone" not in text and "https://evil.example" not in text
+    assert "Ask @​someone, see https:​//evil.example/x" in text
