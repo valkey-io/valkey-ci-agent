@@ -30,8 +30,9 @@ repository allows (100 by default) is skipped.
 After each cherry-pick, the agent builds and tests the branch with the
 commands configured for that repository. A backport that breaks the build or
 a test is taken off the branch again, so one bad backport never holds up the
-ones behind it. The sweep keeps at most two new backports per run, which keeps
-each pull request small enough to review properly.
+ones behind it. Every waiting backport that passes goes onto the branch, so a
+day's board is cleared in one pull request; a hand run of the workflow can set
+`max_candidates` to stop after that many.
 
 The agent then pushes the branch and opens a pull request into the release
 branch, or updates the one that is already open. The PR description lists
@@ -283,6 +284,23 @@ in the PR:
 gh workflow run manual-revert-commit.yml --repo valkey-io/valkey-ci-agent \
   --field repo=valkey-io/valkey --field branch=agent/backport/sweep/9.0 --field commit_sha=<sha>
 ```
+
+The sweep's description then leaves the reverted pull request out of its
+Applied list, lists it under Skipped as reverted, and later runs do not pick it
+again while the sweep is open. A revert that is itself a backport candidate
+(upstream reverted the change, and the revert is marked for the same branch)
+does the same the run that applies it. The workflow commits the revert as the
+App; a revert made by hand on the sweep branch, with `git revert -s`, carries
+only your sign-off, and the next sweep rebases the whole branch with
+`--signoff` to add the App's, rewriting every commit on it. The project board
+still lists the reverted pull request. When the sweep
+is squash-merged, its commit's Applied table is what the board reconcile and
+the next sweep read, so the reverted pull request stays open on the board and
+the next sweep picks it again unless it is taken off the board. When the sweep
+is merged with a merge commit, the reverted backport commit stays in the
+release branch's history and still names the pull request, so the reconcile
+marks it done and no sweep picks it again, although its change is not on the
+release branch.
 
 To update the project boards now rather than waiting for the hourly run (this
 always changes the live boards):

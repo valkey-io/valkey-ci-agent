@@ -16,10 +16,10 @@ on:
         type: string
         default: ""
       max_candidates:
-        description: "Cap successfully applied cherry-picks per branch (0 = unlimited)"
+        description: "Apply at most this many cherry-picks per branch (0 = every validated candidate)"
         required: false
         type: string
-        default: "2"
+        default: "0"
       dry_run:
         description: "Discovery only — don't cherry-pick or push"
         required: false
@@ -91,7 +91,7 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
       CLAUDE_CODE_USE_BEDROCK: "1"
       CI_AGENT_EVIDENCE_DIR: agent-evidence
-      MAX_CANDIDATES: ${{ inputs.max_candidates || '2' }}
+      MAX_CANDIDATES: ${{ inputs.max_candidates || '0' }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true && 'true' || 'false' }}
       BACKPORT_SKIP_REQ_RES_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_req_res_validation == true && '1' || '0' }}
     permissions:

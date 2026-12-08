@@ -27,6 +27,10 @@ DETAIL_RESOLVED_BY_AI = _models.DETAIL_RESOLVED_BY_AI
 # empty cherry-picks that mean "already on the release branch".
 DETAIL_ALREADY_ON_SWEEP_BRANCH = "already on backport branch"
 
+# Detail string used when a candidate PR was reverted on the backport sweep
+# branch. It is skipped, and reporting does not treat it as on the branch.
+DETAIL_REVERTED_ON_SWEEP_BRANCH = "reverted on backport branch"
+
 # Detail string used when the release branch history already records the
 # source PR (subject, Backport-Source-PR trailer, or a merged sweep's Applied
 # table). Such candidates are skipped before any cherry-pick is attempted.
