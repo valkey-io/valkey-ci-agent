@@ -34,6 +34,7 @@ These repository variables adjust its behaviour:
 | `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
 | `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` | How many of the bot's fixes into `unstable` can be open at once. Defaults to 3. While that many are open, a sweep's CI failures wait. |
 | `AGENT_FIX_REVIEWED_THROUGH` | A pull request number: the bot's pull requests for labelled issues up to it no longer count towards its pause. |
+| `CI_HEALTH_PAGES` | Set to `true` to publish the CI health dashboard to GitHub Pages, once Pages is enabled for this repository with GitHub Actions as its source. |
 
 ### The model
 
@@ -51,7 +52,7 @@ permissions below.
 
 | Installed on | Permissions | Needed for |
 |---|---|---|
-| `valkey` | read administration, actions and checks; write contents, issues and pull requests; read metadata | backports, CI fixes, the detector, release notes and release automation |
+| `valkey` | read administration, actions and checks; write contents, issues and pull requests; read metadata | backports, CI fixes, the detector, CI health, release notes and release automation |
 | `valkey-search`, `valkey-json`, `valkey-bloom` | write contents and pull requests; read metadata | backports and release notes |
 | the bot's own fork of `valkey`, if `AGENT_FIX_PUSH_REPO` names one | write contents and workflows; read metadata | a labelled issue's branch, when it goes to the fork |
 | repositories whose releases list security advisories | read repository advisories | release notes, when reading advisories |
@@ -88,6 +89,7 @@ securing releases, including the tag ruleset.
 | Agent Fix CI Issue Dispatch | every hour at :23, once switched on | [Fixing CI failures](ci-fix.md#fixing-detector-issues) |
 | Agent Fix Labelled Dispatch | every hour at :41, once switched on | [Making the change an issue asks for](labelled-issues.md) |
 | Test Failure Detector | every day at 23:00 | [Test Failure Detector](test-failure-detector.md) |
+| CI Health | every day at 06:00 | [CI health](ci-health.md) |
 | Monitor Valkey Fuzzer Runs | every four hours at :41 | [Fuzzer monitor](fuzzer-monitor.md) |
 | Watch Release PR Reviews | one per release PR, started by the cut; holds a runner for 55 minutes checking every five minutes, with the next hour's run queued, until the PR closes or is three days old | [Release notes](release-notes.md#applying-review-comments) |
 | Restart Release PR Watchers | every six hours at :23 | [Release notes](release-notes.md#applying-review-comments) |
