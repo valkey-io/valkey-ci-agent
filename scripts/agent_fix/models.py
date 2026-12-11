@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
@@ -23,31 +22,6 @@ class TargetKind(str, Enum):
     UPDATE_PR = "update-pr"
     SUGGEST = "suggest"
     DRAFT_PR = "draft-pr"
-
-
-class IssuePublication(str, Enum):
-    """How a fix for a detector issue is published.
-
-    ``comment`` posts the patch on the issue for a maintainer to apply;
-    ``draft-pr`` pushes a branch and opens a draft PR. The
-    ``AGENT_FIX_CI_ISSUES_PUBLISH`` repository variable chooses; comment is the
-    default while the bot earns its PRs.
-    """
-
-    COMMENT = "comment"
-    DRAFT_PR = "draft-pr"
-
-    @classmethod
-    def from_env(cls, variable: str) -> "IssuePublication":
-        """The mode the environment variable ``variable`` names; a comment unless told otherwise."""
-        value = os.environ.get(variable, "").strip().lower()
-        if not value:
-            return cls.COMMENT
-        try:
-            return cls(value)
-        except ValueError:
-            choices = ", ".join(mode.value for mode in cls)
-            raise ValueError(f"{variable} must be one of {choices}, not {value!r}") from None
 
 
 class CandidateAction(str, Enum):
@@ -249,6 +223,11 @@ class IssueRequest:
     reports_crash: bool = False
     # A replay of a closed issue on the commit before its fix: nothing is published.
     replay: bool = False
+    # The bot published the issue from a report made in private
+    # (``scripts.agent_fix.promote``), by the marker in its text. Its ``#12``
+    # is another private report: what the agent writes about the issue is
+    # kept from linking an issue of that number (``labelled.unlinked_candidate``).
+    promoted: bool = False
     # A committer put ``major-decision-approved`` on the issue: the project
     # decided to do what it asks for, so a new command it asks for may be added.
     decision_approved: bool = False
@@ -378,7 +357,8 @@ class FixCandidate:
     # or a test client's exception, names no test on its result line.
     failing_tests: tuple[FailedTest, ...] = ()
     # What code established about the candidate (local test runs and the
-    # review), for the maintainer report. Never written by the agent.
+    # review), for the maintainer report. Assembled by code, which quotes
+    # the reviewer session's reasoning in it.
     verification: str = ""
     # Other detector issues whose test the patch changed, without showing
     # that it fixes them. Never written by the agent.

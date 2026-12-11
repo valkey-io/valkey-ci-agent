@@ -479,7 +479,7 @@ def _target(
     )
 
 
-def _plan(monkeypatch, target, reason="actionable", *, upstream_open: int = 0):
+def _plan(monkeypatch, target, reason="actionable"):
     monkeypatch.setattr(
         ci_followup, "load_registry",
         lambda _path: SimpleNamespace(get_branch=lambda repo, branch: (_entry(), None)),
@@ -487,10 +487,6 @@ def _plan(monkeypatch, target, reason="actionable", *, upstream_open: int = 0):
     monkeypatch.setattr(ci_followup, "find_followup_target", lambda *_args, **_kwargs: (target, reason))
     client = MagicMock()
     client.get_repo.return_value.default_branch = "unstable"
-    # The bot's open pull requests into the default branch.
-    client.get_repo.return_value.requester.graphql_query.return_value = {}, {"data": {"search": {"nodes": [
-        {"number": n, "headRefName": f"agent/fix/upstream/{n}"} for n in range(upstream_open)
-    ]}}}
     return ci_followup.plan_request(
         client, None, {"repo": "valkey-io/valkey", "branch": "9.0"}, bot_login=_BOT,
     )
@@ -500,13 +496,6 @@ def test_a_sweep_fix_is_run_on_the_default_branch_too(monkeypatch) -> None:
     plan = _plan(monkeypatch, _target(_pr()))
 
     assert plan.task.target.upstream_branch == "unstable"
-
-
-def test_while_the_bot_has_its_most_pull_requests_into_the_default_branch_open_a_sweep_waits(monkeypatch) -> None:
-    result = _plan(monkeypatch, _target(_pr()), upstream_open=3)
-
-    assert result == {"repo": "valkey-io/valkey", "branch": "9.0", "action": "skipped",
-                      "reason": "upstream-pr-cap-reached"}
 
 
 def test_a_fix_opened_into_the_default_branch_is_a_line_on_the_sweep_pr_and_its_job_waits(monkeypatch) -> None:

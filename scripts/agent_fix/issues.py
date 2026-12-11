@@ -4,9 +4,8 @@ It validates one detector-authored issue, binds one exact failed job of the
 scheduled Daily run it records, and plans a fix on the branch that run
 tested. The fix runs like every other (:mod:`scripts.agent_fix.run`); this
 module also rechecks the issue right before publication, and reports the
-result on it. By default the fix is posted on the issue as a patch for a
-maintainer to apply; with ``AGENT_FIX_CI_ISSUES_PUBLISH=draft-pr`` it opens as a
-draft PR instead.
+result on it. The fix opens as a draft PR; one the bot could not run here is
+posted on the issue as a patch for a maintainer to apply instead.
 
 The target repository's ordinary pull-request CI and human review are the
 verification authority. Each detector occurrence has one deterministic

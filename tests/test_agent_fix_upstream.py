@@ -281,18 +281,9 @@ def test_the_agents_open_fix_is_a_number(value, number) -> None:
 # --- publication --------------------------------------------------------------
 
 
-def _bot_pulls(heads):
-    """GitHub's answer to the search for the bot's pull requests, one from each of ``heads``."""
-    return {}, {"data": {"search": {
-        "nodes": [{"number": n, "headRefName": head} for n, head in enumerate(heads, 1)],
-        "pageInfo": {"hasNextPage": False, "endCursor": None},
-    }}}
-
-
-def _gh(*, earlier=(), open_count: int = 0):
+def _gh(*, earlier=()):
     gh, repo = MagicMock(), MagicMock()
     gh.get_repo.return_value = repo
-    repo.requester.graphql_query.return_value = _bot_pulls(f"agent/fix/upstream/{n}" for n in range(open_count))
     repo.get_pulls.return_value = list(earlier)
     repo.get_git_ref.side_effect = GithubException(404, {"message": "Not Found"})
     return gh, repo
@@ -360,45 +351,6 @@ def test_a_fix_made_for_unstables_code_is_the_one_pushed_there(monkeypatch) -> N
     assert "**The fix:** Unstable's test waits the same way." in body
     # The release branch's fix is shown too, for the backport.
     assert "<details><summary>The fix made on <code>8.0</code></summary>" in body and "diff --git a/x b/x" in body
-
-
-def test_a_labelled_issues_change_does_not_count_against_the_cap() -> None:
-    """Those have a limit of their own, and would keep every sweep's fix waiting."""
-    gh, repo = _gh()
-    repo.requester.graphql_query.return_value = _bot_pulls(
-        [f"agent/fix/issue-{n}-500" for n in range(5)] + ["agent/fix/upstream/a", "agent/ci-fix/upstream/b"]
-    )
-
-    repo.full_name = "valkey-io/valkey"
-
-    assert upstream.open_count(gh, "valkey-io/valkey", "unstable") == 2
-    assert not upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
-    (_query, variables), _ = repo.requester.graphql_query.call_args
-    assert variables == {
-        "search": "repo:valkey-io/valkey is:pr is:open base:unstable author:app/valkeyrie-ops sort:updated-desc",
-        "after": None,
-    }
-
-
-def test_the_cap_is_a_repository_variable(monkeypatch) -> None:
-    gh, _repo = _gh(open_count=upstream.MAX_OPEN)
-    assert upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
-    monkeypatch.setenv(upstream.MAX_OPEN_ENV, " 4 ")
-    assert not upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
-    monkeypatch.setenv(upstream.MAX_OPEN_ENV, "many")
-    with pytest.raises(ValueError, match="AGENT_FIX_UPSTREAM_MAX_OPEN_PRS must be a number, not 'many'"):
-        upstream.cap_reached(gh, "valkey-io/valkey", "unstable")
-
-
-def test_at_the_cap_the_fix_waits(monkeypatch) -> None:
-    gh, _repo = _gh(open_count=upstream.MAX_OPEN)
-    push = MagicMock()
-    monkeypatch.setattr(upstream, "push_candidate", push)
-
-    result = publish_mod.publish_candidate(gh, _task(), _candidate(), git_env={})
-
-    assert result.kind is ResultKind.FAILED and "waits" in result.summary
-    push.assert_not_called()
 
 
 def test_the_bots_open_pull_request_for_the_test_is_the_fix(monkeypatch) -> None:

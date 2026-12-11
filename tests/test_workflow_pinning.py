@@ -305,7 +305,7 @@ def test_labelled_issues_are_picked_up_only_while_the_switch_is_on():
     workflow = yaml.load(Path(".github/workflows/agent-fix-labelled-dispatch.yml").read_text(encoding="utf-8"),
                          Loader=yaml.BaseLoader)
     job = workflow["jobs"]["dispatch"]
-    # Off unless the variable says true, unlike the detector's queue, which is on unless it says false.
+    # Off unless the variable says true, as the detector's queue is: one switch, one polarity.
     # A run that another run queued is under the switch like a scheduled one: off, the chain of runs ends.
     assert (
         "((github.event_name == 'workflow_dispatch' && !inputs.sustained) || vars.AGENT_FIX_DISPATCH == 'true')"
@@ -323,7 +323,8 @@ def test_labelled_issues_are_picked_up_only_while_the_switch_is_on():
     }
     # The pull requests are looked after once an hour, not once a run.
     assert "github.event_name == 'schedule'" in workflow["jobs"]["upkeep"]["if"]
-    assert steps["Dispatch"]["env"]["MAX_RUNS"] == "${{ inputs.max_runs || vars.AGENT_FIX_MAX_RUNS || '2' }}"
+    # The bound on runs at once is the code's (issue_dispatch.MAX_RUNS); the input is a hand run's own number.
+    assert steps["Dispatch"]["env"]["MAX_RUNS"] == "${{ inputs.max_runs }}"
     assert steps["Dispatch"]["env"]["DRY_RUN"] == "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
     token = steps["Generate target repository token"]["with"]
     # Issues are written once: a labelling whose attempts are used up is answered, and loses its label.
@@ -343,11 +344,13 @@ def test_a_labelled_run_answers_a_label_only_while_the_switch_is_on_and_takes_th
     assert '"replay":"{2}"' not in job["with"]["request"]
 
 
-def test_the_issue_dispatcher_schedule_runs_until_switched_off_and_never_writes_valkey():
+def test_the_issue_dispatcher_schedule_runs_only_while_the_switch_is_on_and_never_writes_valkey():
     workflow = yaml.load(Path(".github/workflows/agent-fix-ci-issue-dispatch.yml").read_text(encoding="utf-8"),
                          Loader=yaml.BaseLoader)
     job = workflow["jobs"]["dispatch"]
-    assert "vars.AGENT_FIX_CI_ISSUES_AUTO_DISPATCH != 'false'" in job["if"]
+    # The same switch as the labelled queue's, with the same polarity: off unless it says true.
+    assert "vars.AGENT_FIX_DISPATCH == 'true'" in job["if"]
+    assert "AGENT_FIX_CI_ISSUES_AUTO_DISPATCH" not in job["if"]
     assert "github.event_name == 'workflow_dispatch'" in job["if"]
     steps = {step.get("name"): step for step in job["steps"]}
     token = steps["Generate target repository token"]["with"]
@@ -468,18 +471,14 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             }
         if job_id == "publish":
             publish_step = next(step for step in steps if command in step.get("run", ""))
-            assert publish_step["env"]["AGENT_FIX_CI_ISSUES_PUBLISH"] == "${{ vars.AGENT_FIX_CI_ISSUES_PUBLISH }}"
+            # An issue's fix is a draft pull request, a detector's and a labelled one's alike: no variable says so.
+            assert not {k for k in publish_step["env"] if "PUBLISH" in k}
             assert publish_step["env"]["TARGET_TOKEN"] == (
                 "${{ steps.ci-token.outputs.token || steps.target-token.outputs.token }}"
             )
-            assert publish_step["env"]["AGENT_FIX_PUBLISH"] == "${{ vars.AGENT_FIX_PUBLISH }}"
-            # Publishing checks the pause again, so it reads what lifts it as the dispatcher does.
-            assert publish_step["env"]["AGENT_FIX_REVIEWED_THROUGH"] == "${{ vars.AGENT_FIX_REVIEWED_THROUGH }}"
-            # And the caps on open pull requests, which a variable changes without a change to the code.
-            assert publish_step["env"]["AGENT_FIX_MAX_OPEN_PRS"] == "${{ vars.AGENT_FIX_MAX_OPEN_PRS }}"
-            assert publish_step["env"]["AGENT_FIX_UPSTREAM_MAX_OPEN_PRS"] == (
-                "${{ vars.AGENT_FIX_UPSTREAM_MAX_OPEN_PRS }}"
-            )
+            # No cap on open pull requests and no pause: a labelled issue's change and a failing test's fix are
+            # each published once, so nothing turns a pull request into a comment.
+            assert not {k for k in publish_step["env"] if "MAX_OPEN" in k or "REVIEWED_THROUGH" in k}
             assert publish_step["env"]["PUSH_TOKEN"] == "${{ steps.push-token.outputs.token }}"
         assert jobs[job_id]["permissions"] == {
             **({"actions": "read"} if job_id == "plan" else {}), "contents": "read",

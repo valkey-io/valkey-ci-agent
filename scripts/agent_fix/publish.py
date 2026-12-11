@@ -39,7 +39,6 @@ from scripts.agent_fix.models import (
     FixCandidate,
     FixResult,
     FixTask,
-    IssuePublication,
     IssueRequest,
     ResultKind,
     TargetKind,
@@ -94,6 +93,11 @@ def leaked_secret(candidate: FixCandidate) -> str:
         added, candidate.summary, candidate.title, candidate.root_cause, candidate.reasoning,
         candidate.validation, candidate.verification, *candidate.criteria, *candidate.questions,
     ))
+    return secret_in(text)
+
+
+def secret_in(text: str) -> str:
+    """What looks like a credential in ``text``, or ""."""
     return next((kind for kind, shape in _SECRETS if shape.search(text)), "")
 
 
@@ -103,13 +107,12 @@ def publish_candidate(
     candidate: FixCandidate,
     *,
     git_env: dict[str, str],
-    issue_publication: IssuePublication = IssuePublication.DRAFT_PR,
     pre_push_check: Callable[[], str] | None = None,
 ) -> FixResult:
     """Publish ``candidate`` according to ``task.target``.
 
-    ``issue_publication`` applies to a detector issue's fix: as a draft PR,
-    or as a patch posted on the issue, which pushes nothing.
+    An issue's fix, a detector's or a labelled one's, is a draft pull request;
+    one the bot could not run here is posted on the issue instead, unpushed.
     ``pre_push_check`` is the front door's own reason not to push an update
     to a pull request, or to post a patch on it, asked right before the push
     with the target's own recheck; "" lets it through.
@@ -167,13 +170,11 @@ def publish_candidate(
         return _publish_suggestion(gh, task, candidate, pre_push_check=pre_push_check)
     if target.kind is TargetKind.UPDATE_PR:
         return _publish_update(gh, task, candidate, git_env=git_env, pre_push_check=pre_push_check)
-    if issue_publication is IssuePublication.COMMENT:
-        return _publish_issue_comment(gh, task, candidate)
     return _publish_draft(gh, task, candidate, git_env=git_env)
 
 
 def _publish_issue_comment(gh: Any, task: FixTask, candidate: FixCandidate) -> FixResult:
-    """The fix as a patch for the issue's comment: nothing pushed, the issue rechecked first."""
+    """A fix that was not run, as a patch for the issue's comment: nothing pushed, the issue rechecked first."""
     try:
         rejection = _validate_issue_target(gh, task)
     except TargetRevalidationFailed as exc:
@@ -186,13 +187,11 @@ def _publish_issue_comment(gh: Any, task: FixTask, candidate: FixCandidate) -> F
         # The candidate was prepared under the draft PR's limit; a comment
         # holds less. Said plainly, rather than a comment without its patch.
         # A patch that was not run is never pushed, so a draft PR is no help.
-        variable = "AGENT_FIX_PUBLISH" if task.request is not None else "AGENT_FIX_CI_ISSUES_PUBLISH"
-        advice = "" if candidate.not_run else f" Set {variable}=draft-pr for a fix this size."
         return _refused(
             task,
             candidate,
             f"The fix is a {len(candidate.patch):,}-character patch, more than a comment holds "
-            f"({limit:,}); it was not posted.{advice}",
+            f"({limit:,}); it was not posted.",
         )
     return FixResult(
         kind=ResultKind.SUGGESTED,
@@ -817,10 +816,15 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
         lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
     else:
         lines += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True)
+    # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
+    labelled = (
+        "which it published from a report classed a bug in private" if request.promoted
+        else "which a committer labelled for it"
+    )
     lines += [
         "---",
         "",
-        f"<sub>Written by the CI agent for #{request.number}, which a committer labelled for it. The bot never "
+        f"<sub>Written by the CI agent for #{request.number}, {labelled}. The bot never "
         "merges: this PR's CI and a committer's review decide. Its commit carries the bot's DCO sign-off: a "
         "committer adds their own before it merges.</sub>",
     ]

@@ -67,11 +67,10 @@ from scripts.agent_fix.models import (
     FixResult,
     FixTask,
     FrontDoor,
-    IssuePublication,
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import allows_ci_changes, number_from_env, push_repo
+from scripts.agent_fix.policy import allows_ci_changes, push_repo
 from scripts.agent_fix.publish import publish_candidate
 from scripts.agent_fix.state import decode, load, save
 from scripts.ai.runtime import spent_usd
@@ -91,9 +90,6 @@ RELEASE_FILE = "release.json"
 # And the default branch's commit it is made on.
 SHA_FILE = "sha"
 _PRIOR_PLAN_ARTIFACTS = 20
-# How a detector issue's fix is published (models.IssuePublication): a
-# repository variable, so that the draft PRs can be turned on without a change.
-ISSUE_PUBLICATION_ENV = "AGENT_FIX_CI_ISSUES_PUBLISH"
 
 Planner = Callable[..., "FixPlan | dict[str, Any]"]
 Reporter = Callable[..., "dict[str, Any]"]
@@ -346,6 +342,9 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
         else:
             own = labelled.is_change_branch(fix_plan.task.target.branch)
             candidate = (prepare_own_fix if own else prepare_fix)(fix_plan.task, fix_plan.job_log, repo_dir=repo_dir, job=job)
+        if fix_plan.task.request is not None and fix_plan.task.request.promoted:
+            # The issue's ``#12`` is a private report: what the agent wrote about it must not link issue 12.
+            candidate = labelled.unlinked_candidate(candidate)
         outcome = FixOutcome(candidate=candidate, started=True)
     except UnexpectedCrash as exc:
         # Ended by a rule, not failed: publish answers the request, and says no more than this.
@@ -411,23 +410,10 @@ def publish_and_report(
 
 def _published(gh: Any, fix_plan: FixPlan, candidate: FixCandidate, *, git_env: dict[str, str]) -> FixResult:
     """Publish ``candidate`` as its target says, after what only its front door can recheck."""
-    task, request = fix_plan.task, fix_plan.task.request
-    # Only an issue's fix reads the variable: a bad value cannot stop a PR's.
-    mode = IssuePublication.DRAFT_PR
-    if task.target.kind is TargetKind.DRAFT_PR and request is None:
-        mode = issue_publication()
-    elif task.target.kind is TargetKind.DRAFT_PR and request is not None and not request.replay:
-        mode = labelled.publication()
-        if mode is IssuePublication.DRAFT_PR and candidate.action is not CandidateAction.REFUSE:
-            # As many are open as may be, since this one was dispatched: its change is posted on the issue.
-            held = labelled.hold_reason(gh.get_repo(task.failure.repo_full_name), upstream.BOT_LOGIN)
-            if held:
-                logger.info("No pull request is opened: %s", held)
-                mode = IssuePublication.COMMENT
     # A pull request the bot looks after is rechecked for a committer taking it over right before the push, with
     # the clone, the apply and the commit done: a review that lands during those is seen too.
     taken_over = (lambda: upkeep.taken_over_since(gh, fix_plan)) if fix_plan.front_door is FrontDoor.UPKEEP else None
-    return publish_candidate(gh, task, candidate, git_env=git_env, issue_publication=mode, pre_push_check=taken_over)
+    return publish_candidate(gh, fix_plan.task, candidate, git_env=git_env, pre_push_check=taken_over)
 
 
 def load_prior_plans(
@@ -465,11 +451,6 @@ def load_prior_plans(
                 exc,
             )
     return tuple(plans)
-
-
-def issue_publication() -> IssuePublication:
-    """How a detector issue's fix is published, from the environment; a comment unless told otherwise."""
-    return IssuePublication.from_env(ISSUE_PUBLICATION_ENV)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -527,13 +508,12 @@ def main(argv: list[str] | None = None) -> int:
         agent_token = os.environ.get("AGENT_TOKEN", "")
         agent_repo = os.environ.get("GITHUB_REPOSITORY", "")
         if FrontDoor(args.front_door) is FrontDoor.LABEL and not request.get("dispatched") and agent_token and agent_repo:
-            # A run started by hand keeps to the dispatcher's cap too. The label stays on, for the dispatcher.
-            workflow = Github(auth=Auth.Token(agent_token)).get_repo(agent_repo).get_workflow(
-                issue_dispatch.LABELLED_WORKFLOW,
-            )
+            # A run started by hand keeps to the dispatcher's bound too, the detector queue's runs counted with
+            # the labelled queue's. The label stays on, for the dispatcher.
+            agent = Github(auth=Auth.Token(agent_token)).get_repo(agent_repo)
             held = issue_dispatch.deferral(
-                workflow, max_runs=number_from_env(issue_dispatch.MAX_RUNS_ENV, issue_dispatch.MAX_RUNS),
-                run_id=int(os.environ.get("GITHUB_RUN_ID", "0") or 0),
+                agent.get_workflow(issue_dispatch.LABELLED_WORKFLOW), agent.get_workflow(issue_dispatch.WORKFLOW),
+                max_runs=issue_dispatch.MAX_RUNS, run_id=int(os.environ.get("GITHUB_RUN_ID", "0") or 0),
             )
             if held:
                 logger.info("Issue #%s is left to the dispatcher, with its label: %s", request.get("issue"), held)

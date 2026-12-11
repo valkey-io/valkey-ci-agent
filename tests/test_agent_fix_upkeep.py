@@ -33,6 +33,8 @@ _HEAD = "a" * 40
 _TIP = "b" * 40
 _BRANCH = "agent/fix/issue-7-500"
 _AT = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+# A page of GitHub's search, as ``upstream.bot_pulls`` asks for it.
+_SEARCH_PAGE = 100
 # The bots can push too: a bot's review takes nothing over because it is a bot's.
 _PERMISSIONS = {"committer": "write", "triager": "read", "copilot[bot]": "write", "valkeyrie-ops[bot]": "write"}
 
@@ -126,14 +128,19 @@ def _gh(pull, issue=None, *, runs=(), checks=(), last_edited=None):
         return list(by_path.values())
 
     def graphql(_query, variables):
-        # The search for the bot's own open pull requests answers with what ``get_pulls`` holds.
+        # The search for the bot's own open pull requests answers with what ``get_pulls`` holds, a page at a time.
+        searches.append(variables)
+        listed = repo.get_pulls(state="open")
+        start = int(variables.get("after") or 0)
         return {}, {"data": {
             "repository": {"issue": {"lastEditedAt": last_edited}},
-            "search": {"nodes": [
-                {"number": listed.number, "headRefName": listed.head.ref, "closedAt": None, "merged": False}
-                for listed in repo.get_pulls(state="open" if "is:open" in variables.get("search", "") else "closed")
-            ]},
+            "search": {
+                "nodes": [{"number": pull.number, "headRefName": pull.head.ref} for pull in listed[start:start + _SEARCH_PAGE]],
+                "pageInfo": {"hasNextPage": start + _SEARCH_PAGE < len(listed), "endCursor": str(start + _SEARCH_PAGE)},
+            },
         }}
+
+    searches: list[dict] = []
 
     repo = SimpleNamespace(
         full_name=_REPO, default_branch="unstable",
@@ -148,6 +155,7 @@ def _gh(pull, issue=None, *, runs=(), checks=(), last_edited=None):
         get_workflows=workflows,
         get_commit=lambda _sha: SimpleNamespace(get_check_runs=lambda: list(checks)),
         requester=SimpleNamespace(graphql_query=graphql),
+        searches=searches,
     )
     return SimpleNamespace(get_repo=lambda _name: repo)
 
@@ -523,6 +531,27 @@ def test_the_pull_requests_are_walked_oldest_first_and_no_green_draft_waits_on_t
     assert walked == [76, 77, 78]
     assert old.ready == [True] and new.ready == [True] and failing.ready == []
     assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 77
+
+
+def test_a_pull_request_past_the_first_page_of_the_search_is_looked_after_too(monkeypatch):
+    """The bot's backports and CI fixes share the search and fill its first page; the labelled change that has
+    waited longest is on the next, and is still marked ready."""
+    _jobs(monkeypatch, {})
+    green = _pull()
+    backports = []
+    for number in range(100, 100 + _SEARCH_PAGE):
+        backport = _pull()
+        backport.number, backport.head.ref = number, f"agent/backport/sweep/{number}"
+        backports.append(backport)
+    gh = _gh(green, runs=[_run(conclusion="success")])
+    repo = gh.get_repo(_REPO)
+    repo.get_pulls = lambda state="open", **_kwargs: [*backports, green] if state == "open" else []
+
+    plan = _plan(gh)
+
+    assert [variables.get("after") for variables in repo.searches] == [None, "100"]
+    assert green.ready == [True]
+    assert plan["reason"] == "#77: its CI is green: marked ready for review"
 
 
 def test_the_detector_issues_green_drafts_are_marked_ready_in_the_same_pass(monkeypatch):

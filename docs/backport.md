@@ -143,11 +143,9 @@ unstable needs no fix, because its code differs, the fix is the release
 branch's own and goes to the CI-sweep PR, which says why. When no fix for
 unstable can be made, nothing is published, and the sweep PR says why.
 
-There is one such PR per failing test, whichever release branches fail it,
-and the bot has at most three of these PRs into unstable open at once, or the
-number in the `AGENT_FIX_UPSTREAM_MAX_OPEN_PRS` repository variable. While it
-has that many, the sweep PRs' failures wait. Its pull requests for labelled
-issues are not counted.
+There is one such PR per failing test, whichever release branches fail it: a
+test that fails again finds its open PR instead of getting a second one. There
+is no cap on how many of them are open at once.
 
 A fix for a test unstable doesn't have is the release branch's own. It is
 prepared and tested on the sweep PR's latest commit like any other, then goes

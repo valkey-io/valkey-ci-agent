@@ -1,9 +1,9 @@
 name: Agent Fix CI Issues
 
 # One run handles one Test Failure Detector issue and, when a fix is
-# accepted, posts it on the issue as a patch, or opens or updates a draft PR
-# when AGENT_FIX_CI_ISSUES_PUBLISH is draft-pr. A maintainer, or the draft PR's own
-# CI and human review, decide whether it is merged; this workflow never merges.
+# accepted, opens or updates a draft PR (a fix it could not run is posted on
+# the issue as a patch instead). The draft PR's own CI and human review decide
+# whether it is merged; this workflow never merges.
 # The fix runs like every other (agent-fix-run.yml), inside the Valkey job that
 # failed when it can host it.
 # agent-fix-ci-issue-dispatch.yml finds an issue's active runs by this name, and

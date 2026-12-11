@@ -20,8 +20,9 @@ issue is skipped while:
   occurrence failed (``failed_attempts``; a failed attempt is never
   commented on the issue): a newer occurrence makes it eligible again.
 
-At most ``max_runs`` agent-fix-ci-issues runs are active at once, counting the ones
-already running. One run still handles exactly one issue.
+At most ``max_runs`` fix runs are active at once, the two queues' together
+and counting the ones already running: ``MAX_RUNS`` unless the workflow's
+input says otherwise. One run still handles exactly one issue.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ from github import Auth, Github
 
 from scripts.agent_fix import labelled
 from scripts.agent_fix.issues import IssueFailure, fix_reported, open_detector_issues, validate_issue
-from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS, IssuePublication
+from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS
 from scripts.agent_fix.policy import ORG
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
@@ -76,9 +77,19 @@ class Decision:
 # are after the issue and the occurrence; ``run`` is that labelling's event.
 LABELLED_WORKFLOW = "agent-fix-labelled.yml"
 LABELLED_RUN_NAME = re.compile(r"^Agent fix issue #(?P<issue>\d+)(?: \(label (?P<run>\d+)\))?")
-# The most labelled runs active at once, which a run started by hand keeps to as well (``deferral``).
-MAX_RUNS = 2
-MAX_RUNS_ENV = "AGENT_FIX_MAX_RUNS"
+# The most fix runs active at once, the two queues together: a bound on the
+# runner pool, so that many issues labelled or filed together cannot take
+# every runner for hours. Hosted runners are one pool for the whole
+# organization, shared with valkey's own CI (its pull request job and its
+# daily run of 40 jobs), and the pool is 20 concurrent jobs on a Free plan,
+# 60 on Team. A run's jobs (plan, fix, publish, and the default branch's fix
+# for a release branch's) follow one another, so a run holds one runner at a
+# time: ten runs hold half of the smallest pool, whatever the mix of labelled
+# and detector work, and the backport poller, the release-notes watchers,
+# the dispatchers and valkey's CI keep the rest. Each dispatcher counts the
+# other queue's live runs with its own, and a labelled run started by hand
+# keeps to the bound as well (``deferral``, by the ``dispatched`` input).
+MAX_RUNS = 10
 # The workflow this runs in: a run that reads the labelled queue for most of
 # an hour queues its next run as it starts (``queue_next``).
 DISPATCH_WORKFLOW = "agent-fix-labelled-dispatch.yml"
@@ -107,16 +118,17 @@ def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: 
     return active
 
 
-def deferral(workflow: Any, *, max_runs: int, run_id: int) -> str:
+def deferral(workflow: Any, other: Any, *, max_runs: int, run_id: int) -> str:
     """Why labelled run ``run_id``, which the dispatcher did not start, waits for it instead, or "".
 
-    The runs started before it count, not the ones after: of many started at
-    once, the first ``max_runs`` go on. The dispatcher's own runs are not
-    checked again, as it kept to the cap when it started them.
+    The runs started before it count, the detector queue's (``other``) with
+    the labelled queue's, not the ones after: of many started at once, the
+    first ``max_runs`` go on. The dispatcher's own runs are not checked
+    again, as it kept to the bound when it started them.
     """
-    ahead = active_runs(workflow, LABELLED_RUN_NAME, before=run_id)
+    ahead = active_runs(workflow, LABELLED_RUN_NAME, before=run_id) + active_runs(other, before=run_id)
     if len(ahead) >= max_runs:
-        return f"{len(ahead)} {LABELLED_WORKFLOW} runs started before this one are active (the most is {max_runs})"
+        return f"{len(ahead)} fix runs started before this one are active (the most is {max_runs})"
     return ""
 
 
@@ -160,16 +172,22 @@ def dispatch_issues(
     target: Any,
     workflow: Any,
     *,
+    other: Any,
     repo_full_name: str,
     bot_login: str,
     max_runs: int,
     dispatch: Callable[[int, int], None],
 ) -> list[Decision]:
-    """Dispatch runs for eligible issues, newest first, until ``max_runs`` are active."""
+    """Dispatch runs for eligible issues, newest first, until ``max_runs`` are active.
+
+    The labelled queue's live runs (``other``, its workflow) count with this
+    queue's: one bound on the runners the two hold together (``MAX_RUNS``).
+    """
     running = active_runs(workflow)
-    slots = max_runs - len(running)
+    active = len(running) + len(active_runs(other, LABELLED_RUN_NAME))
+    slots = max_runs - active
     if slots <= 0:
-        logger.info("%d %s runs are active (cap %d); nothing to dispatch", len(running), WORKFLOW, max_runs)
+        logger.info("%d fix runs are active (the most is %d); nothing to dispatch", active, max_runs)
         return []
     failed = failed_attempts(workflow)
     decisions = []
@@ -191,6 +209,7 @@ def dispatch_labelled(
     target: Any,
     workflow: Any,
     *,
+    other: Any,
     bot_login: str,
     max_runs: int,
     dispatch: Callable[[int, int, int], None],
@@ -198,24 +217,24 @@ def dispatch_labelled(
 ) -> list[Decision]:
     """Dispatch a run for each labelled issue that waits for an answer, bugs first, until ``max_runs`` are active.
 
+    The detector queue's live runs (``other``, its workflow) count with this
+    queue's: one bound on the runners the two hold together (``MAX_RUNS``).
     Whether the labelling is one to act on is the run's to check, and to
     answer on the issue. A labelling waits while a run for its issue is
     active, and is given up after ``MAX_FAILED_ATTEMPTS`` failed runs: the
     issue is answered here, and loses its label, when the last run did not
     answer it (``labelled.give_up``), as one that died before reaching the
-    issue cannot. Not in a dry run, which writes nothing. While changes are
-    published as pull requests, nothing is dispatched once as many are open
-    as may be, or after the last few were closed unmerged (``labelled.hold_reason``).
+    issue cannot. Not in a dry run, which writes nothing.
     """
     running = active_runs(workflow, LABELLED_RUN_NAME)
-    slots = max_runs - len(running)
+    active = len(running) + len(active_runs(other))
+    slots = max_runs - active
     if slots <= 0:
-        logger.info("%d %s runs are active (cap %d); nothing to dispatch", len(running), LABELLED_WORKFLOW, max_runs)
+        logger.info("%d fix runs are active (the most is %d); nothing to dispatch", active, max_runs)
         return []
     waiting = labelled.open_requests(target, bot_login, limit=_MAX_ISSUES)
     if not waiting:
         return []
-    held = labelled.hold_reason(target, bot_login) if labelled.publication() is IssuePublication.DRAFT_PR else ""
     failed = failed_attempts(workflow, LABELLED_RUN_NAME)
     decisions = []
     for issue, applied in waiting:
@@ -223,8 +242,7 @@ def dispatch_labelled(
         if issue.number in running:
             decisions.append(Decision(issue.number, "skipped", f"an {LABELLED_WORKFLOW} run for it is in progress"))
         elif attempts >= MAX_FAILED_ATTEMPTS:
-            # Waiting means unanswered (``labelled.open_requests``): the last run died without saying so. Told
-            # while publication is held too, which may last days: it starts no run.
+            # Waiting means unanswered (``labelled.open_requests``): the last run died without saying so.
             if not dry_run:
                 labelled.give_up(issue, applied, attempts)
             told = "would be told" if dry_run else "is told"
@@ -232,8 +250,6 @@ def dispatch_labelled(
                 issue.number, "skipped" if dry_run else "gave up",
                 f"{MAX_FAILED_ATTEMPTS} attempts at this labelling failed; the issue {told}",
             ))
-        elif held:
-            decisions.append(Decision(issue.number, "skipped", held))
         elif slots <= 0:
             continue
         else:
@@ -274,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="the repository whose issues are fixed")
     parser.add_argument("--queue", choices=("detector", "labelled"), default="detector")
-    parser.add_argument("--max-runs", type=int, required=True)
+    parser.add_argument("--max-runs", type=int, default=MAX_RUNS, help=f"the most runs active at once ({MAX_RUNS})")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.max_runs < 1:
@@ -290,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
     name = LABELLED_WORKFLOW if args.queue == "labelled" else WORKFLOW
     agent = Github(auth=Auth.Token(os.environ["GITHUB_TOKEN"])).get_repo(agent_repo)
     workflow = agent.get_workflow(name)
+    # The other queue's runs hold runners from the same pool, and count.
+    other = agent.get_workflow(WORKFLOW if args.queue == "labelled" else LABELLED_WORKFLOW)
     bot_login = f"{APP_LOGIN}[bot]"
 
     def start(issue: int, inputs: dict[str, str]) -> None:
@@ -312,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         # A label is answered within minutes: the queue is read again every interval, for the run's duration.
         passes = run_poll_loop(
             lambda: dispatch_labelled(
-                target, workflow, bot_login=bot_login, max_runs=args.max_runs,
+                target, workflow, other=other, bot_login=bot_login, max_runs=args.max_runs,
                 dispatch=lambda issue, label, attempt: start(
                     issue, {"label_event": str(label), "attempt": str(attempt), "dispatched": "true"},
                 ),
@@ -328,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         ] + passes[-1]
     else:
         decisions = dispatch_issues(
-            target, workflow, repo_full_name=args.repo, bot_login=bot_login,
+            target, workflow, other=other, repo_full_name=args.repo, bot_login=bot_login,
             max_runs=args.max_runs, dispatch=lambda issue, run_id: start(issue, {"run_id": str(run_id)}),
         )
     if args.dry_run:

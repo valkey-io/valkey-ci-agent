@@ -38,7 +38,7 @@ def _run(number: int, *, status: str = "completed", created: str = "2026-11-18T0
 
 def _pulls(*numbers, head="agent/fix/upstream/8cc858e40f9bce3d"):
     """The bot's open pull requests as its search lists them (``upstream.bot_pulls``)."""
-    return lambda _repo, _bot, _branch, _state: [{"number": number, "headRefName": head} for number in numbers]
+    return lambda _repo, _bot, _branch: [{"number": number, "headRefName": head} for number in numbers]
 
 
 def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="", runs=(), pulls=None):
