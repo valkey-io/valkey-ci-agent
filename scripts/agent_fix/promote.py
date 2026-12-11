@@ -143,6 +143,7 @@ _SMALL_WORDS = frozenset({"of", "and", "at", "the", "for", "de", "van", "von", "
 # What stands where a line was taken out, so that the text does not read as if nothing was there.
 _REMOVED = "(line removed)"
 _SECTION_REMOVED = "(section removed)"
+_ADDRESS_REMOVED = "(address removed)"
 # The day is counted over this much: the daily run starts late by a different amount each day, and
 # yesterday's reports must not count against a run that started a little earlier than yesterday's.
 _DAY = timedelta(hours=20)
@@ -241,10 +242,15 @@ def _is_name(line: str) -> bool:
     One word, or words that each start with a capital and are not all in
     capitals ("Jane Roe", "Senior Engineer, Acme Inc.", "IBM Research"),
     with initials and the small words between them; letters that have no
-    case are a name too. A sentence and a command are not: "Run it twice.",
-    ``make test``, ``DEBUG RELOAD``.
+    case are a name too. What sets a name apart from the rest of its line
+    is not a word of it: the mark where a mail address was, brackets, a bar
+    and a dash ("Jane Roe - Acme Security", "Jane Roe (Acme Security)"),
+    and a line that was only an address counts. A sentence and a command
+    are not a name: "Run it twice.", ``make test``, ``DEBUG RELOAD``.
     """
-    words = line.replace(",", " ").split()
+    words = re.sub(rf"{re.escape(_ADDRESS_REMOVED)}|[,()<>|–—]|\B-|-\B", " ", line).split()
+    if not words and _ADDRESS_REMOVED in line:
+        return True
     if not words or len(words) > 8 or words[0] in _SMALL_WORDS:
         return False
     capitals = 0
@@ -268,7 +274,7 @@ def _unsigned(match: re.Match[str]) -> str:
 
 def _cleaned(text: str, private: str) -> str:
     """``text`` with no mail address, and no reference that would link a public issue."""
-    text = _report_re(private).sub(r"private report \1", _MAIL_RE.sub("(address removed)", text))
+    text = _report_re(private).sub(r"private report \1", _MAIL_RE.sub(_ADDRESS_REMOVED, text))
     return unlinked(_GH_RE.sub(r"private report \1", text))
 
 

@@ -666,9 +666,17 @@ def test_only_a_line_of_thanks_to_someone_is_taken_out():
     ("Thanks,\nJane Roe\n\nSteps\n", "(line removed)\n(line removed)\n\nSteps"),
     ("Thanks,\nJane Roe\nSenior Engineer, Acme Inc.\n", "(line removed)\n(line removed)\n(line removed)"),
     ("Thanks,\nJosé Álvarez\nIBM Research\n", "(line removed)\n(line removed)\n(line removed)"),
+    # A name with its address or where they work after it, and an address on a line of its own.
+    ("Thanks,\nJane Roe <jane@acme.example>\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe (Acme Security)\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe - Acme Security\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe | Acme Security\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe\njane@acme.example\nAcme Security\n", "(line removed)\n(line removed)\n(line removed)\n(line removed)"),
     # A command under it is the report's own, and so is one under the name.
     ("Thanks,\nmake test\nDEBUG RELOAD\n", "(line removed)\nmake test\nDEBUG RELOAD"),
     ("Thanks,\nJane Roe\nDEBUG RELOAD\n", "(line removed)\n(line removed)\nDEBUG RELOAD"),
+    ("Thanks,\nmake -j test\n", "(line removed)\nmake -j test"),
+    ("Thanks,\nRun (it) twice - then wait.\n", "(line removed)\nRun (it) twice - then wait."),
 ])
 def test_the_name_under_a_sign_off_is_taken_out_with_it(body, public):
     assert undefused(promote.public_text(body, _PRIVATE)).startswith(public + "\n\n---")
