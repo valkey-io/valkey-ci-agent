@@ -62,8 +62,9 @@ def poll_once(
     """
     repo = retry_github_call(lambda: gh.get_repo(target_repo), retries=3, description=f"get {target_repo}")
     # Not its pull requests for labelled issues: those are revised when a committer asks (``@valkeyrie-ops address``).
+    # The first page of the search is enough here: a review comment updates its pull request, which puts it first.
     numbers = [
-        int(pull["number"]) for pull in upstream.bot_pulls(repo, upstream.BOT_LOGIN, str(repo.default_branch), "open")
+        int(pull["number"]) for pull in upstream.bot_pulls(repo, upstream.BOT_LOGIN, str(repo.default_branch))
         if not str(pull["headRefName"]).startswith(CHANGE_BRANCH_PREFIX)
     ]
     # None of these is for a labelled issue, so one check of the team's members serves them all.

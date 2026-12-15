@@ -128,6 +128,12 @@ def number_from_env(variable: str, default: int) -> int:
     return int(value) if value else default
 
 
+# The most of anything the bot starts on its own in a day, unless the
+# AGENT_FIX_MAX_PER_DAY repository variable says otherwise.
+MAX_PER_DAY = 5
+MAX_PER_DAY_ENV = "AGENT_FIX_MAX_PER_DAY"
+
+
 def allows_ci_changes(task: FixTask) -> bool:
     """Whether ``task``'s fix may change ``.github/``.
 

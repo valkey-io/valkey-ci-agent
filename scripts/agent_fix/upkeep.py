@@ -93,8 +93,10 @@ def plan_request(
     pulls: list[tuple[str, Any]] = []
     # A detector issue's fix, which is only marked ready here (one search lists both kinds, with the bot's others).
     ci_fixes: set[str] = set()
-    # Oldest first: the search lists them by last update, and the one waiting longest should not wait on the newest.
-    for listed in sorted(bot_pulls(repo, bot_login, branch, "open"), key=lambda listed: int(listed["number"])):
+    # Every page: the search lists them by last update, and the pull requests past the first page are the ones
+    # that have waited longest. Oldest first, so the one waiting longest does not wait on the newest.
+    listed_pulls = bot_pulls(repo, bot_login, branch, enough=lambda _pulls: False)
+    for listed in sorted(listed_pulls, key=lambda listed: int(listed["number"])):
         number, head = int(listed["number"]), str(listed["headRefName"])
         name = f"#{number}"
         if head.startswith(issues.BRANCH_PREFIX):

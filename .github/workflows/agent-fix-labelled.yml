@@ -3,9 +3,9 @@ name: Agent Fix Labelled
 # One run answers one labelling of a Valkey issue with `needs-agent-fix`: it
 # checks that a committer applied the label and that the issue is nobody
 # else's, writes a test that fails on unstable, makes the change that passes
-# it, and comments the result on the issue: the change as a patch, or the
-# draft PR that carries it when AGENT_FIX_PUBLISH is draft-pr, or why there is
-# none. A committer's review decides whether it is merged; this workflow
+# it, and comments the result on the issue: the draft PR that carries the
+# change (or the change as a patch, when it could not be run), or why there
+# is none. A committer's review decides whether it is merged; this workflow
 # never merges. The change is made like every other fix (agent-fix-run.yml), in
 # Valkey's own pull request job when it can host it.
 # agent-fix-labelled-dispatch.yml finds an issue's active runs by this name, and
@@ -40,7 +40,7 @@ on:
         type: string
         default: ""
       dispatched:
-        description: "Set by the dispatcher, which kept to AGENT_FIX_MAX_RUNS; a run started by hand waits while that many run"
+        description: "Set by the dispatcher, which kept to the bound on runs at once; a run started by hand waits while that many run"
         required: false
         type: boolean
         default: false

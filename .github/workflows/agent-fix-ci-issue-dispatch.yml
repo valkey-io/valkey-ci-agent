@@ -1,20 +1,21 @@
 name: Agent Fix CI Issue Dispatch
 
 # Starts agent-fix-ci-issues.yml once per open Daily Test Failure Detector issue
-# worth an attempt, keeping at most max_runs of those runs active at once
+# worth an attempt, keeping at most max_runs fix runs active at once, these and
+# the labelled queue's together, since both hold runners from the one pool
 # (scripts/agent_fix/issue_dispatch.py). It only reads valkey-io/valkey; each
 # dispatched run handles one issue.
 #
-# The schedule runs unless the AGENT_FIX_CI_ISSUES_AUTO_DISPATCH repository variable
-# is "false". An issue's fix is posted on the issue unless AGENT_FIX_CI_ISSUES_PUBLISH
-# asks for a draft PR, so nothing is pushed by default.
+# The schedule runs only while the AGENT_FIX_DISPATCH repository variable is
+# "true", the one switch for everything the bot does on its own schedule; to
+# stop this queue alone, disable the workflow in the Actions tab.
 on:
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       max_runs:
-        description: "Most agent-fix-ci-issues runs active at once (empty = AGENT_FIX_CI_ISSUES_MAX_RUNS, else 2)"
+        description: "Most fix runs active at once, both queues together (empty = 10, the bound in scripts/agent_fix/issue_dispatch.py)"
         required: false
         type: string
         default: ""
@@ -34,7 +35,7 @@ jobs:
     name: "Dispatch detector issue fixes"
     if: >-
       github.repository == 'valkey-io/valkey-ci-agent'
-      && (github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_CI_ISSUES_AUTO_DISPATCH != 'false')
+      && (github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -72,12 +73,15 @@ jobs:
         env:
           TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
           GITHUB_TOKEN: ${{ github.token }}
-          MAX_RUNS: ${{ inputs.max_runs || vars.AGENT_FIX_CI_ISSUES_MAX_RUNS || '2' }}
+          MAX_RUNS: ${{ inputs.max_runs }}
           # A scheduled run has no inputs and dispatches for real.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
-          args=(--repo valkey-io/valkey --max-runs "${MAX_RUNS}")
+          args=(--repo valkey-io/valkey)
+          if [[ -n "${MAX_RUNS}" ]]; then
+            args+=(--max-runs "${MAX_RUNS}")
+          fi
           if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
           fi
