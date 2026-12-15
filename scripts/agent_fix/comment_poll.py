@@ -377,7 +377,9 @@ def main() -> int:
     # Dispatch on the agent repository with its own token, so the target
     # repository's token never carries actions:write.
     dispatch_token = os.environ.get("AGENT_FIX_POLL_DISPATCH_TOKEN", "") or token
-    agent_gh = Github(auth=Auth.Token(dispatch_token))
+    # The review pass reads up to 1,000 of the review workflow's runs (``review_poll._MAX_RUNS``), as many as
+    # GitHub lists for a query by date: 10 pages of 100, so that the last page is not past the cap.
+    agent_gh = Github(auth=Auth.Token(dispatch_token), per_page=100)
     dispatch = dispatch_agent_fix(agent_gh, agent_repo=agent_repo, workflow=workflow, ref=ref)
     gql = GitHubGraphQLClient(token)
     dispatch_review = review_poll.dispatch_review(agent_gh, agent_repo=agent_repo, ref=ref)
