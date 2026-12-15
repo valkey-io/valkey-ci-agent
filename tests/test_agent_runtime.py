@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 from scripts.ai import runtime as agent_runtime
 
@@ -44,7 +45,10 @@ def test_run_agent_applies_profile_and_writes_hashed_evidence(tmp_path, monkeypa
 
 
 def test_run_agent_reads_what_the_session_cost_and_adds_it_to_the_processs_total(monkeypatch) -> None:
-    """The CLI's result event carries the session's total cost; the trials summed it by hand from the logs."""
+    """The CLI's result event carries the session's total cost; the trials summed it by hand from the logs.
+
+    A session that reports none has no known cost, not a cost of nothing.
+    """
     streams = iter([
         '{"type":"system","subtype":"init"}\n{"type":"result","subtype":"success","total_cost_usd":1.25,"num_turns":3}\n',
         "not json\n",  # a session that died before its result event
@@ -56,7 +60,7 @@ def test_run_agent_reads_what_the_session_cost_and_adds_it_to_the_processs_total
 
     costs = [agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp").cost_usd for _ in range(4)]
 
-    assert costs == [1.25, 0.0, 0.0, 0.5]
+    assert costs == [1.25, None, None, 0.5]
     assert agent_runtime.spent_usd() - before == 1.75
 
 
@@ -163,13 +167,79 @@ def test_run_agent_warns_when_evidence_cannot_be_written(tmp_path, monkeypatch, 
     assert result.profile == "conflict_resolve_edit_only"
 
 
-def test_only_an_agent_fix_session_is_kept_with_its_evidence(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: ("the event stream", "", 0))
+def test_evidence_names_its_run_and_keeps_a_stream_that_cannot_hold_a_credential(tmp_path, monkeypatch) -> None:
+    """A session's evidence says which workflow run it was and which agent commit, so it can be found again.
+
+    Its event stream is kept only when the session could read no further
+    than its tree, or had no tools: evidence goes to a public artifact.
+    """
+    stream = '{"type":"result","total_cost_usd":0.25}\n'
+    calls: list[dict] = []
+
+    def fake_run_claude_code(prompt, **kwargs):
+        calls.append({"prompt": prompt, **kwargs})
+        return stream, "", 0
+
+    monkeypatch.setattr(agent_runtime, "run_claude_code", fake_run_claude_code)
     monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "")
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
+    for name, value in {
+        "GITHUB_REPOSITORY": "valkey-io/valkey-ci-agent", "GITHUB_WORKFLOW": "Release Notes Cut",
+        "GITHUB_JOB": "cut", "GITHUB_RUN_ID": "47179739608", "GITHUB_RUN_ATTEMPT": "2",
+    }.items():
+        monkeypatch.setenv(name, value)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
-    agent_runtime.run_agent("agent_fix_review", "review", cwd=str(tmp_path), evidence_dir=tmp_path / "fix")
-    agent_runtime.run_agent("conflict_resolve_edit_only", "resolve", cwd=str(tmp_path), evidence_dir=tmp_path / "other")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "resolve", cwd=str(tmp_path), evidence_dir=tmp_path)
+    agent_runtime.run_agent("agent_fix_review", "review", cwd=str(tmp_path), evidence_dir=tmp_path)
+    answer = agent_runtime.run_prompt(
+        "write the notes", task="release_notes_write", cwd=str(tmp_path), model=None, effort="high",
+        allowed_tools="", evidence_dir=tmp_path,
+    )
 
-    kept = list((tmp_path / "fix").glob("*.stream.jsonl"))
-    assert [path.read_text(encoding="utf-8") for path in kept] == ["the event stream"]
-    assert not list((tmp_path / "other").glob("*.stream.jsonl"))
+    assert answer == (stream, "", 0)
+    # A prompt-only session's options reach the CLI as they were given.
+    assert calls[2] == {
+        "prompt": "write the notes", "cwd": str(tmp_path), "model": None, "effort": "high", "allowed_tools": "",
+    }
+    records = {
+        json.loads(path.read_text(encoding="utf-8"))["result"].get("task")
+        or json.loads(path.read_text(encoding="utf-8"))["profile"]["name"]: path
+        for path in tmp_path.glob("*.json")
+    }
+    assert set(records) == {"conflict_resolve_edit_only", "agent_fix_review", "release_notes_write"}
+    for path in records.values():
+        record = json.loads(path.read_text(encoding="utf-8"))
+        assert record["run"] == {
+            "repository": "valkey-io/valkey-ci-agent", "workflow": "Release Notes Cut", "job": "cut",
+            "run_id": "47179739608", "run_attempt": "2", "agent_commit": commit,
+        }
+        assert record["result"]["cost_usd"] == 0.25
+    # A session with Bash in the job's own account keeps only its record.
+    assert not records["conflict_resolve_edit_only"].with_suffix(agent_runtime.SESSION_SUFFIX).exists()
+    for task in ("agent_fix_review", "release_notes_write"):
+        assert records[task].with_suffix(agent_runtime.SESSION_SUFFIX).read_text(encoding="utf-8") == stream
+    written = json.loads(records["release_notes_write"].read_text(encoding="utf-8"))
+    assert written["profile"] is None
+    assert written["result"]["model"] == "fable" and written["result"]["allowed_tools"] == ""
+
+
+def test_the_learning_reflection_can_only_read_and_only_where_it_is_started() -> None:
+    """It reads committers' comments, which may ask for anything: it can read and search, nothing else."""
+    profile = agent_runtime.AGENT_PROFILES["learning_reflect_readonly"]
+
+    assert profile.allowed_tools == "Read,Grep"
+    assert profile.writes_allowed is False and profile.confined is True
+    assert set(profile.disallowed_tools.split(",")) >= {"Bash", "Glob", "Edit", "MultiEdit", "Write"}
+
+
+def test_the_learning_fix_cannot_run_anything_and_runs_as_the_isolated_account() -> None:
+    """It changes the agent's own code from committers' comments; code runs the checks, not the session."""
+    edit = agent_runtime.AGENT_PROFILES["learning_fix_edit"]
+    review = agent_runtime.AGENT_PROFILES["learning_fix_review"]
+
+    assert edit.writes_allowed is True and review.writes_allowed is False
+    assert set(review.disallowed_tools.split(",")) >= {"Bash", "Glob", "Edit", "MultiEdit", "Write"}
+    for profile in (edit, review):
+        assert "Bash" not in profile.allowed_tools and "Bash" in profile.disallowed_tools
+        assert profile.confined is True and profile.isolated is True

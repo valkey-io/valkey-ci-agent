@@ -20,11 +20,10 @@ from scripts.common.proc import filter_env
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CLAUDE_MODEL = "fable"
-_DEFAULT_BEDROCK_FABLE_MODEL = "us.anthropic.claude-fable-5-2"
-_DEFAULT_BEDROCK_OPUS_MODEL = "us.anthropic.claude-opus-4-8"
+# The Bedrock inference profiles Claude Code's ``fable`` and ``opus`` aliases resolve to.
+_BEDROCK_FABLE_MODEL = "us.anthropic.claude-fable-5-2"
+_BEDROCK_OPUS_MODEL = "us.anthropic.claude-opus-4-8"
 _CLAUDE_MODEL_ENV = "CI_AGENT_CLAUDE_MODEL"
-_BEDROCK_FABLE_MODEL_ENV = "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL"
-_BEDROCK_OPUS_MODEL_ENV = "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL"
 _DEFAULT_TIMEOUT_SECONDS = 60 * 60
 _PASSTHROUGH_ENV_VARS = {
     "PATH",
@@ -95,8 +94,8 @@ def run_claude_code(
     # it can capture the resolved value in the audit record - the two
     # calls are idempotent by design (override wins each time).
     resolved_model = _resolve_claude_model(model)
-    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _resolve_bedrock_fable_model()
-    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _resolve_bedrock_opus_model()
+    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _BEDROCK_FABLE_MODEL
+    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _BEDROCK_OPUS_MODEL
     if "AWS_REGION" not in env and "AWS_DEFAULT_REGION" not in env:
         env["AWS_REGION"] = "us-east-1"
     elif "AWS_REGION" not in env and "AWS_DEFAULT_REGION" in env:
@@ -282,8 +281,8 @@ def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str,
     allowed = set(env_allowlist or DEFAULT_CLAUDE_ENV_ALLOWLIST)
     env = filter_env(tuple(allowed))
     env["CLAUDE_CODE_USE_BEDROCK"] = "1"
-    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _resolve_bedrock_fable_model()
-    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _resolve_bedrock_opus_model()
+    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _BEDROCK_FABLE_MODEL
+    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _BEDROCK_OPUS_MODEL
     return env
 
 
@@ -293,22 +292,6 @@ def _resolve_claude_model(model: str | None) -> str | None:
     if override:
         return override
     return model or _DEFAULT_CLAUDE_MODEL
-
-
-def _resolve_bedrock_fable_model() -> str:
-    """Resolve the Bedrock Fable model/inference profile used by Claude Code."""
-    return (
-        os.environ.get(_BEDROCK_FABLE_MODEL_ENV, "").strip()
-        or _DEFAULT_BEDROCK_FABLE_MODEL
-    )
-
-
-def _resolve_bedrock_opus_model() -> str:
-    """Resolve the Bedrock Opus model/inference profile used by Claude Code."""
-    return (
-        os.environ.get(_BEDROCK_OPUS_MODEL_ENV, "").strip()
-        or _DEFAULT_BEDROCK_OPUS_MODEL
-    )
 
 
 def _default_disallowed_tools(allowed_tools: str) -> str:

@@ -265,7 +265,7 @@ jobs:
           name: backport-poll-agent-evidence-${{ github.run_id }}-${{ matrix.repo_slug }}-${{ matrix.branch }}
           path: agent-evidence
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 90
 
       - name: Report polling failure
         if: always() && steps.poll.outputs.had_error == 'true'

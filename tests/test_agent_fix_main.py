@@ -269,3 +269,13 @@ def test_a_revisions_result_is_answered_in_its_threads_and_on_the_pull_request(w
     # The report is up before the threads are answered, as on the review front door.
     assert wired.posted == [("valkey-io/valkey", 42, "report True")] and wired.reacted == [(7, ResultKind.PUSHED)]
     assert order == ["answered True"]
+
+
+def test_an_answer_to_a_command_ends_with_its_marker() -> None:
+    issue = MagicMock()
+    client = MagicMock()
+    client.get_repo.return_value.get_issue.return_value = issue
+
+    main_mod._post_comment(client, "valkey-io/valkey", 5437, "Pushed a fix.")
+
+    issue.create_comment.assert_called_once_with("Pushed a fix.\n\n<!-- valkey-ci-agent:ci-fix-command -->")

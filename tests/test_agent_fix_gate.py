@@ -155,7 +155,7 @@ def test_parse_command_rejects_a_word_that_only_starts_like_address() -> None:
     assert parse_command("@valkeyrie-ops addressed it") is None
 
 
-def test_authorization_is_active_membership_or_explicit_allowlist(monkeypatch) -> None:
+def test_authorization_is_active_membership_or_a_forks_allowlist(monkeypatch) -> None:
     assert is_authorized(_membership_gh("active"), "valkey-io", "contributors", "alice")
     assert not is_authorized(_membership_gh("pending"), "valkey-io", "contributors", "alice")
     missing = _membership_gh()
@@ -163,8 +163,13 @@ def test_authorization_is_active_membership_or_explicit_allowlist(monkeypatch) -
         GithubException(404, "Not Found", None)
     )
     assert not is_authorized(missing, "valkey-io", "contributors", "mallory", retries=1)
-    monkeypatch.setenv("AGENT_FIX_AUTH_ALLOWLIST", "alice")
-    assert is_authorized(MagicMock(), "valkey-io", "contributors", "alice")
+    # A fork that cannot read the team authorizes from the environment; under valkey-io nothing does.
+    monkeypatch.setenv("AGENT_FIX_AUTH_ALLOWLIST", "alice, mallory")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "someone/valkey-ci-agent")
+    assert is_authorized(missing, "valkey-io", "contributors", "mallory", retries=1)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "valkey-io/valkey-ci-agent")
+    assert not is_authorized(missing, "valkey-io", "contributors", "mallory", retries=1)
+    assert is_authorized(_membership_gh("active"), "valkey-io", "contributors", "alice")
 
 
 def test_a_membership_read_error_fails_closed_unless_the_caller_asks_to_see_it() -> None:

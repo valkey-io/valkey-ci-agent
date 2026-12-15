@@ -13,6 +13,7 @@ from typing import Any
 from github import Auth, Github
 
 from scripts.agent_fix.gate import is_authorized
+from scripts.agent_fix.policy import AUTH_TEAM, ORG
 from scripts.ai.runtime import AgentRunResult, run_agent
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.git_auth import GitAuth, github_https_url
@@ -114,7 +115,7 @@ def load_batch(
             auth_cache[login] = (
                 authorize(login)
                 if authorize is not None
-                else is_authorized(gh, "valkey-io", "contributors", login)
+                else is_authorized(gh, ORG, AUTH_TEAM, login)
             )
         return auth_cache[login]
 

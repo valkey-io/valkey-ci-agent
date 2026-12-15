@@ -67,6 +67,7 @@ jobs:
     env:
       AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
       CLAUDE_CODE_USE_BEDROCK: "1"
+      CI_AGENT_EVIDENCE_DIR: agent-evidence
       TARGET_REPO: ${{ matrix.repo }}
       MERGE_DATE: ${{ inputs.date || '' }}
       MERGE_DAYS: ${{ inputs.days || '7' }}
@@ -171,3 +172,12 @@ jobs:
           path: backport-eligibility-result.json
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Upload agent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backport-eligibility-agent-evidence-${{ github.run_id }}-${{ steps.target.outputs.owner }}-${{ steps.target.outputs.name }}
+          path: agent-evidence
+          if-no-files-found: ignore
+          retention-days: 90
