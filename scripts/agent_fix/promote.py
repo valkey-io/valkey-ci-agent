@@ -144,14 +144,11 @@ _SMALL_WORDS = frozenset({"of", "and", "at", "the", "for", "de", "van", "von", "
 _REMOVED = "(line removed)"
 _SECTION_REMOVED = "(section removed)"
 _ADDRESS_REMOVED = "(address removed)"
-# What is not a word of a name on its line: the mark where a mail address was, what stands in brackets after a word
-# ("Jane Roe (she/her)", not "(Jane Roe)"), and every mark a name is not written with. A dash between words is one
-# ("Jane Roe - Acme Security"), a dash inside a word is not ("Jane-Roe").
-_NOT_A_WORD_RE = re.compile(
-    rf"{re.escape(_ADDRESS_REMOVED)}"
-    r"|(?<=[\w.)\]])[ \t]*(?:\([^()]*\)|\[[^\[\]]*\])"
-    r"|[^\w\s.'’-]|\B-|-\B"
-)
+# What is not a word of a name on its line: the mark where a mail address was and what stands in brackets after a
+# word ("Jane Roe (she/her)", not "(Jane Roe)"), and every mark a name is not written with. A dash between words is
+# one ("Jane Roe - Acme Security"), a dash inside a word is not ("Jane-Roe").
+_ASIDE_RE = re.compile(rf"{re.escape(_ADDRESS_REMOVED)}|(?<=[\w.)\]])[ \t]*(?:\([^()]*\)|\[[^\[\]]*\])")
+_MARK_RE = re.compile(r"[^\w\s.'’-]|\B-|-\B")
 # The day is counted over this much: the daily run starts late by a different amount each day, and
 # yesterday's reports must not count against a run that started a little earlier than yesterday's.
 _DAY = timedelta(hours=20)
@@ -244,25 +241,10 @@ def waiting(report: Any, now: datetime) -> str:
     return ""
 
 
-def _is_name(line: str) -> bool:
-    """Whether ``line``, under a sign-off, is a name or where its writer works, and not the report's own text.
-
-    One word, or words that each start with a capital and are not all in
-    capitals ("Jane Roe", "Senior Engineer, Acme Inc.", "IBM Research"),
-    with initials and the small words between them; letters that have no
-    case are a name too. Only the words of the line are read
-    (:data:`_NOT_A_WORD_RE`): "Jane Roe (she/her)", "Jane Roe @ Acme
-    Security" and "@janeroe42" are names, and so is a line that was only
-    an address. A sentence and a command are not: "Run it twice.",
-    ``make test``, ``DEBUG RELOAD``.
-    """
-    words = _NOT_A_WORD_RE.sub(" ", line).split()
-    if not words and _ADDRESS_REMOVED in line:
-        return True
-    if not words or len(words) > 8 or words[0] in _SMALL_WORDS:
+def _capitalised(words: list[str]) -> bool:
+    """Whether ``words`` each start with a capital and are not all in capitals, the small words between them aside."""
+    if len(words) > 8 or words[0] in _SMALL_WORDS:
         return False
-    if len(words) == 1:
-        return any(letter.isalnum() for letter in words[0])
     capitals = 0
     for word in words:
         if word in _SMALL_WORDS:
@@ -272,6 +254,31 @@ def _is_name(line: str) -> bool:
             return False
         capitals += letters.isupper() and len(letters) > 2
     return capitals < len(words)
+
+
+def _is_name(line: str) -> bool:
+    """Whether ``line``, under a sign-off, is a name or where its writer works, and not the report's own text.
+
+    One word, or words that each start with a capital and are not all in
+    capitals ("Jane Roe", "Senior Engineer, Acme Inc.", "IBM Research"),
+    with initials and the small words between them; letters that have no
+    case are a name too. Only the words of the line are read
+    (:data:`_MARK_RE`): "Jane Roe (she/her)", "Jane Roe @ Acme Security"
+    and "@janeroe42" are names, and so is a line that was only an address.
+    Two such words or more before a mark are a name whatever follows it
+    ("Jane Roe - she/her", "Jane Roe, security researcher"), unless one is
+    a command's: ``SET Foo "bar"``. A sentence and a command are not a
+    name: "Run it twice.", ``make test``, ``DEBUG RELOAD``.
+    """
+    parts = [part.split() for part in _MARK_RE.split(_ASIDE_RE.sub(" ", line)) if part.strip()]
+    words = [word for part in parts for word in part]
+    if not words:
+        return _ADDRESS_REMOVED in line
+    if len(words) == 1:
+        return words[0] not in _SMALL_WORDS and any(letter.isalnum() for letter in words[0])
+    first = parts[0]
+    named = len(parts) > 1 and len(first) > 1 and not any(word.isupper() and len(word) > 2 for word in first)
+    return _capitalised(words) or (named and _capitalised(first))
 
 
 def _unsigned(match: re.Match[str]) -> str:

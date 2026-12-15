@@ -677,6 +677,10 @@ def test_only_a_line_of_thanks_to_someone_is_taken_out():
     ("Thanks,\nJane Roe [Acme Security]\n", "(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe : Acme Security\n", "(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe · Acme Security\n", "(line removed)\n(line removed)"),
+    # A name of two words with anything after a mark.
+    ("Thanks,\nJane Roe - she/her\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe, security researcher at Acme\n", "(line removed)\n(line removed)"),
+    ("Thanks,\n**J. Roe** | she/her\n", "(line removed)\n(line removed)"),
     # A name that is all there is in its brackets, and a handle.
     ("Thanks,\n(Jane Roe)\n", "(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe\n@jane_roe42\n", "(line removed)\n(line removed)\n(line removed)"),
@@ -687,6 +691,8 @@ def test_only_a_line_of_thanks_to_someone_is_taken_out():
     ("Thanks,\nmake -j test\n", "(line removed)\nmake -j test"),
     ("Thanks,\nRun (it) twice - then wait.\n", "(line removed)\nRun (it) twice - then wait."),
     ("Thanks,\n(gdb) bt\n", "(line removed)\n(gdb) bt"),
+    ("Thanks,\nSET Foo \"bar\"\n", "(line removed)\nSET Foo \"bar\""),
+    ("Thanks,\nRun it, then wait.\n", "(line removed)\nRun it, then wait."),
     ("Thanks,\n./runtest --single unit/foo\n", "(line removed)\n./runtest --single unit/foo"),
     ("Thanks,\n...\n", "(line removed)\n..."),
 ])
