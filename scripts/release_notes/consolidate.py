@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.runtime import run_prompt
 from scripts.common.ai_output import extract_json_object
 from scripts.release_notes import projects
 from scripts.release_notes import release_format as rn
@@ -206,7 +206,7 @@ def _parse_output(
 def consolidate_release_notes(
     notes_text: str, *, version: str, stage: str, urgency: str, date: str,
     profile: projects.ProjectProfile, repo_dir: str,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
 ) -> ConsolidationResult | None:
     """Replace this version's RC sections with its consolidated final section.
 
@@ -273,7 +273,7 @@ def consolidate_release_notes(
         )
         for attempt in range(2):
             stdout, _stderr, code = run_fn(
-                prompt, cwd=repo_dir, model=None, effort="high", allowed_tools="",
+                prompt, task="release_notes_consolidate", cwd=repo_dir, model=None, effort="high", allowed_tools="",
                 disallowed_tools="Read,Grep,Glob,Bash,Write,Edit",
             )
             if code != 0:

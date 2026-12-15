@@ -39,8 +39,6 @@ def test_defaults_are_safe_and_settings_are_frozen() -> None:
 @pytest.mark.parametrize(
     ("name", "raw", "field", "expected"),
     [
-        ("CVE_SCAN_VERSIONS_URL", "https://example.com/v.json", "versions_url", "https://example.com/v.json"),
-        ("CVE_SCAN_REPOSITORY", "ghcr.io/valkey-io/valkey", "repository", "ghcr.io/valkey-io/valkey"),
         ("CVE_SCAN_IMAGES", "img:1, img:2 ,img:3", "images", ["img:1", "img:2", "img:3"]),
         ("CVE_SCAN_IMAGES", "  ,  , ", "images", []),
     ],
@@ -56,16 +54,14 @@ def test_overrides(
     assert getattr(load_settings(), field) == expected
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [(value, True) for value in ("1", "true", "yes", "on", "True", "YES", "TRUE", "ON")]
-    + [(value, False) for value in ("0", "false", "no", "off", "False", "NO", "OFF", "")],
-)
-def test_include_unstable_aliases(
-    monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool
-) -> None:
-    monkeypatch.setenv("CVE_SCAN_INCLUDE_UNSTABLE", raw)
-    assert load_settings().include_unstable is expected
+def test_what_is_scanned_is_not_an_environment_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CVE_SCAN_VERSIONS_URL", "https://example.com/v.json")
+    monkeypatch.setenv("CVE_SCAN_REPOSITORY", "ghcr.io/valkey-io/valkey")
+    monkeypatch.setenv("CVE_SCAN_INCLUDE_UNSTABLE", "true")
+    settings = load_settings()
+    assert settings.versions_url.endswith("/valkey-container/mainline/versions.json")
+    assert settings.repository == "valkey/valkey"
+    assert settings.include_unstable is False
 
 
 @pytest.mark.parametrize("raw", ["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL", "critical"])
@@ -78,7 +74,6 @@ def test_severity_levels(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
     ("name", "raw", "message"),
     [
         ("CVE_SCAN_SEVERITY_THRESHOLD", "APOCALYPTIC", "Invalid CVE_SCAN_SEVERITY_THRESHOLD"),
-        ("CVE_SCAN_INCLUDE_UNSTABLE", "treu", "Invalid CVE_SCAN_INCLUDE_UNSTABLE"),
         ("CVE_SCAN_PLATFORMS", "", "at least one non-empty platform"),
         ("CVE_SCAN_PLATFORMS", "  ,  , ", "at least one non-empty platform"),
     ],

@@ -18,7 +18,7 @@ import logging
 import re
 from typing import Callable, Sequence
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.runtime import run_prompt
 from scripts.common.ai_output import extract_json_object
 from scripts.release_notes.ai_inputs import (
     PRDiffCollector,
@@ -354,7 +354,7 @@ def triage(
     already_noted: Sequence[int] = (),
     released_pr_numbers: frozenset[int] = frozenset(),
     timeout: int = 3600,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     diff_collector: PRDiffCollector | None = None,
     project_description: str,
 ) -> TriageResult:
@@ -393,6 +393,7 @@ def triage(
         )
         stdout, stderr, code = run_fn(
             prompt,
+            task="release_notes_triage",
             cwd=repo_dir,
             timeout=timeout,
             model=None,  # let CI_AGENT_CLAUDE_MODEL env override win

@@ -58,8 +58,6 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
 
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
-    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", raising=False)
-    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", raising=False)
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
 
     with caplog.at_level(logging.INFO, logger="scripts.ai.claude_code"):
@@ -221,7 +219,7 @@ def test_run_claude_code_respects_explicit_empty_disallowed_tools(monkeypatch):
     assert "--disallowedTools" not in captured["cmd"]
 
 
-def test_run_claude_code_honors_model_env_overrides(monkeypatch):
+def test_run_claude_code_honors_the_model_alias_override_only(monkeypatch):
     captured = {}
 
     def fake_popen(cmd, **kwargs):
@@ -232,26 +230,17 @@ def test_run_claude_code_honors_model_env_overrides(monkeypatch):
         )
 
     monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", "custom-opus")
-    monkeypatch.setenv(
-        "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL",
-        "global.anthropic.claude-fable-5-2",
-    )
-    monkeypatch.setenv(
-        "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL",
-        "global.anthropic.claude-opus-4-7",
-    )
+    # The inference profiles behind the aliases are constants: no environment variable moves them.
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", "global.anthropic.claude-fable-5-2")
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", "global.anthropic.claude-opus-4-7")
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
 
     stdout, stderr, rc = claude_code.run_claude_code("prompt", model="ignored")
 
     assert (stdout, stderr, rc) == ('{"type":"result","result":"ok"}\n', "", 0)
     assert captured["cmd"][captured["cmd"].index("--model") + 1] == "custom-opus"
-    assert captured["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == (
-        "global.anthropic.claude-fable-5-2"
-    )
-    assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == (
-        "global.anthropic.claude-opus-4-7"
-    )
+    assert captured["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "us.anthropic.claude-fable-5-2"
+    assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "us.anthropic.claude-opus-4-8"
 
 
 def test_run_claude_code_reports_timeout(monkeypatch):
@@ -418,12 +407,6 @@ def test_an_uncapped_run_passes_no_turn_limit(monkeypatch):
 @pytest.mark.parametrize(("env", "trailer"), [
     ({}, "Assisted-by: valkeyrie-ops:claude-fable-5-2"),
     ({"CI_AGENT_CLAUDE_MODEL": "opus"}, "Assisted-by: valkeyrie-ops:claude-opus-4-8"),
-    # Whatever region the profile routes through, the model is written the one way.
-    ({"CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL": "global.anthropic.claude-fable-5-2"},
-     "Assisted-by: valkeyrie-ops:claude-fable-5-2"),
-    # An application profile's ARN names no model, and holds an account's number: the alias stands for it.
-    ({"CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/x"},
-     "Assisted-by: valkeyrie-ops:fable"),
     # The variable may hold a model, a profile or an alias this module sets no model for; never an ARN's text.
     ({"CI_AGENT_CLAUDE_MODEL": "us.anthropic.claude-opus-4-8"}, "Assisted-by: valkeyrie-ops:claude-opus-4-8"),
     ({"CI_AGENT_CLAUDE_MODEL": "sonnet"}, "Assisted-by: valkeyrie-ops:sonnet"),
@@ -431,8 +414,7 @@ def test_an_uncapped_run_passes_no_turn_limit(monkeypatch):
      "Assisted-by: valkeyrie-ops:claude"),
 ])
 def test_a_sessions_commit_names_the_app_and_the_model_sessions_are_set_to_run(monkeypatch, env, trailer):
-    for name in ("CI_AGENT_CLAUDE_MODEL", "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 

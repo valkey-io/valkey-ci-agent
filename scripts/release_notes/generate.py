@@ -13,7 +13,7 @@ import re
 from dataclasses import replace
 from typing import Callable, Sequence
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.runtime import run_prompt
 from scripts.common.ai_output import extract_json_object
 from scripts.release_notes.ai_inputs import (
     PRDiffCollector,
@@ -473,7 +473,7 @@ def generate(
     repo_dir: str,
     categories: Sequence[str],
     timeout: int = 3600,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     diff_collector: PRDiffCollector | None = None,
     patch_release: bool = False,
     project_description: str,
@@ -506,6 +506,7 @@ def generate(
         )
         stdout, stderr, code = run_fn(
             prompt,
+            task="release_notes_write",
             cwd=repo_dir,
             timeout=timeout,
             model=None,  # let CI_AGENT_CLAUDE_MODEL env override win
@@ -558,6 +559,7 @@ def generate(
             )
             retry_stdout, _retry_stderr, _retry_code = run_fn(
                 retry_prompt,
+                task="release_notes_write",
                 cwd=repo_dir,
                 timeout=timeout,
                 model=None,

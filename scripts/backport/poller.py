@@ -1,8 +1,8 @@
 """Poll release branches and run a backport sweep when no sweep PR is open.
 
-The daily sweep tops a rolling backport PR up to ``--max-candidates`` validated
-cherry-picks, then waits for the next cron tick. When that PR merges, the next
-batch of board candidates is not picked up until the following day.
+The daily sweep tops a rolling backport PR up with every validated cherry-pick
+the board lists, then waits for the next cron tick. When that PR merges, the
+next batch of board candidates is not picked up until the following day.
 
 This poller closes that gap without per-branch workflow files or cross-repo
 dispatch. For each registered ``{repo, branch}`` it applies one rule:
@@ -53,13 +53,10 @@ def poll_branch(
     repo_entry: "RepoEntry",
     branch_entry: "BranchEntry",
     github_token: str,
-    max_candidates: int = 2,
+    max_candidates: int = 0,
     dry_run: bool = False,
 ) -> dict:
     """Run a sweep for one branch unless an open sweep PR already exists.
-
-    ``max_candidates`` defaults to 2 to match the daily sweep's effective cap,
-    not ``run_backport_sweep``'s own default of 5.
 
     When ``dry_run`` is set, the open-PR check still runs but a branch with no
     open PR reports ``would-sweep`` instead of sweeping. This previews the
@@ -161,8 +158,8 @@ def main() -> None:
     parser.add_argument(
         "--max-candidates",
         type=nonnegative_int,
-        default=2,
-        help="Cap the number of applied cherry-picks per branch (0 = unlimited)",
+        default=0,
+        help="Apply at most this many cherry-picks per branch (0 = every validated candidate)",
     )
     parser.add_argument(
         "--dry-run",

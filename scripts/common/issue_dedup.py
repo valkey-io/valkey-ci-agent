@@ -64,6 +64,7 @@ class IssueDedupPublisher:
         marker_namespace: str,
         closed_lookback: timedelta | None = None,
         filter_label: str | None = None,
+        creator: str | None = None,
     ) -> None:
         """`marker_namespace` should be a stable workflow-scoped string,
         e.g. ``"valkey-ci-agent:fuzzer-issue"``. It appears literally in
@@ -77,11 +78,16 @@ class IssueDedupPublisher:
         only issues carrying that label, reducing data volume on repos with
         many open issues. Pass the same label that `render()` attaches to
         new issues.
+
+        `creator`, when set, is the login whose issues alone are matched:
+        pass the publisher's own, so that an issue anyone else opens with a
+        copied marker is not taken for one of its own and updated.
         """
         self._gh = github_client
         self._ns = marker_namespace
         self._closed_lookback = closed_lookback
         self._filter_label = filter_label
+        self._creator = creator
         self._open_issues: dict[str, list[Any]] = {}
         self._recently_closed: dict[str, list[Any]] = {}
 
@@ -235,6 +241,8 @@ class IssueDedupPublisher:
             kwargs: dict[str, Any] = {"state": "open"}
             if self._filter_label is not None:
                 kwargs["labels"] = [self._filter_label]
+            if self._creator is not None:
+                kwargs["creator"] = self._creator
             issues = retry_github_call(
                 lambda: list(repo.get_issues(**kwargs)),
                 retries=2, description="list open issues",
@@ -258,6 +266,8 @@ class IssueDedupPublisher:
             kwargs: dict[str, Any] = {"state": "closed", "since": cutoff}
             if self._filter_label is not None:
                 kwargs["labels"] = [self._filter_label]
+            if self._creator is not None:
+                kwargs["creator"] = self._creator
             issues = retry_github_call(
                 lambda: list(repo.get_issues(**kwargs)),
                 retries=2, description="list recently closed issues",

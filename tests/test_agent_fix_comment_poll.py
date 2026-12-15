@@ -373,7 +373,8 @@ def test_a_review_pass_that_fails_does_not_fail_the_pass_after_the_commands_were
     monkeypatch.setenv("AGENT_FIX_POLL_APP_SLUG", "valkeyrie-ops")
     monkeypatch.delenv("AGENT_FIX_POLL_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("AGENT_FIX_POLL_DURATION_SECONDS", raising=False)
-    monkeypatch.setattr(comment_poll, "Github", lambda **_kwargs: MagicMock())
+    clients: list[dict] = []
+    monkeypatch.setattr(comment_poll, "Github", lambda **kwargs: clients.append(kwargs) or MagicMock())
     monkeypatch.setattr(comment_poll, "GitHubGraphQLClient", lambda _token: MagicMock())
     monkeypatch.setattr(comment_poll, "poll_once", lambda *_args, **_kwargs: 2)
 
@@ -387,3 +388,5 @@ def test_a_review_pass_that_fails_does_not_fail_the_pass_after_the_commands_were
 
     assert "The review pass failed after the commands were dispatched: GitHub is down" in caplog.text
     assert "2 fix(es) dispatched across 1 pass(es)" in caplog.text
+    # The agent client reads the review workflow's runs 100 a page, so that 1,000 of them end on page 10.
+    assert [kwargs.get("per_page") for kwargs in clients] == [None, 100]
