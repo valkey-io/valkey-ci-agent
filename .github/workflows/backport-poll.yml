@@ -21,10 +21,10 @@ on:
         type: string
         default: ""
       max_candidates:
-        description: "Cap successfully applied cherry-picks per branch (0 = unlimited)"
+        description: "Apply at most this many cherry-picks per branch (0 = every validated candidate)"
         required: false
         type: string
-        default: "2"
+        default: "0"
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -87,7 +87,7 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
       CLAUDE_CODE_USE_BEDROCK: "1"
       CI_AGENT_EVIDENCE_DIR: agent-evidence
-      MAX_CANDIDATES: ${{ inputs.max_candidates || '2' }}
+      MAX_CANDIDATES: ${{ inputs.max_candidates || '0' }}
       POLL_INTERVAL_SECONDS: ${{ github.event_name == 'schedule' && '1800' || '0' }}
       POLL_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '3300' || '0' }}
     permissions:
