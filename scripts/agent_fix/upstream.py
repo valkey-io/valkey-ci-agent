@@ -7,11 +7,9 @@ it cannot host a fix), makes the same fix for it
 (``engine.prepare_upstream``), and :func:`publish` opens it as a pull request
 into the default branch. The sweep PR is told to backport it
 once it merges. There is one such pull request a failing test, whichever
-release branches fail it, and at most ``MAX_OPEN`` of the bot's pull requests
-into the default branch are open at once (``MAX_OPEN_ENV`` sets another
-number). A fix for a test the default
-branch does not have, or that the agent finds the default branch does not
-need, is the release branch's own, and goes to its CI-sweep PR as before.
+release branches fail it. A fix for a test the default branch does not have,
+or that the agent finds the default branch does not need, is the release
+branch's own, and goes to its CI-sweep PR as before.
 """
 
 from __future__ import annotations
@@ -36,7 +34,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX, number_from_env
+from scripts.agent_fix.policy import FIX_BRANCH_PREFIX
 from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push_candidate
 from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.common.github_client import retry_github_call
@@ -48,9 +46,7 @@ BRANCH_PREFIX = f"{FIX_BRANCH_PREFIX}upstream/"
 # Where these branches were before the package was renamed. A pull request
 # from there still answers for its test: open, merged or turned down.
 _EARLIER_BRANCH_PREFIX = "agent/ci-fix/upstream/"
-MAX_OPEN = 3
-MAX_OPEN_ENV = "AGENT_FIX_UPSTREAM_MAX_OPEN_PRS"
-# Whose pull requests into the default branch count against ``MAX_OPEN``.
+# Whose pull requests ``bot_pulls`` lists.
 BOT_LOGIN = f"{APP_LOGIN}[bot]"
 
 # Open pull requests the fix agent is shown, and how much of each diff.
@@ -72,7 +68,7 @@ def _author_query(bot_login: str) -> str:
 _PULLS_QUERY = """
 query($search: String!, $after: String) {
   search(query: $search, type: ISSUE, first: 100, after: $after) {
-    nodes { ... on PullRequest { number headRefName closedAt merged } }
+    nodes { ... on PullRequest { number headRefName } }
     pageInfo { hasNextPage endCursor }
   }
 }
@@ -82,25 +78,24 @@ _MAX_SEARCH_PAGES = 10
 
 
 def bot_pulls(
-    repo: Any, bot_login: str, branch: str, state: str, *, enough: Callable[[list[dict[str, Any]]], bool] | None = None,
+    repo: Any, bot_login: str, branch: str, *, enough: Callable[[list[dict[str, Any]]], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """``bot_login``'s ``state`` pull requests into ``branch``, the most recently updated first.
+    """``bot_login``'s open pull requests into ``branch``, the most recently updated first.
 
-    Each with its number, the branch it is from (``headRefName``), when it
-    was closed and whether it merged. The search is for the bot's own, so
-    other people's pull requests, however many, push none of them out. The
-    bot's own kinds share it, though: with ``enough``, pages are read until
-    it says the pull requests so far are enough (or ``_MAX_SEARCH_PAGES``
-    are read); without it, the first page.
+    Each with its number and the branch it is from (``headRefName``). The
+    search is for the bot's own, so other people's pull requests, however
+    many, push none of them out. The bot's own kinds share it, though: with
+    ``enough``, pages are read until it says the pull requests so far are
+    enough (or ``_MAX_SEARCH_PAGES`` are read); without it, the first page.
     """
-    search = f"repo:{repo.full_name} is:pr is:{state} base:{branch} author:{_author_query(bot_login)} sort:updated-desc"
+    search = f"repo:{repo.full_name} is:pr is:open base:{branch} author:{_author_query(bot_login)} sort:updated-desc"
     pulls: list[dict[str, Any]] = []
     after = None
     for _page in range(_MAX_SEARCH_PAGES):
         _headers, answer = retry_github_call(
             lambda: repo.requester.graphql_query(_PULLS_QUERY, {"search": search, "after": after}),
             retries=2,
-            description=f"list the bot's {state} PRs into {branch}",
+            description=f"list the bot's open PRs into {branch}",
         )
         # Read as it is: an answer without them must not pass for the bot having none.
         found = answer["data"]["search"]
@@ -109,26 +104,6 @@ def bot_pulls(
             break
         after = found["pageInfo"]["endCursor"]
     return pulls
-
-
-def open_count(gh: Any, repo_full_name: str, branch: str) -> int:
-    """How many of the bot's pull requests into ``branch`` are open.
-
-    A labelled issue's change is not counted: those have a limit of their
-    own (``labelled.MAX_OPEN_PRS``), and would keep every fix here waiting.
-    """
-    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-    pulls = bot_pulls(repo, BOT_LOGIN, branch, "open")
-    return sum(1 for pull in pulls if not str(pull["headRefName"]).startswith(CHANGE_BRANCH_PREFIX))
-
-
-def max_open() -> int:
-    """The most of the bot's pull requests into the default branch that are open at once."""
-    return number_from_env(MAX_OPEN_ENV, MAX_OPEN)
-
-
-def cap_reached(gh: Any, repo_full_name: str, branch: str) -> bool:
-    return open_count(gh, repo_full_name, branch) >= max_open()
 
 
 # --- the open pull requests a fix is shown ----------------------------------
@@ -206,10 +181,6 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
             earlier = _pull_from(repo, f"{owner}:{name}")
             if earlier is not None:
                 return _earlier(task, candidate, earlier)
-        if cap_reached(gh, failure.repo_full_name, branch):
-            return FixResult(kind=ResultKind.FAILED, task=task, candidate=candidate, summary=(
-                f"{max_open()} of the bot's pull requests into {branch} are open: the fix waits for one of them."
-            ))
         _delete_branch(repo, head)
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         return FixResult(kind=ResultKind.FAILED, task=task, candidate=candidate,
