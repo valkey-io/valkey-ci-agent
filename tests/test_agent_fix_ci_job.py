@@ -637,6 +637,25 @@ def test_the_step_the_job_failed_in_is_tolerated_and_the_setup_goes_on(tmp_path)
     assert _drive(tmp_path, broken).returncode == 1
 
 
+def test_a_step_that_fails_after_the_one_the_job_failed_in_does_not_end_the_setup(tmp_path):
+    """8.0's 32-bit `make` failed upstream: the test modules cannot build without it, and the job never tried."""
+    spec = _spec(Step("make", "echo compiling\nfalse"), Step("testprep", "echo tcl"),
+                 Step("module api test setup", "echo modules\nexit 2"), Step("after", "echo after"), failed_step="make")
+
+    result = _drive(tmp_path, spec)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "compiling", "::warning::The job's step 'make' failed with exit status 1; the fix starts from that", "tcl",
+        "modules",
+        "::warning::The job's step 'module api test setup' failed with exit status 2 after 'make' did; the job never ran it",
+        "after",
+    ]
+    # Only once that step has failed here: with it passing, a later failure is the replay's own.
+    passing = _spec(Step("make", "true"), Step("module api test setup", "exit 2"), failed_step="make")
+    assert _drive(tmp_path, passing).returncode == 2
+
+
 @pytest.mark.parametrize(("shell", "passes"), [
     ("", True),  # bash -e: a failure inside a pipeline does not stop it
     ("bash", False),  # bash -o pipefail
