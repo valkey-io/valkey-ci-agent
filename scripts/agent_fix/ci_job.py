@@ -589,6 +589,7 @@ _DRIVER = r"""#!/bin/sh
 set -u
 if command -v bash >/dev/null 2>&1; then agent_fix_default="bash -e"; else agent_fix_default="sh -e"; fi
 agent_fix_steps="$(mktemp -d)"
+agent_fix_broken=""
 
 # agent_fix_load_env FILE: export each NAME=value line and NAME<<DELIMITER block of FILE.
 agent_fix_load_env() {
@@ -643,6 +644,10 @@ agent_fix_step() {
   if [ "${agent_fix_status}" -ne 0 ] && [ "${agent_fix_name}" = "${agent_fix_failed_step}" ]; then
     # The step the job failed in is the failure to fix: the fix is checked by running it again.
     echo "::warning::The job's step '${agent_fix_name}' failed with exit status ${agent_fix_status}; the fix starts from that"
+    agent_fix_broken=1
+  elif [ "${agent_fix_status}" -ne 0 ] && [ -n "${agent_fix_broken}" ]; then
+    # The job never ran a step after the one it failed in: this one wants what that one did not leave.
+    echo "::warning::The job's step '${agent_fix_name}' failed with exit status ${agent_fix_status} after '${agent_fix_failed_step}' did; the job never ran it"
   elif [ "${agent_fix_status}" -ne 0 ]; then
     echo "::error::The job's setup step '${agent_fix_name}' failed with exit status ${agent_fix_status}"
     exit "${agent_fix_status}"
@@ -662,7 +667,9 @@ def setup_script(spec: JobSpec) -> str:
 
     It stops at the first step that fails, naming it, except the step the
     job itself failed in (its ``make`` step, when that is not known): that
-    failure is what the fix is for.
+    failure is what the fix is for. Nor does it stop at a step that fails
+    after that one has: the job never ran it, and it fails for want of what
+    the failed step builds.
     """
     lines = [_DRIVER.replace("@TITLE@", f"The setup steps of {spec.name}.").rstrip("\n"), ""]
     lines += [f"agent_fix_failed_step={_quoted(spec.commands.failed_step or 'make')}"]
