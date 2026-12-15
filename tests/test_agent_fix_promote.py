@@ -671,12 +671,24 @@ def test_only_a_line_of_thanks_to_someone_is_taken_out():
     ("Thanks,\nJane Roe (Acme Security)\n", "(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe - Acme Security\n", "(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe | Acme Security\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe (she/her)\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe / Acme Security\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe @ Acme Security\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe [Acme Security]\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe : Acme Security\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe · Acme Security\n", "(line removed)\n(line removed)"),
+    # A name that is all there is in its brackets, and a handle.
+    ("Thanks,\n(Jane Roe)\n", "(line removed)\n(line removed)"),
+    ("Thanks,\nJane Roe\n@jane_roe42\n", "(line removed)\n(line removed)\n(line removed)"),
     ("Thanks,\nJane Roe\njane@acme.example\nAcme Security\n", "(line removed)\n(line removed)\n(line removed)\n(line removed)"),
     # A command under it is the report's own, and so is one under the name.
     ("Thanks,\nmake test\nDEBUG RELOAD\n", "(line removed)\nmake test\nDEBUG RELOAD"),
     ("Thanks,\nJane Roe\nDEBUG RELOAD\n", "(line removed)\n(line removed)\nDEBUG RELOAD"),
     ("Thanks,\nmake -j test\n", "(line removed)\nmake -j test"),
     ("Thanks,\nRun (it) twice - then wait.\n", "(line removed)\nRun (it) twice - then wait."),
+    ("Thanks,\n(gdb) bt\n", "(line removed)\n(gdb) bt"),
+    ("Thanks,\n./runtest --single unit/foo\n", "(line removed)\n./runtest --single unit/foo"),
+    ("Thanks,\n...\n", "(line removed)\n..."),
 ])
 def test_the_name_under_a_sign_off_is_taken_out_with_it(body, public):
     assert undefused(promote.public_text(body, _PRIVATE)).startswith(public + "\n\n---")

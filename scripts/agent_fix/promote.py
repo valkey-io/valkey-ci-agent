@@ -144,6 +144,14 @@ _SMALL_WORDS = frozenset({"of", "and", "at", "the", "for", "de", "van", "von", "
 _REMOVED = "(line removed)"
 _SECTION_REMOVED = "(section removed)"
 _ADDRESS_REMOVED = "(address removed)"
+# What is not a word of a name on its line: the mark where a mail address was, what stands in brackets after a word
+# ("Jane Roe (she/her)", not "(Jane Roe)"), and every mark a name is not written with. A dash between words is one
+# ("Jane Roe - Acme Security"), a dash inside a word is not ("Jane-Roe").
+_NOT_A_WORD_RE = re.compile(
+    rf"{re.escape(_ADDRESS_REMOVED)}"
+    r"|(?<=[\w.)\]])[ \t]*(?:\([^()]*\)|\[[^\[\]]*\])"
+    r"|[^\w\s.'’-]|\B-|-\B"
+)
 # The day is counted over this much: the daily run starts late by a different amount each day, and
 # yesterday's reports must not count against a run that started a little earlier than yesterday's.
 _DAY = timedelta(hours=20)
@@ -242,26 +250,28 @@ def _is_name(line: str) -> bool:
     One word, or words that each start with a capital and are not all in
     capitals ("Jane Roe", "Senior Engineer, Acme Inc.", "IBM Research"),
     with initials and the small words between them; letters that have no
-    case are a name too. What sets a name apart from the rest of its line
-    is not a word of it: the mark where a mail address was, brackets, a bar
-    and a dash ("Jane Roe - Acme Security", "Jane Roe (Acme Security)"),
-    and a line that was only an address counts. A sentence and a command
-    are not a name: "Run it twice.", ``make test``, ``DEBUG RELOAD``.
+    case are a name too. Only the words of the line are read
+    (:data:`_NOT_A_WORD_RE`): "Jane Roe (she/her)", "Jane Roe @ Acme
+    Security" and "@janeroe42" are names, and so is a line that was only
+    an address. A sentence and a command are not: "Run it twice.",
+    ``make test``, ``DEBUG RELOAD``.
     """
-    words = re.sub(rf"{re.escape(_ADDRESS_REMOVED)}|[,()<>|–—]|\B-|-\B", " ", line).split()
+    words = _NOT_A_WORD_RE.sub(" ", line).split()
     if not words and _ADDRESS_REMOVED in line:
         return True
     if not words or len(words) > 8 or words[0] in _SMALL_WORDS:
         return False
+    if len(words) == 1:
+        return any(letter.isalnum() for letter in words[0])
     capitals = 0
     for word in words:
         if word in _SMALL_WORDS:
             continue
         letters = word.strip(".").replace("'", "").replace("’", "").replace("-", "")
-        if not letters.isalpha() or (len(words) > 1 and letters.islower()):
+        if not letters.isalpha() or letters.islower():
             return False
         capitals += letters.isupper() and len(letters) > 2
-    return len(words) == 1 or capitals < len(words)
+    return capitals < len(words)
 
 
 def _unsigned(match: re.Match[str]) -> str:
