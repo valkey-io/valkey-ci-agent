@@ -181,3 +181,5 @@ def test_recorded_responses_of_a_real_pr() -> None:
     assert facts.activity.last_code_at == datetime(2024, 12, 10, 14, 24, 11, tzinfo=timezone.utc)
     assert facts.activity.last_author_at == datetime(2025, 2, 10, 1, 56, tzinfo=timezone.utc)
     assert facts.activity.last_maintainer_at == datetime(2025, 2, 7, 10, 36, 24, tzinfo=timezone.utc)
+    # The mention from valkey-io/valkey-ci-agent (#1003) is left out.
+    assert [(r.number, r.is_pr, r.state) for r in facts.cross_references] == [(1001, True, "open"), (1002, False, "open")]

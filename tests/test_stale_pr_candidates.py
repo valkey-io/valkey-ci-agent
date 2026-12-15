@@ -64,8 +64,10 @@ def test_missing_dates_fall_back_to_when_the_pr_was_opened() -> None:
     assert not _decide(_activity(), opened=100).due
 
 
-def test_pr_with_old_code_but_no_comments_uses_opened_date_for_comments() -> None:
-    assert not _decide(_activity(code=400), opened=100).due
+def test_pr_opened_from_an_old_branch_counts_from_when_it_was_opened() -> None:
+    decision = _decide(_activity(code=744), opened=210)
+    assert not decision.due
+    assert decision.reason == "code changed 210 days ago"
 
 
 def test_skip_label_wins_over_age() -> None:

@@ -34,7 +34,9 @@ def decide(
 ) -> CandidateDecision:
     """Return whether PR *number* is due for review under *policy*."""
     labels = tuple(labels)
-    last_code = activity.last_code_at or opened_at
+    # A PR opened from an old branch has old commits, so use the later of
+    # the last commit and the day the PR was opened.
+    last_code = max(activity.last_code_at or opened_at, opened_at)
     last_comment = _newest(activity.last_author_at, activity.last_maintainer_at) or opened_at
     last_activity = max(last_code, last_comment)
 
