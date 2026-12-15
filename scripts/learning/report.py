@@ -42,9 +42,10 @@ from github import Auth, Github
 from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, number_from_env
 from scripts.agent_fix.push import fit_subject
 from scripts.agent_fix.state import load
+from scripts.ai.claude_code import assisted_by
 from scripts.common.git_auth import GitAuth, github_https_url
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
 from scripts.common.issue_dedup import IssueContent, IssueDedupPublisher
 from scripts.common.logging_utils import configure_logging
 from scripts.common.proc import git_output, git_paths, run_git
@@ -81,6 +82,7 @@ _PULL_INTRO = (
     "below, each checked by a test that fails without it and reviewed by a second Claude session. Merge what "
     "holds and close the rest: next week's changes come on top while this is open, and go to a new pull request "
     "once it is merged or closed. The changes were not tried on the cases the feedback comes from."
+    f"\n\n{SIGN_BEFORE_MERGE}"
 )
 _WHAT_IT_NEEDS = {
     NEEDS_CODE: "This needs a change to the bot's code: no line in its instructions would make it hold every time.",
@@ -492,7 +494,7 @@ def _push(agent_repo: str, changes: Sequence[Attempt], token: str, *, onto: bool
                     logger.warning("The change for %s is not pushed: %s", fingerprint(tried), wrong_place)
                     run_git(repo_dir, "reset", "--quiet", "--hard", "HEAD")
                     continue
-                run_git(repo_dir, "commit", "--quiet", "-s", "-m", _commit_message(tried))
+                run_git(repo_dir, "commit", "--quiet", "-m", _commit_message(tried), "--trailer", assisted_by())
                 committed[fingerprint(tried)] = git_output(repo_dir, "rev-parse", "HEAD").strip()
             if not committed:
                 return committed, head

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.ai.claude_code import assisted_by
 from scripts.backport import sweep_validation
 from scripts.backport.missing_test_adaptation import MissingTestAdaptationResult
 from scripts.backport.models import BackportCandidate, ResolutionResult
@@ -20,7 +21,6 @@ from scripts.backport.sweep_validation import (
     validate_branch_with_optional_repair,
 )
 from scripts.backport.validation import UNMAPPED_TEST_PATHS_PREFIX
-from scripts.common.identity import SIGN_OFF
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -674,12 +674,13 @@ def test_cleanly_added_test_is_ported_to_branch_native_test(tmp_path: Path) -> N
     assert _git(tmp_path, "log", "-1", "--format=%s") == (
         "Adapt tests for target branch"
     )
-    # The agent's own commit is signed off as the App, not as the checkout's config has it.
-    assert SIGN_OFF in _git(
+    # The agent's own commit names the model, last, and is not signed off.
+    assert "Signed-off-by" not in _git(tmp_path, "log", "-1", "--format=%B")
+    assert assisted_by() == _git(
         tmp_path,
         "log",
         "-1",
-        "--format=%B",
+        "--format=%(trailers:only,unfold)",
     )
 
 
@@ -1015,12 +1016,13 @@ def test_validation_repair_retains_commit_when_only_unmapped_test_remains(
     assert [resolution.path for resolution in outcome.resolutions] == [
         "src/networking.c"
     ]
-    # The agent's own commit is signed off as the App, not as the checkout's config has it.
-    assert SIGN_OFF in _git(
+    # The agent's own commit names the model, last, and is not signed off.
+    assert "Signed-off-by" not in _git(tmp_path, "log", "-1", "--format=%B")
+    assert assisted_by() == _git(
         tmp_path,
         "log",
         "-1",
-        "--format=%B",
+        "--format=%(trailers:only,unfold)",
     )
 
 

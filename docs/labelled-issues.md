@@ -234,8 +234,11 @@ a draft pull request, and one comment on the issue names it. The pull
 request's description starts with a short summary fit for the squash commit
 and the line that closes the issue. The root cause, the acceptance criteria
 if there were any, the checks and Claude's own notes follow under "AI
-generated details". The commit carries the bot's DCO sign-off, as every
-commit the bot makes does, and a committer adds their own before it merges.
+generated details". The commit ends with
+`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
+signs it before the pull request merges, with the commands its description
+ends with
+([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
 A change the bot could not run here is never pushed: it is posted on the
 issue as a patch instead, with the root cause and what it checked.
 

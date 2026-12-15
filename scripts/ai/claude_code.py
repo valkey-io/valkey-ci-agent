@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from scripts.common.identity import APP_LOGIN
 from scripts.common.isolation import as_user, handed_to, kill_all
 from scripts.common.logging_utils import log_group
 from scripts.common.proc import filter_env
@@ -286,12 +287,30 @@ def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str,
     return env
 
 
-def _resolve_claude_model(model: str | None) -> str | None:
+def _resolve_claude_model(model: str | None) -> str:
     """Resolve the Claude Code model alias, honoring operator override."""
     override = os.environ.get(_CLAUDE_MODEL_ENV, "").strip()
     if override:
         return override
     return model or _DEFAULT_CLAUDE_MODEL
+
+
+def assisted_by() -> str:
+    """The trailer of a commit whose content a session wrote: the App, and the model its sessions are set to run.
+
+    The model is written without its Bedrock routing prefix
+    (us.anthropic.claude-fable-5-2 is claude-fable-5-2). An alias this module
+    sets no profile for is written as it is, and one that is not a plain
+    word, such as an application profile's ARN, as "claude": an ARN holds an
+    account's number, and the commit is public. A commit no session wrote (a
+    clean cherry-pick, a rebase, a revert) has no such trailer.
+    """
+    alias = _resolve_claude_model(None)
+    profile = {"fable": _BEDROCK_FABLE_MODEL, "opus": _BEDROCK_OPUS_MODEL}.get(alias, alias)
+    model = profile.rpartition("anthropic.")[2]
+    if not model.startswith("claude-"):
+        model = alias if re.fullmatch(r"[\w.-]+", alias) else "claude"
+    return f"Assisted-by: {APP_LOGIN}:{model}"
 
 
 def _default_disallowed_tools(allowed_tools: str) -> str:

@@ -191,9 +191,12 @@ follow, and adds no variable of its own. How much one run starts follows
 own: at most that many changes are tried and that many new issues filed, five
 of each when it is unset, the best supported first. The rest wait for a later
 week, and the report says so. Then the Monday run commits the
-week's changes, one commit for each point, signed off as the bot and naming
-the point in a `Learning-Point` trailer, on the review's one branch,
-`agent/learning/weekly`. While the
+week's changes, one commit for each point, naming the point in a
+`Learning-Point` trailer and the model in an `Assisted-by` one, on the
+review's one branch, `agent/learning/weekly`. The commits are not signed
+off: a committer signs them before the pull request merges
+([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
+While the
 review's draft pull request from it is open, the commits go on top of its
 head, its body gets a section for each point new to it, and it gets one
 comment for the week: the points added, with the feedback behind them, those

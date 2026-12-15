@@ -14,7 +14,9 @@ from scripts.agent_fix.models import (
     TargetKind,
 )
 from scripts.agent_fix.push import PushFailed, PushRefused, PushStale, commit_message, fit_subject, push_candidate
-from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME, SIGN_OFF
+from scripts.ai.claude_code import assisted_by
+from scripts.backport import ci_sweep
+from scripts.common.identity import COMMIT_EMAIL, COMMIT_NAME
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -175,9 +177,12 @@ def test_patch_is_committed_to_the_existing_branch_with_an_exact_parent(
     assert _git(remote, "rev-parse", "agent/backport/sweep/9.0").strip() == pushed
     assert _git(remote, "rev-parse", f"{pushed}^").strip() == head_sha
     assert _git(remote, "show", f"{pushed}:fix.txt") == "the fix\n"
-    # The App is the author of the bot's fix, and signs it off.
+    # The App is the author of the bot's fix. It names the model, last, and nobody has signed it off.
     assert _git(remote, "log", "-1", "--format=%an <%ae>", pushed).strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
-    assert _git(remote, "log", "-1", "--format=%B", pushed).rstrip().endswith(SIGN_OFF)
+    message = _git(remote, "log", "-1", "--format=%B", pushed).rstrip()
+    assert message.endswith("\n\n" + assisted_by())
+    assert message.count("Assisted-by:") == 1
+    assert "Signed-off-by" not in message
 
 
 def test_a_suggestion_target_is_never_pushed() -> None:
@@ -341,9 +346,10 @@ def test_port_preserves_the_merged_commit_author(
     body = _git(remote, "log", "-1", "--format=%B", pushed)
     assert "Signed-off-by: Real Author" in body
     assert "cherry picked from commit" in body
-    # The App commits the cherry-pick, and the DCO check takes its sign-off.
+    # The App commits the cherry-pick and adds nothing of its own: no sign-off, and no model, which wrote none of it.
     assert _git(remote, "log", "-1", "--format=%cn <%ce>", pushed).strip() == f"{COMMIT_NAME} <{COMMIT_EMAIL}>"
-    assert body.rstrip().endswith(SIGN_OFF)
+    assert body.count("Signed-off-by:") == 1
+    assert "Assisted-by" not in body
 
 
 def test_port_must_be_merged_on_the_default_branch(
@@ -599,9 +605,12 @@ def test_a_later_fix_goes_on_top_of_the_ci_sweep_fixes_rebuilt_on_the_sweeps_hea
     first = push_candidate(
         _candidate(_patch_for(tmp_path, head_sha, remote)), _sweep_target(head_sha), git_env={}, trailers=_TRAILERS,
     )
-    # The fix's trailers, then the App's sign-off.
+    # The fix's trailers, then the model: the rebuild still reads the fix from them.
     message = _git(remote, "log", "-1", "--format=%B", first).rstrip()
-    assert message.endswith("\n\n" + "\n".join((*_TRAILERS, SIGN_OFF)))
+    assert message.endswith("\n\n" + "\n".join((*_TRAILERS, assisted_by())))
+    assert ci_sweep.as_fix(first, message) == ci_sweep.Fix(
+        first, message.splitlines()[0], "test-ubuntu", "https://x/runs/1",
+    )
     newer = _advance(tmp_path, remote, "agent/backport/sweep/9.0", "backport.txt", "a backport\n")
     patch = _patch_for(tmp_path, newer, remote, path="other.txt")
 

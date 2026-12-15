@@ -385,6 +385,8 @@ jobs:
           TARGET_TOKEN: ${{ steps.ci-token.outputs.token || steps.target-token.outputs.token }}
           # Where a labelled issue's branch goes.
           AGENT_FIX_PUSH_REPO: ${{ vars.AGENT_FIX_PUSH_REPO }}
+          # As the fix job has it: the commit names the model its session ran (scripts/ai/claude_code.py).
+          CI_AGENT_CLAUDE_MODEL: ${{ vars.CI_AGENT_CLAUDE_MODEL }}
           PUSH_TOKEN: ${{ steps.push-token.outputs.token }}
         run: |
           set -euo pipefail

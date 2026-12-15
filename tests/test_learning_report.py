@@ -10,6 +10,7 @@ import pytest
 from github import GithubException
 
 from scripts.agent_fix.state import save
+from scripts.ai.claude_code import assisted_by
 from scripts.learning import report
 from scripts.learning.models import (
     CI_FIXES,
@@ -670,8 +671,9 @@ def test_the_weeks_changes_are_committed_in_order_on_the_branch_and_pushed_once_
     assert git(origin, "rev-parse", f"{head}^^") == base and git(origin, "rev-parse", "main") == moved
     message = git(origin, "log", "-1", "--format=%an <%ae>%n%B", head)
     assert message.startswith("valkeyrie-ops[bot]")
-    # The trailer that names the point, and the sign-off in the same block.
-    assert "Make x-is-3\n\nCommitters asked for x-is-3.\n\nLearning-Point: ci-fixes:x-is-3\nSigned-off-by:" in message
+    # The trailer that names the point, and the model's in the same block. No sign-off: a committer signs it.
+    assert f"Make x-is-3\n\nCommitters asked for x-is-3.\n\nLearning-Point: ci-fixes:x-is-3\n{assisted_by()}" in message
+    assert "Signed-off-by" not in message
     assert git(origin, "show", f"{head}:scripts/thing.py") == "x = 3"
 
     # The pull request is open: the next week's change goes on top of the branch as it is, with a plain push.
