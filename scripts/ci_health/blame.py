@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Protocol
 
 from scripts.ci_health.fingerprint import fingerprint_for_name
+from scripts.ci_health.log_parser import sanitize_cached_failure
 from scripts.ci_health.stats import regression_confidence
 from scripts.ci_health.store import Cache
 from scripts.ci_health.windowing import run_key, select_runs
@@ -38,29 +39,22 @@ def compute_blame(
     branch: str = "unstable",
     workflow: str = "daily.yml",
     repo: str = "valkey-io/valkey",
-    per_run: bool = False,
-    max_runs: int = 50,
 ) -> List[Dict]:
     """For each test that has a green→red transition, identify blame candidates.
 
-    Finds the last passing run before the first failure and uses the GitHub
-    compare API to list commits between those two SHAs.
+    The onset is the test's latest switch from a night it passed to a night it
+    failed. The commits between those two runs' SHAs come from the comparer.
 
     Returns a list of blame records sorted by recency (newest regressions first).
     """
-    # Detection window: per-run keeps the last max_runs runs; per-day dedups
-    # to one per day over the last `days` days.
-    if per_run:
-        window_runs = cache.query_runs(repo=repo, workflow=workflow, branch=branch)
-        valid_runs = select_runs(window_runs, per_run=True)[-max_runs:]
-    else:
-        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
-            "%Y-%m-%dT00:00:00Z"
-        )
-        window_runs = cache.query_runs(
-            repo=repo, workflow=workflow, branch=branch, since=since
-        )
-        valid_runs = select_runs(window_runs, per_run=False)
+    # Detection window: one night per day over the last `days` days.
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+        "%Y-%m-%dT00:00:00Z"
+    )
+    window_runs = cache.query_runs(
+        repo=repo, workflow=workflow, branch=branch, since=since
+    )
+    valid_runs = select_runs(window_runs)
 
     if not valid_runs:
         return []
@@ -72,7 +66,11 @@ def compute_blame(
         failing = set()
         for job in jobs:
             for f in cache.query_failures(job_id=job["job_id"]):
-                failing.add(f["test_name"])
+                # The cleaned name, as the scorecard uses: a pid in a name
+                # must not make a new regression of the same failure each night.
+                name = sanitize_cached_failure(f["test_name"])
+                if name is not None:
+                    failing.add(name)
         run_failures.append({"run": run, "failing_tests": failing})
 
     # All-history per-test failing keys, for the prior-aware confidence
@@ -80,22 +78,26 @@ def compute_blame(
     # window). The windowed pre-onset is trivially clean -- onset IS the first
     # in-window failure -- so a known flake would look novel without this.
     all_runs = cache.query_runs(repo=repo, workflow=workflow, branch=branch)
-    hist_valid = select_runs(all_runs, per_run=per_run)
-    all_dates = [run_key(r, per_run) for r in hist_valid]
+    hist_valid = select_runs(all_runs)
+    all_dates = [run_key(r) for r in hist_valid]
     hist_fail_dates: Dict[str, set] = defaultdict(set)
     for run in hist_valid:
-        dk = run_key(run, per_run)
+        dk = run_key(run)
         for job in cache.query_jobs(run["run_id"], failed_only=True):
             for f in cache.query_failures(job_id=job["job_id"]):
-                hist_fail_dates[f["test_name"]].add(dk)
+                name = sanitize_cached_failure(f["test_name"])
+                if name is not None:
+                    hist_fail_dates[name].add(dk)
 
     def _confidence(test_name: str, onset: str):
         """Prior-aware confidence from all-history counts around onset."""
         fdates = hist_fail_dates.get(test_name, set())
+        # The onset run itself is the failure that raised the question, so it
+        # is evidence for neither side: the runs after it say if it persists.
         pre_total = sum(1 for d in all_dates if d < onset)
-        post_total = sum(1 for d in all_dates if d >= onset)
+        post_total = sum(1 for d in all_dates if d > onset)
         pre_fails = sum(1 for d in fdates if d < onset)
-        post_fails = sum(1 for d in fdates if d >= onset)
+        post_fails = sum(1 for d in fdates if d > onset)
         return regression_confidence(pre_fails, pre_total, post_fails, post_total)
 
     def _quiet_runs(test_name: str) -> int:
@@ -106,31 +108,37 @@ def compute_blame(
         last = max(fdates)
         return sum(1 for d in all_dates if d > last)
 
-    # For each test, find the first appearance (green→red transition)
-    # A transition is: test NOT in run[i-1] failures, but IS in run[i] failures
+    # For each test, find its latest green->red transition: the failing run
+    # right after a run where it passed. A test that flaked once long ago and
+    # broke last week is blamed on last week's switch, not the old flake.
     all_tests = set()
     for rf in run_failures:
         all_tests.update(rf["failing_tests"])
 
+    def _onset_index(test_name: str) -> Optional[int]:
+        failed = [test_name in rf["failing_tests"] for rf in run_failures]
+        for i in range(len(failed) - 1, 0, -1):
+            if failed[i] and not failed[i - 1]:
+                return i
+        # No switch inside the window: it fails from the first run on (or
+        # only fails in the first run).
+        return 0 if failed and failed[0] else None
+
     blame_records: List[Dict] = []
     for test_name in all_tests:
-        # Find the first run where this test failed
-        first_fail_idx = None
-        for i, rf in enumerate(run_failures):
-            if test_name in rf["failing_tests"]:
-                first_fail_idx = i
-                break
+        first_fail_idx = _onset_index(test_name)
 
         if first_fail_idx is None:
             continue
 
-        # Post-onset failure rate: of the runs from the first failure onward,
-        # how many still failed. High => durable regression (blame reliable);
-        # low => likely a one-off flake, so the blamed commit range is not
-        # trustworthy.
-        post_runs = run_failures[first_fail_idx:]
+        # Post-onset failure rate: of the runs after the onset run, how many
+        # failed. High => durable regression (blame reliable); low => likely a
+        # one-off flake, so the blamed commit range is not trustworthy. With no
+        # later run there is no evidence yet: 0.0, and the confidence is
+        # "unknown".
+        post_runs = run_failures[first_fail_idx + 1 :]
         post_fails = sum(1 for rf in post_runs if test_name in rf["failing_tests"])
-        post_onset_rate = round(post_fails / len(post_runs), 4)
+        post_onset_rate = round(post_fails / len(post_runs), 4) if post_runs else 0.0
 
         # Chronological pass/fail series across the detection window (1 = failed
         # that run), plus the index of the onset run. Powers the Regressions-tab
@@ -166,8 +174,8 @@ def compute_blame(
                     "onset_index": 0,
                     "history_series": history_series,
                     "history_onset_index": (
-                        all_dates.index(run_key(run_failures[0]["run"], per_run))
-                        if run_key(run_failures[0]["run"], per_run) in all_dates
+                        all_dates.index(run_key(run_failures[0]["run"]))
+                        if run_key(run_failures[0]["run"]) in all_dates
                         else 0
                     ),
                     "note": "Already failing at start of window — extend --days for full history",
@@ -195,7 +203,7 @@ def compute_blame(
                 )
 
         conf_label, burst_p, p0_hat = _confidence(
-            test_name, run_key(first_fail, per_run)
+            test_name, run_key(first_fail)
         )
         quiet = _quiet_runs(test_name)
         blame_records.append(
@@ -218,8 +226,8 @@ def compute_blame(
                 "onset_index": first_fail_idx,
                 "history_series": history_series,
                 "history_onset_index": (
-                    all_dates.index(run_key(first_fail, per_run))
-                    if run_key(first_fail, per_run) in all_dates
+                    all_dates.index(run_key(first_fail))
+                    if run_key(first_fail) in all_dates
                     else 0
                 ),
             }
