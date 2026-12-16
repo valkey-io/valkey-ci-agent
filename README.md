@@ -37,7 +37,7 @@ same on its own when one of its backport PRs goes red. See
 `needs-agent-fix` label on a Valkey issue. The bot writes a test that fails
 because of the bug, or that encodes a small feature's agreed behaviour, makes
 the change that passes it, has a second Claude session look for a case the
-change still gets wrong, and posts the result on the issue or opens a draft
+change still gets wrong, and posts the result on the issue or opens a
 PR. See [Making the change an issue asks for](docs/labelled-issues.md).
 
 **Tracking test failures.** Every night, once Valkey's Daily CI has finished,

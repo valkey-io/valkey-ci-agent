@@ -14,7 +14,7 @@ fixes, is somebody's already. And the text has to be the one the committer
 labelled: an issue edited since is labelled again. A request that fails one
 of these loses its label, with a comment that says why.
 
-The result is one comment on the issue: the draft pull request that carries
+The result is one comment on the issue: the pull request that carries
 the change (or the change as a patch, when it could not be run here and so is
 not pushed), or why there is none, with the questions that are open and the
 failing test when there is one. The label then comes off, so applying it
@@ -245,7 +245,7 @@ def plan_request(
     """The plan for one labelled issue (``{"repo", "issue", "attempt"}``), or the final result.
 
     A final result is a skip (not labelled now, or already answered), a
-    request turned down with a comment, or an earlier attempt's draft PR
+    request turned down with a comment, or an earlier attempt's PR
     recovered. With ``replay``, a commit, the issue is planned on that commit
     whatever its state and nothing is ever written: a closed issue replayed
     on the commit before its fix shows what the bot would have done.

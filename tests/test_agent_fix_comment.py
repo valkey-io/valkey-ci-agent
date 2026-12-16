@@ -414,7 +414,7 @@ def test_a_refusal_without_rounds_stays_one_line() -> None:
 def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:
     body = render_result(_change(ResultKind.OPENED, candidate=_candidate(verification="It passed 40 loop(s).")))
 
-    assert body.startswith("Opened draft PR [#44](https://example/pr/44) for this issue.")
+    assert body.startswith("Opened PR [#44](https://example/pr/44) for this issue.")
     assert "<details><summary>What the bot checked</summary>" in body and "- It passed 40 loops." in body
 
 

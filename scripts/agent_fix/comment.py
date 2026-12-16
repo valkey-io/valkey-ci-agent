@@ -146,10 +146,10 @@ def render_change(result: FixResult) -> str:
     base = task.failure.base_branch
     if result.kind is ResultKind.OPENED:
         link = f"[#{result.pr_number}]({result.pr_url})" if result.pr_url else f"#{result.pr_number}"
-        body = [f"Opened draft PR {link} for this issue. Its CI and a committer's review decide whether it merges."]
+        body = [f"Opened PR {link} for this issue. Its CI and a committer's review decide whether it merges."]
         checks = check_items(candidate.verification) if candidate is not None else []
         if checks:
-            # The draft PR shows them too; here they are for whoever looks at the issue.
+            # The PR shows them too; here they are for whoever looks at the issue.
             body += ["", "<details><summary>What the bot checked</summary>", "", *checks, "", "</details>"]
         return "\n".join(body)
     if result.kind is ResultKind.PUSHED:
@@ -282,7 +282,7 @@ def _context(result: FixResult, *, include_reasoning: bool = True) -> list[str]:
 def candidate_context(
     candidate: FixCandidate, *, include_reasoning: bool, include_failing_check: bool = False,
 ) -> list[str]:
-    """The diagnosis and checks of ``candidate``, as a PR comment or draft PR body shows them."""
+    """The diagnosis and checks of ``candidate``, as a PR comment or the PR's body shows them."""
     lines: list[str] = []
     if include_failing_check and candidate.failing_check:
         lines += [f"**What failed:** {prose(candidate.failing_check, 300)}", ""]

@@ -592,7 +592,7 @@ def test_a_detector_issues_red_draft_is_only_waited_on(monkeypatch):
 
     result = _plan(gh)
 
-    assert result == {"repo": _REPO, "action": "skipped", "reason": "#71: a detector issue's fix, marked ready once its CI is green"}
+    assert result == {"repo": _REPO, "action": "skipped", "reason": "#71: a detector issue's fix, which gets nothing here but a draft marked ready"}
     assert red_ci.ready == [] and red_ci.posted == []
 
 

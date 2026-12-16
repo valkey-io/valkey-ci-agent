@@ -449,13 +449,13 @@ def test_an_earlier_attempts_draft_pr_is_recovered_before_anything_runs(monkeypa
     repo = _repo(issue)
     gh = SimpleNamespace(get_repo=lambda _name: repo)
     monkeypatch.setattr(labelled, "reconcile_draft_pr", lambda _gh, task: FixResult(
-        kind=ResultKind.OPENED, summary="Opened draft PR #88.", task=task, pr_number=88, pr_url="https://x/88",
+        kind=ResultKind.OPENED, summary="Opened PR #88.", task=task, pr_number=88, pr_url="https://x/88",
     ))
 
     result = labelled.plan_request(gh, None, {"repo": _REPO, "issue": 7}, bot_login=_BOT)
 
     assert (result["action"], result["pr"]) == ("opened", 88)
-    assert "Opened draft PR [#88](https://x/88)" in issue.comments[0].body and issue.removed == [AGENT_LABEL]
+    assert "Opened PR [#88](https://x/88)" in issue.comments[0].body and issue.removed == [AGENT_LABEL]
 
 
 def test_a_replay_is_planned_on_its_commit_whatever_the_issues_state(monkeypatch):
@@ -531,7 +531,7 @@ def test_an_earlier_attempts_own_pull_request_is_recovered_not_taken_for_somebod
 
     result = labelled.plan_request(gh, None, {"repo": _REPO, "issue": issue.number}, bot_login=_BOT)
 
-    assert result["action"] == "opened" and "Opened draft PR [#31]" in issue.comments[0].body
+    assert result["action"] == "opened" and "Opened PR [#31]" in issue.comments[0].body
     # Found by its branch alone: the comments and reviews are not read for that.
     assert seen[0].target.branch == "agent/fix/issue-7-500" and seen[0].request.comments == ()
 
@@ -597,13 +597,13 @@ def test_a_pull_request_that_was_opened_is_announced_whatever_happened_to_the_is
         kind=ResultKind.OPENED, summary="opened", task=plan.task, pr_number=88, pr_url="https://x/88",
     ))
 
-    assert "Opened draft PR [#88](https://x/88) for this issue." in issue.comments[0].body
+    assert "Opened PR [#88](https://x/88) for this issue." in issue.comments[0].body
 
 
 def test_a_draft_pr_is_announced_on_the_issue_and_the_label_comes_off(monkeypatch):
     issue, record = _reported(monkeypatch, ResultKind.OPENED, pr_number=88, pr_url="https://x/88")
 
-    assert "Opened draft PR [#88](https://x/88) for this issue." in issue.comments[0].body
+    assert "Opened PR [#88](https://x/88) for this issue." in issue.comments[0].body
     assert issue.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="opened"))
     assert issue.removed == [AGENT_LABEL]
     assert (record["action"], record["issue"], record["pr"], record["branch"]) == ("opened", 7, 88, "agent/fix/issue-7-500")

@@ -134,7 +134,7 @@ def find_followup_target(
     """Return one safe, unhandled current-head failure or a skip reason.
 
     Every open bot-owned PR into ``target_branch`` is considered, not only the
-    sweep PR: a pushed CI fix and a draft PR opened for a detector issue start
+    sweep PR: a pushed CI fix and a PR opened for a detector issue start
     the repository's own CI, and nothing else watches whether it goes red.
     """
     if not repo_entry.automatic_ci_followup:
@@ -413,7 +413,7 @@ def plan_request(
             upstream_branch=upstream_branch,
         ),
         # A backport branch's failure is usually a missing upstream change; a
-        # pushed CI fix or a draft PR has no upstream counterpart to port.
+        # pushed CI fix or an issue's PR has no upstream counterpart to port.
         policy=FixPolicy.BACKPORT if is_backport_branch(target.head_branch) else FixPolicy.GENERAL,
     )
     return FixPlan(

@@ -12,13 +12,14 @@ at every open one, oldest first, and plans a change for the first that needs one
   (:mod:`scripts.backport.ci_followup`). A failure the base branch has
   without the change is not this pull request's to fix.
 
-A draft whose CI is green is marked ready for review, which needs no change:
+The bot opens these ready for review. One that is a draft, as they all were
+before, is marked ready once its CI is green, which needs no change:
 every green draft first, so that one that needs a change does not keep the
 others waiting on it. Green skips what the follow-up skips, a job the base
 branch fails too or one the registry ignores, and reads the head's check
-runs with its workflow runs: DCO and codecov are check runs, not jobs. The
-draft PRs the bot opens for detector issues (:mod:`scripts.agent_fix.issues`)
-are marked ready the same way, and get nothing else here: a failure of
+runs with its workflow runs: DCO and codecov are check runs, not jobs. A
+draft PR of the bot's for a detector issue (:mod:`scripts.agent_fix.issues`)
+is marked ready the same way, and those PRs get nothing else here: a failure of
 theirs is the detector's to report again.
 
 Once a committer has reviewed it or pushed to it, the bot leaves it alone,
@@ -91,7 +92,7 @@ def plan_request(
     branch = str(repo.default_branch)
     reasons: dict[str, str] = {}
     pulls: list[tuple[str, Any]] = []
-    # A detector issue's fix, which is only marked ready here (one search lists both kinds, with the bot's others).
+    # A detector issue's fix, of which only a draft is marked ready here (one search lists both kinds, with the bot's others).
     ci_fixes: set[str] = set()
     # Every page: the search lists them by last update, and the pull requests past the first page are the ones
     # that have waited longest. Oldest first, so the one waiting longest does not wait on the newest.
@@ -141,7 +142,7 @@ def plan_request(
         if name in reasons:
             continue
         if name in ci_fixes:
-            reasons[name] = "a detector issue's fix, marked ready once its CI is green"
+            reasons[name] = "a detector issue's fix, which gets nothing here but a draft marked ready"
             continue
         try:
             if pull.mergeable is False:

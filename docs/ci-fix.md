@@ -256,7 +256,8 @@ issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
-draft PR that says `Fixes #<issue>`, with the root cause and what it checked.
+PR, titled by what the change does, that says `Fixes #<issue>`, with the root
+cause and what it checked.
 The issue isn't tried again until the test fails again. If the test fails
 again while a fix is being prepared, the fix is still published, and it covers
 that newer failure too. A patch the bot could not run here is never pushed: it
@@ -264,10 +265,11 @@ is posted on the issue instead, for a maintainer to apply or ignore.
 
 One test file often has several open issues, so if the patch
 touches the test of another open detector issue, the bot runs that test as
-well and mentions the issue in the PR, without closing it. Once the draft's
-CI is green, the hourly upkeep of the bot's pull requests marks it ready for
-review (see [labelled issues](labelled-issues.md#looking-after-the-pull-request));
-it runs while `AGENT_FIX_DISPATCH` is `true`.
+well and mentions the issue in the PR, without closing it. The PR opens ready
+for review. One that is a draft, as they all were before, is marked ready by
+the hourly upkeep of the bot's pull requests once its CI is green (see
+[labelled issues](labelled-issues.md#looking-after-the-pull-request)); it
+runs while `AGENT_FIX_DISPATCH` is `true`.
 
 ## Review comments on the bot's own fixes
 

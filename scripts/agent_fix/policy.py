@@ -80,7 +80,7 @@ TARGET_CAPABILITIES: dict[TargetKind, TargetCapabilities] = {
         agent_profile="agent_fix_edit",
         publication_guidance=(
             "A successful candidate will be committed to a new bot-owned "
-            "branch and opened as a draft PR. Its normal repository CI and a "
+            "branch and opened as a PR. Its normal repository CI and a "
             "human review decide whether it merges."
         ),
         allowed_actions=frozenset(

@@ -527,7 +527,7 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             }
         if job_id == "publish":
             publish_step = next(step for step in steps if command in step.get("run", ""))
-            # An issue's fix is a draft pull request, a detector's and a labelled one's alike: no variable says so.
+            # An issue's fix is a pull request, a detector's and a labelled one's alike: no variable says so.
             assert not {k for k in publish_step["env"] if "PUBLISH" in k}
             assert publish_step["env"]["TARGET_TOKEN"] == (
                 "${{ steps.ci-token.outputs.token || steps.target-token.outputs.token }}"

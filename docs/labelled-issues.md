@@ -4,7 +4,7 @@ A committer can hand a Valkey issue to the bot by putting the
 `needs-agent-fix` label on it. The bot writes a test that shows the bug, or
 that encodes the behaviour a small feature should have, checks that the test
 fails on `unstable`, and then makes the change that passes it. What comes back
-is one comment on the issue: a draft pull request that carries the change (a
+is one comment on the issue: a pull request that carries the change (a
 patch, when the change could not be run here), or the reason there is none. A
 committer reviews and merges. The bot never merges.
 
@@ -230,11 +230,11 @@ the unchanged code when the issue's own test did not.
 ## What you get back
 
 The bot pushes a branch named `agent/fix/issue-<issue>-<labelling>` and opens
-a draft pull request, and one comment on the issue names it. The pull
-request's description starts with a short summary fit for the squash commit
-and the line that closes the issue. The root cause, the acceptance criteria
-if there were any, the checks and Claude's own notes follow under "AI
-generated details". The commit ends with
+a pull request, ready for review, and one comment on the issue names it. The
+pull request's description starts with a short summary fit for the squash
+commit and the line that closes the issue. The root cause, the acceptance
+criteria if there were any, the checks and Claude's own notes follow under
+"AI generated details". The commit ends with
 `Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
 signs it before the pull request merges, with the commands its description
 ends with
@@ -284,14 +284,15 @@ after it, one thing an hour:
   job, the bot fixes that failure the way it fixes a backport PR's. A failure
   `unstable` has without the change is not this pull request's to fix, and
   Claude is told to refuse one that the change did not cause.
-- When its CI is green, the draft is marked ready for review. Green means
+- The bot opens it ready for review. One that is a draft, as they all were
+  before, is marked ready when its CI is green. Green means
   every workflow run and check run on its head (DCO and codecov are check
   runs) has finished and passed, or failed only in a job `unstable` fails
   too or one the registry ignores: what the bot would not fix must not keep
   a draft a draft. Every green draft is marked ready before the hour's run
-  goes to the oldest pull request that needs a change. The draft PRs the bot
-  opens for [detector issues](ci-fix.md) are marked ready in the same pass,
-  by the same rule, and get nothing else from it.
+  goes to the oldest pull request that needs a change. A draft PR of the
+  bot's for a [detector issue](ci-fix.md) is marked ready in the same pass,
+  by the same rule, and those PRs get nothing else from it.
 
 Right before it pushes, with the change cloned, applied and committed, the
 bot checks again that no committer has reviewed the pull request or pushed
