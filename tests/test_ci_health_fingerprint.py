@@ -34,9 +34,9 @@ class TestSplitDisplayName:
         assert pair[1] == "tests/unit/cluster/slot-migration.tcl"
         assert pair[0].endswith("in source shard")
 
-    def test_spawn_timeout_is_attributed_to_its_file(self) -> None:
-        assert split_display_name("spawn timeout in tests/integration/repl-compression.tcl") == (
-            "spawn timeout",
+    def test_a_file_timeout_is_attributed_to_its_file(self) -> None:
+        assert split_display_name("test client timed out in tests/integration/repl-compression.tcl") == (
+            "test client timed out",
             "tests/integration/repl-compression.tcl",
         )
 
@@ -78,14 +78,13 @@ class TestDetectorParity:
         assert a != b
 
     def test_digits_are_significant(self) -> None:
-        # PSYNC2 vs PSYNC3 must stay distinct: the pair is namespace, never
-        # volatile-normalized.
+        # PSYNC2 vs PSYNC3 must stay distinct: the pair is hashed as it is.
         assert fingerprint_for_test("PSYNC2 #3899 regression", "tests/integration/psync2.tcl") != fingerprint_for_test(
             "PSYNC3 #3899 regression", "tests/integration/psync2.tcl"
         )
 
     def test_shape_is_20_hex_chars(self) -> None:
-        fp = fingerprint_for_name("spawn timeout in tests/integration/aof-multi-part.tcl")
+        fp = fingerprint_for_name("test client timed out in tests/integration/aof-multi-part.tcl")
         assert len(fp) == 20 and int(fp, 16) >= 0
 
 
@@ -100,9 +99,13 @@ class TestLocalIds:
 
     def test_local_id_is_not_a_test_fingerprint(self) -> None:
         name = "test-valgrind-test (unit): unattributed failure"
-        # The old scheme hashed this as a test with test_file="unknown"; that
-        # key no longer exists on either side.
         assert fingerprint_for_name(name) != fingerprint_for(UniqueFailure(test_name=name, test_file="unknown"))
+
+    def test_a_cause_that_ends_in_a_test_file_gets_a_local_id(self) -> None:
+        name = "[err]: Check for memory leaks (pid <pid>) in tests/unit/x.tcl"
+        assert fingerprint_for_name(name) == compute_fingerprint(
+            namespace=(MARKER_NAMESPACE, LOCAL_KIND, name), shapes=()
+        )
 
     def test_local_id_is_stable_and_distinct_per_name(self) -> None:
         a = fingerprint_for_name("test-ubuntu-tls: unattributed failure")

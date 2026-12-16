@@ -85,7 +85,7 @@ class TestComputeBlame:
         assert result == []
 
     def test_green_to_red_transition(self, cache, mock_client):
-        """Test that a green→red transition identifies blame commits."""
+        """Test that a green-to-red transition identifies blame commits."""
         # Day 1: passing
         cache.store_runs([_make_run(100, _day(0), "success", "aaa")])
         cache.store_jobs(100, [_make_job(200, 100, "success")])
@@ -137,7 +137,7 @@ class TestComputeBlame:
         assert len(result) == 1
         assert result[0]["last_pass_sha"] is None
         assert result[0]["confidence"] == "unknown"
-        assert "extend --days" in result[0]["note"]
+        assert "extend days" in result[0]["note"]
         mock_client.compare_commits.assert_not_called()
 
     def test_multiple_tests_different_regression_dates(self, cache, mock_client):

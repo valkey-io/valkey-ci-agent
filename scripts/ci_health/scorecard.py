@@ -112,8 +112,8 @@ def _extract_category(test_name: str, kind: str = "test") -> str:
     name = test_name
     if kind == "sentinel":
         return "sentinel"
-    if kind == "cause" and name.startswith("[err]: Unit test "):
-        return "unit"
+    if kind == "cause":
+        return "unit" if name.startswith("[err]: Unit test ") else "other"
     if " in tests/" in name:
         segs = name.split(" in tests/", 1)[1].split("/")
         if "cluster" in segs:

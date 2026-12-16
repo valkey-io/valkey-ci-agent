@@ -102,6 +102,10 @@ class TestExtractCategory:
     def test_other(self):
         assert _extract_category("random test name") == "other"
 
+    def test_leak_check_cause_is_other_even_with_a_test_file(self):
+        name = "[err]: Check for memory leaks (pid <pid>) in tests/unit/x.tcl"
+        assert _extract_category(name, "cause") == "other"
+
     def test_job_bucket_is_other(self):
         assert _extract_category("test-sanitizer (gcc): unattributed failure") == (
             "other"
@@ -193,6 +197,21 @@ class TestComputeScorecards:
         result = compute_scorecards(cache, days=30)
         assert result["meta"]["total_runs"] == 2
         assert result["scorecards"][0]["failure_rate"] == 0.5
+
+    def test_pid_in_a_name_is_one_row(self, cache):
+        """The scorecard cleans names, so a pid does not split one failure into many rows."""
+        for i in range(3):
+            date = (_BASE + timedelta(days=i)).strftime("%Y-%m-%d")
+            cache.store_runs([_make_run(100 + i, date)])
+            cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i)])
+            cache.store_failures(
+                200 + i,
+                [{"test_name": f"Check for memory leaks (pid {4000 + i})", "error_summary": "e"}],
+            )
+        cards = compute_scorecards(cache, days=30)["scorecards"]
+        assert [(c["test_name"], c["days_failed"]) for c in cards] == [
+            ("Check for memory leaks (pid <pid>)", 3)
+        ]
 
     def test_manual_run_is_not_a_night(self, cache):
         date = _BASE.strftime("%Y-%m-%d")

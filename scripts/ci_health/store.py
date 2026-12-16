@@ -249,6 +249,9 @@ class Cache:
         Stored in parse_status so the job is never re-fetched; distinct
         from 'unparseable' (log present but no test names recognised).
         A run that has such a job and no stored failure counts as unknown.
+        Use it only for an expired log, not for other download errors: a job
+        marked here makes its run unknown only while no job of the run has a
+        stored failure.
         """
         self._conn.execute(
             "INSERT OR REPLACE INTO parse_status (job_id, status, parsed_at) VALUES (?, 'log_expired', ?)",

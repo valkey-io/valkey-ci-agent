@@ -170,3 +170,62 @@ def test_volatile_pids_are_scrubbed_for_display() -> None:
     assert sanitize_cached_failure("A in tests/x.tcl (pid 77 at 10.0.0.1:6379)") == (
         "A in tests/x.tcl (pid <pid> at <host:port>)"
     )
+
+
+def test_sentinel_lines_are_read_only_when_runtest_printed_no_finding() -> None:
+    log = (
+        "03:49:26> Sentinel ignores hello messages: FAILED: nope\n"
+        "*** [err]: Slot export fails in tests/unit/cluster/x.tcl\n"
+    )
+    assert kinds(log) == {"Slot export fails in tests/unit/cluster/x.tcl": "test"}
+
+
+def _detector_names(log: str) -> list:
+    """What the detector files for one failed job with this log."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from scripts.test_failure_detector.job_failures import find_unrecorded_failures
+
+    client = MagicMock()
+    client.download_job_log.return_value = log
+    job = SimpleNamespace(
+        id=1, name="test-valgrind", conclusion="failure", html_url="u",
+        steps=[SimpleNamespace(name="test", conclusion="failure")],
+    )
+    tests, causes = find_unrecorded_failures(client, "valkey-io/valkey", {}, jobs=[job])
+    return [f"{t.test_name} in {t.test_file}" for t in tests] + [c.summary[0] for c in causes]
+
+
+def test_names_and_ids_equal_the_detectors_on_one_log() -> None:
+    from scripts.ci_health.fingerprint import fingerprint_for_name
+    from scripts.test_failure_detector.issue_renderer import fingerprint_for
+
+    log = (
+        f"{TS}*** [TIMEOUT]: pid:74389 in tests/integration/repl.tcl\n"
+        f"{TS}*** [err]: Slot export fails in tests/unit/cluster/x.tcl\n"
+        f"{TS}*** [err]: Check for memory leaks (pid 4321) in tests/unit/y.tcl\n"
+        f"{TS}*** [err]: Valgrind error: ==77== Memcheck, a memory error detector\n"
+        f"{TS}==77== Invalid read of size 8\n"
+        f"{TS}==77==    at 0x4A1: memcpy (x.c:1)\n"
+        f"{TS}==77==    by 0x4A2: sdscat (sds.c:9)\n"
+        f"{TS}[exception]: Executing test client: ERR boom.\n"
+        f"{TS} in r at tests/unit/z.tcl:12\n"
+        "\n"
+    )
+    mine = parse_job_log(log, job_name="test-valgrind")
+    assert sorted(f.test_name for f in mine) == sorted(_detector_names(log))
+    # A row the detector files as a test has the detector's id.
+    from scripts.common.valkey_ci import test_in_file
+    from scripts.test_failure_detector.parse_failures import UniqueFailure
+
+    for failure in mine:
+        if failure.kind == "test":
+            name, file = test_in_file(failure.test_name)
+            assert fingerprint_for_name(failure.test_name) == fingerprint_for(
+                UniqueFailure(test_name=name, test_file=file)
+            )
+    assert {f.test_name for f in mine if f.kind == "test"} == {
+        "test client timed out in tests/integration/repl.tcl",
+        "Slot export fails in tests/unit/cluster/x.tcl",
+    }

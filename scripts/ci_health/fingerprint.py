@@ -19,6 +19,7 @@ id, but it is not one.
 
 from __future__ import annotations
 
+import re
 from typing import Optional, Tuple
 
 from scripts.common.incidents import compute_fingerprint
@@ -29,6 +30,11 @@ from scripts.test_failure_detector.parse_failures import UniqueFailure
 # Namespace element for ids only the dashboard knows. The detector's ids use
 # the bare pair, so this cannot collide with them.
 LOCAL_KIND = "ci_health"
+
+# A cause is stored as ``[<status>]: <data>``. Even when it ends in
+# `` in tests/<file>.tcl`` (the shutdown leak check does), the detector files it
+# as a job cause, not as a test, so it gets no [TEST-FAILURE] id.
+_CAUSE_RE = re.compile(r"^\[[A-Za-z]+\]: ")
 
 
 def split_display_name(display_name: str) -> Optional[Tuple[str, str]]:
@@ -52,7 +58,7 @@ def fingerprint_for_name(display_name: str) -> str:
     An attributed name gets the detector's ``[TEST-FAILURE]`` fingerprint;
     any other name gets a ci_health-local id (see the module docstring).
     """
-    pair = split_display_name(display_name)
+    pair = None if _CAUSE_RE.match(display_name) else split_display_name(display_name)
     if pair is not None:
         return fingerprint_for_test(*pair)
     return compute_fingerprint(namespace=(MARKER_NAMESPACE, LOCAL_KIND, display_name.strip()), shapes=())

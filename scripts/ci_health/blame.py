@@ -40,7 +40,7 @@ def compute_blame(
     workflow: str = "daily.yml",
     repo: str = "valkey-io/valkey",
 ) -> List[Dict]:
-    """For each test that has a green→red transition, identify blame candidates.
+    """For each test that has a green-to-red transition, identify blame candidates.
 
     The onset is the test's latest switch from a night it passed to a night it
     failed. The commits between those two runs' SHAs come from the comparer.
@@ -75,8 +75,7 @@ def compute_blame(
 
     # All-history per-test failing keys, for the prior-aware confidence
     # baseline: a test's flakiness BEFORE onset (not just within the detection
-    # window). The windowed pre-onset is trivially clean -- onset IS the first
-    # in-window failure -- so a known flake would look novel without this.
+    # window). Without the all-history baseline, a known flake would look novel.
     all_runs = cache.query_runs(repo=repo, workflow=workflow, branch=branch)
     hist_valid = select_runs(all_runs)
     all_dates = [run_key(r) for r in hist_valid]
@@ -116,6 +115,10 @@ def compute_blame(
         all_tests.update(rf["failing_tests"])
 
     def _onset_index(test_name: str) -> Optional[int]:
+        # shortcut: a test that fails on about every other night switches from
+        # pass to fail many times, so the onset is the latest of those switches
+        # and its commit range is short. Revisit with a minimum run of clean
+        # nights before the onset if that shows up in real data.
         failed = [test_name in rf["failing_tests"] for rf in run_failures]
         for i in range(len(failed) - 1, 0, -1):
             if failed[i] and not failed[i - 1]:
@@ -155,7 +158,7 @@ def compute_blame(
 
         # The "last green" is the run immediately before first_fail_idx
         if first_fail_idx == 0:
-            # Test was already failing at the start of our window — no transition visible
+            # Test was already failing at the start of our window: no transition visible
             blame_records.append(
                 {
                     "test_name": test_name,
@@ -178,7 +181,7 @@ def compute_blame(
                         if run_key(run_failures[0]["run"]) in all_dates
                         else 0
                     ),
-                    "note": "Already failing at start of window — extend --days for full history",
+                    "note": "Already failing at start of window; extend days for full history",
                 }
             )
             continue
