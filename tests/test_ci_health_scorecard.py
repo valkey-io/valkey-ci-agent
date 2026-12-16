@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from scripts.ci_health.log_parser import parse_job_log
 from scripts.ci_health.scorecard import (
     RESOLVED_QUIET_RUNS,
     _classify,
@@ -84,13 +85,19 @@ class TestExtractCategory:
         assert _extract_category("some test in tests/sentinel/baz.tcl") == "sentinel"
 
     def test_gtest_is_unit(self):
-        assert _extract_category("GTest FAILED: SomeTest.Case") == "unit"
+        # The name the parser gives a failed gtest case (kind "cause").
+        name = "[err]: Unit test Suite.Case failed in test_foo.cpp"
+        assert _extract_category(name, "cause") == "unit"
 
-    def test_src_path_is_unit(self):
-        assert _extract_category("test_foo in src/unit/test_ziplist.c") == "unit"
+    def test_other_cause_is_not_unit(self):
+        name = "[err]: Valgrind error: Invalid read of size 8 at memcpy"
+        assert _extract_category(name, "cause") == "other"
 
-    def test_sentinel_keyword(self):
-        assert _extract_category("Sentinel failover test") == "sentinel"
+    def test_sentinel_kind(self):
+        # A sentinel test is named by its description alone.
+        assert _extract_category("Sentinel ignores hello messages", "sentinel") == (
+            "sentinel"
+        )
 
     def test_other(self):
         assert _extract_category("random test name") == "other"
@@ -109,12 +116,13 @@ def cache(tmp_path):
     return Cache(str(tmp_path / "test.db"))
 
 
-def _make_run(run_id, date_str, status="failure"):
+def _make_run(run_id, date_str, status="failure", event="schedule"):
     return {
         "run_id": run_id,
         "repo": "valkey-io/valkey",
         "workflow_file": "daily.yml",
         "status": status,
+        "event": event,
         "branch": "unstable",
         "commit_sha": f"abc{run_id}",
         "run_date": f"{date_str}T06:00:00Z",
@@ -136,6 +144,106 @@ class TestComputeScorecards:
         assert result["meta"]["total_runs"] == 0
         assert result["scorecards"] == []
 
+    def test_parsed_gtest_and_sentinel_rows_get_their_class(self, cache):
+        """Rows from the parser keep their kind through the store."""
+        logs = [
+            "[ RUN      ] Suite.Case\n"
+            "src/unit/test_foo.cpp:41: Failure\n"
+            "[  FAILED  ] Suite.Case (12 ms)\n",
+            "03:49:26> Sentinel ignores hello messages: FAILED: nope\n",
+        ]
+        date = _BASE.strftime("%Y-%m-%d")
+        cache.store_runs([_make_run(100, date)])
+        cache.store_jobs(100, [_make_job(200, 100), _make_job(201, 100)])
+        for job_id, log in zip((200, 201), logs):
+            rows = [
+                {
+                    "test_name": f.test_name,
+                    "error_summary": f.error_summary,
+                    "kind": f.kind,
+                }
+                for f in parse_job_log(log, job_name="test-ubuntu")
+            ]
+            cache.store_failures(job_id, rows)
+        # A tcl failure stored without a kind keeps the default.
+        cache.store_failures(
+            200, [{"test_name": "t in tests/unit/foo.tcl", "error_summary": "x"}]
+        )
+        cats = {
+            s["test_name"]: s["category"]
+            for s in compute_scorecards(cache, days=30)["scorecards"]
+        }
+        assert cats == {
+            "[err]: Unit test Suite.Case failed in test_foo.cpp": "unit",
+            "Sentinel ignores hello messages": "sentinel",
+            "t in tests/unit/foo.tcl": "integration",
+        }
+
+    def test_cancelled_run_is_not_a_clean_night(self, cache):
+        """A cancelled run has no verdict, so it is not a run a test passed."""
+        for i, status in enumerate(["failure", "cancelled", "success"]):
+            date = (_BASE + timedelta(days=i)).strftime("%Y-%m-%d")
+            cache.store_runs([_make_run(100 + i, date, status)])
+            if status == "failure":
+                cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i)])
+                cache.store_failures(
+                    200 + i,
+                    [{"test_name": "t in tests/unit/foo.tcl", "error_summary": "e"}],
+                )
+        result = compute_scorecards(cache, days=30)
+        assert result["meta"]["total_runs"] == 2
+        assert result["scorecards"][0]["failure_rate"] == 0.5
+
+    def test_manual_run_is_not_a_night(self, cache):
+        date = _BASE.strftime("%Y-%m-%d")
+        cache.store_runs([_make_run(100, date, "success", event="workflow_dispatch")])
+        assert compute_scorecards(cache, days=30)["meta"]["total_runs"] == 0
+
+    def test_run_with_expired_logs_and_no_failure_is_not_a_clean_night(self, cache):
+        for i, status in enumerate(["failure", "failure", "success"]):
+            date = (_BASE + timedelta(days=i)).strftime("%Y-%m-%d")
+            cache.store_runs([_make_run(100 + i, date, status)])
+            cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i)])
+        cache.store_failures(
+            200, [{"test_name": "t in tests/unit/foo.tcl", "error_summary": "e"}]
+        )
+        cache.mark_log_expired(201)  # the second night: logs gone, nothing stored
+        result = compute_scorecards(cache, days=30)
+        assert result["meta"]["total_runs"] == 2
+        assert result["scorecards"][0]["failure_rate"] == 0.5
+
+    def test_class_and_rank_use_the_recent_runs(self, cache):
+        """A test fixed long ago drops below tests that fail now."""
+        start = datetime.now(timezone.utc) - timedelta(days=101)
+        for i in range(100):
+            date = (start + timedelta(days=i)).strftime("%Y-%m-%d")
+            cache.store_runs([_make_run(1000 + i, date)])
+            cache.store_jobs(1000 + i, [_make_job(2000 + i, 1000 + i)])
+            names = []
+            if i < 60:
+                names.append("fixed_long_ago in tests/unit/a.tcl")
+            if i >= 70 and i % 2 == 0:
+                names.append("half_of_recent in tests/unit/b.tcl")
+            if i % 12 == 0:
+                names.append("steady_flake in tests/unit/c.tcl")
+            cache.store_failures(
+                2000 + i, [{"test_name": n, "error_summary": "e"} for n in names]
+            )
+        cards = compute_scorecards(cache, days=30)["scorecards"]
+        assert [s["test_name"].split()[0] for s in cards] == [
+            "half_of_recent",
+            "steady_flake",
+            "fixed_long_ago",
+        ]
+        by = {s["test_name"].split()[0]: s for s in cards}
+        assert by["half_of_recent"]["recent_rate"] == 0.5
+        assert by["half_of_recent"]["recent_runs"] == 30
+        assert by["half_of_recent"]["classification"] == "persistent"
+        # The all-history rate is still reported.
+        assert by["fixed_long_ago"]["failure_rate"] == 0.6
+        assert by["fixed_long_ago"]["recent_rate"] == 0.0
+        assert by["fixed_long_ago"]["classification"] != "persistent"
+
     def test_basic_scorecard(self, cache):
         # Create 5 runs over 5 days, test fails on 3 of them
         base = _BASE
@@ -152,7 +260,6 @@ class TestComputeScorecards:
                         {
                             "test_name": "flaky test in tests/unit/foo.tcl",
                             "error_summary": "assertion failed",
-                            "log_lines": "line1\nline2",
                         }
                     ],
                 )
@@ -187,7 +294,6 @@ class TestComputeScorecards:
                 {
                     "test_name": "always_fails in tests/cluster/x.tcl",
                     "error_summary": "err",
-                    "log_lines": "x",
                 }
             )
             # "sometimes_fails" fails on even days only
@@ -196,7 +302,6 @@ class TestComputeScorecards:
                     {
                         "test_name": "sometimes_fails in tests/unit/y.tcl",
                         "error_summary": "err",
-                        "log_lines": "x",
                     }
                 )
             cache.store_failures(200 + i, failures)
@@ -226,7 +331,6 @@ class TestComputeScorecards:
                         {
                             "test_name": "worsening in tests/unit/z.tcl",
                             "error_summary": "err",
-                            "log_lines": "x",
                         }
                     ],
                 )
@@ -249,7 +353,6 @@ class TestComputeScorecards:
                         {
                             "test_name": "sporadic",
                             "error_summary": "err",
-                            "log_lines": "x",
                         }
                     ],
                 )
@@ -274,7 +377,6 @@ class TestComputeScorecards:
                         {
                             "test_name": "old in tests/unit/a.tcl",
                             "error_summary": "err",
-                            "log_lines": "x",
                         }
                     ],
                 )
@@ -298,7 +400,6 @@ class TestComputeScorecards:
                         {
                             "test_name": "fresh in tests/unit/a.tcl",
                             "error_summary": "err",
-                            "log_lines": "x",
                         }
                     ],
                 )
@@ -320,7 +421,6 @@ class TestComputeScorecards:
                     {
                         "test_name": "test",
                         "error_summary": "err",
-                        "log_lines": "x",
                     }
                 ],
             )
