@@ -11,7 +11,9 @@ from scripts.common.valkey_ci import FILE_TIMEOUT_TEST_NAME
 from scripts.test_failure_detector import issue_renderer
 from scripts.test_failure_detector.job_failures import (
     JobFailure,
+    LogFinding,
     find_unrecorded_failures,
+    findings_in_log,
     merge_failures,
     normalize_job_name,
 )
@@ -545,3 +547,25 @@ def test_each_failed_c_unit_test_is_its_own_failure_and_a_parameterized_one_keep
         # No ``file:line: Failure`` before it (a crash, or a FAIL() with no location).
         ("[err]: Unit test Sizes/HashtableTest.Grow/2 failed",),
     ]
+
+
+def test_findings_in_log_reads_a_log_text_without_a_client_or_a_job():
+    assert findings_in_log(_SUMMARY) == [
+        LogFinding("TIMEOUT", "Throttling tears down in tests/integration/throttle-repl.tcl")]
+    assert findings_in_log(_GTEST) == [LogFinding("err", "Unit test Crc64Test.TestCrc64 failed in test_crc64.cpp")]
+
+
+def test_findings_in_log_keeps_the_exception_of_a_named_test_as_its_error():
+    log = (
+        "### Starting test Foo in tests/unit/foo.tcl\n"
+        "[exception]: Executing test client: boom.\n"
+        '"test {Foo} {\n'
+        '    (file "tests/unit/foo.tcl" line 1)\n'
+    )
+    assert findings_in_log(log) == [
+        LogFinding("err", "Foo in tests/unit/foo.tcl", error="[exception]: Executing test client: boom. at tests/unit/foo.tcl")]
+
+
+def test_a_log_that_shows_no_failure_has_no_findings():
+    assert findings_in_log("") == []
+    assert findings_in_log("2026-10-19T20:57:53.8Z [ok]: a test (3 ms)\n") == []
