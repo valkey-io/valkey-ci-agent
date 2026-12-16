@@ -17,7 +17,8 @@ name: Agent Fix Run
 # it has one, after its own checkouts, setup and build (the plan's setup.sh).
 # Then, instead of its tests, the agent fixes the failure and code verifies
 # the fix with the job's own build and test commands (scripts/agent_fix/job.sh).
-# A job that cannot host the fix is replaced by the same steps on the bot's
+# A job that cannot host the fix, or that stops before the fix starts, is
+# replaced by the same steps on the bot's
 # own runner. A backport sweep's fix of the bot's own, for a test the default
 # branch has too, is then made for the default branch, in that branch's own
 # job of the same name, or on the bot's runner when that job cannot host it

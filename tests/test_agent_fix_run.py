@@ -432,6 +432,22 @@ def test_the_fix_job_prepares_from_the_plan_alone_with_the_jobs_own_commands(mon
     assert seen["task"].target.branch == "agent/fix/issue-7-500"
 
 
+def test_a_fix_the_bots_runner_took_over_is_not_given_the_jobs_commands(monkeypatch, tmp_path):
+    """The plan was made for the failed job, which stopped before the fix started: its commands are not this runner's."""
+    save(tmp_path / run.PLAN_FILE, replace(_pr_plan(), job_log="the log"))
+    save(tmp_path / run.JOB_FILE, JobSpec(
+        job_id="j", name="j", runs_on="ubuntu-latest", container="alpine", timeout_minutes=10, env={},
+        steps=(), checkout=None, commands=JobCommands(build="make 32bit", runtest="./runtest --dump-logs"),
+    ))
+    seen = {}
+    monkeypatch.setattr(run, "prepare_fix", lambda *_args, **kwargs: seen.update(kwargs) or _CANDIDATE)
+
+    outcome = run.fix(tmp_path, tmp_path / "out")
+
+    assert seen == {"repo_dir": "", "job": None}
+    assert outcome == FixOutcome(candidate=_CANDIDATE, started=True)
+
+
 def test_the_fix_job_records_what_its_own_sessions_cost_and_publish_carries_it(front_door, monkeypatch, tmp_path):
     """Every outcome carries it, a failure's too; sessions run before the fix are not its own."""
     from scripts.ai import runtime as agent_runtime

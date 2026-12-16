@@ -86,7 +86,8 @@ same build flags and the same test command. Many failures only happen on one
 platform or with one build configuration, so this matters. When the job can't
 be recreated faithfully, for example because it runs in a VM or one of its
 steps depends on a secret, the bot works on a plain Ubuntu runner with a
-default build instead.
+default build instead. It does the same when the copy of the job stops before
+the fix starts.
 [How the failed job is recreated](#how-the-failed-job-is-recreated) has the
 details.
 
@@ -348,6 +349,14 @@ command, and setup steps that are scripts or checkouts. If the job has
 anything the bot can't follow exactly, such as a secret, a step that uses
 another step's output, an action other than a checkout, or a setup script
 between its test steps, the fix runs on the bot's own Ubuntu runner instead.
+
+The bot's runner also takes over a copy of the job that stops before the fix
+starts: its runner is lost, the bot's own tools do not install there, or its
+setup fails in a step other than the one the job failed in. That job is shown
+as failed, and the run is not. A fix made this way is built with plain `make`
+and tested with plain `runtest`, and its report says so. A failure that is
+the job's own build cannot be checked there: the bot ports a change already
+merged upstream, or posts its own patch as a suggestion that was not run.
 
 ## Keeping the bot contained
 

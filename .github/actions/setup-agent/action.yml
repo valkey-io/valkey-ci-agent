@@ -84,7 +84,13 @@ runs:
     - name: Install Claude Code
       if: ${{ inputs['install-claude'] == 'true' }}
       shell: bash
-      run: npm install -g @anthropic-ai/claude-code@2.1.321
+      # npm 12 does not run a package's install script unasked, and Claude
+      # Code's puts its binary in place. Without the binary the agent would
+      # fail only when it is first run, after the job's setup and build.
+      run: |
+        npm install -g @anthropic-ai/claude-code@2.1.321
+        claude --version >/dev/null 2>&1 || node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+        claude --version
 
     # Without it the change is published unformatted and the pull request's
     # own formatting check says so: not a reason to fail the job.

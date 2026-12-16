@@ -2,11 +2,11 @@ name: Agent Fix Job
 
 # One fix job of agent-fix-run.yml, for the plan its artifact `plan` holds: in
 # the failed job itself, on its runner (fix-in-job), in its container if it
-# has one (fix-in-container), or, when that job cannot host the fix, on the
-# bot's own runner (fix-local). It holds no GitHub token. Its outcome is the
-# artifact `result`. agent-fix-run.yml calls it for the failed job, and for a
-# sweep's failure in a test the default branch has too, again for the default
-# branch's own job of the same name.
+# has one (fix-in-container), or, when that job cannot host the fix or stops
+# before the fix starts, on the bot's own runner (fix-local). It holds no
+# GitHub token. Its outcome is the artifact `result`. agent-fix-run.yml calls
+# it for the failed job, and for a sweep's failure in a test the default
+# branch has too, again for the default branch's own job of the same name.
 on:
   workflow_call:
     inputs:
@@ -65,6 +65,10 @@ jobs:
   fix-in-job:
     name: "Fix in ${{ inputs.job }}"
     if: inputs.mode == 'job' && inputs.container == ''
+    # One that stops before the fix starts is not the run's failure: fix-local takes the fix over.
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.fix.outputs.started }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
     permissions:
@@ -119,6 +123,7 @@ jobs:
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
           role-duration-seconds: 18000
       - name: 'Agent fix: prepare the fix in this job'
+        id: fix
         shell: bash
         env:
           CI_AGENT_CLAUDE_MODEL: ${{ vars.CI_AGENT_CLAUDE_MODEL }}
@@ -156,6 +161,10 @@ jobs:
   fix-in-container:
     name: "Fix in ${{ inputs.job }}"
     if: inputs.mode == 'job' && inputs.container != ''
+    # One that stops before the fix starts is not the run's failure: fix-local takes the fix over.
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.fix.outputs.started }}
     runs-on: ${{ inputs.runs_on }}
     container: ${{ inputs.container }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
@@ -214,6 +223,7 @@ jobs:
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
           role-duration-seconds: 18000
       - name: 'Agent fix: prepare the fix in this job'
+        id: fix
         shell: bash
         env:
           CI_AGENT_CLAUDE_MODEL: ${{ vars.CI_AGENT_CLAUDE_MODEL }}
@@ -248,7 +258,12 @@ jobs:
 
   fix-local:
     name: "Fix on the bot's runner"
-    if: inputs.mode == 'local'
+    needs: [fix-in-job, fix-in-container]
+    # Also for a failed job whose own fix job stopped before the fix started:
+    # its runner was lost, or the agent's tools or the job's setup failed there.
+    if: >-
+      ${{ !cancelled() && (inputs.mode == 'local' || (inputs.mode == 'job'
+      && needs.fix-in-job.outputs.started != 'true' && needs.fix-in-container.outputs.started != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:

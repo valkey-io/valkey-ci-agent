@@ -328,7 +328,8 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
     # What a job that is stopped mid-fix leaves behind: an attempt that started.
     save(out / OUTCOME_FILE, FixOutcome(error="the fix job stopped before the fix finished", started=True))
     try:
-        job = load(plan_dir / JOB_FILE, JobSpec).commands if (plan_dir / JOB_FILE).exists() else None
+        # The job's commands are for its own checkout: a fix the bot's runner took over from it has none.
+        job = load(plan_dir / JOB_FILE, JobSpec).commands if repo_dir and (plan_dir / JOB_FILE).exists() else None
         if (plan_dir / RELEASE_FILE).exists():
             release = load(plan_dir / RELEASE_FILE, FixCandidate)
             sha = (plan_dir / SHA_FILE).read_text(encoding="utf-8").strip()
