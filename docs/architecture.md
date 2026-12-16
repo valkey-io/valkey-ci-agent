@@ -15,7 +15,7 @@ triaging fuzzer runs, and judging whether a fix should be backported. The CVE
 scan doesn't use Claude at all.
 
 **Propose, don't merge.** Every change the agent makes goes on one of its own
-branches, `backport/...`, `agent/backport/...`, `agent/ci-fix/...` or
+branches, `backport/...`, `agent/backport/...`, `agent/fix/...` or
 `agent/release-cut/...`, and reaches the project as a pull request. That PR
 runs the repository's normal CI and needs a maintainer to merge it. The agent
 never pushes to a release branch and never rewrites a backport branch it has
@@ -40,13 +40,14 @@ that run Claude don't get a GitHub token at all.
 ```text
 scripts/
   backport/              Backports, suggestions, CI follow-up, onboarding release lines
-  ci_fix/                The CI fix bot
+  agent_fix/                The CI fix bot, and changes for labelled issues
   test_failure_detector/ Daily CI failures to issues
   ci_health/             Daily CI history and flakiness statistics (no workflow yet)
   fuzzer/                Fuzzer run triage
   release_notes/         Release notes and review comments on release PRs
   release/               Release preparation, tracking and publication
   cve_scan/              Container CVE scan, verification and rebuilds
+  learning/              What committers say about the bot's work, read back weekly
   parsers/               Reading Trivy's output
   ai/                    Starting Claude Code, and what each session may do
   common/                Code shared between workflows
@@ -71,7 +72,7 @@ produces a description of the task. It doesn't diagnose or publish anything
 itself.
 
 The second part does the work. It prepares one result from that task: it
-clones, searches, reproduces, calls Claude, and checks what comes back.
+clones, searches, calls Claude, and verifies what comes back.
 
 The third part publishes. Right before writing, it checks again that the
 destination is what it expects, such as the same commit at the head of the
@@ -87,12 +88,14 @@ cut and release automation are built the same way.
 | Workflow | Page | Starts in |
 |---|---|---|
 | Backports | [backport.md](backport.md) | `scripts/backport/sweep.py` |
-| Fixing CI failures | [ci-fix.md](ci-fix.md) | `scripts/ci_fix/run.py` |
+| Fixing CI failures | [ci-fix.md](ci-fix.md) | `scripts/agent_fix/run.py` |
+| Making the change an issue asks for | [labelled-issues.md](labelled-issues.md) | `scripts/agent_fix/labelled.py` |
 | Test Failure Detector | [test-failure-detector.md](test-failure-detector.md) | `scripts/test_failure_detector/main.py` |
 | Fuzzer monitor | [fuzzer-monitor.md](fuzzer-monitor.md) | `scripts/fuzzer/main.py` |
 | Release notes | [release-notes.md](release-notes.md) | `scripts/release_notes/main.py` |
 | Release automation | [release-automation.md](release-automation.md) | `scripts/release/main.py` |
 | CVE scan | [cve-scan.md](cve-scan.md) | `scripts/cve_scan/sweep.py` |
+| Learning from review | [learning.md](learning.md) | `scripts/learning/collect.py` |
 
 A PR reviewer with a second, skeptical pass is planned. Detection of flaky
 tests across Daily runs is in progress: [CI health](ci-health.md) has the
@@ -113,16 +116,30 @@ hard it should think. Each task gets the narrowest set of tools that works:
 | `validation_repair_edit_only` | Read, search and edit | Repairing a backport that failed its checks |
 | `test_adaptation_edit_only` | Read, search and edit | Porting a test an older branch can't run |
 | `fuzzer_analysis_readonly` | Read and search | Triaging fuzzer runs |
-| `ci_fix_edit` | Read, search, edit, create files and run commands, as a separate account; never commit or push | Fixing CI failures on the bot's own PRs |
-| `ci_fix_review` | Read and search, as a separate account | Reviewing a proposed CI fix |
-| `ci_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs |
+| `agent_fix_edit` | Read, search, edit, create files and run commands, as a separate account; never commit or push | Fixing CI failures on the bot's own PRs; a labelled issue's test, its change, and the reviewer's counterexample test |
+| `agent_fix_review` | Read and search, as a separate account | Reviewing a proposed CI fix |
+| `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs |
 | `release_notes_review_edit_only` | Read, search and edit | Applying review comments to release notes |
+| `learning_reflect_readonly` | Read and search the agent's own checkout | Finding what committers keep saying about the bot's work |
+| `learning_fix_edit` | Read, search, edit and create files in a copy of the agent's own checkout, but not run commands, as a separate account | Making the change a point of that review asks for |
+| `learning_fix_review` | Read and search that copy, as a separate account | Reviewing that change before it is proposed |
 
 Some tasks need no tools at all. When Claude decides which PRs belong in the
 release notes, writes them, or judges whether a PR should be backported,
-everything it needs is put straight into the prompt. When Claude has to hand
-back a structured answer, `scripts/common/ai_output.py` pulls it out of
-Claude Code's output.
+everything it needs is put straight into the prompt, and `run_prompt` starts
+the session instead of `run_agent`. When Claude has to hand back a structured
+answer, `scripts/common/ai_output.py` pulls it out of Claude Code's output.
+
+Every session leaves the same evidence, however it was started. A record
+holds a hash of its prompt, the model, effort and tools, when it ran, what it
+cost (none when the CLI reported no cost), the workflow run and job it
+belonged to, and the agent's commit, which says which instructions it ran
+with. A session that could read only the tree it was given, or had no tools,
+also keeps its event stream beside the record: what Claude read, ran and
+concluded. One that could run commands in the job's own account, or read any
+file, keeps only the record, since its stream could hold a credential. Each
+workflow uploads the evidence as an artifact and keeps it 90 days, the most
+GitHub allows.
 
 ## Shared code
 
@@ -147,7 +164,7 @@ existing one. The detector and the fuzzer monitor both use it, each with
 their own way of writing the issue, and CI health keys its records with the
 same fingerprint so a scorecard row and the detector's issue share an id.
 
-`isolation.py` runs a command, or Claude, as the separate `ci-fix-agent`
+`isolation.py` runs a command, or Claude, as the separate `agent-fix`
 account with its own home and temporary directories, and takes the code back
 safely afterwards. `polling.py` keeps a job checking at a steady pace for
 most of an hour. `identity.py` defines the bot's accounts, and
@@ -163,8 +180,8 @@ copies don't become the usual way of working. See [the registry](registry.md).
 
 ## How the safety measures are tested
 
-The test suite runs on Python 3.9 and 3.11. On 3.11, CI also installs Claude
-Code and creates a real `ci-fix-agent` account, so the tests for the separate
+The test suite runs on Python 3.11. CI also installs Claude Code and creates a
+real `agent-fix` account, so the tests for the separate
 account and for limiting Claude's tools
 (`tests/test_isolation.py` and `tests/test_claude_code_confinement.py`) run
 for real instead of being skipped. Another job runs the isolation tests as

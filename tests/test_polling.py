@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +11,7 @@ from scripts.common.polling import (
     env_int,
     env_seconds,
     format_poll_results,
+    lined_up,
     nonnegative_int,
     run_poll_loop,
     run_poll_loop_from_args,
@@ -247,3 +249,14 @@ def test_run_poll_loop_stops_early_when_until_is_met():
         until=lambda result: result == 2,
     )
     assert results == [1, 2]
+
+
+def test_a_successor_is_redundant_only_while_one_already_waits() -> None:
+    running, waiting = SimpleNamespace(status="in_progress"), SimpleNamespace(status="queued")
+
+    # A run queueing its own successor: it is itself running, and that does not count.
+    assert lined_up([running], successor=True) is None
+    assert lined_up([waiting, running], successor=True) is waiting
+    # Anyone else starts one only when none is running or waiting.
+    assert lined_up([running], successor=False) is running
+    assert lined_up([], successor=False) is None

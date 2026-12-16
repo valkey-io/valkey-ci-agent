@@ -24,18 +24,26 @@ These repository variables adjust its behaviour:
 |---|---|
 | `AWS_REGION` | The AWS region to use, for example `us-east-1`. |
 | `CI_AGENT_CLAUDE_MODEL` | Use a different model, for example `opus`. Unset means the default. |
-| `CI_FIX_ISSUES_AUTO_DISPATCH` | Set to `true` to let the CI fix bot start on detector issues by itself. |
-| `CI_FIX_ISSUES_MAX_RUNS` | How many detector issue fixes can run at once. Defaults to 2. |
-| `CI_FIX_ISSUES_PUBLISH` | How a detector issue's fix is shared: `comment` (the default) or `draft-pr`. |
+| `AGENT_FIX_DISPATCH` | Set to `true` to have the bot pick up issues labelled `needs-agent-fix`. |
+| `AGENT_FIX_PUSH_REPO` | The bot's own fork of Valkey, `owner/name`, to push a labelled issue's branch to. Unset, it is pushed to `valkey-io/valkey`. |
+| `AGENT_FIX_MAX_PER_DAY` | The most of anything the bot starts on its own in a day. Defaults to 5. |
+
+`AGENT_FIX_DISPATCH` is the one switch for everything the bot does on its own
+schedule: picking up labelled issues, starting fixes for detector issues,
+looking after the pull requests it opened, and publishing the private
+repository's `impact:bug` reports. Unset, none of that runs, and a
+repository that had the detector fixes running on their own sets it to `true`
+to keep them. To stop one of these alone, disable its workflow in the Actions
+tab.
 
 ### The model
 
-By default the agent uses Claude Fable 5 through the
-`us.anthropic.claude-fable-5` Bedrock inference profile. The AWS account needs
+By default the agent uses Claude Fable 5.2 through the
+`us.anthropic.claude-fable-5-2` Bedrock inference profile. The AWS account needs
 access to that profile, and its Bedrock data retention must be set to
-`provider_data_share`, because Fable 5 isn't available with zero data
+`provider_data_share`, because Fable 5.2 isn't available with zero data
 retention. If you need to, set `CI_AGENT_CLAUDE_MODEL=opus` to fall back to
-Claude Opus 4.8. The workflows install Claude Code CLI version 2.1.175.
+Claude Opus 4.8. The workflows install Claude Code CLI version 2.1.321, the first version that recognizes Fable 5.2; 2.1.286 through 2.1.319 run it but log `unrecognized_model`.
 
 ## GitHub App permissions
 
@@ -46,6 +54,7 @@ permissions below.
 |---|---|---|
 | `valkey` | read administration, actions and checks; write contents, issues and pull requests; read metadata | backports, CI fixes, the detector, release notes and release automation |
 | `valkey-search`, `valkey-json`, `valkey-bloom` | write contents and pull requests; read metadata | backports and release notes |
+| the bot's own fork of `valkey`, if `AGENT_FIX_PUSH_REPO` names one | write contents and workflows; read metadata | a labelled issue's branch, when it goes to the fork |
 | repositories whose releases list security advisories | read repository advisories | release notes, when reading advisories |
 | `valkey-fuzzer` | read actions and contents; write issues | the fuzzer monitor |
 | `valkey-container` | write actions; read contents and metadata | starting CVE rebuilds |
@@ -76,19 +85,22 @@ securing releases, including the tag ruleset.
 | Backport CI Follow-up | every hour at :20 | [Backports](backport.md#when-a-backport-prs-own-ci-fails) |
 | Backport Mark Done Poll | every hour at :30 | [Backports](backport.md#how-a-fix-gets-backported) |
 | Backport Eligibility | every day at 00:30 | [Backports](backport.md#suggesting-backports) |
-| CI Fix Comment Poll | every hour | [Fixing CI failures](ci-fix.md#asking-for-a-fix) |
-| CI Fix Issue Dispatch | every hour at :23, once switched on | [Fixing CI failures](ci-fix.md#fixing-detector-issues) |
+| Agent Fix Comment Poll | every hour; also starts Agent Fix Review for the bot's fix PRs with unanswered review comments | [Fixing CI failures](ci-fix.md#asking-for-a-fix) |
+| Agent Fix CI Issue Dispatch | every hour at :23, once switched on | [Fixing CI failures](ci-fix.md#fixing-detector-issues) |
+| Agent Fix Labelled Dispatch | every hour at :41, once switched on | [Making the change an issue asks for](labelled-issues.md) |
 | Test Failure Detector | every day at 23:00 | [Test Failure Detector](test-failure-detector.md) |
 | Monitor Valkey Fuzzer Runs | every four hours at :41 | [Fuzzer monitor](fuzzer-monitor.md) |
 | Watch Release PR Reviews | one per release PR, started by the cut; holds a runner for 55 minutes checking every five minutes, with the next hour's run queued, until the PR closes or is three days old | [Release notes](release-notes.md#applying-review-comments) |
 | Restart Release PR Watchers | every six hours at :23 | [Release notes](release-notes.md#applying-review-comments) |
 | Refresh Release Progress | every hour, checking every five minutes | [Release automation](release-automation.md) |
 | CVE Scan | Mondays at 06:00 | [CVE scan](cve-scan.md) |
+| Learning from Review | Mondays at 05:17; the reflection, the changes and the report once switched on | [Learning from review](learning.md) |
 
 These only run when started, by a person or by another workflow: Manual
-Backport, Manual Revert Commit, CI Fix Bot, CI Fix Issues, Cut Release Notes
+Backport, Manual Revert Commit, Agent Fix Bot, Agent Fix Review, Agent Fix CI
+Issues, Agent Fix Labelled, Cut Release Notes
 and its Advanced version, Address Release Note Reviews, Prepare Release and
-Publish Release. Backport PR and CI Fix Run are reusable workflows that other
+Publish Release. Backport PR and Agent Fix Run are reusable workflows that other
 workflows call.
 
 The workflows that check every few minutes do it inside one long-running

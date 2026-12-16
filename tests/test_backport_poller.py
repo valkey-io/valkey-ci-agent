@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
-from scripts.backport import poller
+from scripts.backport import poller, sweep
 from scripts.backport.registry import load_registry
 from scripts.backport.sweep_models import BranchSweepResult, CandidateResult
 
@@ -193,7 +194,7 @@ def test_poll_branch_passes_max_candidates_through(monkeypatch, tmp_path):
     )
     assert captured["max_candidates"] == 5
 
-    # 0 means unlimited and must reach the sweep unchanged, not be floored.
+    # 0 means every validated candidate and must reach the sweep unchanged, not be floored.
     poller.poll_branch(
         repo_entry=repo_entry,
         branch_entry=branch_entry,
@@ -201,6 +202,16 @@ def test_poll_branch_passes_max_candidates_through(monkeypatch, tmp_path):
         max_candidates=0,
     )
     assert captured["max_candidates"] == 0
+
+    # Unset, the poller applies every validated candidate: the sweep's own default.
+    poller.poll_branch(
+        repo_entry=repo_entry,
+        branch_entry=branch_entry,
+        github_token="token",
+    )
+    assert captured["max_candidates"] == 0 == inspect.signature(
+        sweep.prepare_backport_sweep,
+    ).parameters["max_candidates"].default
 
 
 def test_poll_branch_reports_errored_candidates(monkeypatch, tmp_path):

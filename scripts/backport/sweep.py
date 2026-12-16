@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import os
@@ -20,6 +21,8 @@ if __package__ in {None, ""}:
 from github import Auth, Github
 from github.GithubException import GithubException
 
+from scripts.agent_fix.agent import fix_still_needed
+from scripts.backport import ci_sweep
 from scripts.backport.candidate_apply import apply_candidate
 from scripts.backport.git_commands import head_sha
 from scripts.backport.git_commands import run_git as _run_git
@@ -32,6 +35,7 @@ from scripts.backport.sweep_git import (
     has_changes_since,
     list_already_applied,
     list_applied_prs_on_branch,
+    list_reverted_on_branch,
     push_backport_branch,
     safe_tmp_component,
 )
@@ -41,6 +45,7 @@ from scripts.backport.sweep_models import (
     DETAIL_ALREADY_ON_TARGET,
     DETAIL_EMPTY_ON_TARGET,
     DETAIL_RESOLVED_BY_AI,
+    DETAIL_REVERTED_ON_SWEEP_BRANCH,
     BranchSweepResult,
     CandidateResult,
     PreparedBranchSweep,
@@ -65,6 +70,7 @@ from scripts.common.logging_utils import (
     log_group,
     log_highlight,
 )
+from scripts.common.proc import commit_env
 
 if TYPE_CHECKING:
     from scripts.backport.registry import BranchEntry, RepoEntry  # noqa: F401
@@ -78,6 +84,23 @@ _DEFAULT_BRANCH_FIELDS = (
 _DEFAULT_STATUS_FIELD = "Status"
 _DEFAULT_STATUS_VALUE = "To be backported"
 _BRANCH_PREFIX = "agent/backport/sweep"
+
+
+def _reverted_on_branch(item: CandidateResult, backport_branch: str) -> CandidateResult:
+    """``item`` recorded, and logged, as a change reverted on the sweep branch."""
+    logger.info(
+        "BACKPORT SKIPPED: PR #%d | %s | reverted on %s",
+        item.source_pr_number,
+        compact_log_value(item.source_pr_title),
+        backport_branch,
+    )
+    item.outcome = "skipped-existing"
+    item.detail = DETAIL_REVERTED_ON_SWEEP_BRANCH
+    item.skip_reason = (
+        "Reverted on this branch, so it was not picked again. The board still lists it: take it off, or "
+        "the next sweep after a squash merge of this one picks it again; a merge commit marks it done instead."
+    )
+    return item
 
 
 def _log_existing_sweep_pr(
@@ -217,7 +240,7 @@ def run_backport_sweep(
     branch_fields: list[str] | None = None,
     test_commands_override: list[str] | None = None,
     discover_only: bool = False,
-    max_candidates: int = 5,
+    max_candidates: int = 0,
 ) -> BranchSweepResult:
     """Run both phases with one token for compatibility with direct callers."""
     result, prepared = prepare_backport_sweep(
@@ -247,7 +270,7 @@ def prepare_backport_sweep(
     branch_fields: list[str] | None = None,
     test_commands_override: list[str] | None = None,
     discover_only: bool = False,
-    max_candidates: int = 5,
+    max_candidates: int = 0,
     work_root: str | None = None,
 ) -> tuple[BranchSweepResult, PreparedBranchSweep | None]:
     """Prepare and validate a local branch without publishing it."""
@@ -288,15 +311,7 @@ def prepare_backport_sweep(
     candidates = discovery.discover([target_branch]).get(target_branch, [])
     candidates.sort(key=lambda candidate: candidate.merged_at or "")
 
-    if max_candidates > 0:
-        logger.info(
-            "Branch %s: %d candidate(s) found, will apply up to %d successful cherry-pick(s)",
-            target_branch,
-            len(candidates),
-            max_candidates,
-        )
-    else:
-        logger.info("Branch %s: %d candidate(s)", target_branch, len(candidates))
+    logger.info("Branch %s: %d candidate(s)", target_branch, len(candidates))
 
     if discover_only:
         for candidate in candidates:
@@ -454,6 +469,7 @@ def _prepare_branch(
 
             push_url = github_https_url(push_repo)
             _run_git(tmpdir, "remote", "add", "push_target", push_url, env=git_env)
+            ci_pull = _fetch_ci_sweep(gh, repo_full_name, push_repo, target_branch, tmpdir, git_env)
             if existing_pr is not None:
                 if expected_remote_head is None:
                     raise RuntimeError(
@@ -474,6 +490,7 @@ def _prepare_branch(
                     cwd=tmpdir,
                     capture_output=True,
                     text=True,
+                    env=commit_env(),
                 )
                 if rebase_result.returncode != 0:
                     _run_git(tmpdir, "rebase", "--abort")
@@ -494,6 +511,11 @@ def _prepare_branch(
                 target_branch,
                 backport_branch,
             )
+            reverted = list_reverted_on_branch(
+                tmpdir,
+                target_branch,
+                backport_branch,
+            )
             # The board lags a merged sweep until the next reconcile, so the
             # release branch history, not the board, decides what is missing.
             on_target = prs_present_in_history(
@@ -509,7 +531,7 @@ def _prepare_branch(
             source_plans, plan_errors = _prepare_source_plans(
                 tmpdir,
                 candidates,
-                already_applied | {str(number) for number in on_target},
+                already_applied | reverted | {str(number) for number in on_target},
                 git_env,
             )
 
@@ -540,6 +562,19 @@ def _prepare_branch(
                     len(candidates) - index,
                 )
                 break
+
+            if str(candidate.source_pr_number) in reverted:
+                result.results.append(
+                    _reverted_on_branch(
+                        CandidateResult(
+                            source_pr_number=candidate.source_pr_number,
+                            source_pr_title=candidate.source_pr_title,
+                            outcome="skipped-existing",
+                        ),
+                        backport_branch,
+                    )
+                )
+                continue
 
             if str(candidate.source_pr_number) in already_applied:
                 logger.info(
@@ -700,11 +735,21 @@ def _prepare_branch(
             )
             applied_count += 1
 
+        if applied_count:
+            # A candidate applied in this run may itself be a revert of a change
+            # on the branch: that change is reported reverted now, not one sweep
+            # later when the branch history is read again.
+            reverted_now = list_reverted_on_branch(tmpdir, target_branch, backport_branch) - reverted
+            for item in result.results:
+                if str(item.source_pr_number) in reverted_now and result_is_on_backport_branch(item):
+                    _reverted_on_branch(item, backport_branch)
+
         committed = [
             item for item in result.results
             if result_is_on_backport_branch(item)
         ]
         if committed and branch_has_changes(tmpdir, target_branch):
+            prepared_head = head_sha(tmpdir)
             prepared = PreparedBranchSweep(
                 repo_full_name=repo_full_name,
                 push_repo=push_repo,
@@ -712,12 +757,13 @@ def _prepare_branch(
                 backport_branch=backport_branch,
                 repo_dir=tmpdir,
                 target_head=target_head,
-                prepared_head=head_sha(tmpdir),
+                prepared_head=prepared_head,
                 expected_remote_head=expected_remote_head,
                 expected_pr_number=expected_pr_number,
                 result=result,
                 backport_label=backport_label,
                 llm_conflict_label=llm_conflict_label,
+                ci_sweep=_plan_ci_sweep(tmpdir, ci_pull, prepared_head, expected_pr_number),
             )
             preserve_repo = True
             return result, prepared
@@ -837,6 +883,7 @@ def publish_prepared_sweep(
             backport_label=prepared.backport_label,
             llm_conflict_label=prepared.llm_conflict_label,
         )
+        _apply_ci_sweep(gh, prepared, github_token)
     except Exception as exc:
         logger.exception("Error publishing branch %s", prepared.target_branch)
         for item in result.results:
@@ -847,6 +894,71 @@ def publish_prepared_sweep(
     finally:
         shutil.rmtree(prepared.repo_dir, ignore_errors=True)
     return result
+
+
+def _fetch_ci_sweep(
+    gh: Any, repo_full_name: str, push_repo: str, target_branch: str, repo_dir: str, git_env: dict[str, str],
+) -> Any | None:
+    """The open CI-sweep PR into this sweep, its branch fetched to ``ci_sweep.PLANNED_REF``; never fails the sweep."""
+    branch = ci_sweep.ci_sweep_branch(target_branch)
+    try:
+        pull = find_existing_pr(gh, repo_full_name, push_repo, branch)
+        if pull is not None:
+            _run_git(repo_dir, "fetch", "push_target", f"+refs/heads/{branch}:{ci_sweep.PLANNED_REF}", env=git_env)
+        return pull
+    except Exception as exc:  # noqa: BLE001 - the CI-sweep PR is rebuilt on the next sweep
+        logger.warning("Could not read the CI-sweep PR of %s: %s", target_branch, exc)
+        return None
+
+
+def _plan_ci_sweep(repo_dir: str, pull: Any | None, sweep_head: str, sweep_pr: int | None) -> ci_sweep.Plan | None:
+    """How the CI-sweep PR goes onto the new sweep head, with its fixes reviewed; never fails the sweep."""
+    if pull is None:
+        return None
+
+    def review(fix: ci_sweep.Fix, backports: str) -> tuple[bool, str]:
+        return fix_still_needed(repo_dir, fix.sha, fix.job, backports)
+
+    try:
+        return ci_sweep.plan(
+            repo_dir, pull=pull, ci_sweep=ci_sweep.PLANNED_REF, sweep_head=sweep_head, sweep_pr=sweep_pr,
+            review=review,
+        )
+    except Exception as exc:  # noqa: BLE001 - the CI-sweep PR is rebuilt on the next sweep
+        logger.warning("Could not plan the CI-sweep PR #%s: %s", getattr(pull, "number", "?"), exc)
+        return None
+
+
+def _apply_ci_sweep(gh: Any, prepared: PreparedBranchSweep, github_token: str) -> None:
+    """Rebuild, push, describe or close the CI-sweep PR as planned; never fails the sweep.
+
+    The sweep PR's description, which the sweep has just rewritten, names the
+    CI-sweep PR again whenever one is open, planned or not.
+    """
+    branch = ci_sweep.ci_sweep_branch(prepared.target_branch)
+    try:
+        sweep_pr = find_existing_pr(gh, prepared.repo_full_name, prepared.push_repo, prepared.backport_branch)
+        if prepared.ci_sweep is not None:
+            plan = prepared.ci_sweep
+            with GitAuth(github_token, prefix="ci-sweep-publish-git-askpass-") as git_auth:
+                def push(worktree: str, head: str, expected: str) -> None:
+                    push_backport_branch(
+                        worktree, branch, git_auth.env(), push_repo=prepared.push_repo, prepared_head=head,
+                        expected_remote_head=expected, branch_prefix=ci_sweep.BRANCH_PREFIX,
+                    )
+
+                ci_sweep.apply(
+                    gh, prepared.repo_dir, repo_full_name=prepared.repo_full_name, release=prepared.target_branch,
+                    plan=plan, sweep_head=prepared.prepared_head,
+                    sweep_pr=int(sweep_pr.number) if sweep_pr is not None else None, push=push,
+                )
+        ci_pull = find_existing_pr(gh, prepared.repo_full_name, prepared.push_repo, branch)
+        if ci_pull is not None and sweep_pr is not None:
+            text = ci_sweep.with_sweep_line(str(getattr(sweep_pr, "body", "") or ""), int(ci_pull.number))
+            if text != sweep_pr.body:
+                sweep_pr.edit(body=text)
+    except Exception as exc:  # noqa: BLE001 - the CI-sweep PR is rebuilt on the next sweep
+        logger.warning("Could not update the CI-sweep PR of %s: %s", prepared.target_branch, exc)
 
 
 def _remote_branch_sha(gh: Any, repo_name: str, branch: str) -> str | None:
@@ -898,6 +1010,7 @@ def write_prepared_sweep(path: str, prepared: PreparedBranchSweep) -> None:
         "prepared_head": prepared.prepared_head,
         "expected_remote_head": prepared.expected_remote_head,
         "expected_pr_number": prepared.expected_pr_number,
+        "ci_sweep": dataclasses.asdict(prepared.ci_sweep) if prepared.ci_sweep is not None else None,
         "candidates_found": prepared.result.candidates_found,
         "results": [_result_to_dict(item) for item in prepared.result.results],
     }
@@ -970,6 +1083,22 @@ def load_prepared_sweep(
         result=result,
         backport_label=backport_label,
         llm_conflict_label=llm_conflict_label,
+        ci_sweep=_plan_from_dict(payload.get("ci_sweep")),
+    )
+
+
+def _plan_from_dict(data: Any) -> ci_sweep.Plan | None:
+    if not isinstance(data, dict):
+        return None
+    return ci_sweep.Plan(
+        pr_number=int(data["pr_number"]),
+        head=str(data["head"]),
+        keep=tuple(data.get("keep") or ()),
+        dropped=tuple(
+            (str(sha), str(subject), str(job), str(why)) for sha, subject, job, why in data.get("dropped") or ()
+        ),
+        close=str(data.get("close") or ""),
+        foreign=bool(data.get("foreign")),
     )
 
 
@@ -1126,25 +1255,35 @@ _OUTCOME_WORDS = {
 }
 
 
+def _outcome_word(item: CandidateResult) -> str:
+    """The summary's word for ``item``: a reverted change is not "already on the branch"."""
+    if item.outcome == "skipped-existing" and item.detail == DETAIL_REVERTED_ON_SWEEP_BRANCH:
+        return "reverted on the branch"
+    return _OUTCOME_WORDS.get(item.outcome, item.outcome)
+
+
 def sweep_outcome(result: BranchSweepResult) -> tuple[int, str]:
     """The sweep's result as one sentence and the log level it deserves."""
     if result.error:
         return logging.ERROR, f"Backport sweep of {result.target_branch} failed: {result.error}"
     if not result.candidates_found:
         return logging.INFO, f"Backport sweep of {result.target_branch}: nothing to backport"
-    counts: dict[str, int] = {}
+    counts: dict[tuple[str, str], int] = {}
     for item in result.results:
-        counts[item.outcome] = counts.get(item.outcome, 0) + 1
+        key = (item.outcome, _outcome_word(item))
+        counts[key] = counts.get(key, 0) + 1
     errored = [f"#{item.source_pr_number}" for item in result.results
                if item.outcome == "error" and item.source_pr_number]
-    parts = [f"{n} {_OUTCOME_WORDS.get(k, k)}" for k, n in sorted(counts.items())]
+    parts = [f"{n} {word}" for (_, word), n in sorted(counts.items())]
     text = (f"Backport sweep of {result.target_branch}: {result.candidates_found} "
             f"candidate(s)" + (f", {', '.join(parts)}" if parts else "")
             + (f" (errored: {', '.join(errored)})" if errored else "")
             + (f"; PR {result.pr_url}" if result.pr_url else "; no PR change"))
     if errored and len(errored) == len(result.results):
         return logging.ERROR, text
-    needs_look = errored or counts.get("skipped-conflict") or counts.get("skipped-validation-failed")
+    needs_look = errored or any(
+        outcome in {"skipped-conflict", "skipped-validation-failed"} for outcome, _ in counts
+    )
     return (logging.WARNING if needs_look else logging.INFO), text
 
 
@@ -1187,8 +1326,8 @@ def main() -> None:
     parser.add_argument(
         "--max-candidates",
         type=int,
-        default=5,
-        help="Cap the number of applied cherry-picks per branch (0 = unlimited)",
+        default=0,
+        help="Apply at most this many cherry-picks per branch (0 = every validated candidate)",
     )
     state_mode = parser.add_mutually_exclusive_group()
     state_mode.add_argument(

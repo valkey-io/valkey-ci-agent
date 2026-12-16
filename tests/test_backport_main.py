@@ -996,3 +996,14 @@ class TestRunBackportAlreadyApplied:
         assert "does not require a backport" in message
         assert "affected code is absent" in message
         assert "already applied" not in message
+
+
+def test_a_comment_on_a_source_pull_request_ends_with_the_backport_marker() -> None:
+    from scripts.backport import main as main_module
+
+    posted: list[str] = []
+    pr = MagicMock(create_issue_comment=posted.append)
+
+    main_module._post_comment(MagicMock(get_pull=lambda _number: pr), 3721, "Backport skipped: no branch.")
+
+    assert posted == ["Backport skipped: no branch.\n\n<!-- valkey-ci-agent:backport-result -->"]

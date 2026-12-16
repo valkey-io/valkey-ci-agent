@@ -519,7 +519,8 @@ def test_unique_project_creates_exact_registry_pr_linked_to_issue(tmp_path) -> N
     update = repo.update_file.call_args
     assert update.args[0] == "repos.yml"
     assert update.kwargs["branch"] == "agent/backport/onboard/9.2"
-    assert "Signed-off-by: github-actions[bot]" in update.args[1]
+    # Nobody's sign-off: the registry edit is code's, and a person signs the pull request.
+    assert update.args[1] == "Enable backports for Valkey 9.2"
     assert update.kwargs["author"] == update.kwargs["committer"]
     updated_text = update.args[2]
     assert registry_project_number(updated_text, "valkey-io/valkey", "9.2") == 23

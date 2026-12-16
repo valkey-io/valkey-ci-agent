@@ -6,7 +6,7 @@ import argparse
 import logging
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -84,6 +84,27 @@ def env_seconds(
         minimum=minimum,
         maximum=maximum,
         environ=environ,
+    )
+
+
+# A workflow run's statuses while it has not finished: waiting for a runner or
+# its concurrency group, or running.
+WAITING = frozenset({"queued", "pending", "waiting", "requested"})
+LIVE = WAITING | {"in_progress"}
+
+
+def lined_up(live: Iterable[Any], *, successor: bool) -> Any | None:
+    """The run among a workflow's ``live`` ones that makes starting another redundant, or None.
+
+    A run that polls for most of an hour queues the next one as it starts
+    (``successor=True``). That run waits on the workflow's concurrency group
+    and takes over the moment this one ends, so the hour boundary has no gap
+    and GitHub's scheduler is never on the critical path. Only a run already
+    waiting makes it redundant. Anyone else (``successor=False``) starts one
+    only when none is running or waiting.
+    """
+    return next(
+        (run for run in live if not successor or str(getattr(run, "status", "") or "") in WAITING), None,
     )
 
 

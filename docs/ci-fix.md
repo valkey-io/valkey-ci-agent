@@ -26,22 +26,37 @@ words:
 
 Without a link, the bot picks the failure on the PR's latest commit that it is
 most likely to be able to fix. It prefers ordinary test jobs, then lint and
-build jobs, whose fix often belongs in the CI configuration the bot won't
-touch, and leaves sanitizer and valgrind jobs for last. `@valkeyrie-bot fix`
-works as well.
+build jobs, whose fix often belongs in the CI configuration, which the bot
+changes only on its own backport branches, and leaves sanitizer and valgrind
+jobs for last. `@valkeyrie-bot fix` works as well.
 
-The bot looks for new requests every hour. When it picks yours up, it reacts
-to your comment, and it replies on the PR when it is done.
+The bot looks for new requests every half hour. When it picks yours up, it
+reacts to your comment. When it is done, it replies on the PR with the fix or
+the reason there is none. An attempt that fails, because the bot crashed or
+ran out of time, posts nothing: your comment gets a thumbs-down reaction.
 
 What you get back depends on whose PR it is. On a contributor's PR, or a PR
 from a fork, the bot never pushes anything. It posts the fix as a patch in a
 comment, and the author can apply it or not. On the bot's own PRs, meaning
 backport PRs and the PRs it opened to fix something, it pushes the fix as a
-new commit.
+new commit. A sweep PR carries only backports, so its fix goes to unstable
+first when unstable has the failing test, or else to its CI-sweep PR
+([Backports](backport.md#when-a-backport-prs-own-ci-fails)).
+
+Every commit the bot writes is committed by `valkeyrie-ops[bot]`, the GitHub
+App it runs as, and ends with `Assisted-by: valkeyrie-ops:<model-id>`. The
+bot does not sign it off: a committer signs the PR's commits before it merges,
+with the commands its description ends with
+([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
 
 ## Other ways a fix starts
 
-The bot also starts without being asked in two situations.
+The bot also starts without being asked in three situations, and a committer
+can start it from an issue.
+
+When a maintainer leaves review comments on a fix the bot opened into
+`unstable`, the bot revises the fix. See
+[Review comments on the bot's own fixes](#review-comments-on-the-bots-own-fixes).
 
 When one of the bot's own backport PRs fails CI, the backport workflow's
 hourly CI follow-up hands one failed job at a time to this bot. That is
@@ -49,9 +64,14 @@ described in [Backports](backport.md#when-a-backport-prs-own-ci-fails).
 
 When the [Test Failure Detector](test-failure-detector.md) files an issue for
 a test that failed in Daily CI, the bot can try to fix that too. A maintainer
-can start this for one issue by hand, and an hourly dispatcher can start it
-for every eligible issue once it is switched on. See
+can start this for one issue by hand, and an hourly dispatcher starts it for
+every eligible issue unless it is switched off. See
 [Fixing detector issues](#fixing-detector-issues).
+
+When a committer labels an issue `needs-agent-fix`, there is no failed job at
+all. The bot first writes a test that fails because of what the issue
+reports, and then makes the change with that failing run as its evidence. See
+[Making the change an issue asks for](labelled-issues.md).
 
 ## What the bot does with a failure
 
@@ -66,8 +86,9 @@ same build flags and the same test command. Many failures only happen on one
 platform or with one build configuration, so this matters. When the job can't
 be recreated faithfully, for example because it runs in a VM or one of its
 steps depends on a secret, the bot works on a plain Ubuntu runner with a
-default build instead. [How the failed job is recreated](#how-the-failed-job-is-recreated)
-has the details.
+default build instead.
+[How the failed job is recreated](#how-the-failed-job-is-recreated) has the
+details.
 
 **It looks for a fix that already exists.** Before writing anything, the bot
 searches the git history for merged commits that mention the failing test,
@@ -77,91 +98,232 @@ On a release branch, the answer is often a fix that already landed on
 new one. On `unstable`, a matching commit newer than the failure suggests the
 problem may already be fixed.
 
-**It tries to reproduce the failure.** For Tcl tests and C unit tests, the
-bot builds the code the way the job did and runs only the failing test. It
-runs it once, then in a loop of 20, then in the same loop with every CPU core
-kept busy, because a lot of flaky tests only fail under load. A run only
-counts as a reproduction if that test actually fails, or valgrind or a
-sanitizer reports an error. A broken build or a crash in the test harness
-doesn't count.
+**It works out how the fix will be checked.** The job's log is the evidence
+of what fails. The bot works out the command that will verify a fix (the
+job's own build and test command, for the failing test only) and tells
+Claude what it is. Some failures have no command the bot can run: a sanitizer
+or valgrind report that names no test, a sentinel or legacy-cluster test, a
+lint. For those the bot checks that the change builds: a change already
+merged upstream comes first, and where none fixes the failure Claude writes a
+patch. When there is nothing upstream to port, as on `unstable` itself, the
+patch is reviewed but not run.
 
-**Claude diagnoses and edits.** Claude gets the job's log, whatever the
-history search found, the result of the reproduction, and Valkey's testing
-conventions: the bot's own guide in `scripts/ci_fix/guides/valkey-io__valkey.md`
-plus the repository's `tests/README.md` and contributor docs. It then does one
-of three things: ports an existing fix (preferred when one fits), writes a
-small patch, or declines. Declining is a legitimate answer, since some
-failures need a person. Claude works in a scratch copy of the code. It can
-edit files there but cannot commit or push.
+Claude reads the whole log, and often can tell which test a report or a test
+client's exception came from where the bot's parser cannot. It names that
+test, and the bot runs it with the change the way the job runs it, under
+valgrind or a sanitizer when the job uses one. The bot checks only that the
+test is in the checkout; the reviewer is told the test was named by Claude
+and checks it against the log. A job that runs only the module API tests,
+like Daily's valgrind "misc" jobs, is replayed in its own environment too.
+
+The bot never pushes a patch it wrote and could not run. It posts the patch
+in a comment, says that it was not run, and leaves it for a person to apply.
+A port of a commit merged upstream is still pushed when it only builds here:
+it ran where it was merged, and the PR's own CI runs the check.
+
+**Claude diagnoses and edits.** Claude gets the job's whole log, whatever the
+history search found, the verification command, and Valkey's testing
+conventions: the bot's own guide in `scripts/agent_fix/guides/` (how to tell
+what a failed job is in `valkey-io__valkey.failed-job.md`, then what every
+change follows in `valkey-io__valkey.md`),
+which ends with Valkey's own guidelines (`AGENTS.md`, `DEVELOPMENT_GUIDE.md`,
+`tests/README.md` and `src/unit/README.md`). Those are taken from the default
+branch, so an older release branch gets the current ones and a pull request
+cannot change the rules its fix is judged by. The reviewer reads the same
+file. Claude then does one of three things: ports an existing fix (preferred
+when one fits), writes a small patch, or declines. It is told to aim for the
+fix a maintainer would write. Where the evidence leaves a few possible causes
+and one change is right under each of them, it makes that change and says what
+is not established. It declines only when it can justify no change. Claude
+works in a scratch copy of the code. It can edit files there but cannot commit
+or push.
+
+On a backport branch a change that is merged upstream comes first. Claude
+ports the commit, or adapts it and names it. Claude cannot run git, so
+the bot gives it every commit the branch lacks with the files each changes,
+the diffs of the newest ones to the files the failure names, and the diff of
+a port that did not apply. A patch is reported as adapting a commit only when
+the bot finds that it does: the named commit is merged, is not on the branch
+yet, and the patch is that commit's change. At least half of the lines it
+adds are the commit's, or at least half of the lines it removes are lines the
+commit removes. An adaptation often writes something else in their place,
+such as another encoding to assert or a wider tolerance. Naming a commit that
+only touches the same file is not enough, and the reviewer reads the named
+commit's diff next to the patch.
+
+One failure often shows up on several release branches, so Claude is also
+given what the bot's pull requests into the other release branches changed in
+the files the failure names, with diffs. When one of those commits fixes the
+same failure, it makes the same change here, so the branches do not each
+carry a different fix. A commit that was reverted is left out.
+
+Where no upstream commit fixes the failure, such as a test that is flaky on
+`unstable` too, Claude writes the fix on the backport branch, in the test or
+the test harness only. It is verified and reviewed like any other patch, and
+the report says that the default branch does not have it, so a maintainer can
+decide whether it needs the same fix. Product source (anything outside the
+tests) changes on a backport branch only by a port or an adaptation of a
+merged upstream commit: a patch that changes it without being one is sent
+back, and if the fix has to be there Claude declines and says what the
+default branch needs.
+
+On every branch Claude is told to look for the test or harness fix first and
+to change product source only when the failure cannot be fixed correctly
+anywhere else. Of eleven fixes people merged for failures the bot replayed,
+eight changed only tests or the harness.
 
 **Code checks what Claude handed back.** The bot rejects anything that doesn't
-add up: a commit Claude made itself, files changed that Claude didn't
-declare, a diagnosis with parts missing, a port that isn't a real merged
+add up: a commit Claude made itself, a fix with no root cause or reasoning, a
+port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
 
 ## How the fix is tested
 
 A fix for a bot PR or a detector issue has to pass a feedback loop before it
-is published. The loop runs at most three rounds and has an hour in total,
-of which reproducing the failure may take up to twenty minutes.
+is published. The loop runs at most three rounds within the fix's time
+budget. One Claude session gets at most two hours of it, and an hour is kept
+back for verification and review.
 
 In each round, a port is first cherry-picked into the code. If it conflicts,
-Claude can adapt it into a patch instead. Then the failing test is run again
-with the fix applied, in a loop, and under load if that is how it failed
-before: 10 times if it failed on every plain run, 40 times if it only failed
-sometimes or Claude judged it flaky, and 4 times under valgrind. If the bot
-never managed to reproduce the failure, Claude can supply its own test command
-instead, and that command has to fail without the fix and pass with it.
+Claude can adapt it into a patch instead. The fix is then built, and a build
+that breaks goes straight back to Claude. A fix under `deps/` makes the build
+start clean, because Valkey's makefile otherwise keeps the libraries it built
+before.
+
+Then the failing test is run with the fix applied, once. When it cannot pass
+alone (with `--only`, runtest skips the other tests but still runs the code
+between them, which may need what a skipped test set up), it is run in its
+own top-level block, then its whole file once. Whichever passed is then run
+in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
+when one loop is slow. The test has to run and pass every loop. A whole-file
+run is not looped.
+
+The bot does not first reproduce the failure: the failed job is the evidence
+that it fails, and a flaky test rarely fails on demand. A passing loop shows
+that the test passes with the fix, not that it failed without it.
 
 Finally a second Claude session, which can read the code but not change it,
-reviews the fix with the same conventions and test results in front of it,
-and has to approve. If the tests fail or the reviewer objects, the output or
-the reviewer's reasoning goes back to Claude, which revises its fix for the
-next round. If the build or Claude's test command changes any tracked file
-while the fix is being tested, the fix that was tested is no longer the fix
-in the tree, so that also goes back for another round.
+reviews the fix with the same conventions and the test results in front of
+it, and has to approve. It is told to check Claude's diagnosis against the
+log rather than take it as given, and to reject a longer timeout or a looser
+threshold that comes without a reason, and any change made so that a test can
+run alone. A port is reviewed differently: its commit is already merged
+upstream, where maintainers reviewed it, so the reviewer only checks that it
+addresses this failure and brings nothing else. A reviewer that rejects a fix
+says what change it would approve. If the tests fail or the reviewer objects,
+the output or the reviewer's reasoning goes back to Claude, along with what
+its last session concluded, and it makes the fix that points to in the next
+round. If the build or the
+tests change any tracked file while the fix is being tested, the fix that was
+tested is no longer the fix in the tree, so that also goes back for another
+round.
 
-A fix that doesn't pass within three rounds is declined. A failure the bot
-could never reproduce can still be fixed from the log, but the bot says
-clearly that the fix is unproven. If the bot runs out of time or crashes,
-that isn't treated as declining: the CI follow-up and detector issues get one
-more attempt at the same failure.
+A fix that doesn't pass within three rounds is declined. A Claude session
+that ends on a model API error judged nothing, so it is run once more, on a
+clean tree. If the bot runs out
+of time or crashes, that isn't treated as declining: the CI follow-up and
+detector issues get one more attempt at the same failure, and nothing is
+posted about the failed attempt.
 
 Patches suggested on contributor PRs are reviewed but not run.
 
 ## Fixing detector issues
 
 When the Test Failure Detector files an issue, the bot can attempt a fix. You
-can start it for one issue with the **CI Fix Issues** workflow. An hourly
-dispatcher can also start it for every open detector issue that is eligible,
-but it does nothing until the repository variable
-`CI_FIX_ISSUES_AUTO_DISPATCH` is set to `true`.
+can start it for one issue with the **Agent Fix CI Issues** workflow. An hourly
+dispatcher also starts it for every open detector issue that is eligible,
+while the repository variable `AGENT_FIX_DISPATCH` is `true`: the one switch
+for everything the bot does on its own schedule, labelled issues and detector
+issues alike. To stop this queue alone, disable the **Agent Fix CI Issue
+Dispatch** workflow in the Actions tab.
 
-An issue is eligible when it is open, unassigned and has no open PR linked to
-it, and when the bot hasn't already posted a fix, declined, or failed twice
-for the failure it currently records. A newer failure makes the issue
-eligible again. At most two of these fixes run at once, which
-`CI_FIX_ISSUES_MAX_RUNS` can change. Right before starting, the bot checks
+An issue is eligible when it is open, unassigned and no open PR says it
+closes or addresses it (`Fixes #1234`, also as one of a list; a PR that only
+mentions the issue doesn't count),
+and when the bot hasn't already posted a fix, declined, or failed twice for
+the failure it currently records. A newer failure makes the issue
+eligible again. At most ten fix runs are active at once, these and the ones
+for [labelled issues](labelled-issues.md) together, since both hold runners
+from the one pool (`MAX_RUNS` in `scripts/agent_fix/issue_dispatch.py`; the
+workflow's `max_runs` input sets another number for one run). Right before
+starting, the bot checks
 again that it hasn't already reported on that failure, so a dispatch that is
 retried can never post a second patch.
 
 The fix is prepared on the current tip of the branch that Daily CI tested,
 normally `unstable`, using the original log and commit as evidence. Only the
-issue's own test is reproduced and checked. Other tests that failed in the
+issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
-By default the bot posts the tested patch on the issue, together with the root
-cause and what it checked. Nothing is pushed and no PR is opened. A maintainer
-can apply the patch or ignore it, and the issue isn't tried again until the
-test fails again.
+The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
+draft PR that says `Fixes #<issue>`, with the root cause and what it checked.
+The issue isn't tried again until the test fails again. If the test fails
+again while a fix is being prepared, the fix is still published, and it covers
+that newer failure too. A patch the bot could not run here is never pushed: it
+is posted on the issue instead, for a maintainer to apply or ignore.
 
-If `CI_FIX_ISSUES_PUBLISH` is set to `draft-pr`, the bot instead pushes a
-branch named `agent/ci-fix/issue-<issue>-<run>` and opens a draft PR that says
-`Fixes #<issue>`. One test file often has several open issues, so if the patch
-touches the test of another open detector issue, the bot runs that issue's
-test as well. It only adds `Fixes` for that issue if the test fails without
-the patch and passes with it. Otherwise the issue is mentioned in the PR
-without closing it.
+One test file often has several open issues, so if the patch
+touches the test of another open detector issue, the bot runs that test as
+well and mentions the issue in the PR, without closing it. Once the draft's
+CI is green, the hourly upkeep of the bot's pull requests marks it ready for
+review (see [labelled issues](labelled-issues.md#looking-after-the-pull-request));
+it runs while `AGENT_FIX_DISPATCH` is `true`.
+
+## Review comments on the bot's own fixes
+
+When the bot opens a pull request into `unstable` to fix something, review it
+the way you would review any other: leave inline comments on the change. You
+don't need a command. Every half hour, together with the check for fix
+requests, the bot looks at its open fix PRs into `unstable` for review
+threads that wait for an answer, and starts a revision for a PR that has one.
+
+A thread waits for an answer while it is unresolved and its last comment is
+from a member of `valkey-io/contributors`. When the bot picks the threads up
+it says so on the PR ("Addressing 2 review comments."), and that comment
+becomes the result when it is done.
+
+The revision is made like any other fix. Claude gets the PR's description,
+its whole change and the threads, and works on the PR's head, which already
+holds the fix. It is told to make what each comment asks for when that is
+right for the fix, and nothing that no comment asks for. The revised change
+has to build and pass the tests the PR changes, looped the way a fix's test
+is, and a second Claude session checks that every change is one a thread
+asked for and that the fix still holds. Then the bot pushes it as a new
+commit.
+
+The bot replies in every thread it picked up, with what changed and the
+commit, or with why nothing did. A question gets an answer and no change.
+When no revision could be made at all, for example because none passed its
+tests and review, each thread points to the bot's comment on the PR, which
+says why. The bot does not resolve threads: whoever asked decides whether the
+reply settles it. To ask again, reply in the thread.
+
+There are a few limits:
+
+- Only inline review threads are read. A review's summary, a plain PR comment
+  and a suggested PR description are not. To say something that is not about
+  one line, comment `@valkeyrie-ops address` followed by it: that starts a
+  revision now, and what you added is answered in the bot's comment.
+- The revision runs on the bot's own runner with plain `make` and `runtest`,
+  not in a recreated CI job, and only the Tcl tests whose own blocks the PR
+  changes, and the C unit tests it adds, are run. A PR with none, such as one
+  that only touches product source, is not revised: the bot never pushes a
+  change it could not run, and says so in each thread.
+- One revision takes up at most 20 threads, oldest first; what was added to
+  an `address` command takes one of those places. The threads left over are
+  taken up by the next run.
+- Every comment of a thread is shown to Claude, but only a member's is a
+  request: anyone can open a thread or reply in one, and a member's "+1"
+  under a stranger's comment does not make that comment the request. A
+  comment longer than 12,000 characters is taken up cut to that.
+- An attempt that fails, because the bot crashed or ran out of time, answers
+  nothing and is tried once more. After two failed attempts the bot waits for
+  a new comment. A run that ended well counts for nothing against the
+  threads it left for the next; one that could not post a reply posts its
+  report, then fails, so that it counts.
+- Backport PRs are not covered, because their content is their source PRs'.
+  Release PRs have a flow of their own
+  ([Release notes](release-notes.md#applying-review-comments)).
 
 ## How the failed job is recreated
 
@@ -192,10 +354,11 @@ reach the model, and that is it. Separate jobs before and after it hold
 short-lived tokens for reading the failure and for publishing the result.
 
 Claude, and every build and test command the bot runs, run as a separate
-system account, `ci-fix-agent`. That account cannot read the workflow's
-environment. Claude is started with only the AWS credentials it needs for the
-model, and build and test commands get no credentials at all. Valkey's build
-and test dependencies are installed before any credentials exist.
+system account, which `scripts/agent_fix/job.sh` creates with a random name for
+each fix job. That account cannot read the workflow's environment. Claude is
+started with only the AWS credentials it needs for the model, and build and
+test commands get no credentials at all. Valkey's build and test dependencies
+are installed before any credentials exist.
 
 That account owns the code while it works, so the bot is careful when it takes
 the code back. It stops if `.git` was replaced, because a planted git
@@ -203,42 +366,57 @@ configuration could otherwise run commands as the workflow user. Before
 testing a fix, it deletes ignored files that the job's own setup didn't
 create, so a prebuilt binary can't stand in for the real build.
 
-The bot never pushes a change under `.github/`, and its tokens couldn't push
-one anyway. The PR's own CI and a maintainer's review always have the final
-say. The bot's comment lists everything it checked, including the history
-search and the reproduction.
+The bot pushes a change under `.github/` only to a backport branch it owns,
+where a release branch often needs an upstream CI fix; only that push gets a
+token with `workflows: write`. Anywhere else it refuses, and its tokens
+couldn't push one anyway. The PR's own CI and a maintainer's review always
+have the final say. The bot's comment lists everything it checked, including the history
+search and the verification.
+
+Each Claude session's full event stream is saved in the fix run's
+`agent-fix-result` artifact, next to the outcome (whose `cost_usd` is what
+the fix job's sessions cost, as Claude Code reported it; the run's page and
+the publish job's result record show it too), so what the agent read and
+concluded can be looked at after the job's log is gone.
 
 ## Running it by hand
 
-To ask for a fix on a PR, dispatch **CI Fix Bot**. You are checked the same
+To ask for a fix on a PR, dispatch **Agent Fix Bot**. You are checked the same
 way a commenter would be, so you need to be a member of
 `valkey-io/contributors`, and `repo` must be `valkey-io/valkey`. Leave
 `run_url` empty to let the bot choose the failure.
 
 ```bash
-gh workflow run ci-fix.yml --repo valkey-io/valkey-ci-agent \
+gh workflow run agent-fix.yml --repo valkey-io/valkey-ci-agent \
   --field repo=valkey-io/valkey --field pr=1234 \
   --field run_url=https://github.com/valkey-io/valkey/actions/runs/123456789/job/987654321
 ```
 
-To pick up fix comments now instead of waiting for the hourly check:
+To pick up fix comments now instead of waiting for the next check:
 
 ```bash
-gh workflow run ci-fix-comment-poll.yml --repo valkey-io/valkey-ci-agent \
+gh workflow run agent-fix-comment-poll.yml --repo valkey-io/valkey-ci-agent \
   --field lookback_minutes=180
+```
+
+To address the review comments on one of the bot's fix PRs now:
+
+```bash
+gh workflow run agent-fix-review.yml --repo valkey-io/valkey-ci-agent \
+  --field repo=valkey-io/valkey --field pr=1234
 ```
 
 To try to fix one detector issue:
 
 ```bash
-gh workflow run ci-fix-issues.yml --repo valkey-io/valkey-ci-agent --field issue=1234
+gh workflow run agent-fix-ci-issues.yml --repo valkey-io/valkey-ci-agent --field issue=1234
 ```
 
 To see which issues the dispatcher would start fixes for, without starting
 any:
 
 ```bash
-gh workflow run ci-fix-issue-dispatch.yml --repo valkey-io/valkey-ci-agent --field dry_run=true
+gh workflow run agent-fix-ci-issue-dispatch.yml --repo valkey-io/valkey-ci-agent --field dry_run=true
 ```
 
 ## Configuration
@@ -248,46 +426,51 @@ behaviour can be adjusted with these repository variables:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `CI_FIX_ISSUES_AUTO_DISPATCH` | unset | Set to `true` to let the hourly dispatcher start fixes for detector issues. |
-| `CI_FIX_ISSUES_MAX_RUNS` | `2` | How many detector issue fixes can run at once. |
-| `CI_FIX_ISSUES_PUBLISH` | `comment` | `comment` posts the patch on the issue; `draft-pr` opens a draft PR. |
+| `AGENT_FIX_DISPATCH` | unset | Set to `true` for the hourly dispatcher to start fixes for detector issues: the same switch as for [labelled issues](labelled-issues.md#configuration). |
 | `CI_AGENT_CLAUDE_MODEL` | unset | Use a different model, for example `opus`. |
 
-`CI_FIX_AGENT_USER` names the separate account, and is set to `ci-fix-agent`
-by the workflow. Which jobs the bot ignores, and whether it follows up on
-backport PRs, is set per repository in [`repos.yml`](registry.md).
+Fix branches were under `agent/ci-fix/` before the bot's code was renamed from
+`ci_fix` to `agent_fix`. A pull request opened from one is still the bot's to
+update, and one for a test still answers for that test.
+
+`AGENT_FIX_USER` names the separate account; `scripts/agent_fix/job.sh`
+creates the account and sets it. Which jobs the bot ignores, and whether it
+follows up on backport PRs, is set per repository in [`repos.yml`](registry.md).
 
 Comment requests are currently limited to `valkey-io/valkey`. Most of the
 engine doesn't care which repository it works on, but recreating a job and
-reproducing a failure follow Valkey's `make` and `runtest` conventions, and
+verifying a fix follow Valkey's `make` and `runtest` conventions, and
 another repository would need its own tokens and triggers.
 
 ## Where the code lives
 
-Every fix runs as the same three jobs in `ci-fix-run.yml`, driven by
-`scripts/ci_fix/run.py`: a plan job that pins down the failure and works out
-how to recreate the job, a fix job, and a publish job. The fix job is called
-`fix-in-job` when it recreates the failed job, `fix-in-container` when that
-job ran in a container, and `fix-local` when it falls back to the bot's own
-runner. The jobs pass their state to each other as JSON (`state.py`).
+Every fix runs as the same three jobs in `agent-fix-run.yml`, driven by
+`scripts/agent_fix/run.py`: a plan job that pins down the failure and works out
+how to recreate the job, a fix job, and a publish job. The fix job comes from
+`agent-fix-job.yml`, and is called `fix-in-job` when it recreates the failed job,
+`fix-in-container` when that job ran in a container, and `fix-local` when it
+falls back to the bot's own runner. A sweep PR's fix for a test unstable has
+too gets two more jobs before publish: `plan-upstream` finds unstable's own
+job of the same name, and `fix-upstream` makes the fix for unstable in it, or
+on the bot's runner when that job cannot host it. The jobs pass their state to
+each other as JSON (`state.py`).
 
 Each way of starting a fix has a small front door that checks the request and
 turns it into the same `FixTask`: `main.py` for PR requests,
 `comment_poll.py` for picking up comments, `issues.py` and
-`issue_dispatch.py` for detector issues, and `scripts/backport/ci_followup.py`
-for backport PRs. `gate.py` parses commands and checks that the requester is
-allowed. `github_runs.py` and `issue_state.py` read the state of runs and
+`issue_dispatch.py` for detector issues, `scripts/backport/ci_followup.py`
+for backport PRs, `labelled.py` and `upkeep.py` for
+[labelled issues](labelled-issues.md) and the PRs opened for them, and
+`review.py` and `review_poll.py` for review comments on the bot's own PRs. `gate.py`
+parses commands and checks that the requester is allowed. `github_runs.py` and `issue_state.py` read the state of runs and
 issues.
 
 `ci_job.py` reads the workflow file and writes the script that replays a
 job's setup, and `job.sh` runs the fix inside that job. `engine.py` runs the
-fix itself. It calls `prior_fixes.py` to search the history, `reproduce.py`
-to reproduce the failure, and `agent.py` for the Claude sessions that fix and
-review. `publish.py` and `push.py` check the destination again and publish.
+fix itself, `prepare_fix`, from a failed job's log; `change.py` makes a
+labelled issue's change in the same loop, from a test written first. The
+engine calls `prior_fixes.py` to
+search the history, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
+sessions that fix and review. `publish.py` and `push.py` check the destination again and publish.
 `comment.py` writes the bot's reply. `policy.py` lists what each kind of
 target allows, and `models.py` has the shared data types.
-
-The limits mentioned on this page are constants in `engine.py`:
-`PREPARE_BUDGET_S` (an hour), `REPRO_BUDGET_S` (twenty minutes),
-`MAX_ROUNDS` (three), and `TEST_RUNS` and `FLAKY_TEST_RUNS` (two and ten
-tries for Claude's own test command).

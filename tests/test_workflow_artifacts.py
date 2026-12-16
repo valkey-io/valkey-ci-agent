@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import io
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from scripts.common.workflow_artifacts import ArtifactClient, _extract_zip
+from scripts.common.workflow_artifacts import (
+    ArtifactClient,
+    WorkflowArtifact,
+    _extract_zip,
+)
 
 
 def test_extract_zip_valid():
@@ -61,43 +66,6 @@ def test_download_keeps_token_off_cross_host_redirects(monkeypatch):
 def test_client_requires_token():
     with pytest.raises(ValueError, match="token is required"):
         ArtifactClient(MagicMock(), token="")
-
-
-def test_download_run_logs_extracts_per_step_logs(monkeypatch):
-    """Run logs come back as a zip of per-step text files."""
-    from scripts.common import workflow_artifacts as artifacts_mod
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("1_build.txt", "make output")
-        zf.writestr("2_test.txt", "[err]: NAN score")
-
-    captured = {}
-
-    class _Resp:
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-        def read(self): return buf.getvalue()
-
-    def fake_urlopen(req, timeout=0):
-        captured["url"] = req.full_url
-        return _Resp()
-
-    monkeypatch.setattr(artifacts_mod, "urlopen", fake_urlopen)
-    client = ArtifactClient(MagicMock(), token="t")
-    logs = client.download_run_logs("valkey-io/valkey", 27559908167)
-
-    assert logs == {"1_build.txt": b"make output", "2_test.txt": b"[err]: NAN score"}
-    assert captured["url"].endswith("/actions/runs/27559908167/logs")
-
-
-def test_download_run_logs_empty_on_expired(monkeypatch):
-    """Expired logs (404) yield an empty map, not an exception."""
-    from scripts.common import workflow_artifacts as artifacts_mod
-
-    client = ArtifactClient(MagicMock(), token="t")
-    monkeypatch.setattr(client, "_download", lambda path: b"")
-    assert client.download_run_logs("r", 1) == {}
 
 
 def test_list_run_artifacts():
@@ -163,6 +131,32 @@ def test_list_run_artifacts_skips_malformed_entries():
     client = ArtifactClient(mock_gh, token="t")
     arts = client.list_run_artifacts("r", 99)
     assert [a.name for a in arts] == ["good"]
+
+
+def test_list_named_artifacts_includes_the_workflow_run():
+    artifacts = [
+        SimpleNamespace(
+            id=7,
+            name="agent-fix-plan-x",
+            size_in_bytes=123,
+            expired=False,
+            workflow_run=SimpleNamespace(id=99),
+        )
+    ]
+    mock_repo = MagicMock()
+    mock_repo.get_artifacts.return_value = artifacts
+    mock_gh = MagicMock()
+    mock_gh.get_repo.return_value = mock_repo
+
+    listed = ArtifactClient(mock_gh, token="t").list_named_artifacts(
+        "o/r",
+        "agent-fix-plan-x",
+    )
+
+    assert listed == [
+        WorkflowArtifact(7, "agent-fix-plan-x", 123, False, run_id=99)
+    ]
+    mock_repo.get_artifacts.assert_called_once_with(name="agent-fix-plan-x")
 
 
 def _zip_with_unsupported_member(*, include_good: bool):

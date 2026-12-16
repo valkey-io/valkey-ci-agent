@@ -6,16 +6,16 @@ does and how to run it, start from the [README](README.md).
 
 ## What you need
 
-- Python 3.9 or later. CI tests 3.9 and 3.11, and lint and type checks run on
-  3.11, so 3.11 is the safest choice locally.
+- Python 3.11 or later, which CI tests, lints and type checks on.
 - The GitHub CLI, `gh`, to start workflows.
 - A GitHub token, for anything that talks to the GitHub API.
 - AWS credentials with access to Bedrock, for anything that calls Claude.
-- Claude Code CLI 2.1.170 or later, for anything that calls Claude. The
-  workflows use 2.1.175:
+- Claude Code CLI 2.1.321 or later, for anything that calls Claude: versions
+  before 2.1.286 refuse Fable 5.2, and versions before 2.1.321 run it but log
+  `unrecognized_model` on every session. The workflows use 2.1.321:
 
 ```bash
-npm install -g @anthropic-ai/claude-code@2.1.175
+npm install -g @anthropic-ai/claude-code@2.1.321
 ```
 
 ## Getting set up
@@ -55,13 +55,13 @@ pytest --cov=scripts --cov-report=term-missing --cov-fail-under=60
 mypy scripts/
 ```
 
-Some tests only run when there is a real `ci-fix-agent` account and Claude
+Some tests only run when there is a real `agent-fix` account and Claude
 Code is installed, and skip otherwise. CI sets both up on its Python 3.11
 job, and runs the isolation tests a second time as root inside an Alpine
 container, so those tests always run there.
 
 Tests live in `tests/`, with one file per module. The tests for
-`scripts/ci_fix/engine.py`, for example, are in `tests/test_ci_fix_engine.py`.
+`scripts/agent_fix/engine.py`, for example, are in `tests/test_agent_fix_engine.py`.
 Shared git helpers are in `tests/git_helpers.py` and test data is under
 `tests/fixtures/`.
 

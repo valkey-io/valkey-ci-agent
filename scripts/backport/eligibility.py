@@ -3,10 +3,10 @@
 Runs once a day over the PRs merged on the last week of UTC dates, so days
 a failed or skipped run missed are picked up by a later one. Each PR is
 judged once: a run reads the results earlier runs left behind and copies a
-settled verdict for the same merge commit and the same released branches
-instead of asking the model again, so a borderline PR does not get several
-tries at "high". A PR is eligible
-for a registered release branch when both hold:
+settled verdict for the same merge commit and the same registered release
+branches instead of asking the model again, so a borderline PR does not get
+several tries at "high". A PR is eligible for a registered release branch
+when both hold:
 
 * the code it changes exists on that branch: a commit that introduced a line
   the PR modifies, deletes, or inserts next to (git blame at the PR's parent,
@@ -22,18 +22,20 @@ History bounds the candidate branches and the model can only narrow them: it
 sees which branches carry each introducing commit, and per branch whether
 the modified files, the patch, and the named identifiers are there, so a fix
 to a recent feature that merely touches an old signature is not offered to
-old branches. A PR changing only tests, test harness, CI, or docs is never
-suggested. Precision matters more than recall: lower-confidence suggestions
-go to the job summary only.
+old branches. Precision matters more than recall: lower-confidence
+suggestions go to the job summary only. A PR changing only docs is never
+suggested. One changing only tests, test harness, or CI (docs aside) is judged,
+since a release branch can need it to keep its own CI working, but its
+verdict is at most "medium", so it is reported and never commented on.
 
 Two more checks keep suggestions to what maintainers would act on. A PR
-maintainers already took to a GA release branch (queued in its backport
-project, on its sweep, or landed) is "triaged": they decided where it goes,
-so it is settled before the model and never commented on. And each suggested
-branch must carry the code that produces the failure there, as the model
-cites it; a branch whose cited failure site is missing is dropped. A branch
-with no GA release yet takes nearly every change through its sweep, so it is
-never suggested.
+maintainers already took to a branch that was GA when the PR merged (queued
+in its backport project, on its sweep, or landed) is "triaged": they decided
+where it goes, so it is settled before the model and never commented on.
+Pre-GA branch activity does not settle the PR for other branches, but every
+registered release branch is still considered for a suggestion. And each
+suggested branch must carry the code that produces the failure there, as the
+model cites it; a branch whose cited failure site is missing is dropped.
 Branches the PR already landed on, or whose backport project already holds
 the PR, are never candidates. Each eligible PR gets one marker comment naming
 its branches. Nothing is added to a project: that remains a maintainer
@@ -63,11 +65,12 @@ if __package__ in {None, ""}:
 
 from github import Auth, Github
 
-from scripts.ai.claude_code import run_claude_code
+from scripts.ai.runtime import run_prompt
 from scripts.backport.eligibility_evidence import (
     BranchEvidence,
     branch_evidence,
     changed_paths,
+    is_docs_only_change,
     is_non_product_change,
     site_present,
     subject_identifiers,
@@ -96,7 +99,7 @@ logger = logging.getLogger(__name__)
 COMMENT_MARKER = "<!-- valkey-ci-agent:backport-eligibility -->"
 # Bumped whenever a change would judge a PR differently: earlier results are
 # then ignored and every PR in the window is judged again.
-RESULT_VERSION = 1
+RESULT_VERSION = 3
 # Outcomes a later run reuses for the same merge commit. "would-comment" is
 # settled only for another dry run: a live run judges it again and comments.
 # "undecided", "error", and "already-commented" are never reused.
@@ -156,7 +159,7 @@ query($q: String!, $cursor: String) {
 
 _PROMPT_TEMPLATE = """\
 You are triaging pull requests merged to the development branch of {repo}.
-For each PR, decide whether maintainers should backport it to the maintained
+For each PR, decide whether maintainers should backport it to the registered
 release branches, and to which of them. A maintainer reads every suggestion
 you make, so a wrong suggestion costs their time: suggest a branch only when
 you are confident the defect the PR fixes exists on that branch.
@@ -184,13 +187,18 @@ affected. Answer only from `candidate_branches` that have `branch_evidence`.
 - Fixes for crashes, assertions, hangs, data loss or corruption, memory safety,
   memory leaks, wrong replies, protocol violations, replication, persistence,
   cluster, ACL or security problems, including rare edge cases.
+- Test, test harness, and CI fixes a branch needs to keep its own CI working:
+  a fix to a test or the harness, including a fix for a flaky test, when the
+  test and the code that makes it fail are on the branch; or a fix to a CI
+  workflow or tool setup that the branch also uses and that breaks there the
+  same way. The failure is then the test or CI job failing on that branch.
 
 ## Do not backport
 
 - New features, commands, arguments, configuration, or behavior changes.
 - Performance improvements, refactors, cleanup, renames, comments, and docs.
-- Test, test harness, CI, workflow, and developer tooling changes, including
-  fixes for flaky tests.
+- New tests or coverage for code that is not broken, test speedups, test or
+  CI cleanup, and developer tooling changes.
 
 When you are unsure whether the PR is a fix, or whether the defect exists on a
 branch, leave that branch out. A change labelled as a performance issue, or
@@ -201,7 +209,8 @@ name; otherwise "medium" or "low".
 
 For every branch you name, give its `failure_site`: the concrete code that
 produces the user-visible failure on that branch (the assert that fires, the
-function that dereferences NULL, the config or command that has to be set),
+function that dereferences NULL, the config or command that has to be set,
+the assertion in the test that fails, the workflow step that breaks),
 as a `file` path and a `symbol` copied verbatim from the code in the diff: an
 identifier or a short single-line fragment. Lines the PR edits are not enough:
 if the failure needs code that a branch may not have, cite that code. Each
@@ -263,6 +272,8 @@ class Candidate:
     # Per-branch checks; when present, a branch without evidence, or whose
     # evidence shows it lacks everything the PR is about, is not offered.
     evidence: tuple[BranchEvidence, ...] | None = None
+    # The PR changes only tests, test harness, CI, or docs.
+    non_product: bool = False
 
     @property
     def branches(self) -> set[str]:
@@ -496,10 +507,10 @@ class BranchHistory:
 def ga_dates(repo_dir: str, branches: Sequence[str]) -> dict[str, datetime]:
     """When each branch's first release (``<branch>.N``, not an RC) was tagged.
 
-    Pre-GA branches are absent. Before GA a release branch takes nearly every
-    change, features included, so its history says nothing about which
-    changes are backport-worthy. The first release need not be ``.0``
-    (valkey's 7.2 line starts at 7.2.4).
+    Pre-GA branches are absent. This distinction is only for deciding whether
+    activity on a branch represents maintainer triage; pre-GA branches are
+    still eligible for backport suggestions. The first release need not be
+    ``.0`` (valkey's 7.2 line starts at 7.2.4).
     """
     dates: dict[str, datetime] = {}
     for branch in branches:
@@ -775,7 +786,7 @@ def judge(
     *,
     repo: str,
     repo_dir: str,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     timeout: int = 900,
 ) -> dict[int, Verdict]:
     """Ask Claude, without tools, whether and where each candidate should go.
@@ -824,6 +835,7 @@ def _judge_once(
                 }
         stdout, stderr, code = run_fn(
             _PROMPT_TEMPLATE.format(repo=repo, prs_json=json.dumps(payload, indent=2)),
+            task="backport_eligibility",
             cwd=repo_dir,
             timeout=timeout,
             model=None,
@@ -847,10 +859,14 @@ _TRADEOFF_RE = re.compile(r"\btrade[- ]?offs?\b", re.IGNORECASE)
 
 
 def _cap_confidence(candidate: Candidate, verdict: Verdict) -> Verdict:
-    """At most "medium" for performance-labelled or tradeoff PRs: never commented."""
+    """At most "medium" for test/CI-only, performance-labelled, or tradeoff PRs: never commented."""
     if verdict.confidence != "high":
         return verdict
     source = candidate.source
+    if candidate.non_product:
+        logger.info("#%d changes only tests, test harness, or CI; capping confidence at medium",
+                    source.number)
+        return replace(verdict, confidence="medium")
     performance = [label for label in source.labels if "perf" in label.lower()]
     texts = [source.pr.title, source.pr.body, *source.linked_issues]
     if performance or any(_TRADEOFF_RE.search(text or "") for text in texts):
@@ -1072,7 +1088,7 @@ def run(
     token: str,
     days: int = 1,
     dry_run: bool = False,
-    run_fn: Callable[..., tuple[str, str, int]] = run_claude_code,
+    run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     pr_numbers: Sequence[int] = (),
     prior: Mapping[int, PriorResult] | None = None,
 ) -> dict[str, Any]:
@@ -1126,16 +1142,11 @@ def run(
             branches = _existing_branches(repo_dir, branches)
         history = BranchHistory(repo_dir)
         ga = ga_dates(repo_dir, branches) if pending else {}
-        # A branch not yet GA takes nearly every change through its sweep, so
-        # suggesting a backport to it is noise.
-        released = [b for b in branches if b in ga]
-        for branch in branches:
-            if branch not in ga and pending:
-                logger.info("%s has no GA release yet; not offering it", branch)
+        release_branches = list(branches)
         to_judge = []
         for source in pending:
             earlier = prior.get(source.number)
-            if _reusable(earlier, source.pr.merge_commit_sha, released, dry_run):
+            if _reusable(earlier, source.pr.merge_commit_sha, release_branches, dry_run):
                 assert earlier is not None
                 results[source.number] = {**earlier.result, "judged_on": earlier.judged_on}
             else:
@@ -1159,7 +1170,7 @@ def run(
                 results[source.number] = early
                 continue
             queued = {b for b, number in projects.items() if number in source.project_numbers}
-            remaining_branches = [b for b in released if b not in queued]
+            remaining_branches = [b for b in release_branches if b not in queued]
             try:
                 taken = triaged_branches(source, branches, queued=queued, history=history, ga=ga)
             except Exception as exc:
@@ -1209,7 +1220,7 @@ def run(
         "date": date,
         "requested_prs": sorted(set(pr_numbers)),
         "dry_run": dry_run,
-        "released_branches": released,
+        "released_branches": release_branches,
         "prs": {str(number): results[number] for number in sorted(results)},
         "merge_shas": {str(number): merge_shas[number] for number in sorted(results)},
         "errors": errors,
@@ -1230,7 +1241,6 @@ def precheck(
       "not-on-base": there is nothing on the branch to trace or backport.
     * A change history cannot delimit (see :func:`resolve_change_base`) needs
       a maintainer's review.
-    * A PR changing only tests, test harness, CI, or docs is not eligible.
 
     Otherwise the change's start is returned for :func:`assess`. The clone
     holds every commit of the development branch, so a merge commit it
@@ -1251,8 +1261,6 @@ def precheck(
         # History cannot say what the PR changed. Nothing is wrong with the
         # run, so this warns rather than failing it.
         return {"action": "needs-review", "detail": f"complete merged change unknown: {exc}"}
-    if is_non_product_change(changed_paths(repo_dir, base, sha)):
-        return {"action": "not-eligible", "detail": "changes only tests, test harness, CI, or docs"}
     return base
 
 
@@ -1267,11 +1275,17 @@ def assess(
 ) -> Candidate | dict[str, Any]:
     """Return the PR as a candidate for the model, or its result when history settles it.
 
-    *base* is where the change starts, from :func:`precheck`. History bounds
-    the branches; per-branch evidence then drops a branch that carries none
-    of what the PR is about. A git failure raises.
+    *base* is where the change starts, from :func:`precheck`. A PR changing
+    only docs is not eligible; one changing only tests, test harness, CI, or
+    docs is judged but marked, so its verdict is capped. This runs after
+    triage, so maintainers queueing such a PR still reads as "triaged".
+    History bounds the branches; per-branch evidence then drops a branch that
+    carries none of what the PR is about. A git failure raises.
     """
     sha = source.pr.merge_commit_sha
+    paths = changed_paths(repo_dir, base, sha)
+    if is_docs_only_change(paths):
+        return {"action": "not-eligible", "detail": "changes only docs"}
     try:
         origins = trace_origins(
             repo_dir, source, branches, git_env=git_env, history=history, base=base,
@@ -1282,7 +1296,8 @@ def assess(
         return {"action": "not-eligible", "detail": "only adds new files"}
     # Bound the prompt without dropping the only history evidence for an
     # older release branch.
-    candidate = Candidate(source, _select_origins(origins, _MAX_ORIGINS))
+    candidate = Candidate(source, _select_origins(origins, _MAX_ORIGINS),
+                          non_product=is_non_product_change(paths))
     traced = sorted(candidate.branches, key=_branch_sort_key, reverse=True)
     if not traced:
         return {"action": "not-eligible", "detail": "no release branch still needs the change"}

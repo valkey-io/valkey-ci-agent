@@ -18,6 +18,7 @@ from scripts.backport.registry import _parse_registry
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.backport.sweep_prs import find_existing_pr
 from scripts.common.github_client import retry_github_call
+from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.common.logging_utils import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -561,9 +562,7 @@ def _ensure_registry_branch(
         update = retry_github_call(
             lambda: repo.update_file(
                 _REGISTRY_PATH,
-                f"Enable backports for Valkey {release_branch}\n\n"
-                "Signed-off-by: github-actions[bot] "
-                "<41898282+github-actions[bot]@users.noreply.github.com>",
+                f"Enable backports for Valkey {release_branch}",
                 expected_registry,
                 base_file.sha,
                 branch=branch,
@@ -699,6 +698,8 @@ def _pr_body(
         f"- Generated backport matrix entry: `{source_repo}@{branch}`",
         "",
         f"Closes #{issue_number}",
+        "",
+        SIGN_BEFORE_MERGE,
     ])
 
 

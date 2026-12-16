@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from scripts.backport import models as _models
+
+if TYPE_CHECKING:
+    from scripts.backport.ci_sweep import Plan
 
 ProjectBackportCandidate = _models.BackportCandidate
 CandidateResult = _models.CandidateResult
@@ -22,6 +26,10 @@ DETAIL_RESOLVED_BY_AI = _models.DETAIL_RESOLVED_BY_AI
 # backport sweep branch. Reporting treats this as "on the branch", unlike
 # empty cherry-picks that mean "already on the release branch".
 DETAIL_ALREADY_ON_SWEEP_BRANCH = "already on backport branch"
+
+# Detail string used when a candidate PR was reverted on the backport sweep
+# branch. It is skipped, and reporting does not treat it as on the branch.
+DETAIL_REVERTED_ON_SWEEP_BRANCH = "reverted on backport branch"
 
 # Detail string used when the release branch history already records the
 # source PR (subject, Backport-Source-PR trailer, or a merged sweep's Applied
@@ -58,3 +66,5 @@ class PreparedBranchSweep:
     result: BranchSweepResult
     backport_label: str = "backport"
     llm_conflict_label: str = "ai-resolved-conflicts"
+    # How the open CI-sweep PR goes onto this head, if there is one.
+    ci_sweep: Plan | None = None

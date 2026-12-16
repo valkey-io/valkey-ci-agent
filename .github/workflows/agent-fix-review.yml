@@ -1,0 +1,52 @@
+name: Agent Fix Review
+run-name: "Address review comments on ${{ inputs.repo }}#${{ inputs.pr }}"
+
+# Maintainers review a pull request the bot opened into Valkey's default
+# branch with inline comments, as they review any other. The comment poller
+# dispatches this workflow for a pull request whose threads wait for an
+# answer; it may also be run manually. The dispatch names only the pull
+# request: the plan reads the threads again and takes up only those that end
+# on a comment from a member of valkey-io/contributors.
+#
+# The revision runs like every other fix (agent-fix-run.yml): made on the pull
+# request's head, checked with the tests the pull request changes and a
+# separate review, and pushed as a new commit, with an answer in each thread.
+# Normal target CI and a human merge decide the rest.
+# The run-name must stay in step with run_title() in scripts/agent_fix/review_poll.py.
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "PR repository, e.g. valkey-io/valkey"
+        required: true
+        type: string
+        default: valkey-io/valkey
+      pr:
+        description: "PR number"
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  review:
+    if: github.repository == 'valkey-io/valkey-ci-agent'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    # The group of agent-fix.yml: a revision and a requested fix both push to the
+    # pull request's head.
+    concurrency:
+      group: agent-fix-${{ inputs.repo }}-${{ inputs.pr }}
+      cancel-in-progress: false
+      queue: max
+    uses: ./.github/workflows/agent-fix-run.yml
+    with:
+      front_door: review
+      request: ${{ toJSON(inputs) }}
+      key: review-${{ inputs.pr }}
+    secrets:
+      VALKEYRIE_BOT_APP_ID: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
+      VALKEYRIE_BOT_PRIVATE_KEY: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}

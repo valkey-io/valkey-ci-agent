@@ -27,11 +27,18 @@ also comments on newly merged PRs that look like they should be backported.
 See [Backports](docs/backport.md).
 
 **Fixing CI failures.** A maintainer can comment `@valkeyrie-ops fix` on a PR
-with a failing job. The bot reproduces the failure, asks Claude for a fix,
-reruns the failing test to make sure the fix works, has a second Claude session
+with a failing job. The bot asks Claude for a fix from the job's log,
+reruns the failing test the way the job ran it to check the fix, has a second Claude session
 review it, and then pushes it or posts it as a suggested patch. It does the
 same on its own when one of its backport PRs goes red. See
 [Fixing CI failures](docs/ci-fix.md).
+
+**Making the change an issue asks for.** A committer can put the
+`needs-agent-fix` label on a Valkey issue. The bot writes a test that fails
+because of the bug, or that encodes a small feature's agreed behaviour, makes
+the change that passes it, has a second Claude session look for a case the
+change still gets wrong, and posts the result on the issue or opens a draft
+PR. See [Making the change an issue asks for](docs/labelled-issues.md).
 
 **Tracking test failures.** Every night, once Valkey's Daily CI has finished,
 the Test Failure Detector opens or updates one issue per failing test, so
@@ -50,6 +57,14 @@ inline comments maintainers leave on that PR. For Valkey itself, release
 automation then carries the merged PR through to a tagged, published release,
 with two human approvals on the way. See [Release notes](docs/release-notes.md)
 and [Release automation](docs/release-automation.md).
+
+**Learning from review.** Once a week the agent reads back what committers
+said and changed on its work, and finds with Claude what keeps coming back in
+each workflow and what would have avoided it. Where that is a change to its
+code or instructions, it makes the change, checks it with a test that fails
+without it, and adds it to its one draft pull request; a question for the
+maintainers is filed as an issue. A maintainer decides on each. See
+[Learning from review](docs/learning.md).
 
 **Container vulnerabilities.** Once a week the agent scans the published
 Valkey container images for known CVEs. When a rebuild would fix one, it builds
@@ -78,7 +93,8 @@ do want something:
 ## Why it is safe to leave running
 
 The agent only ever writes to its own branches: `backport/...`,
-`agent/backport/...`, `agent/ci-fix/...` and `agent/release-cut/...`. It opens
+`agent/backport/...`, `agent/fix/...`, `agent/release-cut/...` and
+`agent/learning/weekly`. It opens
 pull requests from those branches and leaves the merge to a maintainer. It
 never pushes to a release branch and never rewrites a backport branch that has
 already been published.
@@ -106,13 +122,14 @@ covers the design in more depth.
 ```text
 scripts/
   backport/               Backports, backport suggestions, CI follow-up
-  ci_fix/                 The CI fix bot
+  agent_fix/                 The CI fix bot, and changes for labelled issues
   test_failure_detector/  Daily CI failures to issues
   ci_health/              Daily CI history and flakiness statistics
   fuzzer/                 Fuzzer run triage
   release_notes/          Release notes and review comments on release PRs
   release/                Release preparation and publication
   cve_scan/               Container CVE scan and verified rebuilds
+  learning/               What committers say about the bot's work, read back weekly
   ai/                     Running Claude Code, and what each session may do
   common/                 Shared git, GitHub, artifact and isolation code
 .github/workflows/        The workflows themselves

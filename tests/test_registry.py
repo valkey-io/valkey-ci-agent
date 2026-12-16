@@ -63,19 +63,23 @@ def test_valkey_registry_installs_dependencies_for_cpp_unit_validation():
     assert "libgmock-dev" in setup
 
 
-def test_valkey_registry_installs_clang_format_from_llvm_apt():
-    """Upstream formats with apt.llvm.org's clang-format-18, not Ubuntu's."""
+def test_valkey_registry_pins_clang_format_from_pypi():
     project_root = Path(__file__).resolve().parents[1]
     registry = load_registry(str(project_root / "repos.yml"))
     valkey = next(entry for entry in registry.repos if entry.repo == "valkey-io/valkey")
-    setup = list(valkey.validation_setup_commands)
+    setup = valkey.validation_setup_commands
 
-    source = next(i for i, cmd in enumerate(setup) if "apt.llvm.org" in cmd)
-    install = next(i for i, cmd in enumerate(setup) if "install -y clang-format-18" in cmd)
+    assert "python3 -m pip install clang-format==18.1.8" in setup
+    assert not any("apt-get install" in command and "clang-format" in command for command in setup)
 
-    assert "llvm-toolchain-$(lsb_release -cs)-18 main" in setup[source]
-    assert source < install
-    assert "apt-get update" in setup[install]
+
+def test_valkey_registry_pins_tls_modes_for_shared_worktree():
+    project_root = Path(__file__).resolve().parents[1]
+    registry = load_registry(str(project_root / "repos.yml"))
+    valkey = next(entry for entry in registry.repos if entry.repo == "valkey-io/valkey")
+
+    assert "MALLOC=libc BUILD_TLS=no" in valkey.build_commands[1]
+    assert "BUILD_TLS=yes" in valkey.build_commands[2]
 
 
 class TestLoadRegistry:
@@ -100,6 +104,7 @@ class TestLoadRegistry:
         assert entry.repair_validation_failures is False
         assert entry.automatic_ci_followup is False
         assert entry.ci_followup_ignored_jobs == ()
+        assert entry.ci_followup_release_workflow == ""
         assert entry.backport_label == "backport"
         assert entry.llm_conflict_label == "ai-resolved-conflicts"
         assert entry.max_conflicting_files == 100
@@ -126,6 +131,7 @@ class TestLoadRegistry:
             repair_validation_failures=True,
             automatic_ci_followup=True,
             ci_followup_ignored_jobs=["*dco*"],
+            ci_followup_release_workflow="weekly.yml",
             test_path_patterns=["testing/*.cc", "integration/test_*.py"],
             backport_label="bp",
             llm_conflict_label="ai",
@@ -159,6 +165,7 @@ class TestLoadRegistry:
         assert entry.repair_validation_failures is True
         assert entry.automatic_ci_followup is True
         assert entry.ci_followup_ignored_jobs == ("*dco*",)
+        assert entry.ci_followup_release_workflow == "weekly.yml"
         assert entry.test_path_patterns == (
             "testing/*.cc",
             "integration/test_*.py",
@@ -236,6 +243,13 @@ class TestValidation:
         data = _minimal_registry(repos=[repo])
         path = _write_registry(tmp_path, data)
         with pytest.raises(ValueError, match="language"):
+            load_registry(path)
+
+    @pytest.mark.parametrize("value", ["../weekly.yml", "weekly", 5])
+    def test_release_workflow_must_be_a_workflow_file_name(self, tmp_path, value):
+        data = _minimal_registry(repos=[_minimal_repo(ci_followup_release_workflow=value)])
+        path = _write_registry(tmp_path, data)
+        with pytest.raises(ValueError, match="ci_followup_release_workflow"):
             load_registry(path)
 
     def test_duplicate_repo(self, tmp_path):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import subprocess
 from fnmatch import fnmatch
@@ -14,6 +16,13 @@ if TYPE_CHECKING:
     from scripts.backport.registry import ValidationRule
 
 UNMAPPED_TEST_PATHS_PREFIX = "BACKPORT_UNMAPPED_TEST_PATHS="
+SKIP_REQ_RES_VALIDATION_ENV = "BACKPORT_SKIP_REQ_RES_VALIDATION"
+
+logger = logging.getLogger(__name__)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 
 def changed_paths_since_base(repo_dir: str, base_ref: str) -> tuple[str, ...]:
@@ -93,6 +102,10 @@ _FORMATTED_PREFIX = "src/"
 _DIFF_HUNK_RE = re.compile(
     r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,(?P<count>\d+))? @@"
 )
+_CLANG_FORMAT_INVOCATION_RE = re.compile(
+    r"^[ \t]*(?:run:[ \t]*)?clang-format(?:-18)?[ \t]+-i(?P<args>[^\n]*)$",
+    re.MULTILINE,
+)
 
 
 def _valkey_fast_validation_commands(
@@ -129,7 +142,7 @@ def _valkey_fast_validation_commands(
                 )
             )
             commands.append(
-                f"clang-format-18 --dry-run --Werror{range_args} -- {quote(path)}"
+                f"clang-format --dry-run --Werror{range_args} -- {quote(path)}"
             )
     return tuple(commands)
 
@@ -194,13 +207,13 @@ def _valkey_clang_format_suffixes(repo_dir: str) -> tuple[str, ...]:
             body = workflow.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if "clang-format-18" not in body:
-            continue
-        suffixes.update(
-            suffix
-            for suffix in _C_FAMILY_SUFFIXES
-            if f"**/*{suffix}" in body
-        )
+        for invocation in _CLANG_FORMAT_INVOCATION_RE.finditer(body):
+            args = invocation.group("args")
+            suffixes.update(
+                suffix
+                for suffix in _C_FAMILY_SUFFIXES
+                if f"**/*{suffix}" in args
+            )
     return tuple(
         suffix for suffix in _C_FAMILY_SUFFIXES if suffix in suffixes
     )
@@ -490,9 +503,15 @@ def _valkey_test_validation_commands(
                     werror=True,
                 )
             )
-        commands.append(
-            "./utils/req-res-log-validator.py --verbose --fail-missing-reply-schemas"
-        )
+        if _env_flag(SKIP_REQ_RES_VALIDATION_ENV):
+            logger.warning(
+                "%s is enabled; skipping request/response schema validation",
+                SKIP_REQ_RES_VALIDATION_ENV,
+            )
+        else:
+            commands.append(
+                "./utils/req-res-log-validator.py --verbose --fail-missing-reply-schemas"
+            )
 
     uncovered_tests = tuple(
         path

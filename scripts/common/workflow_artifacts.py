@@ -35,6 +35,7 @@ class WorkflowArtifact:
     name: str
     size_in_bytes: int
     expired: bool
+    run_id: int = 0
 
 
 class ArtifactClient:
@@ -93,6 +94,38 @@ class ArtifactClient:
             and isinstance(a.get("name"), str)
         ]
 
+    def list_named_artifacts(
+        self,
+        repo_full_name: str,
+        name: str,
+        *,
+        max_artifacts: int = 20,
+    ) -> list[WorkflowArtifact]:
+        """List the newest artifacts named ``name`` across workflow runs."""
+        repo = self._gh.get_repo(repo_full_name)
+
+        def _fetch() -> list[Any]:
+            return list(islice(repo.get_artifacts(name=name), max_artifacts))
+
+        artifacts = retry_github_call(
+            _fetch,
+            retries=self._retries,
+            description=f"list artifacts named {name}",
+        )
+        return [
+            WorkflowArtifact(
+                artifact_id=int(artifact.id),
+                name=str(artifact.name),
+                size_in_bytes=int(getattr(artifact, "size_in_bytes", 0) or 0),
+                expired=bool(getattr(artifact, "expired", False)),
+                run_id=int(
+                    getattr(getattr(artifact, "workflow_run", None), "id", 0)
+                    or 0
+                ),
+            )
+            for artifact in artifacts
+        ]
+
     def download_artifact(
         self,
         repo_full_name: str,
@@ -110,20 +143,6 @@ class ArtifactClient:
             ),
             damaged,
         )
-
-    def download_run_logs(self, repo_full_name: str, run_id: int) -> dict[str, bytes]:
-        """Download a workflow run's console logs as a ``{path: bytes}`` map.
-
-        GitHub returns the whole run's logs as a zip whose members are the
-        per-step text logs (one file per job step, plus per-job rollups).
-        Unlike ``download_artifact`` this is the raw CI console output, not a
-        user-uploaded artifact bundle. Shares the same token-redirect, retry,
-        and uncompressed-size-cap discipline as artifact downloads. Returns an
-        empty map if the logs have expired (404) or the zip is unreadable.
-        """
-        return _extract_zip(self._download(
-            f"/repos/{repo_full_name}/actions/runs/{run_id}/logs"
-        ))
 
     def download_job_log(self, repo_full_name: str, job_id: int) -> str:
         """Return one job's plain-text console log ("" when it has expired)."""

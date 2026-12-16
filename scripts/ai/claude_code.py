@@ -10,19 +10,21 @@ import signal
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+from scripts.common.identity import APP_LOGIN
+from scripts.common.isolation import as_user, handed_to, kill_all
 from scripts.common.logging_utils import log_group
 from scripts.common.proc import filter_env
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CLAUDE_MODEL = "fable"
-_DEFAULT_BEDROCK_FABLE_MODEL = "us.anthropic.claude-fable-5"
-_DEFAULT_BEDROCK_OPUS_MODEL = "us.anthropic.claude-opus-4-8"
+# The Bedrock inference profiles Claude Code's ``fable`` and ``opus`` aliases resolve to.
+_BEDROCK_FABLE_MODEL = "us.anthropic.claude-fable-5-2"
+_BEDROCK_OPUS_MODEL = "us.anthropic.claude-opus-4-8"
 _CLAUDE_MODEL_ENV = "CI_AGENT_CLAUDE_MODEL"
-_BEDROCK_FABLE_MODEL_ENV = "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL"
-_BEDROCK_OPUS_MODEL_ENV = "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL"
 _DEFAULT_TIMEOUT_SECONDS = 60 * 60
 _PASSTHROUGH_ENV_VARS = {
     "PATH",
@@ -54,19 +56,37 @@ def run_claude_code(
     prompt: str,
     *,
     cwd: str | None = None,
-    timeout: int = _DEFAULT_TIMEOUT_SECONDS,
+    timeout: int | None = _DEFAULT_TIMEOUT_SECONDS,
     model: str | None = _DEFAULT_CLAUDE_MODEL,
     effort: str | None = "max",
-    max_turns: int = 200,
+    max_turns: int | None = 200,
     allowed_tools: str = "Read,Edit,MultiEdit,Write,Bash,Glob,Grep",
     disallowed_tools: str | None = None,
     env_allowlist: tuple[str, ...] | None = None,
+    confined: bool = False,
+    extra_dirs: tuple[str, ...] = (),
+    run_as: str = "",
+    quiet: bool = False,
 ) -> tuple[str, str, int]:
     """Run claude CLI and return (stdout, stderr, exit_code).
 
     Requires ``claude`` on PATH and Bedrock credentials in the
     environment (CLAUDE_CODE_USE_BEDROCK=1 + AWS creds).
+
+    ``quiet`` keeps what the session writes out of the log: its messages,
+    what it passes its tools and its result's text. The log still shows
+    which tools it used and how the session ended.
+
+    ``confined`` keeps the CLI's own working-directory boundary instead of
+    bypassing all permission checks: tools may read (and, under
+    ``acceptEdits``, edit) only ``cwd`` and ``extra_dirs``, and a request for
+    anything else - another directory, ``/proc``, a symlink out of the tree - is
+    refused. Use it whenever the prompt or the files carry untrusted content.
+    A confined profile cannot use Bash, which would stall on an approval, or
+    Glob, whose absolute patterns are not boundary-checked.
     """
+    if timeout is None:
+        timeout = _DEFAULT_TIMEOUT_SECONDS
     env = _build_claude_env(env_allowlist)
     env["CLAUDE_CODE_USE_BEDROCK"] = "1"
     # Resolve once here so the env-var override (CI_AGENT_CLAUDE_MODEL)
@@ -75,8 +95,8 @@ def run_claude_code(
     # it can capture the resolved value in the audit record - the two
     # calls are idempotent by design (override wins each time).
     resolved_model = _resolve_claude_model(model)
-    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _resolve_bedrock_fable_model()
-    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _resolve_bedrock_opus_model()
+    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _BEDROCK_FABLE_MODEL
+    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _BEDROCK_OPUS_MODEL
     if "AWS_REGION" not in env and "AWS_DEFAULT_REGION" not in env:
         env["AWS_REGION"] = "us-east-1"
     elif "AWS_REGION" not in env and "AWS_DEFAULT_REGION" in env:
@@ -86,15 +106,12 @@ def run_claude_code(
 
     cmd = [
         "claude", "--print",
-        "--max-turns", str(max_turns),
+        *(("--max-turns", str(max_turns)) if max_turns is not None else ()),
         "--tools", allowed_tools,
         # Three layers, each doing distinct work: --tools is the set of tools
         # that exist, --disallowedTools (below) hard-denies specific ones, and
-        # --dangerously-skip-permissions drops the interactive approval prompt
-        # that otherwise blocks every write in headless --print mode. The env
-        # is already hardened (GitHub tokens stripped, AWS-only) and runs in
-        # throwaway checkouts.
-        "--dangerously-skip-permissions",
+        # the permission mode decides what an existing tool may touch.
+        *_permission_args(allowed_tools, confined, extra_dirs),
         # cwd is an untrusted checkout. --safe-mode disables all project
         # customizations (CLAUDE.md, hooks, plugins, skills) so a malicious
         # repo cannot execute code in our credentialed subprocess.
@@ -121,7 +138,20 @@ def run_claude_code(
     # The event stream is long; fold it so the lines around it stay readable.
     with log_group("Claude Code output"):
         logger.debug("Prompt starts: %s", " ".join(prompt[:200].split()))
-        stdout, stderr, returncode = _run_streaming(cmd, prompt, cwd=cwd, env=env, timeout=timeout)
+        if run_as:
+            # The checkout is untrusted and Bash can run anything in it: run
+            # the CLI as an account that cannot read this process's
+            # environment, where the job's credentials live.
+            if not cwd:
+                raise ValueError("an isolated run needs a working directory")
+            with handed_to(run_as, Path(cwd), readable=tuple(Path(d) for d in extra_dirs)) as home:
+                invocation = as_user(run_as, env, cmd, home=home, cwd=cwd)
+                stdout, stderr, returncode = _run_streaming(
+                    list(invocation.argv), prompt, cwd=None, env=invocation.env, timeout=timeout,
+                    run_as=run_as, quiet=quiet,
+                )
+        else:
+            stdout, stderr, returncode = _run_streaming(cmd, prompt, cwd=cwd, env=env, timeout=timeout, quiet=quiet)
     elapsed = time.monotonic() - started
     if stderr.startswith("timeout"):
         logger.error("Claude Code timed out after %ds.", timeout)
@@ -136,6 +166,7 @@ def run_claude_code(
 
 def _run_streaming(
     cmd: list[str], prompt: str, *, cwd: str | None, env: dict[str, str], timeout: int,
+    run_as: str = "", quiet: bool = False,
 ) -> tuple[str, str, int]:
     stdout_parts: list[str] = []
     process = None
@@ -159,7 +190,7 @@ def _run_streaming(
                 return
             for line in process.stdout:
                 stdout_parts.append(line)
-                _log_stream_event(line)
+                _log_stream_event(line, quiet)
 
         def _write_stdin() -> None:
             # A prompt larger than the pipe buffer blocks until the CLI reads
@@ -184,7 +215,7 @@ def _run_streaming(
         return stdout, "", returncode
     except subprocess.TimeoutExpired:
         if process is not None:
-            _kill_process_group(process)
+            _kill_process_group(process, run_as)
         # Let the reader thread flush buffered output before we read it.
         reader.join(timeout=5)
         stdout = "".join(stdout_parts)
@@ -193,8 +224,15 @@ def _run_streaming(
         return "", "claude not found", 127
 
 
-def _kill_process_group(process: Any) -> None:
-    """Kill *process* and everything it spawned; fall back to the process alone."""
+def _kill_process_group(process: Any, run_as: str = "") -> None:
+    """Kill *process* and everything it spawned; fall back to the process alone.
+
+    A CLI run as ``run_as`` sits under root's sudo, which this process may
+    not signal: everything that account runs is killed instead.
+    """
+    if run_as:
+        kill_all(run_as)
+        return
     try:
         os.killpg(process.pid, signal.SIGKILL)
         return
@@ -202,8 +240,35 @@ def _kill_process_group(process: Any) -> None:
         pass
     try:
         process.kill()
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
+
+
+def _permission_args(allowed_tools: str, confined: bool, extra_dirs: tuple[str, ...]) -> list[str]:
+    """CLI permission flags for one run.
+
+    Unconfined runs skip all permission checks (the approval prompt would
+    otherwise block every write in headless --print mode); their checkouts are
+    trusted code. Confined runs keep the working-directory boundary: reads, and
+    edits under acceptEdits, are allowed only inside cwd and ``extra_dirs``.
+    """
+    if not confined:
+        return ["--dangerously-skip-permissions"]
+    tools = {token.split("(", 1)[0] for token in re.split(r"[\s,]+", allowed_tools) if token}
+    if "Bash" in tools:
+        raise ValueError("a confined agent profile cannot allow Bash")
+    # Glob checks its path argument but not an absolute pattern, so it lists
+    # file names anywhere; Grep (files_with_matches) lists inside the boundary.
+    if "Glob" in tools:
+        raise ValueError("a confined agent profile cannot allow Glob")
+    edits = any(tool in allowed_tools for tool in ("Edit", "MultiEdit"))
+    # No settings files at all: a checkout's .claude/settings.json (or one a
+    # test planted in ~/.claude) could add directories or allow rules that
+    # lift the boundary. Model, region and credentials come from flags and env.
+    args = ["--permission-mode", "acceptEdits" if edits else "default", "--setting-sources", ""]
+    for directory in extra_dirs:
+        args += ["--add-dir", directory]
+    return args
 
 
 def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str, str]:
@@ -217,12 +282,12 @@ def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str,
     allowed = set(env_allowlist or DEFAULT_CLAUDE_ENV_ALLOWLIST)
     env = filter_env(tuple(allowed))
     env["CLAUDE_CODE_USE_BEDROCK"] = "1"
-    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _resolve_bedrock_fable_model()
-    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _resolve_bedrock_opus_model()
+    env["ANTHROPIC_DEFAULT_FABLE_MODEL"] = _BEDROCK_FABLE_MODEL
+    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = _BEDROCK_OPUS_MODEL
     return env
 
 
-def _resolve_claude_model(model: str | None) -> str | None:
+def _resolve_claude_model(model: str | None) -> str:
     """Resolve the Claude Code model alias, honoring operator override."""
     override = os.environ.get(_CLAUDE_MODEL_ENV, "").strip()
     if override:
@@ -230,20 +295,22 @@ def _resolve_claude_model(model: str | None) -> str | None:
     return model or _DEFAULT_CLAUDE_MODEL
 
 
-def _resolve_bedrock_fable_model() -> str:
-    """Resolve the Bedrock Fable model/inference profile used by Claude Code."""
-    return (
-        os.environ.get(_BEDROCK_FABLE_MODEL_ENV, "").strip()
-        or _DEFAULT_BEDROCK_FABLE_MODEL
-    )
+def assisted_by() -> str:
+    """The trailer of a commit whose content a session wrote: the App, and the model its sessions are set to run.
 
-
-def _resolve_bedrock_opus_model() -> str:
-    """Resolve the Bedrock Opus model/inference profile used by Claude Code."""
-    return (
-        os.environ.get(_BEDROCK_OPUS_MODEL_ENV, "").strip()
-        or _DEFAULT_BEDROCK_OPUS_MODEL
-    )
+    The model is written without its Bedrock routing prefix
+    (us.anthropic.claude-fable-5-2 is claude-fable-5-2). An alias this module
+    sets no profile for is written as it is, and one that is not a plain
+    word, such as an application profile's ARN, as "claude": an ARN holds an
+    account's number, and the commit is public. A commit no session wrote (a
+    clean cherry-pick, a rebase, a revert) has no such trailer.
+    """
+    alias = _resolve_claude_model(None)
+    profile = {"fable": _BEDROCK_FABLE_MODEL, "opus": _BEDROCK_OPUS_MODEL}.get(alias, alias)
+    model = profile.rpartition("anthropic.")[2]
+    if not model.startswith("claude-"):
+        model = alias if re.fullmatch(r"[\w.-]+", alias) else "claude"
+    return f"Assisted-by: {APP_LOGIN}:{model}"
 
 
 def _default_disallowed_tools(allowed_tools: str) -> str:
@@ -256,24 +323,24 @@ def _default_disallowed_tools(allowed_tools: str) -> str:
     return ",".join(tool for tool in ("Bash", "Write") if tool not in allowed)
 
 
-def _log_stream_event(raw_line: str) -> None:
+def _log_stream_event(raw_line: str, quiet: bool = False) -> None:
     raw_line = raw_line.strip()
     if not raw_line:
         return
     try:
         event = json.loads(raw_line)
     except json.JSONDecodeError:
-        logger.info("Claude stream: %s", _truncate(raw_line, 500))
+        logger.log(logging.DEBUG if quiet else logging.INFO, "Claude stream: %s", _truncate(raw_line, 500))
         return
 
-    summary = _summarize_stream_event(event)
+    summary = _summarize_stream_event(event, quiet)
     if summary:
         logger.info("Claude stream: %s", summary)
     else:
         logger.debug("Claude stream event: %s", _truncate(raw_line, 1000))
 
 
-def _summarize_stream_event(event: dict[str, Any]) -> str:
+def _summarize_stream_event(event: dict[str, Any], quiet: bool = False) -> str:
     event_type = str(event.get("type") or event.get("event") or "")
     subtype = str(event.get("subtype") or "")
 
@@ -306,10 +373,11 @@ def _summarize_stream_event(event: dict[str, Any]) -> str:
                 if block_type == "text":
                     text = str(block.get("text") or "").strip()
                     if text:
-                        summaries.append(f"text={_truncate(text, 240)}")
+                        summaries.append("text" if quiet else f"text={_truncate(text, 240)}")
                 elif block_type == "tool_use":
                     name = str(block.get("name") or "tool")
-                    summaries.append(f"tool={name} {_summarize_tool_input(block.get('input'))}")
+                    tool_input = "" if quiet else f" {_summarize_tool_input(block.get('input'))}"
+                    summaries.append(f"tool={name}{tool_input}")
         return "assistant " + "; ".join(summaries) if summaries else "assistant event"
 
     if event_type == "user":
@@ -340,7 +408,7 @@ def _summarize_stream_event(event: dict[str, Any]) -> str:
             parts.append(f"duration_ms={duration}")
         if cost is not None:
             parts.append(f"cost_usd={cost}")
-        if result:
+        if result and not quiet:
             parts.append(f"text={_truncate(result, 300)}")
         return " ".join(parts)
 

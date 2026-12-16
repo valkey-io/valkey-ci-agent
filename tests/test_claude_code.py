@@ -5,6 +5,8 @@ import logging
 import subprocess
 import time
 
+import pytest
+
 from scripts.ai import claude_code
 
 
@@ -56,8 +58,6 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
 
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
-    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", raising=False)
-    monkeypatch.delenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", raising=False)
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
 
     with caplog.at_level(logging.INFO, logger="scripts.ai.claude_code"):
@@ -86,7 +86,7 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
     assert captured["kwargs"]["env"]["CLAUDE_CODE_USE_BEDROCK"] == "1"
     assert (
         captured["kwargs"]["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"]
-        == "us.anthropic.claude-fable-5"
+        == "us.anthropic.claude-fable-5-2"
     )
     assert (
         captured["kwargs"]["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"]
@@ -102,6 +102,28 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
         "Claude stream: result success turns=2 duration_ms=123 cost_usd=0.01 text=done"
         in caplog.text
     )
+
+
+def test_a_quiet_session_logs_what_it_did_and_nothing_it_wrote(monkeypatch, caplog):
+    stream = (
+        '{"type":"system","subtype":"init","session_id":"abc","model":"fable","cwd":"/tmp/checkout"}\n'
+        '{"type":"assistant","message":{"content":[{"type":"text","text":"DEBUG RELOAD crashes the server"},'
+        '{"type":"tool_use","name":"Write","input":{"file_path":"tests/unit/crash.tcl","content":"r debug reload"}}]}}\n'
+        'a line that is not an event: r debug reload\n'
+        '{"type":"result","subtype":"success","num_turns":2,"duration_ms":123,"result":"The server crashes."}\n'
+    )
+    monkeypatch.setattr(claude_code.subprocess, "Popen", lambda cmd, **kwargs: _FakeProcess(cmd, stdout_text=stream, **kwargs))
+
+    with caplog.at_level(logging.INFO, logger="scripts.ai.claude_code"):
+        stdout, _stderr, _rc = claude_code.run_claude_code("write the test", cwd="/tmp/checkout", quiet=True)
+
+    # The caller still gets all of it.
+    assert stdout == stream
+    assert "Claude stream: system init model=fable session=abc cwd=/tmp/checkout" in caplog.text
+    assert "Claude stream: assistant text; tool=Write" in caplog.text
+    assert "Claude stream: result success turns=2 duration_ms=123" in caplog.text
+    for written in ("crashes", "crash.tcl", "debug reload"):
+        assert written not in caplog.text
 
 
 def test_run_claude_code_preserves_existing_region_and_model(monkeypatch):
@@ -197,7 +219,7 @@ def test_run_claude_code_respects_explicit_empty_disallowed_tools(monkeypatch):
     assert "--disallowedTools" not in captured["cmd"]
 
 
-def test_run_claude_code_honors_model_env_overrides(monkeypatch):
+def test_run_claude_code_honors_the_model_alias_override_only(monkeypatch):
     captured = {}
 
     def fake_popen(cmd, **kwargs):
@@ -208,26 +230,17 @@ def test_run_claude_code_honors_model_env_overrides(monkeypatch):
         )
 
     monkeypatch.setenv("CI_AGENT_CLAUDE_MODEL", "custom-opus")
-    monkeypatch.setenv(
-        "CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL",
-        "global.anthropic.claude-fable-5",
-    )
-    monkeypatch.setenv(
-        "CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL",
-        "global.anthropic.claude-opus-4-7",
-    )
+    # The inference profiles behind the aliases are constants: no environment variable moves them.
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_FABLE_MODEL", "global.anthropic.claude-fable-5-2")
+    monkeypatch.setenv("CI_AGENT_CLAUDE_BEDROCK_OPUS_MODEL", "global.anthropic.claude-opus-4-7")
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
 
     stdout, stderr, rc = claude_code.run_claude_code("prompt", model="ignored")
 
     assert (stdout, stderr, rc) == ('{"type":"result","result":"ok"}\n', "", 0)
     assert captured["cmd"][captured["cmd"].index("--model") + 1] == "custom-opus"
-    assert captured["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == (
-        "global.anthropic.claude-fable-5"
-    )
-    assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == (
-        "global.anthropic.claude-opus-4-7"
-    )
+    assert captured["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "us.anthropic.claude-fable-5-2"
+    assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "us.anthropic.claude-opus-4-8"
 
 
 def test_run_claude_code_reports_timeout(monkeypatch):
@@ -253,6 +266,38 @@ def test_run_claude_code_reports_timeout(monkeypatch):
     assert fake_processes[0].killed is True
 
 
+def test_an_isolated_cli_that_times_out_is_stopped_through_its_account(monkeypatch):
+    """The CLI sits under root's sudo, which the runner may not signal."""
+    process = _FakeProcess(["sudo"], timeout=True)
+
+    def no_signal(*_args):
+        raise PermissionError("Operation not permitted")
+
+    killed = []
+    monkeypatch.setattr(claude_code.subprocess, "Popen", lambda cmd, **_kwargs: process)
+    monkeypatch.setattr(claude_code.os, "killpg", no_signal)
+    monkeypatch.setattr(process, "kill", no_signal)
+    monkeypatch.setattr(claude_code, "kill_all", killed.append)
+
+    stdout, stderr, rc = claude_code._run_streaming(
+        ["sudo"], "prompt", cwd=None, env={}, timeout=3, run_as="agent-fix",
+    )
+
+    assert (stderr, rc) == ("timeout after 3s", 1)
+    assert killed == ["agent-fix"]
+
+
+def test_a_process_that_may_not_be_signalled_does_not_turn_a_timeout_into_a_crash(monkeypatch):
+    def no_signal(*_args):
+        raise PermissionError("Operation not permitted")
+
+    process = _FakeProcess(["cli"])
+    monkeypatch.setattr(claude_code.os, "killpg", no_signal)
+    monkeypatch.setattr(process, "kill", no_signal)
+
+    claude_code._kill_process_group(process)
+
+
 def test_run_claude_code_reports_missing_cli(monkeypatch):
     def fake_popen(_cmd, **_kwargs):
         raise FileNotFoundError
@@ -275,3 +320,102 @@ def test_timeout_fires_even_when_the_cli_never_reads_its_prompt(monkeypatch):
     stdout, stderr, rc = claude_code.run_claude_code("x" * 1_000_000, timeout=2)
     assert stderr == "timeout after 2s" and rc == 1
     assert time.monotonic() - started < 20
+
+
+# --- confined runs: the CLI's working-directory boundary is kept ---------------------
+
+def _captured_cmd(monkeypatch, **kwargs):
+    from scripts.ai import claude_code
+
+    captured = {}
+
+    class _Proc:
+        stdout = iter(())
+        stdin = io.StringIO()
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(cmd, **_kw):
+        captured["cmd"] = cmd
+        return _Proc()
+
+    monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
+    claude_code.run_claude_code("p", cwd="/repo", **kwargs)
+    return captured["cmd"]
+
+
+def test_a_confined_read_only_run_keeps_permission_checks(monkeypatch):
+    cmd = _captured_cmd(monkeypatch, allowed_tools="Read,Grep", confined=True, extra_dirs=("/work/logs",))
+    assert "--dangerously-skip-permissions" not in cmd
+    assert cmd[cmd.index("--permission-mode") + 1] == "default"
+    assert cmd[cmd.index("--add-dir") + 1] == "/work/logs"
+    assert "--allowedTools" not in cmd  # a blanket allow would lift the path boundary
+    # A checkout's or user's settings file could add directories or allow rules.
+    assert cmd[cmd.index("--setting-sources") + 1] == ""
+
+
+def test_a_confined_edit_run_accepts_edits_only_inside(monkeypatch):
+    cmd = _captured_cmd(monkeypatch, allowed_tools="Read,Edit,MultiEdit,Grep", confined=True)
+    assert "--dangerously-skip-permissions" not in cmd
+    assert cmd[cmd.index("--permission-mode") + 1] == "acceptEdits"
+    assert cmd[cmd.index("--setting-sources") + 1] == ""
+    assert "--add-dir" not in cmd
+
+
+def test_a_confined_profile_cannot_allow_bash(monkeypatch):
+    import pytest
+
+    with pytest.raises(ValueError, match="cannot allow Bash"):
+        _captured_cmd(monkeypatch, allowed_tools="Read,Bash", confined=True)
+
+
+def test_a_confined_profile_cannot_allow_glob(monkeypatch):
+    """Glob's absolute patterns are not boundary-checked, so it would list names anywhere."""
+    import pytest
+
+    with pytest.raises(ValueError, match="cannot allow Glob"):
+        _captured_cmd(monkeypatch, allowed_tools="Read,Grep,Glob", confined=True)
+
+
+def test_unconfined_runs_keep_their_existing_flags(monkeypatch):
+    cmd = _captured_cmd(monkeypatch, allowed_tools="Read,Edit,Bash")
+    assert "--dangerously-skip-permissions" in cmd
+    assert "--permission-mode" not in cmd
+
+
+def test_an_uncapped_run_passes_no_turn_limit(monkeypatch):
+    """An agent-fix profile has no turn cap: the CLI is given no --max-turns at all."""
+    captured = {}
+    stream = '{"type":"result","subtype":"success","num_turns":1,"result":"done"}\n'
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return _FakeProcess(cmd, stdout_text=stream, **kwargs)
+
+    monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
+
+    _stdout, _stderr, rc = claude_code.run_claude_code(
+        "fix this", cwd="/tmp/checkout", max_turns=None, timeout=None, effort="xhigh",
+    )
+
+    assert rc == 0
+    assert "--max-turns" not in captured["cmd"]
+    assert captured["cmd"][captured["cmd"].index("--effort") + 1] == "xhigh"
+
+
+@pytest.mark.parametrize(("env", "trailer"), [
+    ({}, "Assisted-by: valkeyrie-ops:claude-fable-5-2"),
+    ({"CI_AGENT_CLAUDE_MODEL": "opus"}, "Assisted-by: valkeyrie-ops:claude-opus-4-8"),
+    # The variable may hold a model, a profile or an alias this module sets no model for; never an ARN's text.
+    ({"CI_AGENT_CLAUDE_MODEL": "us.anthropic.claude-opus-4-8"}, "Assisted-by: valkeyrie-ops:claude-opus-4-8"),
+    ({"CI_AGENT_CLAUDE_MODEL": "sonnet"}, "Assisted-by: valkeyrie-ops:sonnet"),
+    ({"CI_AGENT_CLAUDE_MODEL": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/x"},
+     "Assisted-by: valkeyrie-ops:claude"),
+])
+def test_a_sessions_commit_names_the_app_and_the_model_sessions_are_set_to_run(monkeypatch, env, trailer):
+    monkeypatch.delenv("CI_AGENT_CLAUDE_MODEL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert claude_code.assisted_by() == trailer

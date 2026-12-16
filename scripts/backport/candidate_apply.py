@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from scripts.ai.claude_code import assisted_by
 from scripts.backport.conflict_resolver import resolve_conflicts_with_claude
 from scripts.backport.git_commands import (
     has_staged_changes,
@@ -45,6 +46,7 @@ from scripts.backport.sweep_git import (
 )
 from scripts.backport.validation import select_validation_commands
 from scripts.common.logging_utils import compact_log_value, log_highlight
+from scripts.common.proc import commit_env
 
 logger = logging.getLogger(__name__)
 
@@ -224,9 +226,9 @@ def apply_candidate(
             run_process=run_process,
         )
         if result.outcome == "applied":
-            amended_sha = _add_source_pr_trailer(
+            amended_sha = _add_trailer(
                 repo_dir,
-                candidate.source_pr_number,
+                f"Backport-Source-PR: {candidate.source_pr_number}",
                 run_process=run_process,
             )
             result.resolved_commit_sha = amended_sha
@@ -286,6 +288,7 @@ def _apply_plan(
             cwd=repo_dir,
             capture_output=True,
             text=True,
+            env=commit_env(),
         )
         if result.returncode == 0:
             state.applied_commits.append(sha)
@@ -608,6 +611,7 @@ def _apply_plan(
             cwd=repo_dir,
             capture_output=True,
             text=True,
+            env=commit_env(),
         )
         if commit_result.returncode != 0:
             output = f"{commit_result.stdout}\n{commit_result.stderr}"
@@ -641,6 +645,8 @@ def _apply_plan(
                 conflicting_files=state.conflicts,
             )
 
+        if _has_llm_resolutions([*resolutions, *test_adaptation.resolutions]):
+            _add_trailer(repo_dir, assisted_by(), run_process=run_process)
         last_resolved_sha = head_sha(
             repo_dir,
             run_process=run_process,
@@ -781,31 +787,40 @@ def _has_llm_resolutions(resolutions: list[ResolutionResult]) -> bool:
     )
 
 
-def _add_source_pr_trailer(
+def _add_trailer(
     repo_dir: str,
-    source_pr_number: int,
+    trailer: str,
     *,
     run_process: RunProcess = subprocess.run,
 ) -> str:
-    """Persist source-PR identity independently of repository merge style."""
+    """Amend the commit at HEAD with ``trailer``, which keeps its author.
+
+    A backport's last commit names its source PR, independently of repository
+    merge style, and a commit a session resolved or adapted names the model
+    (``claude_code.assisted_by``). Git leaves out a trailer that is already
+    the message's last one.
+    """
     result = run_process(
         [
             "git",
             "-c",
             "core.editor=true",
+            "-c",
+            "trailer.ifexists=addIfDifferent",
             "commit",
             "--amend",
             "--no-edit",
             "--trailer",
-            f"Backport-Source-PR: {source_pr_number}",
+            trailer,
         ],
         cwd=repo_dir,
         capture_output=True,
         text=True,
+        env=commit_env(),
     )
     if result.returncode != 0:
         raise RuntimeError(
-            "could not record source PR identity: "
+            f"could not record {trailer!r}: "
             + ((result.stderr or result.stdout).strip()[:300] or "git commit failed")
         )
     return head_sha(repo_dir, run_process=run_process)

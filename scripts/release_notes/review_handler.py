@@ -12,16 +12,16 @@ from typing import Any
 
 from github import Auth, Github
 
+from scripts.agent_fix.gate import is_authorized
+from scripts.agent_fix.policy import AUTH_TEAM, ORG
+from scripts.ai.claude_code import assisted_by
 from scripts.ai.runtime import AgentRunResult, run_agent
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
-from scripts.ci_fix.gate import is_authorized
 from scripts.common.git_auth import GitAuth, github_https_url
 from scripts.common.git_clone import shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging
 from scripts.common.proc import (
-    BOT_EMAIL,
-    BOT_NAME,
     build_approved_patch,
     git_output,
     run_git,
@@ -116,7 +116,7 @@ def load_batch(
             auth_cache[login] = (
                 authorize(login)
                 if authorize is not None
-                else is_authorized(gh, "valkey-io", "contributors", login)
+                else is_authorized(gh, ORG, AUTH_TEAM, login)
             )
         return auth_cache[login]
 
@@ -208,14 +208,13 @@ def publish_patch(
         if git_output(str(repo_dir), "diff", "--cached", "--summary", "HEAD").strip():
             raise ReviewRefused("approved patch changed a file mode")
 
-        run_git(str(repo_dir), "config", "user.name", BOT_NAME)
-        run_git(str(repo_dir), "config", "user.email", BOT_EMAIL)
         run_git(
             str(repo_dir),
             "commit",
-            "-s",
             "-m",
             "Address release note review comments",
+            "--trailer",
+            assisted_by(),
         )
         commit_sha = git_output(str(repo_dir), "rev-parse", "HEAD").strip()
         before_push(commit_sha)
