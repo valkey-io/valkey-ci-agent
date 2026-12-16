@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
 from scripts.ci_health.store import Cache
 
 
@@ -12,11 +10,11 @@ def _sample_run(run_id: int = 1, **overrides) -> dict:
         "run_id": run_id,
         "workflow_file": "daily.yml",
         "status": "failure",
+        "event": "schedule",
         "branch": "unstable",
         "commit_sha": "abc123",
         "run_date": "2024-01-15T08:30:00Z",
         "duration_secs": 3600,
-        "raw_json": json.dumps({"id": run_id}),
     }
     base.update(overrides)
     return base
@@ -28,7 +26,6 @@ def _sample_job(job_id: int = 100, **overrides) -> dict:
         "name": "build-ubuntu",
         "status": "completed",
         "conclusion": "failure",
-        "raw_json": json.dumps({"id": job_id}),
     }
     base.update(overrides)
     return base
@@ -38,7 +35,7 @@ def _sample_failure(**overrides) -> dict:
     base = {
         "test_name": "unit/auth -- test_acl",
         "error_summary": "Expected OK got ERR",
-        "log_lines": "line1\nline2",
+        "kind": "test",
     }
     base.update(overrides)
     return base
@@ -147,22 +144,60 @@ class TestCacheJobs:
         assert failed[0]["conclusion"] == "failure"
 
 
-class TestCacheLogs:
-    def test_has_log_false(self, temp_db_path: str) -> None:
+class TestStoreKeepsNoLogs:
+    def test_the_schema_has_no_raw_logs_or_raw_json(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
-        assert cache.has_log(100) is False
+        tables = {
+            row[0]
+            for row in cache._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "job_logs" not in tables
+        for table in ("workflow_runs", "jobs", "test_failures"):
+            columns = {
+                row[1] for row in cache._conn.execute(f"PRAGMA table_info({table})")
+            }
+            assert not columns & {"raw_json", "raw_log", "log_lines"}, table
 
-    def test_store_and_get_log(self, temp_db_path: str) -> None:
+    def test_the_store_does_not_use_a_write_ahead_log(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
-        cache.store_runs([_sample_run(1)])
+        mode = cache._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode != "wal"
+
+
+class TestUnknownRuns:
+    """A failed run whose logs are gone and that has no failure is not a clean night."""
+
+    def _run_with_job(self, cache: Cache, status: str = "failure") -> None:
+        cache.store_runs([_sample_run(1, status=status)])
         cache.store_jobs(1, [_sample_job(100)])
-        cache.store_log(100, "some log content")
-        assert cache.has_log(100) is True
-        assert cache.get_log(100) == "some log content"
 
-    def test_get_log_missing(self, temp_db_path: str) -> None:
+    def test_expired_log_and_no_failure_is_unknown(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
-        assert cache.get_log(999) is None
+        self._run_with_job(cache)
+        cache.mark_log_expired(100)
+        assert cache.query_runs()[0]["unknown"] == 1
+
+    def test_expired_log_with_a_stored_failure_is_known(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        self._run_with_job(cache)
+        cache.store_jobs(1, [_sample_job(100), _sample_job(101)])
+        cache.mark_log_expired(100)
+        cache.store_failures(101, [_sample_failure()])
+        assert cache.query_runs()[0]["unknown"] == 0
+
+    def test_a_parsed_log_with_no_failure_is_known(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        self._run_with_job(cache)
+        cache.mark_unparseable(100)
+        assert cache.query_runs()[0]["unknown"] == 0
+
+    def test_a_successful_run_is_never_unknown(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        self._run_with_job(cache, status="success")
+        cache.mark_log_expired(100)
+        assert cache.query_runs()[0]["unknown"] == 0
 
 
 class TestCacheFailures:
@@ -237,6 +272,7 @@ from hypothesis import given, settings
 
 _workflow_files = st.sampled_from(["daily.yml", "weekly.yml"])
 _statuses = st.sampled_from(["success", "failure", "cancelled"])
+_events = st.sampled_from(["schedule", "workflow_dispatch"])
 _conclusions = st.sampled_from(["success", "failure", "cancelled", None])
 _iso_dates = st.dates().map(lambda d: d.isoformat() + "T00:00:00Z")
 _ids = st.integers(min_value=1, max_value=2**31)
@@ -253,11 +289,11 @@ def workflow_run_strategy(draw):
         "run_id": draw(_ids),
         "workflow_file": draw(_workflow_files),
         "status": draw(_statuses),
+        "event": draw(_events),
         "branch": draw(_text),
         "commit_sha": draw(_text),
         "run_date": draw(_iso_dates),
         "duration_secs": draw(st.integers(min_value=0, max_value=100_000)),
-        "raw_json": draw(_text),
     }
 
 
@@ -268,7 +304,6 @@ def job_strategy(draw):
         "name": draw(_text),
         "status": draw(_statuses),
         "conclusion": draw(_conclusions),
-        "raw_json": draw(_text),
     }
 
 
@@ -277,13 +312,12 @@ def failure_strategy(draw):
     return {
         "test_name": draw(_text),
         "error_summary": draw(_text),
-        "log_lines": draw(_text),
+        "kind": draw(st.sampled_from(["test", "cause", "sentinel", "unattributed"])),
     }
 
 
 # Property 1: Cache round-trip preserves all fields
 class TestCacheRoundTripProperty:
-    """**Validates: Requirements 1.3, 2.2, 3.2, 4.3**"""
 
     @given(run=workflow_run_strategy())
     @settings(max_examples=100)
@@ -298,6 +332,7 @@ class TestCacheRoundTripProperty:
         assert got["run_id"] == run["run_id"]
         assert got["workflow_file"] == run["workflow_file"]
         assert got["status"] == run["status"]
+        assert got["event"] == run["event"]
         assert got["branch"] == run["branch"]
         assert got["commit_sha"] == run["commit_sha"]
         assert got["run_date"] == run["run_date"]
@@ -320,24 +355,6 @@ class TestCacheRoundTripProperty:
         assert got["status"] == job["status"]
         assert got["conclusion"] == job["conclusion"]
 
-    @given(
-        run=workflow_run_strategy(),
-        job=job_strategy(),
-        log_content=st.text(min_size=0, max_size=500),
-    )
-    @settings(max_examples=100)
-    def test_log_round_trip(
-        self, tmp_path_factory, run: dict, job: dict, log_content: str
-    ) -> None:
-        """Storing a log and retrieving it back preserves the content."""
-        db_path = str(tmp_path_factory.mktemp("db") / "cache.db")
-        cache = Cache(db_path)
-        cache.store_runs([run])
-        cache.store_jobs(run["run_id"], [job])
-        cache.store_log(job["job_id"], log_content)
-        got = cache.get_log(job["job_id"])
-        assert got == log_content
-
     @given(run=workflow_run_strategy(), job=job_strategy(), failure=failure_strategy())
     @settings(max_examples=100)
     def test_failure_round_trip(
@@ -355,12 +372,11 @@ class TestCacheRoundTripProperty:
         assert got["job_id"] == job["job_id"]
         assert got["test_name"] == failure["test_name"]
         assert got["error_summary"] == failure["error_summary"]
-        assert got["log_lines"] == failure["log_lines"]
+        assert got["kind"] == failure["kind"]
 
 
 # Property 4: Query filters return only matching results
 class TestQueryFiltersProperty:
-    """**Validates: Requirements 5.1, 5.2, 5.3**"""
 
     # -- Strategies for filter values --
     _filter_workflow = st.one_of(st.none(), _workflow_files)
@@ -382,11 +398,11 @@ class TestQueryFiltersProperty:
                         "run_id": _ids,
                         "workflow_file": _workflow_files,
                         "status": _statuses,
+                        "event": _events,
                         "branch": branches,
                         "commit_sha": _text,
                         "run_date": _iso_dates,
                         "duration_secs": st.integers(min_value=0, max_value=100_000),
-                        "raw_json": st.just("{}"),
                     }
                 ),
                 min_size=1,
@@ -464,11 +480,11 @@ class TestQueryFiltersProperty:
             "run_id": run_id,
             "workflow_file": "daily.yml",
             "status": "failure",
+            "event": "schedule",
             "branch": "main",
             "commit_sha": "abc",
             "run_date": "2024-01-01T00:00:00Z",
             "duration_secs": 100,
-            "raw_json": "{}",
         }
         cache.store_runs([run])
 
@@ -480,7 +496,6 @@ class TestQueryFiltersProperty:
                         "name": _text,
                         "status": st.just("completed"),
                         "conclusion": _conclusions,
-                        "raw_json": st.just("{}"),
                     }
                 ),
                 min_size=1,
@@ -517,11 +532,11 @@ class TestQueryFiltersProperty:
             "run_id": run_id,
             "workflow_file": "daily.yml",
             "status": "failure",
+            "event": "schedule",
             "branch": "main",
             "commit_sha": "abc",
             "run_date": "2024-01-01T00:00:00Z",
             "duration_secs": 100,
-            "raw_json": "{}",
         }
         cache.store_runs([run])
 
@@ -542,7 +557,6 @@ class TestQueryFiltersProperty:
                         "name": "job",
                         "status": "completed",
                         "conclusion": "failure",
-                        "raw_json": "{}",
                     }
                 ],
             )
@@ -560,7 +574,7 @@ class TestQueryFiltersProperty:
                 failure = {
                     "test_name": f"{prefix} -- test_{jid}_{i}",
                     "error_summary": "err",
-                    "log_lines": "log",
+                    "kind": "test",
                 }
                 all_failures.append({"job_id": jid, **failure})
                 cache.store_failures(jid, [failure])
@@ -617,49 +631,3 @@ class TestQueryFiltersProperty:
 
         # Completeness
         assert result_keys == expected_keys
-
-
-class TestParserVersionInvalidation:
-    """Cache invalidates parse results when parser version bumps."""
-
-    def test_version_bump_clears_failures(self, tmp_path) -> None:
-        import scripts.ci_health.store as cache_mod
-
-        db = str(tmp_path / "test.db")
-        c = Cache(db)
-        c.store_runs([_sample_run(1)])
-        c.store_jobs(1, [_sample_job(100)])
-        c.store_failures(
-            100, [{"test_name": "old name", "error_summary": "x", "log_lines": "y"}]
-        )
-        assert c.query_failures(job_id=100) != []
-        c._conn.close()
-
-        # Simulate a parser version bump
-        old_version = cache_mod.PARSER_VERSION
-        cache_mod.PARSER_VERSION = old_version + 1
-        try:
-            c2 = Cache(db)
-            # Failures wiped
-            assert c2.query_failures(job_id=100) == []
-            # But runs and jobs still exist
-            assert c2.has_run(1)
-            assert c2.has_jobs_for_run(1)
-            c2._conn.close()
-        finally:
-            cache_mod.PARSER_VERSION = old_version
-
-    def test_same_version_keeps_failures(self, tmp_path) -> None:
-        db = str(tmp_path / "test.db")
-        c = Cache(db)
-        c.store_runs([_sample_run(1)])
-        c.store_jobs(1, [_sample_job(100)])
-        c.store_failures(
-            100, [{"test_name": "kept", "error_summary": "x", "log_lines": "y"}]
-        )
-        c._conn.close()
-
-        c2 = Cache(db)
-        assert len(c2.query_failures(job_id=100)) == 1
-        assert c2.query_failures(job_id=100)[0]["test_name"] == "kept"
-        c2._conn.close()

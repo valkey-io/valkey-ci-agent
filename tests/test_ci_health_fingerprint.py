@@ -1,26 +1,20 @@
 """The ci_health fingerprint must be byte-identical to the detector's.
 
-The detector has two keys: ``[TEST-FAILURE]`` over ``(test_name, test_file)``
-and ``[JOB-FAILURE]`` over the runtest cause line. ci_health must land on
-exactly those for the failures the detector files, and on something that is
-provably neither for the failures it does not.
+The detector keys a ``[TEST-FAILURE]`` issue over ``(test_name, test_file)``.
+ci_health must land on exactly that for an attributed failure, and on
+something that is provably not a detector id for any other name.
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import MagicMock
-
 from scripts.ci_health.fingerprint import (
     LOCAL_KIND,
-    fingerprint_for_cause,
     fingerprint_for_name,
     fingerprint_for_test,
     split_display_name,
 )
 from scripts.common.incidents import compute_fingerprint
-from scripts.test_failure_detector.issue_renderer import MARKER_NAMESPACE, fingerprint_for, job_fingerprint_for
-from scripts.test_failure_detector.job_failures import find_unrecorded_failures
+from scripts.test_failure_detector.issue_renderer import MARKER_NAMESPACE, fingerprint_for
 from scripts.test_failure_detector.parse_failures import UniqueFailure
 
 
@@ -57,8 +51,8 @@ class TestSplitDisplayName:
     def test_job_level_bucket_is_not_attributed(self) -> None:
         assert split_display_name("test-valgrind-test (unit): unattributed failure") is None
 
-    def test_exception_line_is_not_attributed(self) -> None:
-        assert split_display_name("Exception: Executing test client: I/O error reading reply.") is None
+    def test_cause_is_not_attributed(self) -> None:
+        assert split_display_name("[exception]: Executing test client: I/O error reading reply.") is None
 
 
 class TestDetectorParity:
@@ -95,54 +89,6 @@ class TestDetectorParity:
         assert len(fp) == 20 and int(fp, 16) >= 0
 
 
-_VALGRIND_LOG = (
-    "2026-10-01T04:10:00.0000000Z !!! WARNING The following tests failed:\n"
-    "2026-10-01T04:10:00.0000000Z *** [err]: Valgrind error: ==4321== Memcheck, a memory error detector\n"
-    "2026-10-01T04:10:00.0000000Z ==4321== Invalid read of size 8\n"
-    "2026-10-01T04:10:00.0000000Z ==4321==    at 0x4A1B2C: hashtableFind (hashtable.c:1201)\n"
-    "2026-10-01T04:10:00.0000000Z ==4321==    by 0x4B2C3D: dbFind (db.c:88)\n"
-    "2026-10-01T04:10:00.0000000Z ==4321==    by 0x4C3D4E: lookupKey (db.c:140)\n"
-)
-
-
-def _detector_job_failures(log: str, *jobs: str):
-    client = MagicMock()
-    client.download_job_log.side_effect = lambda _repo, _job_id: log
-    found = [
-        SimpleNamespace(id=i, name=name, conclusion="failure", html_url=f"https://job/{i}",
-                        steps=[SimpleNamespace(name="test", conclusion="failure")])
-        for i, name in enumerate(jobs, start=1)
-    ]
-    _tests, job_failures = find_unrecorded_failures(client, "valkey-io/valkey", {}, jobs=found)
-    return job_failures
-
-
-class TestJobFailureParity:
-    """A cause line and a [JOB-FAILURE] issue must agree on the key."""
-
-    def test_cause_matches_detector_fingerprint(self) -> None:
-        # Run the detector's own reader so the cause line is the one it
-        # builds, not one written here by hand.
-        (failure,) = _detector_job_failures(_VALGRIND_LOG, "test-valgrind-test (unit)")
-        assert failure.summary[0].startswith("[err]: Valgrind error: Invalid read of size")
-        assert fingerprint_for_cause(failure.summary[0]) == job_fingerprint_for(failure)
-
-    def test_cause_key_ignores_job_and_step(self) -> None:
-        # One cause in two jobs is one detector issue; the cause alone must
-        # reach it.
-        (failure,) = _detector_job_failures(
-            _VALGRIND_LOG, "test-valgrind-test (unit)", "test-valgrind-no-malloc-usable-size-test (unit)"
-        )
-        assert len(failure.jobs) == 2
-        assert fingerprint_for_cause(failure.summary[0]) == job_fingerprint_for(failure)
-
-    def test_volatile_parts_of_a_cause_are_normalized(self) -> None:
-        # The cause is a shape: pids and addresses change every run.
-        a = fingerprint_for_cause("[exception]: I/O error reading reply (pid 4321) at tests/unit/x.tcl")
-        b = fingerprint_for_cause("[exception]: I/O error reading reply (pid 9876) at tests/unit/x.tcl")
-        assert a == b
-
-
 class TestLocalIds:
     """Names the detector files nothing for get an id that is provably not a detector id."""
 
@@ -158,11 +104,7 @@ class TestLocalIds:
         # key no longer exists on either side.
         assert fingerprint_for_name(name) != fingerprint_for(UniqueFailure(test_name=name, test_file="unknown"))
 
-    def test_local_id_is_not_a_job_fingerprint(self) -> None:
-        name = "Exception: Executing test client: I/O error reading reply."
-        assert fingerprint_for_name(name) != fingerprint_for_cause(name)
-
     def test_local_id_is_stable_and_distinct_per_name(self) -> None:
-        a = fingerprint_for_name("test-ubuntu-tls: server crash")
-        assert a == fingerprint_for_name("test-ubuntu-tls: server crash")
-        assert a != fingerprint_for_name("test-ubuntu-io-threads: server crash")
+        a = fingerprint_for_name("test-ubuntu-tls: unattributed failure")
+        assert a == fingerprint_for_name("test-ubuntu-tls: unattributed failure")
+        assert a != fingerprint_for_name("test-ubuntu-io-threads: unattributed failure")

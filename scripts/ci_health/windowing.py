@@ -1,51 +1,50 @@
-"""Run selection and column keying shared by the report/blame/scorecard views.
+"""Run selection and column keying shared by the blame and scorecard views.
 
-The dashboard treats a workflow's history as an ordered series of runs. Two
-indexing modes are supported:
-
-* **per-day** (default, for the nightly Daily workflow): runs are deduplicated
-  to one per calendar day and the column key is ``YYYY-MM-DD``.
-* **per-run** (for the per-commit CI workflow): every completed run is its own
-  column, keyed by ``"<full-ISO-timestamp>#<run_id>"``.
-
-Both key forms are lexicographically sortable in chronological order and are
-safe as dict keys, so all downstream logic (timeline maps, ``key < onset``
-comparisons, credible-interval series) works unchanged across modes. The
-per-run key is timestamp-prefixed, so ``key[:10]`` still yields the run's date
-(used by the freshness guard and human-readable displays).
+The history of the nightly Daily workflow is an ordered series of nights, one
+per calendar day, keyed ``YYYY-MM-DD``. The key sorts in chronological order
+and is safe as a dict key, so all downstream logic (timeline maps, ``key <
+onset`` comparisons, credible-interval series) works on plain strings.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List
 
-# Run statuses that are not settled pass/fail outcomes and are excluded from
-# every view (mirrors the report's filter; also drops fork-PR "action_required"
-# runs that would otherwise mask real scheduled/merge runs).
-EXCLUDED_STATUSES = ("in_progress", "queued", "skipped", "action_required")
+# Only a run that ended in one of these says whether the tests passed. A
+# cancelled or skipped run has no verdict, and a run that never finished is not
+# over, so none of them is a clean night.
+SETTLED_STATUSES = ("success", "failure")
+
+# Only the nightly schedule is a Daily night. A manual run (workflow_dispatch)
+# tests whatever ref its author chose.
+NIGHTLY_EVENT = "schedule"
 
 
-def run_key(run: Dict, per_run: bool) -> str:
-    """Column key for a run: per-run timestamp#id, or per-day date."""
-    if per_run:
-        return f"{run['run_date']}#{run['run_id']}"
+def run_key(run: Dict) -> str:
+    """Column key for a run: its calendar date."""
     return run["run_date"][:10]
 
 
-def select_runs(all_runs: List[Dict], per_run: bool) -> List[Dict]:
-    """Return settled runs oldest-first.
+def select_runs(all_runs: List[Dict]) -> List[Dict]:
+    """Return the nights that count, oldest first, one per calendar day.
 
-    In per-day mode, deduplicate to the first run seen per calendar day. In
-    per-run mode, keep every settled run (each is its own column).
+    A night counts when its run was scheduled, ended in ``success`` or
+    ``failure``, and is not ``unknown``: a failed run whose job logs have
+    expired and that has no stored failure says nothing about any test, so it
+    must not read as a clean night. The first run seen per day is kept.
     """
-    active = [r for r in all_runs if r["status"] not in EXCLUDED_STATUSES]
-    active.sort(key=lambda r: (r["run_date"], r["run_id"]))
-    if per_run:
-        return active
+    counted = [
+        r
+        for r in all_runs
+        if r["event"] == NIGHTLY_EVENT
+        and r["status"] in SETTLED_STATUSES
+        and not r.get("unknown")
+    ]
+    counted.sort(key=lambda r: (r["run_date"], r["run_id"]))
     seen: set = set()
     out: List[Dict] = []
-    for r in active:
-        day = r["run_date"][:10]
+    for r in counted:
+        day = run_key(r)
         if day in seen:
             continue
         seen.add(day)

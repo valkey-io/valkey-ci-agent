@@ -5,7 +5,8 @@ Valkey's Daily CI gives every test a verdict every night, and the
 an issue. What neither of them keeps is the history: how often a test has
 failed over the last month, whether it is flaky or simply broken, and which
 commits turned it from green to red. CI health is that history. It records
-every Daily run in a local store and computes per-test statistics over it.
+every night of the Daily workflow on `unstable` in a local store and computes
+per-test statistics over it.
 
 ## Status
 
@@ -13,35 +14,41 @@ This is the statistics layer only. It reads and writes a SQLite file and never
 calls GitHub, so it is tested without stubs. The workflow that fills the store
 from Daily runs, the published dashboard and JSON, and the Slack report follow
 as separate changes. The design is in
-[issue 115](https://github.com/valkey-io/valkey-ci-agent/issues/115). The
-code is ported from the valkey-daily-dashboard prototype, which has run since
-April 2026 over Daily history backfilled to March 2025.
+[issue 115](https://github.com/valkey-io/valkey-ci-agent/issues/115). This first
+version covers the Daily workflow on `unstable` only; the per-commit CI and
+release-branch views can follow.
 
 ## What it computes
 
-The store keeps runs, their jobs, and the failures parsed from each job. The
-Daily workflow is read one run per calendar day; the per-commit CI workflow is
-read one run per run. The weekly workflow fires once on Sunday and runs
-`daily.yml` once per release branch inside a single run, so the store splits
-that run into one synthetic run per branch and every consumer sees an ordered
-series per branch, the same as for `unstable`.
+The store keeps runs, their jobs, and the failures parsed from each failed
+job's log. It never keeps the logs themselves, so the file stays small.
 
-Some failures never reach the `all-test-failures` artifact: a test that timed
-out while spawning a server, or a valgrind or sanitizer job that failed with
-no test attributed. The log parser reads the failed job's log for those, as
-the detector's `job_failures.py` does for its `[JOB-FAILURE]` causes. It also
-reads attributed Tcl failures, test framework exceptions, and server crashes,
-and keeps a per-job bucket for a failed job it cannot name at all.
+A night counts when its run was scheduled and ended in `success` or `failure`.
+Manual runs and cancelled, skipped or unfinished runs have no place in the
+history. A failed run whose job logs have expired (GitHub keeps them about 90
+days) and that has no stored failure is `unknown`: nothing says which tests
+failed, so it is left out instead of counting as a clean night.
+
+The log parser reads a failed job's log with the detector's own reader,
+`findings_in_log` in `scripts/test_failure_detector/job_failures.py`, and names
+each finding the way the detector does, so a failure that has a detector issue
+has the same name here. It adds two kinds of row the detector does not file: a
+failed sentinel or legacy-cluster test, and one `unattributed failure` row for a
+failed job that printed no cause. A job that failed in a setup step gets no row.
 
 A scorecard per test gives its current streak, failure rate, trend, and a
-classification: `persistent` when it fails at least half of its recorded runs
-or has failed every run for several consecutive days, `rare` when it has
-failed on exactly one day in all recorded history, and `flaky` for everything
-in between. The bands are counts rather than a rate threshold because with one
-run a day the smallest nonzero rate is one over the number of recorded days.
+classification: `persistent` when it fails at least half of its last 30 runs or
+has failed every run for several consecutive days, `rare` when it failed on at
+most one of them, and `flaky` for everything in between. The class and the sort
+order use the last 30 runs, so a test fixed long ago drops down the list; the
+rate over all history is kept for context. The bands are counts rather than a
+rate threshold because with one run a day the smallest nonzero rate is one
+over the number of runs counted.
 
-Blame finds each test's green-to-red onset: the last run it passed and the
-first run it failed, and the commits between those two heads. How sure it is
+Blame finds each test's latest green-to-red switch: the last run it passed and
+the run it then failed, and the commits between those two heads. The failure
+that sets the onset is not counted as evidence that the regression persists;
+only the runs after it are. How sure it is
 that this is a regression rather than the test's usual flakiness comes from a
 Beta-Bernoulli model: the test's baseline failure rate is learned from its own
 history before the onset, and the confidence is how surprising the failures
@@ -53,46 +60,33 @@ dependency; the sync change supplies the real comparer.
 
 A scorecard row and the detector's issue for the same failure should share one
 id, so the dashboard can link to the issue and the issue can link back to the
-history. `fingerprint.py` is that contract, and it reaches the detector's keys
+history. `fingerprint.py` is that contract, and it reaches the detector's key
 through the detector's own functions rather than a copied formula.
 
-The detector files two kinds of issue. A `[TEST-FAILURE]` is keyed by the
-`(test_name, test_file)` pair runtest prints as `<name> in tests/<file>.tcl`;
-an attributed display name is split with the detector's `test_in_file`, which
-folds a test client's `pid:NNN` and `port NNN` state the same way, and hashed
-with `issue_renderer.fingerprint_for`. A `[JOB-FAILURE]` is keyed by its
-cause, the runtest summary line `[<status>]: <data>` that names no test, with
-the job and step left out so one cause failing in several jobs is one issue;
-a cause line is hashed with `issue_renderer.job_fingerprint_for`.
+The detector keys a `[TEST-FAILURE]` issue by the `(test_name, test_file)` pair
+runtest prints as `<name> in tests/<file>.tcl`. An attributed display name is
+split with the detector's `test_in_file`, which folds a test client's `pid:NNN`
+and `port NNN` state the same way, and hashed with
+`issue_renderer.fingerprint_for`.
 
-Any other display name, a per-job `unattributed failure` or `server crash`
-bucket or an exception the parser could name only by message, gets a
-ci_health-local id under its own namespace element. It is stable for deep
-links and can never collide with a detector id, but it is not one: the
-`[JOB-FAILURE]` key is the cause line, which a display name does not carry.
-Looking that issue up takes the cause itself, which the sync layer reads from
-the detector's `job_failures` reader.
-
-The parity tests run the detector's `find_unrecorded_failures` on a valgrind
-log so the cause under test is the one the detector builds, and pin that the
-local id equals neither detector key.
+Any other display name (a cause such as an exception or a valgrind report, or a
+per-job `unattributed failure` row) gets a ci_health-local id under its own
+namespace element. It is stable for deep links and can never collide with a
+detector id, but it is not one.
 
 ## Where the code lives
 
 ```text
 scripts/ci_health/
   store.py        SQLite history: runs, jobs, parsed failures
-  log_parser.py   job-log parser: attributed Tcl failures, timeouts,
-                  exceptions, crashes, and the per-job bucket
-  fingerprint.py  the detector's two issue keys, reached through the
+  log_parser.py   names a job log's failures from the detector's reader
+  fingerprint.py  the detector's [TEST-FAILURE] key, reached through the
                   detector's own functions, so a scorecard row and its
-                  [TEST-FAILURE] or [JOB-FAILURE] issue share one id
+                  issue share one id
   scorecard.py    per-test streak, failure rate, classification, trend
   blame.py        green-to-red onset per test, commit range, confidence
   stats.py        Beta-Bernoulli regression confidence
-  windowing.py    per-day and per-run keying of a workflow's history
-  weekly.py       splits the weekly release-branch fan-out into per-branch runs
+  windowing.py    which runs count as nights, and their date keys
 ```
 
-Tests live in `tests/test_ci_health_*.py`, one module per source module, plus
-real-world log captures in `test_ci_health_log_parser_realworld.py`.
+Tests live in `tests/test_ci_health_*.py`, one module per source module.
