@@ -356,3 +356,19 @@ class TestComputeBlame:
 
         (rec,) = compute_blame(cache, mock_client, days=60)
         assert rec["last_pass_sha"] == "green"
+
+    def test_night_with_no_verdict_does_not_move_the_onset(self, cache, mock_client):
+        """A failed night with no stored failure (a setup step failed) is not a pass."""
+        test = "t in tests/unit/a.tcl"
+        for rid, (off, name) in enumerate([(0, None), (1, None), (2, test), (3, test)], start=100):
+            _store(cache, rid, off, name)
+        # Night 4: the job failed in a setup step, so the parser stored no row.
+        cache.store_runs([_make_run(104, _day(4), "failure", "s104")])
+        cache.store_jobs(104, [_make_job(1104, 104)])
+        cache.store_failures(1104, [])
+        for rid, off in ((105, 5), (106, 6)):
+            _store(cache, rid, off, test)
+
+        (rec,) = compute_blame(cache, mock_client, days=60)
+        assert rec["last_pass_sha"] == "s101"
+        assert rec["first_fail_sha"] == "s102"

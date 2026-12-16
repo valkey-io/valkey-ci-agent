@@ -229,3 +229,12 @@ def test_names_and_ids_equal_the_detectors_on_one_log() -> None:
         "test client timed out in tests/integration/repl.tcl",
         "Slot export fails in tests/unit/cluster/x.tcl",
     }
+
+
+def test_valgrind_banner_reports_with_different_pids_are_one_name() -> None:
+    def name(pid: int) -> str:
+        log = f"*** [err]: Valgrind error: =={pid}== Memcheck, a memory error detector\n"
+        (row,) = parse_job_log(log)
+        return sanitize_cached_failure(row.test_name)
+
+    assert name(10502) == name(99001) == "[err]: Valgrind error: ==<pid>== Memcheck, a memory error detector"

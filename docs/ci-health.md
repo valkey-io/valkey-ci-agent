@@ -25,9 +25,12 @@ job's log. It never keeps the logs themselves, so the file stays small.
 
 A night counts when its run was scheduled and ended in `success` or `failure`.
 Manual runs and cancelled, skipped or unfinished runs have no place in the
-history. A failed run whose job logs have expired (GitHub keeps them about 90
-days) and that has no stored failure is `unknown`: nothing says which tests
-failed, so it is left out instead of counting as a clean night.
+history. A failed run that says nothing about which tests failed is `unknown`
+and is left out instead of counting as a clean night: it has no stored failure
+at all (the logs expired, or its jobs failed in a setup step), or one of its
+failed jobs has no parsed log (not yet, expired, or unreadable). Storing the
+failures of a job again replaces the ones stored before, so a parser change
+applies to the jobs parsed after it; older nights keep their old names.
 
 The log parser reads a failed job's log with the detector's own reader,
 `findings_in_log` in `scripts/test_failure_detector/job_failures.py`, and names

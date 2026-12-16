@@ -167,37 +167,73 @@ class TestStoreKeepsNoLogs:
 
 
 class TestUnknownRuns:
-    """A failed run whose logs are gone and that has no failure is not a clean night."""
+    """A failed run that says nothing about which tests failed is not a clean night."""
 
-    def _run_with_job(self, cache: Cache, status: str = "failure") -> None:
+    def _run_with_jobs(self, cache: Cache, *job_ids: int, status: str = "failure") -> None:
         cache.store_runs([_sample_run(1, status=status)])
-        cache.store_jobs(1, [_sample_job(100)])
+        cache.store_jobs(1, [_sample_job(job_id) for job_id in job_ids])
+
+    def _unknown(self, cache: Cache) -> int:
+        return cache.query_runs()[0]["unknown"]
 
     def test_expired_log_and_no_failure_is_unknown(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
-        self._run_with_job(cache)
+        self._run_with_jobs(cache, 100)
         cache.mark_log_expired(100)
-        assert cache.query_runs()[0]["unknown"] == 1
+        assert self._unknown(cache) == 1
 
-    def test_expired_log_with_a_stored_failure_is_known(self, temp_db_path: str) -> None:
+    def test_a_setup_failure_with_no_row_is_unknown(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
-        self._run_with_job(cache)
-        cache.store_jobs(1, [_sample_job(100), _sample_job(101)])
-        cache.mark_log_expired(100)
+        self._run_with_jobs(cache, 100)
+        cache.store_failures(100, [])
+        assert self._unknown(cache) == 1
+
+    def test_a_failed_run_with_no_jobs_stored_is_unknown(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        cache.store_runs([_sample_run(1)])
+        assert self._unknown(cache) == 1
+
+    def test_a_failed_job_that_is_not_parsed_yet_makes_the_run_unknown(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        self._run_with_jobs(cache, 100, 101)
         cache.store_failures(101, [_sample_failure()])
-        assert cache.query_runs()[0]["unknown"] == 0
-
-    def test_a_parsed_log_with_no_failure_is_known(self, temp_db_path: str) -> None:
-        cache = Cache(temp_db_path)
-        self._run_with_job(cache)
+        assert self._unknown(cache) == 1  # job 100 has no parse status
         cache.mark_unparseable(100)
-        assert cache.query_runs()[0]["unknown"] == 0
+        assert self._unknown(cache) == 1
+        cache.mark_log_expired(100)
+        assert self._unknown(cache) == 1
+        cache.store_failures(100, [_sample_failure(test_name="other")])
+        assert self._unknown(cache) == 0
+
+    def test_a_timed_out_job_counts_as_failed(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        cache.store_runs([_sample_run(1)])
+        cache.store_jobs(1, [_sample_job(100, conclusion="timed_out"), _sample_job(101)])
+        cache.store_failures(101, [_sample_failure()])
+        assert self._unknown(cache) == 1
+        assert [j["job_id"] for j in cache.query_jobs(1, failed_only=True)] == [100, 101]
 
     def test_a_successful_run_is_never_unknown(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
-        self._run_with_job(cache, status="success")
+        self._run_with_jobs(cache, 100, status="success")
         cache.mark_log_expired(100)
-        assert cache.query_runs()[0]["unknown"] == 0
+        assert self._unknown(cache) == 0
+
+
+class TestStoreRewrites:
+    def test_a_later_store_of_a_run_updates_its_status(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        cache.store_runs([_sample_run(1, status="in_progress")])
+        cache.store_runs([_sample_run(1, status="failure")])
+        assert [r["status"] for r in cache.query_runs()] == ["failure"]
+
+    def test_a_reparse_replaces_the_stored_failures(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        cache.store_runs([_sample_run(1)])
+        cache.store_jobs(1, [_sample_job(100)])
+        cache.store_failures(100, [_sample_failure(test_name="old name")])
+        cache.store_failures(100, [_sample_failure(test_name="new name", kind="cause")])
+        assert [(f["test_name"], f["kind"]) for f in cache.query_failures(job_id=100)] == [("new name", "cause")]
 
 
 class TestCacheFailures:
@@ -569,6 +605,7 @@ class TestQueryFiltersProperty:
         # since/until values relative to "now" to make the test deterministic.
         for jid in job_ids:
             num_failures = data.draw(st.integers(min_value=0, max_value=3))
+            job_failures = []
             for i in range(num_failures):
                 prefix = data.draw(st.sampled_from(test_prefixes))
                 failure = {
@@ -577,7 +614,8 @@ class TestQueryFiltersProperty:
                     "kind": "test",
                 }
                 all_failures.append({"job_id": jid, **failure})
-                cache.store_failures(jid, [failure])
+                job_failures.append(failure)
+            cache.store_failures(jid, job_failures)
 
         # Pick random filter values
         filter_job_id = data.draw(st.one_of(st.none(), st.sampled_from(job_ids)))

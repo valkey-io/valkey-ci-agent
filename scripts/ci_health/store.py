@@ -6,6 +6,8 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
+from scripts.common.workflow_jobs import FAILED_JOB_CONCLUSIONS
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS workflow_runs (
     run_id        INTEGER PRIMARY KEY,
@@ -52,6 +54,9 @@ CREATE INDEX IF NOT EXISTS idx_jobs_conclusion ON jobs(conclusion);
 CREATE INDEX IF NOT EXISTS idx_failures_job ON test_failures(job_id);
 CREATE INDEX IF NOT EXISTS idx_failures_name ON test_failures(test_name);
 """
+
+
+_FAILED_SQL = ", ".join(f"'{c}'" for c in sorted(FAILED_JOB_CONCLUSIONS))
 
 
 def _now_iso() -> str:
@@ -101,6 +106,11 @@ class Cache:
                 for r in runs
             ],
         )
+        # A run stored while it was still going gets its final status later.
+        self._conn.executemany(
+            "UPDATE workflow_runs SET status = ?, duration_secs = ? WHERE run_id = ?",
+            [(r["status"], r.get("duration_secs"), r["run_id"]) for r in runs],
+        )
         self._conn.commit()
 
     def query_runs(
@@ -136,14 +146,17 @@ class Cache:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (
             "SELECT run_id, repo, workflow_file, status, event, branch, commit_sha, run_date, duration_secs,"
-            # A failed run whose job logs are gone and that has no stored failure:
-            # nothing says which tests failed, so it is neither a clean night
-            # nor a failure of any test.
+            # A failed run that says nothing about which tests failed is neither
+            # a clean night nor a failure of any test: no stored failure at all
+            # (logs expired, or the jobs failed in a setup step), or a failed
+            # job whose log was not parsed (not yet, expired, or unreadable).
             " (status = 'failure'"
-            "  AND EXISTS (SELECT 1 FROM jobs j JOIN parse_status ps ON ps.job_id = j.job_id"
-            "              WHERE j.run_id = workflow_runs.run_id AND ps.status = 'log_expired')"
-            "  AND NOT EXISTS (SELECT 1 FROM jobs j JOIN test_failures tf ON tf.job_id = j.job_id"
-            "                  WHERE j.run_id = workflow_runs.run_id)) AS unknown"
+            "  AND (NOT EXISTS (SELECT 1 FROM jobs j JOIN test_failures tf ON tf.job_id = j.job_id"
+            "                   WHERE j.run_id = workflow_runs.run_id)"
+            "       OR EXISTS (SELECT 1 FROM jobs j"
+            "                  WHERE j.run_id = workflow_runs.run_id AND j.conclusion IN (" + _FAILED_SQL + ")"
+            "                    AND NOT EXISTS (SELECT 1 FROM parse_status ps"
+            "                                    WHERE ps.job_id = j.job_id AND ps.status = 'parsed')))) AS unknown"
             " FROM workflow_runs"
             + where
             + " ORDER BY run_date DESC"
@@ -198,7 +211,7 @@ class Cache:
         clauses = ["run_id = ?"]
         params: List[object] = [run_id]
         if failed_only:
-            clauses.append("conclusion = 'failure'")
+            clauses.append(f"conclusion IN ({_FAILED_SQL})")
         where = " WHERE " + " AND ".join(clauses)
         sql = "SELECT job_id, run_id, name, status, conclusion FROM jobs" + where
         rows = self._conn.execute(sql, params).fetchall()
@@ -209,13 +222,16 @@ class Cache:
     # ------------------------------------------------------------------
 
     def has_failures_for_job(self, job_id: int) -> bool:
+        """True when the job has a parse_status row: parsed, unparseable or log_expired."""
         row = self._conn.execute(
             "SELECT 1 FROM parse_status WHERE job_id = ?", (job_id,)
         ).fetchone()
         return row is not None
 
     def store_failures(self, job_id: int, failures: List[Dict]) -> None:
+        """Replace the job's stored failures with *failures* (a re-parse replaces)."""
         now = _now_iso()
+        self._conn.execute("DELETE FROM test_failures WHERE job_id = ?", (job_id,))
         self._conn.executemany(
             """INSERT OR IGNORE INTO test_failures
                (job_id, test_name, error_summary, kind)

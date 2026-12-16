@@ -102,6 +102,9 @@ class TestExtractCategory:
     def test_other(self):
         assert _extract_category("random test name") == "other"
 
+    def test_a_test_name_that_holds_in_tests_is_classed_by_its_file(self):
+        assert _extract_category("x in tests/cluster/fake in tests/unit/a.tcl") == "integration"
+
     def test_leak_check_cause_is_other_even_with_a_test_file(self):
         name = "[err]: Check for memory leaks (pid <pid>) in tests/unit/x.tcl"
         assert _extract_category(name, "cause") == "other"
@@ -168,11 +171,10 @@ class TestComputeScorecards:
                 }
                 for f in parse_job_log(log, job_name="test-ubuntu")
             ]
+            if job_id == 200:
+                # A tcl failure stored without a kind keeps the default.
+                rows.append({"test_name": "t in tests/unit/foo.tcl", "error_summary": "x"})
             cache.store_failures(job_id, rows)
-        # A tcl failure stored without a kind keeps the default.
-        cache.store_failures(
-            200, [{"test_name": "t in tests/unit/foo.tcl", "error_summary": "x"}]
-        )
         cats = {
             s["test_name"]: s["category"]
             for s in compute_scorecards(cache, days=30)["scorecards"]
@@ -236,8 +238,6 @@ class TestComputeScorecards:
         start = datetime.now(timezone.utc) - timedelta(days=101)
         for i in range(100):
             date = (start + timedelta(days=i)).strftime("%Y-%m-%d")
-            cache.store_runs([_make_run(1000 + i, date)])
-            cache.store_jobs(1000 + i, [_make_job(2000 + i, 1000 + i)])
             names = []
             if i < 60:
                 names.append("fixed_long_ago in tests/unit/a.tcl")
@@ -245,6 +245,8 @@ class TestComputeScorecards:
                 names.append("half_of_recent in tests/unit/b.tcl")
             if i % 12 == 0:
                 names.append("steady_flake in tests/unit/c.tcl")
+            cache.store_runs([_make_run(1000 + i, date, "failure" if names else "success")])
+            cache.store_jobs(1000 + i, [_make_job(2000 + i, 1000 + i, "failure" if names else "success")])
             cache.store_failures(
                 2000 + i, [{"test_name": n, "error_summary": "e"} for n in names]
             )
@@ -340,8 +342,9 @@ class TestComputeScorecards:
         base = _BASE
         for i in range(7):
             date = (base + timedelta(days=i)).strftime("%Y-%m-%d")
-            cache.store_runs([_make_run(100 + i, date)])
-            cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i)])
+            night = "failure" if i >= 4 else "success"
+            cache.store_runs([_make_run(100 + i, date, night)])
+            cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i, night)])
             # Only fails on later days (getting worse)
             if i >= 4:
                 cache.store_failures(
@@ -387,8 +390,9 @@ class TestComputeScorecards:
         base = datetime.now(timezone.utc) - timedelta(days=n)
         for i in range(n):
             date = (base + timedelta(days=i)).strftime("%Y-%m-%d")
-            cache.store_runs([_make_run(100 + i, date)])
-            cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i)])
+            night = "failure" if i == 0 else "success"
+            cache.store_runs([_make_run(100 + i, date, night)])
+            cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i, night)])
             if i == 0:
                 cache.store_failures(
                     200 + i,

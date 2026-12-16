@@ -10,6 +10,7 @@ from scripts.ci_health.fingerprint import fingerprint_for_name
 from scripts.ci_health.log_parser import sanitize_cached_failure
 from scripts.ci_health.store import Cache
 from scripts.ci_health.windowing import run_key, select_runs
+from scripts.common.valkey_ci import test_in_file
 
 # A test failing this many most-recent CI days in a row is treated as an
 # active regression ("persistent") rather than a flake, even if its
@@ -114,8 +115,9 @@ def _extract_category(test_name: str, kind: str = "test") -> str:
         return "sentinel"
     if kind == "cause":
         return "unit" if name.startswith("[err]: Unit test ") else "other"
-    if " in tests/" in name:
-        segs = name.split(" in tests/", 1)[1].split("/")
+    pair = test_in_file(name)
+    if pair is not None:
+        segs = pair[1][len("tests/") :].split("/")
         if "cluster" in segs:
             return "cluster"
         if "sentinel" in segs:

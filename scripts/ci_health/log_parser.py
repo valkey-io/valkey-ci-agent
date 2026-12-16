@@ -67,6 +67,7 @@ def _scrub_volatile(text: str) -> str:
     s = re.sub(r"\d{1,3}(?:\.\d{1,3}){3}:\d+", "<host:port>", s)  # ip:port
     s = re.sub(r"\bpid[:=]\s*\d+", "pid:<pid>", s)  # pid:12345 / pid=12345
     s = re.sub(r"\bpid \d+", "pid <pid>", s)  # pid 12345
+    s = re.sub(r"==\d+==", "==<pid>==", s)  # valgrind's pid prefix
     s = re.sub(r"\bProcess \d+", "Process <pid>", s)
     s = re.sub(r"\bsock[0-9a-f]{6,}", "sock<id>", s)  # sock55f0a1b2c3d0
     s = re.sub(r"server\.\d+\.\d+", "server.<pid>.<n>", s)  # tmp dir server.10822.103
