@@ -88,9 +88,9 @@ _REPLY_SCHEMA_LINES = 20
 # valgrind report it is not a test's own failure, and runtest's artifact
 # leaves it out too, so it is a job-level failure: as a test it would get a
 # new issue for every pid.
-_LEAK_CHECK_RE = re.compile(r"^Check for memory leaks\b")
+LEAK_CHECK_RE = re.compile(r"^Check for memory leaks\b")
 # Steps that prepare the runner rather than build or test the repository.
-_SETUP_STEP_RE = re.compile(
+SETUP_STEP_RE = re.compile(
     r"^(?:set up job|initialize containers|complete job|stop containers|run actions/|post )"
     r"|\b(?:install|checkout|cache|upload|prep|testprep|libbacktrace)\b",
     re.IGNORECASE,
@@ -187,7 +187,7 @@ def find_unrecorded_failures(
         for finding in summary:
             status, data = finding.status, finding.data
             test = test_in_file(data)
-            if test is None or status == "exception" or _LEAK_CHECK_RE.match(data):
+            if test is None or status == "exception" or LEAK_CHECK_RE.match(data):
                 causes[f"[{status}]: {data}"] = None
                 continue
             failure = tests.setdefault(test, UniqueFailure(
@@ -202,7 +202,7 @@ def find_unrecorded_failures(
             continue
         step = _failed_step(job)
         if not causes:
-            if _SETUP_STEP_RE.search(step):
+            if SETUP_STEP_RE.search(step):
                 logger.info("Not reporting %s: it failed in setup step %r without a summary", name, step)
             elif unexplained is not None:
                 unexplained.append(f"{name} ({step or 'no failed step'})")
