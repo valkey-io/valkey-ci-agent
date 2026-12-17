@@ -554,8 +554,10 @@ def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
     candidate = agent_mod.write_change(_issue_task(), str(tmp_path), "[err]: the failing run")
 
     assert len(paragraph) > 500 and candidate.summary == paragraph
-    # It is asked for by what it is for, not by a length.
-    assert "the pull request's first paragraph, which becomes the commit message: one paragraph on" in seen["prompt"]
+    # It is asked for as the project's maintainers write theirs, with one of their paragraphs to follow.
+    assert "Start with what is wrong or missing and when it\nhappens" in seen["prompt"]
+    assert "End with one sentence on what the\nchange does" in seen["prompt"]
+    assert "This patch waits for `server.child_pid`\nonly" in seen["prompt"]
 
 
 def test_a_decision_the_project_approved_lifts_the_new_command_rule_in_both_sessions(tmp_path, monkeypatch) -> None:

@@ -181,10 +181,29 @@ Never commit, push, create a branch, or modify `.git`.
 Write the summary, root cause and reasoning as plain sentences for a
 maintainer: no headings, no em dashes.
 
+The summary is the pull request's first paragraph, and the project
+squash-merges with it as the commit message. Write it the way the project's
+maintainers write theirs. Start with what is wrong or missing and when it
+happens, with the function, command or config it is in named in backticks.
+Then say what a user sees because of it. End with one sentence on what the
+change does. Use the present tense with the code as the subject, name the
+pull request that introduced the problem when you know it, and say nothing
+of tests or of how the change was made. One short paragraph, as this one
+from a merged pull request is:
+
+`killAppendOnlyChild()` waits with `waitpid(-1, ...)`, which reaps any child
+that has exited, not just the AOF rewrite child, and drops its status. If a
+forked `SCRIPT DEBUG` session has ended but `serverCron` hasn't reaped it
+yet, stopping AOF during a rewrite reaps it there. Its pid then stays in the
+debugger children list, so `serverCron` logs `waitpid() returned an error` on
+every tick, and on shutdown the stale pid, which may belong to an unrelated
+process by then, gets a `SIGKILL`. This patch waits for `server.child_pid`
+only, like `TerminateModuleForkChild()` already does.
+
 Finish with only this JSON object:
 {{
   "action": "patch|refuse",
-  "summary": "the pull request's first paragraph, which becomes the commit message: one paragraph on what was wrong and what a user saw, the cause, then what the change does",
+  "summary": "the pull request's first paragraph, written as described above",
   "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
   "reasoning": "why this change is the right one",
