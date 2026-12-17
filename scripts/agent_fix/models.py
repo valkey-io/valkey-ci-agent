@@ -148,7 +148,7 @@ class Failure:
 
 @dataclass(frozen=True)
 class FixTarget:
-    """A bot branch, contributor PR, or new draft PR destination."""
+    """A bot branch, contributor PR, or new PR destination."""
 
     kind: TargetKind
     repo_full_name: str
@@ -320,7 +320,7 @@ class FixTask:
     target: FixTarget
     policy: FixPolicy
     # Other open detector issues whose test this patch may also fix. Each is
-    # verified on its own before the draft PR claims to fix it.
+    # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
     # test or close its detector issue: one may already fix the failure.

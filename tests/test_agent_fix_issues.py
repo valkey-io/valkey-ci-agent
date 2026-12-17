@@ -195,7 +195,7 @@ def _run(
         seen.append(task)
         return FixResult(
             kind=result_kind,
-            summary="Opened draft PR #55 for review and normal CI.",
+            summary="Opened PR #55 for review and normal CI.",
             task=task,
             pr_number=55 if result_kind is ResultKind.OPENED else 0,
             pr_url="https://github.com/o/r/pull/55"

@@ -14,9 +14,9 @@ name: Agent Fix Labelled Dispatch
 # valkey-io/valkey once: an issue whose runs all failed, the last without
 # answering it, gets its answer and loses its label.
 # Then it looks after the pull requests the bot opened for such issues, one
-# thing an hour: a merge conflict, a CI failure of its own, or marking one
-# whose CI is green ready for review (scripts/agent_fix/upkeep.py). The draft
-# PRs it opened for detector issues are marked ready the same way.
+# thing an hour: a merge conflict, a CI failure of its own, or marking a draft
+# whose CI is green ready for review (scripts/agent_fix/upkeep.py). A draft
+# PR it opened for a detector issue is marked ready the same way.
 #
 # The schedule runs only while the AGENT_FIX_DISPATCH repository variable is
 # "true": that is the switch that turns the label on and off.

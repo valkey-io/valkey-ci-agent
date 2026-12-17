@@ -125,7 +125,7 @@ Finish with only this JSON object:
 {{
   "action": "{action_values}",
   "summary": "short result for a maintainer",
-  "title": "a patch's commit subject: what the change does, imperative, at most 72 characters",
+  "title": "a patch's commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "failing_check": "specific failing test or check",
   "root_cause": "concise evidence-backed cause",
   "reasoning": "why this fix is appropriate",
@@ -185,7 +185,7 @@ Finish with only this JSON object:
 {{
   "action": "patch|refuse",
   "summary": "what the change does, for the pull request's first paragraph",
-  "title": "the commit subject: what the change does, imperative, at most 72 characters",
+  "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
   "reasoning": "why this change is the right one",
   "changed_paths": ["path/edited/by/the/change"],
@@ -342,7 +342,7 @@ Finish with only this JSON object, with a reply for every thread:
 {{
   "action": "patch|refuse",
   "summary": "short result for a maintainer",
-  "title": "a patch's commit subject: what the change does, imperative, at most 72 characters",
+  "title": "a patch's commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "reasoning": "what the patch changes and why, for its commit message",
   "changed_paths": ["path/edited/by/the/patch"],
   "replies": [{{"thread": "the thread's id", "addressed": true or false, "reply": "one or two sentences for the reviewer: what changed, or why nothing did"}}],

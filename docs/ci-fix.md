@@ -86,7 +86,8 @@ same build flags and the same test command. Many failures only happen on one
 platform or with one build configuration, so this matters. When the job can't
 be recreated faithfully, for example because it runs in a VM or one of its
 steps depends on a secret, the bot works on a plain Ubuntu runner with a
-default build instead.
+default build instead. It does the same when the copy of the job stops before
+the fix starts.
 [How the failed job is recreated](#how-the-failed-job-is-recreated) has the
 details.
 
@@ -256,7 +257,8 @@ issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
-draft PR that says `Fixes #<issue>`, with the root cause and what it checked.
+PR, titled by what the change does, that says `Fixes #<issue>`, with the root
+cause and what it checked.
 The issue isn't tried again until the test fails again. If the test fails
 again while a fix is being prepared, the fix is still published, and it covers
 that newer failure too. A patch the bot could not run here is never pushed: it
@@ -264,10 +266,11 @@ is posted on the issue instead, for a maintainer to apply or ignore.
 
 One test file often has several open issues, so if the patch
 touches the test of another open detector issue, the bot runs that test as
-well and mentions the issue in the PR, without closing it. Once the draft's
-CI is green, the hourly upkeep of the bot's pull requests marks it ready for
-review (see [labelled issues](labelled-issues.md#looking-after-the-pull-request));
-it runs while `AGENT_FIX_DISPATCH` is `true`.
+well and mentions the issue in the PR, without closing it. The PR opens ready
+for review. One that is a draft, as they all were before, is marked ready by
+the hourly upkeep of the bot's pull requests once its CI is green (see
+[labelled issues](labelled-issues.md#looking-after-the-pull-request)); it
+runs while `AGENT_FIX_DISPATCH` is `true`.
 
 ## Review comments on the bot's own fixes
 
@@ -346,6 +349,14 @@ command, and setup steps that are scripts or checkouts. If the job has
 anything the bot can't follow exactly, such as a secret, a step that uses
 another step's output, an action other than a checkout, or a setup script
 between its test steps, the fix runs on the bot's own Ubuntu runner instead.
+
+The bot's runner also takes over a copy of the job that stops before the fix
+starts: its runner is lost, the bot's own tools do not install there, or its
+setup fails in a step other than the one the job failed in. That job is shown
+as failed, and the run is not. A fix made this way is built with plain `make`
+and tested with plain `runtest`, and its report says so. A failure that is
+the job's own build cannot be checked there: the bot ports a change already
+merged upstream, or posts its own patch as a suggestion that was not run.
 
 ## Keeping the bot contained
 

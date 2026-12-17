@@ -350,7 +350,7 @@ def test_a_patch_too_large_for_a_comment_is_refused_and_says_so() -> None:
     assert "50,000-character patch" in result.summary and "not posted" in result.summary
 
 
-def test_ready_issue_fix_opens_a_draft_pr(
+def test_ready_issue_fix_opens_a_pr_ready_for_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     task = _task(TargetKind.DRAFT_PR, issue=9)
@@ -371,7 +371,7 @@ def test_ready_issue_fix_opens_a_draft_pr(
 
     assert result.kind is ResultKind.OPENED
     assert (result.pr_number, result.commit_sha) == (44, _NEW)
-    assert create.call_args.kwargs["draft"] is True
+    assert create.call_args.kwargs["draft"] is False
     assert create.call_args.kwargs["base_branch"] == "unstable"
     assert "Fixes #9" in create.call_args.kwargs["body"]
     assert "This PR's CI and a maintainer's review decide." in create.call_args.kwargs["body"]
@@ -639,6 +639,15 @@ def test_issue_revalidation_api_failure_is_a_failed_result() -> None:
 
     assert result.kind is ResultKind.FAILED
     assert "could not be revalidated" in result.summary
+
+
+def test_a_detector_issues_pr_is_titled_by_what_the_change_does():
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    titled = replace(_candidate(), title="Wait for the replica to sync before reading it")
+    assert publish_mod._draft_title(task, titled) == "Wait for the replica to sync before reading it"
+    # Without the agent's subject, what failed stands in: the check, else the job.
+    assert publish_mod._draft_title(task, _candidate()) == "Fix unit/x"
+    assert publish_mod._draft_title(task, None) == "Fix unit tests"
 
 
 def test_a_daily_draft_closes_its_issue():
@@ -1058,7 +1067,7 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
 
     assert result.kind is ResultKind.OPENED
     created = repo.create_pull.call_args.kwargs
-    assert created["title"] == "Reply with an error for a missing key" and created["draft"] is True
+    assert created["title"] == "Reply with an error for a missing key" and created["draft"] is False
     # The title is the agent's too.
     assert publish_mod._draft_title(_request_task(), replace(candidate, title="Thanks @someone")) == "Thanks @\u200bsomeone"
     body = created["body"]

@@ -346,7 +346,7 @@ def promote(
 ) -> list[Decision]:
     """Publish ``source``'s bug-class reports, oldest first, each in its own repository, up to ``max_per_day`` a day.
 
-    Each one in the repository whose issues the bot fixes becomes a draft
+    Each one in the repository whose issues the bot fixes becomes a
     pull request for a maintainer to read.
 
     A report's ``repo:`` label names the repository of ``source``'s

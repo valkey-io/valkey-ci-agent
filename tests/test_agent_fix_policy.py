@@ -47,7 +47,7 @@ def test_bot_branch_ownership_and_backport_policy() -> None:
 @pytest.mark.parametrize(("policy", "kind", "branch", "allowed"), [
     (FixPolicy.BACKPORT, TargetKind.UPDATE_PR, "agent/backport/sweep/9.0", True),
     (FixPolicy.BACKPORT, TargetKind.UPDATE_PR, "backport/1234-to-9.0", True),
-    # An agent-fix branch, a draft PR for an issue, and a contributor's PR never take one.
+    # An agent-fix branch, a PR for an issue, and a contributor's PR never take one.
     (FixPolicy.GENERAL, TargetKind.UPDATE_PR, "agent/fix/x", False),
     (FixPolicy.BACKPORT, TargetKind.UPDATE_PR, "agent/fix/x", False),
     (FixPolicy.GENERAL, TargetKind.DRAFT_PR, "agent/fix/ci-issue-1-2", False),

@@ -1187,7 +1187,7 @@ def other_issues_touched(
 
     One file often holds several open failures, so a patch for one issue can
     change another's test. Each such issue's test is run with the patch, the
-    way the target's is verified, and the draft PR names it as touched.
+    way the target's is verified, and the PR names it as touched.
     Passing with the patch does not show the patch fixes it, so no other
     issue is claimed as fixed (and closed by the PR).
     """

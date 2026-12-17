@@ -1,8 +1,8 @@
 name: Agent Fix CI Issues
 
 # One run handles one Test Failure Detector issue and, when a fix is
-# accepted, opens or updates a draft PR (a fix it could not run is posted on
-# the issue as a patch instead). The draft PR's own CI and human review decide
+# accepted, opens or updates a PR (a fix it could not run is posted on
+# the issue as a patch instead). The PR's own CI and human review decide
 # whether it is merged; this workflow never merges.
 # The fix runs like every other (agent-fix-run.yml), inside the Valkey job that
 # failed when it can host it.

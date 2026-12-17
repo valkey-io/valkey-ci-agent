@@ -10,7 +10,7 @@ A candidate is published in one of these ways:
   as a pull request into the default branch (:mod:`scripts.agent_fix.upstream`);
 * suggest a patch on a contributor PR;
 * post a patch on a detector issue; or
-* open a draft fix PR for a detector issue.
+* open a fix PR for a detector issue.
 
 The PR's own CI decides; this module never merges.
 """
@@ -113,8 +113,9 @@ def publish_candidate(
 ) -> FixResult:
     """Publish ``candidate`` according to ``task.target``.
 
-    An issue's fix, a detector's or a labelled one's, is a draft pull request;
-    one the bot could not run here is posted on the issue instead, unpushed.
+    An issue's fix, a detector's or a labelled one's, is a pull request, opened
+    ready for review; one the bot could not run here is posted on the issue
+    instead, unpushed.
     ``pre_push_check`` is the front door's own reason not to push an update
     to a pull request, or to post a patch on it, asked right before the push
     with the target's own recheck; "" lets it through.
@@ -186,9 +187,9 @@ def _publish_issue_comment(gh: Any, task: FixTask, candidate: FixCandidate) -> F
         return _refused(task, None if task.request is not None else candidate, f"Not posting the patch: {rejection}")
     limit = target_capabilities(TargetKind.SUGGEST).patch_limit
     if len(candidate.patch) > limit:
-        # The candidate was prepared under the draft PR's limit; a comment
+        # The candidate was prepared under the PR's limit; a comment
         # holds less. Said plainly, rather than a comment without its patch.
-        # A patch that was not run is never pushed, so a draft PR is no help.
+        # A patch that was not run is never pushed, so a PR is no help.
         return _refused(
             task,
             candidate,
@@ -512,7 +513,7 @@ def _publish_draft(
         task,
         candidate,
         f"The fix was pushed as {commit_sha[:12]}, but its branch could "
-        "not be found to open the draft PR.",
+        "not be found to open the PR.",
         commit_sha=commit_sha,
     )
 
@@ -528,7 +529,7 @@ def reconcile_draft_pr(
 
     ``None`` means the occurrence branch does not exist yet. An existing PR is
     returned unchanged; an existing branch without a PR is turned into the
-    missing draft PR. This makes a retry complete an attempt whose branch push
+    missing PR. This makes a retry complete an attempt whose branch push
     succeeded before PR creation failed.
     """
     target = task.target
@@ -637,10 +638,10 @@ def reconcile_draft_pr(
                 ),
                 head_branch=target.branch,
                 base_branch=task.failure.base_branch,
-                draft=True,
+                draft=False,
             ),
             retries=2,
-            description=f"open draft CI-fix PR for issue #{task.failure.issue_number}",
+            description=f"open CI-fix PR for issue #{task.failure.issue_number}",
         )
     except Exception as exc:
         reused = _reuse_draft_pr(gh, task, candidate, commit_sha)
@@ -650,7 +651,7 @@ def reconcile_draft_pr(
             task,
             candidate,
             f"The occurrence branch {target.branch} is at {commit_sha[:12]}, but the "
-            f"draft PR could not be opened: {exc}",
+            f"PR could not be opened: {exc}",
             commit_sha=commit_sha,
         )
     return _opened(
@@ -662,7 +663,7 @@ def reconcile_draft_pr(
 
 
 def _reuse_draft_pr(gh: Any, task: FixTask, candidate: FixCandidate | None, commit_sha: str) -> FixResult | None:
-    """The occurrence's draft PR, opened at ``commit_sha`` by a racing attempt, or None."""
+    """The occurrence's PR, opened at ``commit_sha`` by a racing attempt, or None."""
     target = task.target
     try:
         existing = find_existing_pr(gh, task.failure.repo_full_name, target.repo_full_name, target.branch)
@@ -721,14 +722,14 @@ def _validate_issue_target(gh: Any, task: FixTask) -> str:
     the run started (:func:`request_rejection`): its label, an edit, an
     assignee, and an open pull request of somebody's that closes it
     (:func:`linked_rejection`). The base branch may have moved since the
-    candidate was prepared: the draft PR is opened from the commit it was
+    candidate was prepared: the PR is opened from the commit it was
     prepared on, and its own CI runs against the branch as it is then.
 
     The window that remains is the round trip from the last of these checks
     to the pull request's creation, plus GitHub's own lag in linking a pull
     request whose body gained a closing keyword moments ago. A human pull
-    request landing inside it makes two for one issue; the bot's is a draft
-    that names the issue, so the cost is one duplicate a committer closes.
+    request landing inside it makes two for one issue; the bot's names
+    the issue, so the cost is one duplicate a committer closes.
     """
     issue_number = task.failure.issue_number
     try:
@@ -799,13 +800,13 @@ def _source_label(failure: Failure) -> str:
 
 
 def _draft_title(task: FixTask, candidate: FixCandidate | None) -> str:
+    # The agent's commit subject, which says what the change does: the job or test that failed says only what broke.
+    title = prose(candidate.title, 120) if candidate is not None else ""
     if task.request is not None:
-        # The agent's commit subject, which says what the change does.
-        title = prose(candidate.title, 120) if candidate is not None else ""
         return fit_subject(title or f"Fix issue #{task.request.number}")
     failing_check = candidate.failing_check if candidate is not None else ""
     fallback = f"{_source_label(task.failure)} failure"
-    return fit_subject(f"Fix {failing_check or task.failure.job_name or fallback}")
+    return fit_subject(title or f"Fix {failing_check or task.failure.job_name or fallback}")
 
 
 def _assisted(candidate: FixCandidate | None) -> list[str]:
@@ -816,7 +817,7 @@ def _assisted(candidate: FixCandidate | None) -> list[str]:
 
 
 def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
-    """A labelled issue's draft PR: a summary fit for the squash commit, then what a reviewer can check it against."""
+    """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against."""
     lines = []
     if candidate is not None and candidate.summary:
         lines += [prose(candidate.summary, 500), ""]
@@ -896,7 +897,7 @@ def _opened(
     )
     return FixResult(
         kind=ResultKind.OPENED,
-        summary=f"Opened draft PR #{int(pull.number)} for review and normal CI.",
+        summary=f"Opened PR #{int(pull.number)} for review and normal CI.",
         task=task,
         candidate=candidate,
         commit_sha=commit_sha or head_sha,

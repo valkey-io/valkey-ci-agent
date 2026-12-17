@@ -284,6 +284,8 @@ run_fix() {
   export CI_AGENT_EVIDENCE_DIR="${out}/agent-evidence"
   export TMPDIR="${sandbox}"
   if [[ "${mode}" == job ]]; then args+=(--repo-dir "${repo}"); fi
+  # From here the attempt is the fix engine's: the bot's runner does not take it over.
+  echo "started=true" >> "${GITHUB_OUTPUT}"
   cd "${agent}"
   python -m scripts.agent_fix.run fix \
     --plan "${RUNNER_TEMP}/agent-fix-plan" --out "${out}" "${args[@]}"

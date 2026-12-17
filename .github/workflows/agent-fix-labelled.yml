@@ -3,7 +3,7 @@ name: Agent Fix Labelled
 # One run answers one labelling of a Valkey issue with `needs-agent-fix`: it
 # checks that a committer applied the label and that the issue is nobody
 # else's, writes a test that fails on unstable, makes the change that passes
-# it, and comments the result on the issue: the draft PR that carries the
+# it, and comments the result on the issue: the PR that carries the
 # change (or the change as a patch, when it could not be run), or why there
 # is none. A committer's review decides whether it is merged; this workflow
 # never merges. The change is made like every other fix (agent-fix-run.yml), in

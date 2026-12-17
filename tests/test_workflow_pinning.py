@@ -98,6 +98,40 @@ def test_external_actions_are_pinned_to_shas():
     assert offenders == []
 
 
+def test_claude_code_is_installed_where_npm_leaves_its_install_script_unrun(tmp_path):
+    action = yaml.safe_load(Path(".github/actions/setup-agent/action.yml").read_text(encoding="utf-8"))
+    install = next(step for step in action["runs"]["steps"] if step["name"] == "Install Claude Code")
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for name, body in (
+        # npm 12: the package is there, its install script was not run.
+        ("npm", 'if [ "$1" = root ]; then echo "${STUB}/root"; fi'),
+        ("claude", '[ -e "${STUB}/binary" ] && echo 2.1.321'),
+        ("node", 'echo "$1" >> "${STUB}/ran"; [ -n "${STUB_BROKEN:-}" ] || touch "${STUB}/binary"'),
+    ):
+        (stubs / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        (stubs / name).chmod(0o755)
+
+    def run(**env):
+        # As GitHub runs a composite action's bash step.
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", install["run"]],
+            env={"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "STUB": str(tmp_path), **env},
+            capture_output=True, text=True, check=False,
+        )
+
+    result = run()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "2.1.321\n"
+    assert (tmp_path / "ran").read_text(encoding="utf-8") == f"{tmp_path}/root/@anthropic-ai/claude-code/install.cjs\n"
+    # An npm that ran the script left the binary: it is not run again.
+    assert run().returncode == 0
+    assert (tmp_path / "ran").read_text(encoding="utf-8").count("\n") == 1
+    # A binary that is still missing ends the job here, not when the agent is first run.
+    (tmp_path / "binary").unlink()
+    assert run(STUB_BROKEN="1").returncode != 0
+
+
 def test_claude_code_install_is_version_pinned_consistently():
     offenders = []
     for path in _automation_yaml_files():
@@ -527,7 +561,7 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             }
         if job_id == "publish":
             publish_step = next(step for step in steps if command in step.get("run", ""))
-            # An issue's fix is a draft pull request, a detector's and a labelled one's alike: no variable says so.
+            # An issue's fix is a pull request, a detector's and a labelled one's alike: no variable says so.
             assert not {k for k in publish_step["env"] if "PUBLISH" in k}
             assert publish_step["env"]["TARGET_TOKEN"] == (
                 "${{ steps.ci-token.outputs.token || steps.target-token.outputs.token }}"
@@ -581,6 +615,30 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         upload = next(step for step in steps if step.get("name") == "Agent fix: upload the result")
         assert download["with"]["name"] == "${{ inputs.plan }}", job_id
         assert upload["with"]["name"] == "${{ inputs.result }}", job_id
+
+
+def test_the_bots_runner_takes_over_a_fix_job_that_stopped_before_the_fix_started():
+    jobs = _fix_jobs()
+    in_job, in_container, local = (jobs[job_id] for job_id in _FIX_JOBS)
+    for job in (in_job, in_container):
+        # Not the run's failure: publish fails the run for an attempt that started and failed.
+        assert job["continue-on-error"] is True
+        assert job["outputs"] == {"started": "${{ steps.fix.outputs.started }}"}
+        fix = next(step for step in job["steps"] if step.get("id") == "fix")
+        assert fix["run"].endswith('scripts/agent_fix/job.sh" run')
+    assert "continue-on-error" not in local and "outputs" not in local
+    assert local["needs"] == ["fix-in-job", "fix-in-container"]
+    # A lost runner sets no output either. The job that did not run is skipped, and has none.
+    assert local["if"] == (
+        "${{ !cancelled() && (inputs.mode == 'local' || (inputs.mode == 'job'"
+        " && needs.fix-in-job.outputs.started != 'true' && needs.fix-in-container.outputs.started != 'true')) }}"
+    )
+    script = Path("scripts/agent_fix/job.sh").read_text(encoding="utf-8")
+    run_fix = script[script.index("run_fix() {"):script.index("\nensure_result() {")]
+    started = 'echo "started=true" >> "${GITHUB_OUTPUT}"'
+    # After the checks that end the job themselves, and before the engine, which records every attempt it starts.
+    assert run_fix.rindex("|| fail ") < run_fix.index(started) < run_fix.index("python -m scripts.agent_fix.run fix")
+    assert script.count(started) == 1
 
 
 def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():

@@ -4,7 +4,7 @@ It validates one detector-authored issue, binds one exact failed job of the
 scheduled Daily run it records, and plans a fix on the branch that run
 tested. The fix runs like every other (:mod:`scripts.agent_fix.run`); this
 module also rechecks the issue right before publication, and reports the
-result on it. The fix opens as a draft PR; one the bot could not run here is
+result on it. The fix opens as a PR; one the bot could not run here is
 posted on the issue as a patch for a maintainer to apply instead.
 
 The target repository's ordinary pull-request CI and human review are the
@@ -453,13 +453,13 @@ def _terminal_comment(
         return
     if action == ResultKind.OPENED.value:
         link = f"[#{pr_number}]({pr_url})" if pr_url else f"#{pr_number}"
-        message = f"Opened draft PR {link} with a fix. Its CI and a maintainer's review decide whether it merges."
+        message = f"Opened PR {link} with a fix. Its CI and a maintainer's review decide whether it merges."
     else:
         message = f"No fix was opened. {sentence(summary)}"
     body = f"{message}\n\n{source}."
     checks = check_items(checked)
     if checks and action == ResultKind.OPENED.value:
-        # The draft PR shows them too; here they are for whoever looks at the issue.
+        # The PR shows them too; here they are for whoever looks at the issue.
         body += "\n\n<details><summary>What the bot checked</summary>\n\n" + "\n".join(checks) + "\n\n</details>"
     elif checks:
         body += "\n\n**What the bot checked**\n\n" + "\n".join(checks)
@@ -590,7 +590,7 @@ def prepare_issue(
     """Validate one detector issue and build its fix task, or the final result.
 
     A final result is a skip, a refusal (commented on the issue), or an
-    earlier attempt's draft PR recovered.
+    earlier attempt's PR recovered.
     """
     if issue_number <= 0:
         raise ValueError("an explicit positive issue number is required")
