@@ -20,18 +20,6 @@ def compact_text(value: str, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
-_SENTENCE_END_RE = re.compile(r"[.!?](?=\s)")
-
-
-def whole_sentences(value: str, limit: int) -> str:
-    """``compact_text``, but a text over ``limit`` ends at the last sentence that fits, not inside a word."""
-    text = " ".join(str(value or "").split())
-    if len(text) <= limit:
-        return text
-    ends = [match.end() for match in _SENTENCE_END_RE.finditer(text[: limit + 1])]
-    return text[: ends[-1]] if ends else compact_text(text, limit)
-
-
 # What GitHub acts on in a comment, a pull request's description or a commit
 # message: a Markdown link or image, a URL, a mention, an HTML tag, a comment,
 # processing instruction or CDATA section (``<!--``, ``<?``, ``<![CDATA[``,

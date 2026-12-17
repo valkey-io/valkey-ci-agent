@@ -820,7 +820,6 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
     """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against."""
     lines = []
     if candidate is not None and candidate.summary:
-        # Whole as the session's answer was read (agent._candidate_from_payload): the limit here cuts nothing.
         lines += [prose(candidate.summary, 2_000), ""]
     lines += [f"Fixes #{request.number}", "", "## AI generated details", ""]
     if candidate is None:
