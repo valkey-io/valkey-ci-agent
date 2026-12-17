@@ -556,10 +556,10 @@ def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
 
     # Its two paragraphs stay two, each on one line.
     assert len(paragraph) > 500 and candidate.summary == f"{paragraph}\n\nThis patch refuses it."
-    # It is asked for as the project's maintainers write theirs, with two of their paragraphs to follow.
+    # It is asked for as the project's maintainers write theirs.
     assert "as two short paragraphs with a blank line between them" in seen["prompt"]
     assert "The first says what\nis wrong or missing and when it happens" in seen["prompt"]
-    assert "gets a `SIGKILL`.\n\nThis patch waits for `server.child_pid` only" in seen["prompt"]
+    assert "The second says what the change does." in seen["prompt"]
 
     # What a refusal says goes into a comment's sentence: it stays one line.
     _capture(monkeypatch, {"action": "refuse", "summary": "Not this.\n\nAsk a person."})

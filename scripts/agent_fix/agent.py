@@ -188,19 +188,7 @@ is wrong or missing and when it happens, with the function, command or
 config it is in named in backticks, and then what a user sees because of it.
 The second says what the change does. Use the present tense with the code as
 the subject, name the pull request that introduced the problem when you know
-it, and say nothing of tests or of how the change was made. These two are
-from a merged pull request:
-
-`killAppendOnlyChild()` waits with `waitpid(-1, ...)`, which reaps any child
-that has exited, not just the AOF rewrite child, and drops its status. If a
-forked `SCRIPT DEBUG` session has ended but `serverCron` hasn't reaped it
-yet, stopping AOF during a rewrite reaps it there. Its pid then stays in the
-debugger children list, so `serverCron` logs `waitpid() returned an error` on
-every tick, and on shutdown the stale pid, which may belong to an unrelated
-process by then, gets a `SIGKILL`.
-
-This patch waits for `server.child_pid` only, like
-`TerminateModuleForkChild()` already does.
+it, and say nothing of tests or of how the change was made.
 
 Finish with only this JSON object:
 {{
