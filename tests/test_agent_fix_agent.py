@@ -295,6 +295,24 @@ def test_the_agent_may_name_the_tests_the_log_shows_failing(tmp_path, monkeypatc
     )
 
 
+def test_a_patch_that_opens_a_pull_request_is_summarized_in_two_paragraphs(tmp_path, monkeypatch) -> None:
+    seen = {}
+    summary = "The test reads the replica before it has synced.\n\n  This waits\nfor the sync. "
+    monkeypatch.setattr(agent_mod, "run_agent", lambda _profile, prompt, **_k: seen.update(prompt=prompt) or _result(
+        {"action": "patch", "summary": summary, "changed_paths": ["a.c"]}))
+
+    opened = agent_mod.run_fix_agent(_task(kind=TargetKind.DRAFT_PR), str(tmp_path), "log")
+
+    assert opened.summary == "The test reads the replica before it has synced.\n\nThis waits for the sync."
+    assert "as two short paragraphs with a blank line between them" in seen["prompt"]
+    assert '"summary": "a patch\'s two opening paragraphs, written as described above; otherwise a short result' in seen["prompt"]
+
+    # A fix that is pushed or suggested opens nothing: its summary is a line in a comment.
+    pushed = agent_mod.run_fix_agent(_task(), str(tmp_path), "log")
+    assert pushed.summary == "The test reads the replica before it has synced. This waits for the sync."
+    assert "two short paragraphs" not in seen["prompt"] and '"summary": "short result for a maintainer"' in seen["prompt"]
+
+
 def test_the_agent_titles_its_patch(tmp_path, monkeypatch) -> None:
     seen = {}
     monkeypatch.setattr(agent_mod, "run_agent", lambda _profile, prompt, **_k: seen.update(prompt=prompt) or _result(
@@ -558,8 +576,8 @@ def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
     assert len(paragraph) > 500 and candidate.summary == f"{paragraph}\n\nThis patch refuses it."
     # It is asked for as the project's maintainers write theirs.
     assert "as two short paragraphs with a blank line between them" in seen["prompt"]
-    assert "The first says what\nis wrong or missing and when it happens" in seen["prompt"]
-    assert "The second says what the change does." in seen["prompt"]
+    assert "The first\nsays what is wrong or missing and when it happens" in seen["prompt"]
+    assert "The second says what the change\ndoes." in seen["prompt"]
 
     # What a refusal says goes into a comment's sentence: it stays one line.
     _capture(monkeypatch, {"action": "refuse", "summary": "Not this.\n\nAsk a person."})

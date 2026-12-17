@@ -23,6 +23,7 @@ from scripts.agent_fix.models import (
     FixTask,
     IssueRequest,
     Revision,
+    TargetKind,
     ThreadReply,
 )
 from scripts.agent_fix.policy import target_capabilities
@@ -69,6 +70,20 @@ _UPSTREAM_FIRST = (
     "If the fix has to be in product source and upstream has none, choose "
     "`refuse` and say what the default branch needs."
 )
+
+# For a session whose patch opens a pull request: how its summary is written.
+_OPENING = """\
+A patch's summary opens the pull request, and the project squash-merges with
+it as the commit message. Write it the way the project's maintainers write
+theirs, as two short paragraphs with a blank line between them. The first
+says what is wrong or missing and when it happens, with the function,
+command, config or test it is in named in backticks, and then what a user
+sees because of it, or how the test fails. The second says what the change
+does. Use the present tense with the code as the subject, name the pull
+request that introduced the problem when you know it, and say nothing of how
+the change was made or checked.
+"""
+_OPENING_FIELD = "a patch's two opening paragraphs, written as described above; otherwise a short result for a maintainer"
 
 _PROMPT = """\
 Fix one exact failed GitHub Actions job in the repository at your current
@@ -120,11 +135,11 @@ Never commit, push, create a branch, or modify `.git`.
 
 Write the summary, root cause and reasoning as plain sentences for a
 maintainer: no headings, no em dashes.
-
+{opening}
 Finish with only this JSON object:
 {{
   "action": "{action_values}",
-  "summary": "short result for a maintainer",
+  "summary": "{summary}",
   "title": "a patch's commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "failing_check": "specific failing test or check",
   "root_cause": "concise evidence-backed cause",
@@ -181,19 +196,11 @@ Never commit, push, create a branch, or modify `.git`.
 Write the summary, root cause and reasoning as plain sentences for a
 maintainer: no headings, no em dashes.
 
-The summary opens the pull request, and the project squash-merges with it as
-the commit message. Write it the way the project's maintainers write theirs,
-as two short paragraphs with a blank line between them. The first says what
-is wrong or missing and when it happens, with the function, command or
-config it is in named in backticks, and then what a user sees because of it.
-The second says what the change does. Use the present tense with the code as
-the subject, name the pull request that introduced the problem when you know
-it, and say nothing of tests or of how the change was made.
-
+{opening}
 Finish with only this JSON object:
 {{
   "action": "patch|refuse",
-  "summary": "the pull request's two opening paragraphs, written as described above",
+  "summary": "{summary}",
   "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
   "reasoning": "why this change is the right one",
@@ -565,6 +572,7 @@ def run_fix_agent(
     capabilities = target_capabilities(task.target.kind)
     profile: AgentProfileName = capabilities.agent_profile
     allows_port = CandidateAction.PORT in capabilities.allowed_actions
+    opens_pr = task.target.kind is TargetKind.DRAFT_PR
     action_guidance, action_values, port_instruction = _action_prompt(allows_port)
     context = context or FixContext()
     with _log_dir(repo_dir, "agent-fix-job-log-") as log_dir:
@@ -593,8 +601,12 @@ def run_fix_agent(
             action_values=action_values,
             port_instruction=port_instruction,
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
+            opening=f"\n{_OPENING}" if opens_pr else "",
+            summary=_OPENING_FIELD if opens_pr else "short result for a maintainer",
         )
-        return _candidate_from_payload(_session_result(profile, prompt, repo_dir, log_dir, timeout))
+        payload = _session_result(profile, prompt, repo_dir, log_dir, timeout)
+        candidate = _candidate_from_payload(payload)
+        return _with_opening(candidate, payload) if opens_pr else candidate
 
 
 def write_change(
@@ -621,13 +633,11 @@ def write_change(
             # Written here: nothing upstream has the change to port.
             context=_context_prompt(context, Path(log_dir), False),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
+            opening=_OPENING,
+            summary=_OPENING_FIELD,
         )
         payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout)
-        candidate = _candidate_from_payload(payload)
-        if candidate.action is not CandidateAction.PATCH:
-            return candidate
-        # A change's summary opens its pull request: the two paragraphs it was asked for stay two.
-        return replace(candidate, summary=_paragraphs(payload.get("summary"), 2_000) or candidate.summary)
+        return _with_opening(_candidate_from_payload(payload), payload)
 
 
 def write_revision(
@@ -953,6 +963,16 @@ def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     return compact_text(value, limit)
+
+
+def _with_opening(candidate: FixCandidate, payload: dict[str, Any]) -> FixCandidate:
+    """``candidate`` with the two paragraphs its summary was asked for kept two, when its patch opens a pull request.
+
+    What a refusal says goes into a sentence of a comment, and stays one line.
+    """
+    if candidate.action is not CandidateAction.PATCH:
+        return candidate
+    return replace(candidate, summary=_paragraphs(payload.get("summary"), 2_000) or candidate.summary)
 
 
 def _paragraphs(value: Any, limit: int) -> str:

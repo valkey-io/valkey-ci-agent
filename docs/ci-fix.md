@@ -257,8 +257,10 @@ issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
-PR, titled by what the change does, that says `Fixes #<issue>`, with the root
-cause and what it checked.
+PR, titled by what the change does. Its description opens with two short
+paragraphs, what is wrong and what the change does, then says
+`Fixes #<issue>`, with the failed job, the root cause and what it checked
+under "AI generated details".
 The issue isn't tried again until the test fails again. If the test fails
 again while a fix is being prepared, the fix is still published, and it covers
 that newer failure too. A patch the bot could not run here is never pushed: it

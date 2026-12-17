@@ -650,6 +650,19 @@ def test_a_detector_issues_pr_is_titled_by_what_the_change_does():
     assert publish_mod._draft_title(task, None) == "Fix unit tests"
 
 
+def test_a_detector_issues_pr_opens_with_the_agents_two_paragraphs():
+    """valkey 6018: the description, the squash commit's message, opened with the failed job and its run."""
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    summary = "The test reads the replica before it has synced.\n\nThis waits for the sync."
+
+    body = publish_mod._draft_body(task, replace(_candidate(), summary=summary))
+
+    assert body.startswith(f"{summary}\n\nFixes #9\n\n## AI generated details\n\n`unit tests` failed in a ")
+    # An upstream commit has its own message, and a patch with no summary has nothing to open with.
+    for other in (_candidate(), replace(_candidate(CandidateAction.PORT), summary="Ported it.")):
+        assert publish_mod._draft_body(task, other).startswith("Fixes #9\n\n`unit tests` failed in a ")
+
+
 def test_a_daily_draft_closes_its_issue():
     from scripts.agent_fix.models import Failure, FixPolicy, FixTarget, FixTask, TargetKind
     from scripts.common.valkey_ci import Source
