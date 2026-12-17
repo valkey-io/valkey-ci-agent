@@ -549,15 +549,21 @@ def test_a_crash_reports_test_may_crash_and_a_refusal_carries_its_questions(tmp_
 def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
     """valkey 6026: the summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
     paragraph = " ".join(["The redirection is refused for a client of another user."] * 14)
-    seen = _capture(monkeypatch, {"action": "patch", "summary": paragraph, "changed_paths": ["src/t_string.c"]})
+    summary = f"{paragraph}\n\n  This patch refuses\nit. \n"
+    seen = _capture(monkeypatch, {"action": "patch", "summary": summary, "changed_paths": ["src/t_string.c"]})
 
     candidate = agent_mod.write_change(_issue_task(), str(tmp_path), "[err]: the failing run")
 
-    assert len(paragraph) > 500 and candidate.summary == paragraph
-    # It is asked for as the project's maintainers write theirs, with one of their paragraphs to follow.
-    assert "Start with what is wrong or missing and when it\nhappens" in seen["prompt"]
-    assert "End with one sentence on what the\nchange does" in seen["prompt"]
-    assert "This patch waits for `server.child_pid`\nonly" in seen["prompt"]
+    # Its two paragraphs stay two, each on one line.
+    assert len(paragraph) > 500 and candidate.summary == f"{paragraph}\n\nThis patch refuses it."
+    # It is asked for as the project's maintainers write theirs, with two of their paragraphs to follow.
+    assert "as two short paragraphs with a blank line between them" in seen["prompt"]
+    assert "The first says what\nis wrong or missing and when it happens" in seen["prompt"]
+    assert "gets a `SIGKILL`.\n\nThis patch waits for `server.child_pid` only" in seen["prompt"]
+
+    # What a refusal says goes into a comment's sentence: it stays one line.
+    _capture(monkeypatch, {"action": "refuse", "summary": "Not this.\n\nAsk a person."})
+    assert agent_mod.write_change(_issue_task(), str(tmp_path), "").summary == "Not this. Ask a person."
 
 
 def test_a_decision_the_project_approved_lifts_the_new_command_rule_in_both_sessions(tmp_path, monkeypatch) -> None:

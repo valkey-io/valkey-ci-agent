@@ -1079,11 +1079,12 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
 
 
 def test_a_labelled_issues_pr_body_holds_the_whole_summary() -> None:
-    summary = " ".join(["The redirection is refused for a client of another user."] * 14)
+    wrong = " ".join(["The redirection is refused for a client of another user."] * 14)
 
-    body = publish_mod._draft_body(_request_task(), replace(_candidate(), summary=summary))
+    body = publish_mod._draft_body(_request_task(), replace(_candidate(), summary=f"{wrong}\n\nThis patch refuses it."))
 
-    assert len(summary) > 500 and body.startswith(f"{summary}\n\nFixes #9\n")
+    # Both paragraphs, then the line that closes the issue.
+    assert len(wrong) > 500 and body.startswith(f"{wrong}\n\nThis patch refuses it.\n\nFixes #9\n\n## AI generated details\n")
 
 
 def test_the_footer_says_the_bot_itself_labelled_an_issue_it_published_from_a_report() -> None:

@@ -181,15 +181,15 @@ Never commit, push, create a branch, or modify `.git`.
 Write the summary, root cause and reasoning as plain sentences for a
 maintainer: no headings, no em dashes.
 
-The summary is the pull request's first paragraph, and the project
-squash-merges with it as the commit message. Write it the way the project's
-maintainers write theirs. Start with what is wrong or missing and when it
-happens, with the function, command or config it is in named in backticks.
-Then say what a user sees because of it. End with one sentence on what the
-change does. Use the present tense with the code as the subject, name the
-pull request that introduced the problem when you know it, and say nothing
-of tests or of how the change was made. One short paragraph, as this one
-from a merged pull request is:
+The summary opens the pull request, and the project squash-merges with it as
+the commit message. Write it the way the project's maintainers write theirs,
+as two short paragraphs with a blank line between them. The first says what
+is wrong or missing and when it happens, with the function, command or
+config it is in named in backticks, and then what a user sees because of it.
+The second says what the change does. Use the present tense with the code as
+the subject, name the pull request that introduced the problem when you know
+it, and say nothing of tests or of how the change was made. These two are
+from a merged pull request:
 
 `killAppendOnlyChild()` waits with `waitpid(-1, ...)`, which reaps any child
 that has exited, not just the AOF rewrite child, and drops its status. If a
@@ -197,13 +197,15 @@ forked `SCRIPT DEBUG` session has ended but `serverCron` hasn't reaped it
 yet, stopping AOF during a rewrite reaps it there. Its pid then stays in the
 debugger children list, so `serverCron` logs `waitpid() returned an error` on
 every tick, and on shutdown the stale pid, which may belong to an unrelated
-process by then, gets a `SIGKILL`. This patch waits for `server.child_pid`
-only, like `TerminateModuleForkChild()` already does.
+process by then, gets a `SIGKILL`.
+
+This patch waits for `server.child_pid` only, like
+`TerminateModuleForkChild()` already does.
 
 Finish with only this JSON object:
 {{
   "action": "patch|refuse",
-  "summary": "the pull request's first paragraph, written as described above",
+  "summary": "the pull request's two opening paragraphs, written as described above",
   "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
   "reasoning": "why this change is the right one",
@@ -632,7 +634,12 @@ def write_change(
             context=_context_prompt(context, Path(log_dir), False),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         )
-        return _candidate_from_payload(_session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout))
+        payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout)
+        candidate = _candidate_from_payload(payload)
+        if candidate.action is not CandidateAction.PATCH:
+            return candidate
+        # A change's summary opens its pull request: the two paragraphs it was asked for stay two.
+        return replace(candidate, summary=_paragraphs(payload.get("summary"), 2_000) or candidate.summary)
 
 
 def write_revision(
@@ -958,6 +965,14 @@ def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     return compact_text(value, limit)
+
+
+def _paragraphs(value: Any, limit: int) -> str:
+    """``_text``, with a blank line kept between paragraphs unless the text runs over ``limit``."""
+    if not isinstance(value, str):
+        return ""
+    text = "\n\n".join(filter(None, (" ".join(part.split()) for part in re.split(r"\n\s*\n", value))))
+    return text if len(text) <= limit else compact_text(text, limit)
 
 
 def _default_summary(action: CandidateAction) -> str:

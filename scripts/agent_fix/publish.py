@@ -820,7 +820,8 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
     """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against."""
     lines = []
     if candidate is not None and candidate.summary:
-        lines += [prose(candidate.summary, 2_000), ""]
+        for paragraph in candidate.summary.split("\n\n"):
+            lines += [prose(paragraph, 2_000), ""]
     lines += [f"Fixes #{request.number}", "", "## AI generated details", ""]
     if candidate is None:
         lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
