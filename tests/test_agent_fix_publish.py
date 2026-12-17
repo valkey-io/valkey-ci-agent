@@ -1078,6 +1078,14 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     assert "Written by the CI agent for #9, which a committer labelled for it." in body
 
 
+def test_a_labelled_issues_pr_body_holds_the_whole_summary() -> None:
+    summary = " ".join(["The redirection is refused for a client of another user."] * 14)
+
+    body = publish_mod._draft_body(_request_task(), replace(_candidate(), summary=summary))
+
+    assert len(summary) > 500 and body.startswith(f"{summary}\n\nFixes #9\n")
+
+
 def test_the_footer_says_the_bot_itself_labelled_an_issue_it_published_from_a_report() -> None:
     body = publish_mod._draft_body(_request_task(promoted=True), _candidate())
 

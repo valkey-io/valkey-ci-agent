@@ -546,6 +546,21 @@ def test_a_crash_reports_test_may_crash_and_a_refusal_carries_its_questions(tmp_
     assert candidate.questions == ("What does GET reply for a missing key?",)
 
 
+def test_a_changes_summary_is_a_paragraph_of_whole_sentences(tmp_path, monkeypatch) -> None:
+    """valkey 6026: the summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
+    paragraph = " ".join(["The redirection is refused for a client of another user."] * 14)
+    seen = _capture(monkeypatch, {"action": "patch", "summary": paragraph, "changed_paths": ["src/t_string.c"]})
+
+    candidate = agent_mod.write_change(_issue_task(), str(tmp_path), "[err]: the failing run")
+
+    assert len(paragraph) > 500 and candidate.summary == paragraph
+    assert '"summary": "what the change does, for the pull request\'s first paragraph: at most 120 words"' in seen["prompt"]
+
+    _capture(monkeypatch, {"action": "patch", "summary": f"{paragraph} {paragraph}", "changed_paths": ["src/t_string.c"]})
+    long = agent_mod.write_change(_issue_task(), str(tmp_path), "[err]: the failing run").summary
+    assert long.endswith("of another user.") and len(paragraph) < len(long) <= 1_200
+
+
 def test_a_decision_the_project_approved_lifts_the_new_command_rule_in_both_sessions(tmp_path, monkeypatch) -> None:
     seen = _capture(monkeypatch, {"action": "refuse", "kind": "feature", "summary": "Not settled."})
     agent_mod.write_failing_test(_issue_task(decision_approved=True), str(tmp_path))

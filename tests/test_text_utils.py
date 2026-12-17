@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from scripts.common.text_utils import compact_text, defused, strip_ansi, unlinked
+from scripts.common.text_utils import compact_text, defused, strip_ansi, unlinked, whole_sentences
 
 
 def test_strip_ansi_removes_color_codes():
@@ -20,6 +20,14 @@ def test_strip_ansi_empty_string():
 def test_compact_text_normalizes_and_truncates():
     assert compact_text("  one \n two  ", 20) == "one two"
     assert compact_text("one two three", 8) == "one two…"
+
+
+def test_whole_sentences_ends_at_the_last_sentence_the_limit_holds():
+    assert whole_sentences("  One. \n Two.  ", 20) == "One. Two."
+    assert whole_sentences("One two. Three four. Five six.", 22) == "One two. Three four."
+    assert whole_sentences("One two. Three four. Five six.", 20) == "One two. Three four."
+    # One sentence longer than the limit is cut as any other text is.
+    assert whole_sentences("one two three", 8) == "one two…"
 
 
 def test_defused_text_holds_nothing_github_acts_on():

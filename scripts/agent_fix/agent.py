@@ -29,7 +29,7 @@ from scripts.agent_fix.policy import target_capabilities
 from scripts.ai.runtime import AgentProfileName, run_agent
 from scripts.common.ai_output import extract_json_object
 from scripts.common.proc import git_output
-from scripts.common.text_utils import compact_text
+from scripts.common.text_utils import compact_text, whole_sentences
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +184,7 @@ maintainer: no headings, no em dashes.
 Finish with only this JSON object:
 {{
   "action": "patch|refuse",
-  "summary": "what the change does, for the pull request's first paragraph",
+  "summary": "what the change does, for the pull request's first paragraph: at most 120 words",
   "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
   "reasoning": "why this change is the right one",
@@ -826,7 +826,9 @@ def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
     except ValueError as exc:
         raise ValueError(f"unknown agent-fix action: {payload.get('action')!r}") from exc
 
-    summary = _text(payload.get("summary"), 500)
+    # A change's summary is its pull request's first paragraph, and so the squash commit's: never cut inside a word.
+    summary = payload.get("summary")
+    summary = whole_sentences(summary, 1_200) if isinstance(summary, str) else ""
     # The diagnosis, kept whatever the action: a refusal still says why.
     diagnosis: dict[str, Any] = {
         "failing_check": _text(payload.get("failing_check"), 300),
