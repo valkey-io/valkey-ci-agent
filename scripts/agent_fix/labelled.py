@@ -185,6 +185,7 @@ def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
         criteria=tuple(unlinked(item) for item in candidate.criteria),
         questions=tuple(unlinked(item) for item in candidate.questions),
         replies=tuple(replace(reply, reply=unlinked(reply.reply)) for reply in candidate.replies),
+        instead=unlinked(candidate.instead),
     )
 
 

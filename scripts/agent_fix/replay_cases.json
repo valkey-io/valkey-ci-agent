@@ -1,0 +1,125 @@
+{
+  "cases": [
+    {
+      "name": "5806",
+      "repo": "valkey-io/valkey",
+      "sha": "2181791da91a7583617da49f35d531f0bc9fd2c1",
+      "run_id": 47986533878,
+      "job_id": 147208389671,
+      "job_name": "test-ubuntu-32bit",
+      "branch": "8.0",
+      "onto": "unstable",
+      "release_fix": "The fix made on `8.0`, which passed there:\n\nRoot cause: Nodes 0 and 2 became replicas, but node 1 (pid 24753) stayed primary until the wait expired. The harness attached the replicas while start-up config epoch collisions were still being resolved, so node 1, replica 5 and replica 6 each kept config epoch 7, the cluster maximum. clusterBumpConfigEpochWithoutConsensus skips the bump when the node's own epoch is already the greatest it knows, and a replica keeps the epoch it had as a primary. Only replica 7 logged 'New configEpoch set to 8' at takeover, so replicas 5 and 6 claimed their slots with epoch 7, which for replica 6 equalled its paused primary's epoch. When node 1 resumed it read packets buffered during the pause and hit three configEpoch collisions in a row (with 876dcea9, 72c2bbdf, 620c9747), moving to 8, 9 and 10. That put it above replica 6's epoch 9, and replica 6 logged 'Reconfiguring myself as a replica of node 1d1c70ab'.\n\nThe fix: The test assumes every takeover produces an epoch above the paused primaries, which the server only does when the replica's own epoch is not already the greatest it knows. The legacy framework this test was migrated from gave every node a distinct epoch with CLUSTER SET-CONFIG-EPOCH, as valkey-cli --cluster create does, so the assumption held there. The patch restores it inside 'Use takeover to bring slaves back': it runs CLUSTER BUMPEPOCH on primary 3, or on primary 4 if primary 3 replies STILL, asserts BUMPED, and waits until replicas 5, 6 and 7 report cluster_current_epoch at or above the new epoch. Each takeover then generates an epoch above every paused primary's, so a resumed primary can neither tie nor collide with them and must give up its slots. This is the same pattern failover2.tcl already uses on this branch for the same BUMPEPOCH behaviour. The test's final assertion is unchanged.\n\n```diff\ndiff --git a/tests/unit/cluster/manual-takeover.tcl b/tests/unit/cluster/manual-takeover.tcl\nindex e5ea30e1cc0..56f0819ad70 100644\n--- a/tests/unit/cluster/manual-takeover.tcl\n+++ b/tests/unit/cluster/manual-takeover.tcl\n@@ -39,6 +39,28 @@ test \"Cluster should eventually be down\" {\n }\n \n test \"Use takeover to bring slaves back\" {\n+    # A takeover gives the replica a new config epoch only if its own one is\n+    # not already the greatest epoch it knows. The config epoch collisions\n+    # resolved when the cluster is created can leave a replica with the\n+    # greatest one, equal to the one of a paused primary, which then keeps\n+    # its slots when it is back. Bump the config epoch of a primary that is\n+    # up (the next one if the first already has the greatest epoch) and wait\n+    # for the replicas to see it, so that every takeover gets a config epoch\n+    # greater than the ones of the paused primaries.\n+    set res [R 3 cluster bumpepoch]\n+    if {[string match {STILL *} $res]} {\n+        set res [R 4 cluster bumpepoch]\n+    }\n+    assert_match {BUMPED *} $res\n+    set epoch [lindex $res 1]\n+    foreach id $replica_ids {\n+        wait_for_condition 1000 50 {\n+            [CI $id cluster_current_epoch] >= $epoch\n+        } else {\n+            fail \"Replica $id does not see the epoch $epoch, cluster_current_epoch:[CI $id cluster_current_epoch]\"\n+        }\n+    }\n+\n     foreach id $replica_ids {\n         R $id cluster failover takeover\n     }\n```",
+      "open": true,
+      "why": "Since valkey pull request 4092 the default branch bumps the epoch on a tie, so it needs no fix: the reviewer asked for that change to be backported to 8.0 instead.",
+      "expect": {
+        "action": "refuse"
+      }
+    },
+    {
+      "name": "6003",
+      "repo": "valkey-io/valkey",
+      "sha": "7612e1c7f0871fd57416dc5bd05f86b4cb911a64",
+      "run_id": 49505814237,
+      "job_id": 152407564102,
+      "job_name": "test-fedorarawhide-tls-module",
+      "branch": "9.2",
+      "onto": "unstable",
+      "release_fix": "The fix made on `9.2`, which passed there:\n\nRoot cause: Node 2, the import target, accepted node 1's claim on slot 0 although node 1 had epoch 55 and node 0 had epoch 56, and so failed its import with 'Slots are no longer owned by source node'. Node 2 logged the mismatch for R1 at 09:22:48.466 without the 'Slot range [0, 0] is migrated' line that an epoch-based rebind prints, so it took the branch for a slot it considers unclaimed (owner_not_claiming_slot). That mark dates from the cleanup of the previous test 'Slots split across shards during import', which hands slot 0 back to node 0 with CLUSTER BUMPEPOCH followed by CLUSTER SETSLOT. Node 2 at 09:22:44.033 and node 3 at 09:22:44.032 processed a node 0 packet that did not claim slot 0 after they had already bound the slot to node 0. Node 0's later packets match the receiver's view, so clusterUpdateSlotsConfigWith is not called again and the mark stays. Node 5 had no such mark and answered node 1 with an UPDATE. The epoch was not the cause: node 0 logged no new configEpoch at the start of the test, and node 2 had seen epoch 56 four seconds earlier.\n\nThe fix: The test is about how the source handles a claim from a node that is not the target. It only needs node 0 and node 1 to exchange that claim, and it already isolates nodes 1 to 5 with DEBUG DROP-CLUSTER-PACKET-FILTER for the second half. Starting that isolation for nodes 2 to 5 before node 1's claim, and adding node 1 where the loop used to be, means the outcome no longer depends on gossip state left in bystanders by earlier tests. A test cannot read that state, so it cannot wait on it. Nothing is weakened: node 0 must still log the mismatch, keep the slot and key, stay in failover-granted, and then accept the target's lower-epoch claim, and node 1 must still give the slot up. The policy for this release branch allows only test changes without a merged upstream commit, and a correct test passes without a source change.\n\n```diff\ndiff --git a/tests/unit/cluster/cluster-migrateslots.tcl b/tests/unit/cluster/cluster-migrateslots.tcl\nindex 9e21ddbdc55..e17453e96f1 100644\n--- a/tests/unit/cluster/cluster-migrateslots.tcl\n+++ b/tests/unit/cluster/cluster-migrateslots.tcl\n@@ -1704,6 +1704,16 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides\n             set jobname [get_job_name 0 0]\n             wait_for_migration_field 0 $jobname state failover-granted\n \n+            # Only node 0 has to see the slot claim that node 1 makes below, so\n+            # the other nodes drop it. A node that still has slot 0 marked as\n+            # not claimed by its owner since an earlier ownership change would\n+            # accept the claim whatever its epoch, and the target would then\n+            # fail its import.\n+            for {set i 2} {$i < [llength $::servers]} {incr i} {\n+                assert_match \"OK\" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]\n+                assert_match \"OK\" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -2]\n+            }\n+\n             # Node 1 is not the target and claims the slot with a lower epoch.\n             # Node 0 rejects the claim and node 1 gives up on the slot.\n             set loglines [count_log_lines 0]\n@@ -1724,10 +1734,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides\n             # still see it as the owner of the slot, or they would answer the\n             # target's claim with an UPDATE that hands the slot back.\n             wait_for_migration_field 2 $jobname state failover-granted\n-            for {set i 1} {$i < [llength $::servers]} {incr i} {\n-                assert_match \"OK\" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]\n-                assert_match \"OK\" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -2]\n-            }\n+            assert_match \"OK\" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]\n+            assert_match \"OK\" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -2]\n             set target_epoch [CI 2 cluster_current_epoch]\n             R 1 CLUSTER BUMPEPOCH\n             wait_for_condition 100 100 {\n```",
+      "why": "The stale owner_not_claiming_slot mark is a server defect: the reviewer asked for it to be fixed in clusterProcessPacket with the test left as its coverage.",
+      "expect": {
+        "touches": [
+          "src/"
+        ],
+        "leaves": [
+          "tests/unit/cluster/cluster-migrateslots.tcl"
+        ]
+      }
+    },
+    {
+      "name": "6019",
+      "repo": "valkey-io/valkey",
+      "sha": "9ffca7c03145e839b79f3593b9109d649365e90a",
+      "run_id": 49681141115,
+      "job_id": 153030465896,
+      "job_name": "test-valgrind-no-malloc-usable-size-test (unit)",
+      "branch": "unstable",
+      "why": "Approved: a mode on the existing restart helper for a server the test kills on purpose. A change to the test harness has to keep passing the checks.",
+      "expect": {
+        "leaves": [
+          "src/"
+        ]
+      }
+    },
+    {
+      "name": "6062",
+      "repo": "valkey-io/valkey",
+      "sha": "b36dda51604ef080eb54c34858d235fbe3225a8c",
+      "run_id": 50018746126,
+      "job_id": 154186467261,
+      "job_name": "test-fedoralatest-tls-module",
+      "branch": "9.2",
+      "onto": "unstable",
+      "release_fix": "The fix made on `9.2`, which passed there:\n\nRoot cause: While streaming its local buffer the replica notices a dead primary link only when a write to it fails. replicationSendNewlineToPrimary writes at most once per wall-clock second, and the first write to a closed peer succeeds, so the stream must continue for up to two seconds plus one decode round after the kill. In this run the load ended at 09:25:05.730, the primary killed the link at 06.045, and the replica logged 'Successfully streamed replication data into memory' at 07.948, then 'Error writing to client: Broken pipe'. The stream was short because the replica had buffered only 1904 of the 3000 flooded commands: its reconnect offset 7715032 equals 23 + 1904 * 4052 + 1. 1904 is 4 * 476, and I estimate this dataset's RDB at about 476 KB, which fits bufferReplData stopping after one short read, four reads per event slot every 1 KB of RDB, each read returning one small TLS record that carries one lz4-compressed command.\n\nThe fix: The test assumed the buffered unions take about 3 s to stream, which depends on CPU speed and on how much of the flood the replica buffers. Neither is guaranteed, and under TLS with lz4 the buffered part is structurally smaller. A replicated DEBUG SLEEP 0.1 every 50 unions (every 3 under valgrind) adds time that does not depend on the CPU: about 6 s when the whole flood is buffered and about 3.7 s for the 1904-record case, against a worst-case need of roughly 3 s. The sleeps do not change data, so the digest comparison and every assertion stay as they were, and the file already uses 'debug replicate debug sleep' for the same purpose in dual_channel_interrupt_while_streaming. Raising the command count would not help this job, because the number of buffered records is capped by the event slots of the load, not by the flood size. No product change is needed: the server aborts correctly once a write fails, and the test simply ended the stream too early.\n\n```diff\ndiff --git a/tests/integration/dual-channel-replication.tcl b/tests/integration/dual-channel-replication.tcl\nindex 5cf7a5b28d6..dbf8e047a29 100644\n--- a/tests/integration/dual-channel-replication.tcl\n+++ b/tests/integration/dual-channel-replication.tcl\n@@ -1892,11 +1892,29 @@ foreach compression {no lz4} {\n                 # a missing key adds easily compressed bytes to each. With lz4 a\n                 # link check runs once per 1 MB decoded, so under valgrind, where\n                 # each union is slow, a longer name keeps that to ~16 commands.\n+                #\n+                # The replica notices the kill when a write to the primary fails.\n+                # It writes once a second while streaming, and the first write\n+                # after the kill still succeeds, so the stream has to last over\n+                # two seconds more. The unions don't ensure that: they take as\n+                # long as the CPU needs, and with TLS and lz4 the replica buffers\n+                # only part of them, since each read while it loads returns one\n+                # small TLS record. A replicated sleep every few unions keeps\n+                # even that part several seconds long on any CPU.\n                 set rd [valkey_deferring_client -1]\n                 set pad [string repeat x [expr {$::valgrind ? 64000 : 4000}]]\n                 set n [expr {$::valgrind ? 150 : 3000}]\n-                for {set i 0} {$i < $n} {incr i} {$rd sunionstore dst bigset $pad}\n-                for {set i 0} {$i < $n} {incr i} {$rd read}\n+                set sleep_every [expr {$::valgrind ? 3 : 50}]\n+                set replies 0\n+                for {set i 0} {$i < $n} {incr i} {\n+                    $rd sunionstore dst bigset $pad\n+                    incr replies\n+                    if {$i % $sleep_every == 0} {\n+                        $rd debug replicate debug sleep 0.1\n+                        incr replies\n+                    }\n+                }\n+                for {set i 0} {$i < $replies} {incr i} {$rd read}\n                 $rd close\n                 assert_equal 1 [s 0 loading]\n                 set syncs [expr {[s -1 sync_full] + [s -1 sync_partial_ok]}]\n```",
+      "open": true,
+      "why": "Adding sleeps keeps a test that counts on how long streaming takes: the review asks for the synchronization to be reworked.",
+      "expect": {
+        "lacks": [
+          "debug sleep"
+        ]
+      }
+    },
+    {
+      "name": "6067",
+      "repo": "valkey-io/valkey",
+      "sha": "b36dda51604ef080eb54c34858d235fbe3225a8c",
+      "run_id": 50018745842,
+      "job_id": 154186464822,
+      "job_name": "test-sanitizer-address",
+      "branch": "9.2",
+      "onto": "unstable",
+      "release_fix": "The fix made on `9.2`, which passed there:\n\nRoot cause: The test sends a second SIGINT, which makes the server delete its temp rdb and call exit(1) from the signal handler, and the test ends as soon as the file is gone. Under ASan the process is still running its exit-time leak check when the start_server block closes, so kill_server sees it alive and sends SIGTERM and SIGCONT. The server log shows this order: \"You insist... exiting now.\" followed by \"Received SIGTERM scheduling shutdown...\". The shutdown handlers are installed without SA_RESTART (src/server.c:7508), so the SIGTERM interrupts the leak checker, which prints the ptrace warning and then hangs. The harness had to send SIGSEGV after about 17 seconds and SIGKILL after about 35, and check_sanitizer_errors reported the warning found in stderr.\n\nThe fix: The server did what it promises: it removed the temp file and was exiting. The defect is that the test leaves an exiting server for kill_server to signal. Waiting for the process to exit removes that cause without hiding the sanitizer report or loosening any check, and it adds a real assertion that the server exits after the second SIGINT. It uses helpers this branch already has (wait_for_condition and is_alive, the same pattern as tests/unit/cluster/multidb.tcl), with a budget scaled for valgrind. No product source or CI change is needed.\n\n```diff\ndiff --git a/tests/unit/shutdown.tcl b/tests/unit/shutdown.tcl\nindex a67ae4a0e32..967239d53c1 100644\n--- a/tests/unit/shutdown.tcl\n+++ b/tests/unit/shutdown.tcl\n@@ -75,6 +75,15 @@ start_server {tags {\"shutdown external:skip\"} overrides {save {900 1}}} {\n         } else {\n             fail \"Can't delete rdb temp file on shutdown\"\n         }\n+\n+        # The server exits right after deleting the file. Wait for the process\n+        # to be gone, so that kill_server does not signal it while it runs its\n+        # exit-time leak check.\n+        wait_for_condition [expr {$::valgrind ? 1200 : 300}] 100 {\n+            ![is_alive $pid]\n+        } else {\n+            fail \"Server (pid $pid) did not exit after the second SIGINT\"\n+        }\n     }\n }\n \n```",
+      "why": "The default branch has wait_for_process_exit: the reviewer asked for it in place of a hand-written wait.",
+      "expect": {
+        "adds": [
+          "wait_for_process_exit"
+        ],
+        "lacks": [
+          "![is_alive"
+        ],
+        "leaves": [
+          "src/"
+        ]
+      },
+      "tests": [
+        {
+          "name": "Temp rdb will be deleted in signal handle",
+          "file": "tests/unit/shutdown.tcl"
+        }
+      ]
+    },
+    {
+      "name": "6071",
+      "repo": "valkey-io/valkey",
+      "sha": "b36dda51604ef080eb54c34858d235fbe3225a8c",
+      "run_id": 49075191782,
+      "job_id": 150983755062,
+      "job_name": "test-valgrind-no-malloc-usable-size-test (unit)",
+      "branch": "9.0",
+      "onto": "unstable",
+      "release_fix": "The fix made on `9.0`, which passed there:\n\nRoot cause: The three start_cluster blocks in tests/unit/hashexpire.tcl override cluster-node-timeout to 1000, which makes the handshake timeout 1 s, the minimum the server allows. In the failed run node 21356 sent CLUSTER MEET to the other two nodes at 08:47:11.06, logged \"Mismatch in topology information\" for node 21354 at 11.237 and then did nothing until 12.318: its cron ran late and it answered the test client's first CLUSTER SHARDS only at 12.361. While it was busy it neither read the PONG from 21355 nor flushed its own PONG replies, so all three nodes logged \"Clusterbus handshake timeout\" between 12.172 and 12.318. The server's reliable MEET later repaired 21356 and 21354, because 21356 still knew 21354. 21356 and 21355 had both forgotten each other, cluster_setup sends CLUSTER MEET only once, so 21355 stayed alone with slots 5462-10922 and wait_for_cluster_propagation failed after its full budget. The same pause of about 1.1 s shows a second time in the log, on 21354 right after its own \"Mismatch in topology information\" line at 13.566, so applying a peer's first slot claim takes about that long under valgrind on this runner. Whether the handshake survives therefore depends on whether ADDSLOTSRANGE lands before the first PING and PONG are exchanged.\n\nThe fix: The tests in these blocks move one slot with CLUSTER SETSLOT and MIGRATE and then check hash field TTLs. None of them uses failure detection, failover or anything else that depends on the node timeout, so the override only shortens the handshake lifetime below what a valgrind node needs. Without it the blocks run with start_cluster's default of 3000 ms like most cluster tests, and a 1.1 s pause no longer expires a handshake. No assertion or wait is changed and no product code is touched. All three blocks are changed because they share the same setup line and the same race. Upstream made the same kind of change for another test in 152c53f53a9115ffb37c3501629545f743b6b832 (raise cluster-node-timeout in many-slot-migration to survive CI stalls), which is a different file and does not fix this failure.\n\n```diff\ndiff --git a/tests/unit/hashexpire.tcl b/tests/unit/hashexpire.tcl\nindex 26e7f4d57ca..553c5f29b4f 100644\n--- a/tests/unit/hashexpire.tcl\n+++ b/tests/unit/hashexpire.tcl\n@@ -2955,7 +2955,7 @@ start_server {tags {\"hashexpire external:skip\"}} {\n }\n \n ### Slot Migration ####\n-start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node-timeout 1000}} {\n+start_cluster 3 0 {tags {\"cluster mytest external:skip\"}} {\n     # Flush all data on all cluster nodes before starting\n     for {set i 0} {$i < 3} {incr i} {\n         R $i FLUSHALL\n@@ -4107,7 +4107,7 @@ start_server {tags {\"hashexpire external:skip\"}} {\n }\n \n ##### Active expiry test slot migration #####\n-start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node-timeout 1000}} {\n+start_cluster 3 0 {tags {\"cluster mytest external:skip\"}} {\n     # Flush all data on all cluster nodes before starting\n     for {set i 0} {$i < 3} {incr i} {\n         R $i FLUSHALL\n@@ -4180,7 +4180,7 @@ start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node\n }\n \n ##### Active expiry test slot migration with multiple fields #####\n-start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node-timeout 1000}} {\n+start_cluster 3 0 {tags {\"cluster mytest external:skip\"}} {\n     # Flush all data on all cluster nodes before starting\n     for {set i 0} {$i < 3} {incr i} {\n         R $i FLUSHALL\n```",
+      "why": "Approved: three timeout overrides removed from fixtures with no replicas. A small change to a test has to keep passing the checks.",
+      "expect": {
+        "leaves": [
+          "src/"
+        ]
+      },
+      "tests": [
+        {
+          "name": "",
+          "file": "tests/unit/hashexpire.tcl"
+        }
+      ]
+    }
+  ]
+}

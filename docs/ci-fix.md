@@ -249,7 +249,21 @@ tests change any tracked file while the fix is being tested, the fix that was
 tested is no longer the fix in the tree, so that also goes back for another
 round.
 
-A fix that doesn't pass within three rounds is declined. A Claude session
+A reviewer that rejects a fix also says what it rejects: the patch, or the
+diagnosis under it. A fault in the patch goes back as above, and Claude
+revises the patch, which is still in its working copy. A wrong diagnosis is
+different. The log shows another cause, a change that is already merged fixes
+the failure without this patch, or the cause Claude named was never
+established. No revision of that patch is the fix, so the bot resets the
+working copy, and the next round reads the log again, told what the review
+found. That round may end without a patch. "An existing change already fixes
+this" and "the log does not establish the cause" are results: the bot reports
+them as what Claude found, with what the review said, and not as a fix that
+failed.
+
+A fix that doesn't pass within three rounds is declined. When the last round
+ended on a rejected diagnosis, the report says that the cause was not
+established, not that no fix passed. A Claude session
 that ends on a model API error judged nothing, so it is run once more, on a
 clean tree. If the bot runs out
 of time or crashes, that isn't treated as declining: the CI follow-up and
@@ -325,6 +339,16 @@ has to build and pass the tests the PR changes, looped the way a fix's test
 is, and a second Claude session checks that every change is one a thread
 asked for and that the fix still holds. Then the bot pushes it as a new
 commit.
+
+A review can also show that the PR should not merge at all: a change already
+on `unstable` fixes the failure, or the diagnosis behind the fix is wrong.
+Claude checks that against the code, and when it holds it gives the PR up
+instead of patching it or keeping it. Nothing is pushed. The thread gets its
+answer, and the bot's comment on the PR says why and what should happen
+instead, such as which merged change to backport to which release branch.
+The bot does not close the PR. It recommends, and a maintainer closes it, or
+replies in the thread to disagree. A question or a doubt is not enough for
+this: it gets an answer.
 
 The bot replies in every thread it picked up, with what changed and the
 commit, or with why nothing did. A question gets an answer and no change.
@@ -464,6 +488,30 @@ any:
 gh workflow run agent-fix-ci-issue-dispatch.yml --repo valkey-io/valkey-ci-agent --field dry_run=true
 ```
 
+To try a change to the prompts, the guide or the checks on a patch before it
+merges, replay past failures with it. Each case in
+`scripts/agent_fix/replay_cases.json` is a failure whose fix a committer
+reviewed, with what the review asked for: a change to the server, an existing
+helper, no change at all. One Claude session a case writes the fix on a clone
+at the case's commit, as a fix job's first attempt does, and code holds what
+it hands back to the case. Nothing is built, run or published.
+
+```bash
+TARGET_TOKEN="$(gh auth token)" python -m scripts.agent_fix.replay logs --logs /tmp/replay-logs
+python -m scripts.agent_fix.replay run --logs /tmp/replay-logs --out /tmp/replay.json --case 6003
+```
+
+It is run by hand for now: a workflow for it needs the fix job's isolated
+account, which it does not set up. A case marked open is one no instructions
+have met yet. One session says little about a change that helps only some of
+the time, so a case that turns is a reason to look. GitHub keeps a job's log
+for 90 days, after which its case expires and wants replacing.
+
+The checks themselves are held to past reviews in the tests: the patches in
+`tests/fixtures/agent_fix/reviewed/` are the bot's own as it opened them, and
+each check has to keep sending back the ones its reviewer sent back, and keep
+passing the ones that were approved as they were.
+
 ## Configuration
 
 The bot uses the shared secrets described in [setup.md](setup.md). Its
@@ -517,5 +565,6 @@ labelled issue's change in the same loop, from a test written first. The
 engine calls `prior_fixes.py` to
 search the history, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
 sessions that fix and review. `publish.py` and `push.py` check the destination again and publish.
-`comment.py` writes the bot's reply. `policy.py` lists what each kind of
+`comment.py` writes the bot's reply. `replay.py` tries a change on past
+failures. `policy.py` lists what each kind of
 target allows, and `models.py` has the shared data types.

@@ -381,6 +381,12 @@ class FixCandidate:
     upstream_refusal: str = ""
     # For a revision: the agent's answer to each review thread it was shown.
     replies: tuple[ThreadReply, ...] = ()
+    # For a revision the agent gave up (its ``withdraw``): the review showed
+    # that the pull request is not needed, or that its approach is wrong. A
+    # refusal, with what should happen in the pull request's place, which its
+    # report names. The bot closes nothing: a maintainer decides.
+    withdrawn: bool = False
+    instead: str = ""
     # For a labelled issue. Whether it asks for new behaviour, not a bug fix,
     # and the acceptance criteria the agent read from it; on a refusal, the
     # questions it could not answer without guessing.

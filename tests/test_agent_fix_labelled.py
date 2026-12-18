@@ -350,6 +350,7 @@ def test_what_the_agent_writes_about_a_published_report_links_no_issue_of_a_priv
         root_cause="Report #12 names the same frame #3.", reasoning="Checks the sign, as #12 says.",
         validation="Ran it 3 times.", criteria=("Rejects a negative epoch (#12)",), questions=("Is #12 the same?",),
         replies=(ThreadReply("T1", True, "As #12 says."),), patch="diff --git a/x b/x\n+#12\n",
+        instead="Make the change #12 asks for.",
         # Code assembles the checks, but the review line quotes the reviewer session's words.
         verification="Ran `./runtest --single unit/x`: passed.\nReview: fixes the frame which the issue assigns to #12.",
     )
@@ -359,6 +360,7 @@ def test_what_the_agent_writes_about_a_published_report_links_no_issue_of_a_priv
     assert "#12" not in " ".join([
         unlinked.title, unlinked.summary, unlinked.root_cause, unlinked.reasoning, unlinked.validation,
         unlinked.verification, *unlinked.criteria, *unlinked.questions, *(reply.reply for reply in unlinked.replies),
+        unlinked.instead,
     ])
     assert unlinked.summary == "Rejects it; see #\u200b12." and unlinked.root_cause == "Report #\u200b12 names the same frame #\u200b3."
     assert unlinked.replies == (ThreadReply("T1", True, "As #\u200b12 says."),)

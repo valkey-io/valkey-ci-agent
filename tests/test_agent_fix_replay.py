@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from scripts.agent_fix import engine as engine_mod
+from scripts.agent_fix import replay as replay_mod
+from scripts.agent_fix.models import CandidateAction, FailedTest, FixCandidate, FixContext, FixPolicy, TargetKind
+from scripts.agent_fix.replay import Case, Expect, Replayed
+from scripts.common.git_clone import SHA_RE
+from tests.git_helpers import git
+
+_TEST = "tests/unit/shutdown.tcl"
+_SHA = "b" * 40
+
+
+def _case(**changes) -> Case:
+    case = dict(
+        name="6067", why="Use the helper.", repo="valkey-io/valkey", sha=_SHA, run_id=7, job_id=9,
+        job_name="test-sanitizer-address", branch="9.2", onto="unstable", release_fix="The fix made on `9.2`",
+        expect=Expect(adds=("wait_for_process_exit",), lacks=("![is_alive",), leaves=("src/",)),
+    )
+    return Case(**{**case, **changes})
+
+
+def _outcome(*added: str, paths: tuple[str, ...] = (_TEST,), **changes) -> engine_mod.RoundOutcome:
+    patch = "\n".join([f"--- a/{paths[0]}", f"+++ b/{paths[0]}", "@@ -1 +1,3 @@", " test {a} {", *(f"+{line}" for line in added), ""])
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch=patch, changed_paths=paths)
+    return engine_mod.RoundOutcome(candidate, applied=patch, **changes)
+
+
+def test_what_the_agent_hands_back_is_held_to_what_the_review_asked_for() -> None:
+    expect = _case().expect
+
+    assert replay_mod.judge(expect, _outcome("    wait_for_process_exit $pid")) == ()
+    assert replay_mod.judge(expect, _outcome("    wait_for_condition 50 100 {![is_alive $pid]} else {fail x}")) == (
+        "It does not add `wait_for_process_exit`.", "It adds `![is_alive`.",
+    )
+    assert replay_mod.judge(expect, _outcome("    wait_for_process_exit $pid", paths=("src/server.c", _TEST))) == (
+        "It changes `src/server.c`.",
+    )
+    assert replay_mod.judge(Expect(touches=("src/",)), _outcome("    after 1")) == ("It does not change `src/`.",)
+    # A patch the checks sent back did not get as far as the review's own point.
+    sent_back = _outcome("    wait_for_process_exit $pid", feedback="Your patch adds a fixed sleep.\n\nThe tree was kept.")
+    assert replay_mod.judge(expect, sent_back) == ("Code sent it back: Your patch adds a fixed sleep.",)
+    # Where the review asked for no change, a patch is the shortfall.
+    assert replay_mod.judge(Expect(action="refuse"), _outcome("    after 1")) == ("It chose `patch`, not `refuse`.",)
+    refusal = engine_mod.RoundOutcome(FixCandidate(action=CandidateAction.REFUSE, summary="Unstable needs none."))
+    assert replay_mod.judge(Expect(action="refuse"), refusal) == ()
+
+
+def test_a_release_branchs_failure_is_replayed_as_the_fix_made_on_the_default_branch() -> None:
+    task = replay_mod.task_for(_case())
+
+    assert task.policy is FixPolicy.GENERAL
+    assert task.failure.base_branch == "unstable" and task.failure.head_sha == _SHA and task.failure.job_id == 9
+    assert task.target.kind is TargetKind.DRAFT_PR and task.target.expected_sha == _SHA
+    assert "It failed on release branch `9.2`" in task.failure.description
+
+    # A failure of the default branch itself is fixed where it failed.
+    own = replay_mod.task_for(_case(branch="unstable", onto="", release_fix=""))
+    assert own.failure.base_branch == "unstable" and own.policy is FixPolicy.GENERAL and not own.failure.description
+
+
+@pytest.fixture
+def _clone(tmp_path, monkeypatch):
+    """A checkout for the case in place of a clone, and what the agent is told there."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.com")
+    Path(repo, _TEST).parent.mkdir(parents=True)
+    Path(repo, _TEST).write_text("test {a} {\n}\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "unstable")
+
+    @contextmanager
+    def checkout(task, repo_dir=""):
+        yield str(repo), git(repo, "rev-parse", "HEAD")
+
+    monkeypatch.setattr(replay_mod, "checkout", checkout)
+    established: list = []
+    monkeypatch.setattr(replay_mod, "_establish", lambda _task, _repo, tests, *_a, **_k: (
+        established.append(tests) or FixContext(guide="the guide"), None,
+    ))
+    return established
+
+
+def _agent(seen: dict, text: str):
+    def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+        seen.update(task=task, job_log=job_log, context=context, timeout=timeout)
+        with Path(repo_dir, _TEST).open("a", encoding="utf-8") as test:
+            test.write(text)
+        return FixCandidate(
+            action=CandidateAction.PATCH, title="Wait for the server to exit", root_cause="r", reasoning="w",
+            changed_paths=(_TEST,),
+        )
+
+    return agent
+
+
+def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None:
+    seen: dict = {}
+
+    case = _case(tests=(FailedTest("a", _TEST),))
+    result = replay_mod.replay(case, "the log", _agent(seen, "wait_for_process_exit $pid\n"))
+
+    assert result.result == "met" and not result.short and result.title == "Wait for the server to exit"
+    assert result.changed_paths == (_TEST,) and "+wait_for_process_exit $pid" in result.patch
+    # The log, the guide and the release branch's fix are what a fix job's session is given.
+    assert seen["job_log"] == "the log" and seen["context"].guide == "the guide"
+    assert seen["context"].release_fix == "The fix made on `9.2`" and seen["task"].failure.base_branch == "unstable"
+    # The log names no test, so the ones the release branch's fix was run with stand in, as in a fix job.
+    assert _clone == [(FailedTest("a", _TEST),)]
+
+    # The checks on a patch run too: one they send back does not meet its case.
+    result = replay_mod.replay(_case(), "the log", _agent({}, "# one\n# two\n# three\n# four\nwait_for_process_exit $pid\n"))
+    assert result.result == "not met" and result.short[0].startswith("Code sent it back: Your patch adds a comment of 4")
+
+
+def test_a_case_without_its_log_is_expired_and_a_session_that_dies_fails_only_its_case(_clone) -> None:
+    assert replay_mod.replay(_case(open=True), "", lambda *_a, **_k: pytest.fail("no session starts")) == Replayed(
+        "6067", "expired", open=True,
+    )
+
+    def dies(*_args, **_kwargs):
+        raise RuntimeError("the model is unavailable")
+
+    assert replay_mod.replay(_case(), "the log", dies) == Replayed("6067", "failed", ("the model is unavailable",))
+
+
+def test_every_case_on_file_names_a_commit_and_asks_for_something() -> None:
+    cases = replay_mod._chosen([])
+
+    assert len({case.name for case in cases}) == len(cases) >= 4
+    for case in cases:
+        assert SHA_RE.fullmatch(case.sha) and len(case.sha) == 40 and case.run_id and case.job_id and case.why
+        assert bool(case.onto) == bool(case.release_fix)
+        assert case.expect != Expect(), f"{case.name} would be met by any patch"
+    with pytest.raises(SystemExit, match="no such case: 1"):
+        replay_mod._chosen(["1"])
+
+
+def test_a_run_fails_on_a_case_that_turned_and_not_on_an_open_one(tmp_path, monkeypatch, capsys) -> None:
+    results = {"6003": Replayed("6003", "met"), "6062": Replayed("6062", "not met", ("It adds `debug sleep`.",), open=True)}
+    monkeypatch.setattr(replay_mod, "replay", lambda case, _log: results[case.name])
+    out = tmp_path / "replay.json"
+
+    assert replay_mod.main(["run", "--logs", str(tmp_path), "--out", str(out), "--case", "6003", "--case", "6062"]) == 0
+    table = capsys.readouterr().out
+    assert "| 6003 | met |  |" in table and "| 6062 | not met (open) | It adds `debug sleep`. |" in table
+    assert '"result": "not met"' in out.read_text(encoding="utf-8")
+
+    results["6003"] = Replayed("6003", "not met", ("It does not change `src/`.",))
+    assert replay_mod.main(["run", "--logs", str(tmp_path), "--out", str(out), "--case", "6003"]) == 1
+
+
+# The bot's own patches as it first opened them, and what the checks on a patch make of each. The six were sent
+# back by their reviewers for what the check names; the two were approved as they were, and have to keep passing.
+_REVIEWED = {
+    "6006": "a comment of 4 lines", "6012": "a comment of 4 lines", "6035": "a comment of 4 lines",
+    "6039": "a fixed sleep", "6043": "a comment of 5 lines", "6062": "a comment of 9 lines",
+    "6019": "", "6071": "",
+}
+
+
+@pytest.mark.parametrize(("pull", "sent_back"), sorted(_REVIEWED.items()))
+def test_the_checks_on_a_patch_agree_with_the_reviews_of_the_bots_own(pull, sent_back) -> None:
+    patch = Path(__file__).with_name("fixtures").joinpath("agent_fix", "reviewed", f"{pull}.diff").read_text(encoding="utf-8")
+
+    found = engine_mod._test_lint(patch)
+    assert sent_back in found if sent_back else not found, found
