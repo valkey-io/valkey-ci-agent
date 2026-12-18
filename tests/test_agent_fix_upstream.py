@@ -26,6 +26,7 @@ from scripts.agent_fix.models import (
     FixTask,
     OpenFix,
     ResultKind,
+    Revision,
     TargetKind,
     UpstreamRun,
 )
@@ -251,6 +252,45 @@ def test_only_an_open_pull_request_the_agent_was_shown_is_kept(tmp_path) -> None
     assert engine_mod._checked_candidate(task, repo, head, refusal).open_fix == 2283
     assert engine_mod._checked_candidate(task, repo, head, refusal).agent_refused
     assert engine_mod._checked_candidate(task, repo, head, replace(refusal, open_fix=9)).open_fix == 0
+
+
+def _tcl_patch(*added: str, removed: tuple[str, ...] = ()) -> str:
+    lines = [f"-{line}" for line in removed] + [f"+{line}" for line in added]
+    return "\n".join([f"--- a/{_TEST.file}", f"+++ b/{_TEST.file}", "@@ -1,2 +1,9 @@", " test {a} {", *lines, " }", ""])
+
+
+def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> None:
+    comment = [f"    # line {number} of the diagnosis" for number in range(1, 5)]
+
+    long = engine_mod._test_lint(_tcl_patch(*comment, "    wait_for_ofs_sync $primary $replica"))
+    assert long.startswith(f"Your patch adds a comment of 4 lines to `{_TEST.file}`. Say why in at most three")
+    assert engine_mod._test_lint(_tcl_patch(*comment[:3], "    wait_for_ofs_sync $primary $replica")) == ""
+    # A comment the patch only moves, re-indented under a loop, is not new.
+    assert engine_mod._test_lint(_tcl_patch(*(f"    {line}" for line in comment), removed=tuple(comment))) == ""
+
+    for sleep in ("    after 100", "        if {$i} { after $delay }", "    r set a b; after 1000"):
+        assert engine_mod._test_lint(_tcl_patch(sleep)).startswith(f"Your patch adds a fixed sleep to `{_TEST.file}`")
+    # A timer with its script, a wait that polls, and the same words in a comment are not sleeps.
+    for fine in ("    after 100 {set done 1}", "    wait_for_condition 50 100 {[s loading] eq 0} else {fail x}",
+                 "    # no fixed after 100 here"):
+        assert engine_mod._test_lint(_tcl_patch(fine)) == ""
+    # Only the Tcl tests are checked: a C comment follows the server's own style.
+    c_file = "--- a/src/server.c\n+++ b/src/server.c\n@@ -1 +1,6 @@\n" + "".join(f"+ * line {n}\n" for n in range(5))
+    assert engine_mod._test_lint(c_file) == ""
+
+
+def test_the_check_is_for_a_patch_written_here_and_not_for_a_revision(tmp_path) -> None:
+    repo, _patch = _repo(tmp_path, "before\n")
+    head = git(Path(repo), "rev-parse", "HEAD")
+    with Path(repo, _TEST.file).open("a", encoding="utf-8") as test:
+        test.write("# one\n# two\n# three\n# four\n")
+    patch = FixCandidate(action=CandidateAction.PATCH, root_cause="r", reasoning="w")
+
+    with pytest.raises(engine_mod._Rejected, match="adds a comment of 4 lines"):
+        engine_mod._checked_candidate(_task(), repo, head, patch)
+    # A committer asked for it: their words decide a revision.
+    revision = replace(_task(), revision=Revision(title="", body="", base_sha=head, threads=()))
+    assert engine_mod._checked_candidate(revision, repo, head, patch).action is CandidateAction.PATCH
 
 
 @pytest.mark.parametrize(("value", "number"), [(2283, 2283), ("#2283", 2283), ("", 0), (None, 0), (True, 0), (-1, 0)])

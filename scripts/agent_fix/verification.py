@@ -441,7 +441,7 @@ def _selection(repo_dir: str, tests: tuple[FailedTest, ...], notes: list[str]) -
     for unit in dict.fromkeys(test.unit for test in tests):
         selection += ["--single", shlex.quote(unit)]
     if any(test.whole_file for test in tests):
-        notes.append("A test client timed out outside any named test; the whole files run.")
+        notes.append("No single test could be named for a file; the whole files run.")
     elif any(test.name.startswith("/") for test in tests):
         # ``--only`` would read a leading "/" as a regexp; run the files whole.
         notes.append("A test name starts with '/', which runtest reads as a regexp; the whole files run.")

@@ -999,8 +999,8 @@ def _default_summary(action: CandidateAction) -> str:
 _REVIEW_RULES = """\
 Reject a handler
 for a state that cannot happen, an exact assertion on state the server is
-still changing, a new helper where an existing one does the job, and
-comments that narrate the fix or its history."""
+still changing, a new helper where an existing one does the job, a comment
+longer than three lines, and comments that narrate the fix or its history."""
 
 # A fix written here is judged on its merits. A port is not: its commit is
 # merged on the default branch, whose maintainers reviewed it, and a reviewer
@@ -1010,7 +1010,8 @@ _REVIEW_A_PATCH = """\
 Be skeptical: approve only a
 change that fixes the root cause the log shows. Reject one that weakens or
 skips a test, hides a product defect, or changes more than the failure needs;
-the same fix in other tests that have the same fault is not more.
+the same fix in other tests that have the same fault is not more, nor is a
+new approach for a test whose own approach is what races.
 Reject a longer timeout, more retries or a looser threshold unless the patch's
 author shows why the old value was wrong; and any change whose purpose is to
 let a test run alone or under a particular test selection. Reject a change

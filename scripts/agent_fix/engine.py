@@ -380,29 +380,30 @@ def revise(
         tests, what = locate_unit_tests(repo_dir, task.failure.failed_tests), "fixes"
     plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB)
     if plan is None:
-        return _refusal(
-            "The pull request changes no test the bot can run, so a revision could not be checked. "
-            "No change was made."
-        )
-    _ignore_generated_copies(repo_dir)
-    loops = plan.loops
-    logger.info("Verification plan: %s", plan.command(loops))
-    context = FixContext(
-        revision_diff=_capped_diff(diff, base),
-        revision_threads=review_threads_json(revision),
-        verification=" ".join([
+        # A change that was not run is never pushed, but a reviewer is still answered.
+        checked = _UNCHECKED_REVISION
+    else:
+        _ignore_generated_copies(repo_dir)
+        loops = plan.loops
+        logger.info("Verification plan: %s", plan.command(loops))
+        checked = " ".join([
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the tests this "
             f"pull request {what} must run and pass, once and then looped (up to {loops} loop(s), fewer "
             "when one loop is slow).",
             *plan.notes,
-        ]),
-        verified_by_code=True,
+        ])
+    context = FixContext(
+        revision_diff=_capped_diff(diff, base),
+        revision_threads=review_threads_json(revision),
+        verification=checked,
+        verified_by_code=plan is not None,
         guide=full_guide(task, repo_dir),
     )
     candidate = _fix_loop(
         task, repo_dir, original_head, "", context, plan,
         agent_func=agent_func, review=review_func or review_candidate,
-        run_test=run_test, deadline=deadline, job=_REVISION_JOB, reject=reject, also=also,
+        run_test=run_test if plan else None, deadline=deadline, job=_REVISION_JOB,
+        reject=reject if plan else _no_change, also=also if plan else None,
     )
     # Only a thread the agent was shown is answered, and only a patch addresses one.
     shown = {thread.node_id for thread in revision.threads}
@@ -410,6 +411,19 @@ def revise(
     return replace(candidate, replies=tuple(
         replace(reply, addressed=reply.addressed and patched) for reply in candidate.replies if reply.node_id in shown
     ))
+
+
+# For a pull request with no test code can run: a harness file's change, which no one test covers.
+_UNCHECKED_REVISION = (
+    "No command here can run a test this pull request changes, so no change to it can be checked and none is "
+    "pushed: choose `refuse`. Answer every thread all the same: a question with its answer, and a request "
+    "with the change you would make, saying that a maintainer has to make it."
+)
+
+
+def _no_change(candidate: FixCandidate, *_: object) -> str:
+    """A patch to a pull request nothing here can check goes back to the agent."""
+    return _UNCHECKED_REVISION if candidate.action is CandidateAction.PATCH else ""
 
 
 # The most of the pull request's own diff the agent is given, as every other field has its cap.
@@ -428,7 +442,11 @@ def _capped_diff(diff: str, base_sha: str) -> str:
 
 
 def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
-    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them."""
+    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them.
+
+    A change none of a file's named tests holds, in a test whose name is built
+    at run time or in the file's own setup, is run with the whole file.
+    """
     changed = changed_lines(patch)
     tests: list[FailedTest] = []
     for path in changed:
@@ -438,12 +456,15 @@ def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
             source = Path(repo_dir, path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
+        named = len(tests)
         for text in source:
             match = _ADDED_TEST_RE.match(f"+{text}")
             if match:
                 test = FailedTest(match.group(1) or match.group(2), path)
                 if _changes_test(repo_dir, changed, test):
                     tests.append(test)
+        if len(tests) == named:
+            tests.append(FailedTest("", path))
     return tuple(dict.fromkeys(tests))[:_MAX_TESTS]
 
 
@@ -1558,6 +1579,10 @@ def _checked_candidate(
     product = tuple(path for path in changed_paths if not is_test_path(path))
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
+    # A reviewer's own words decide a revision, and a merged commit is not written here.
+    sent_back = "" if adapts or task.revision is not None else _test_lint(patch)
+    if sent_back:
+        raise _Rejected(sent_back)
     patch_limit = capabilities.patch_limit
     if len(patch) > patch_limit:
         raise _Rejected(
@@ -1572,6 +1597,42 @@ def _checked_candidate(
         # Only a checked claim is kept, and reported.
         adapts=adapts,
     )
+
+
+# What reviewers sent back most often, checked here and not left to the agent's
+# instructions: of the bot's 25 open pull requests, 14 added a comment longer
+# than this to a Tcl test, and 2 a fixed sleep.
+_MAX_COMMENT_LINES = 3
+_LONG_COMMENT = (
+    "Your patch adds a comment of {lines} lines to `{path}`. Say why in at most three lines, or leave it "
+    "out: the diagnosis and the reasoning go in `root_cause` and `reasoning`, which become the commit message."
+)
+# ``after 100`` or ``after $delay`` on its own: with a script after it, it is a timer.
+_SLEEP_RE = re.compile(r"(?:^|[;{\[]\s*)after\s+(?:\d+|\$\{?\w+\}?)\s*(?:$|[;}\]])")
+_FIXED_SLEEP = (
+    "Your patch adds a fixed sleep to `{path}` (`{line}`). A sleep makes a race rarer, not gone: wait for the "
+    "state the test depends on with a `wait_for_*` helper, or hold the moving part still."
+)
+
+
+def _test_lint(patch: str) -> str:
+    """What ``patch`` adds to the Tcl tests that is sent back to its author; "" when nothing.
+
+    A line the patch only moves, one it also removes, is not new.
+    """
+    removed = changed_text(patch, "-")
+    comment = 0
+    for path, line in (*_hunk_lines(patch), ("", "")):
+        added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
+        if added.startswith("#") and added not in removed:
+            comment, commented = comment + 1, path
+            continue
+        if comment > _MAX_COMMENT_LINES:
+            return _LONG_COMMENT.format(lines=comment, path=commented)
+        comment = 0
+        if added and added not in removed and _SLEEP_RE.search(added):
+            return _FIXED_SLEEP.format(path=path, line=added)
+    return ""
 
 
 # How much of an adapting patch must be its upstream commit's change: of the
