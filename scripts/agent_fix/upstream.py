@@ -24,7 +24,6 @@ from typing import Any, Callable, Iterable
 from github.GithubException import GithubException
 
 from scripts.agent_fix.comment import DETAILS, candidate_context, opening, prose
-from scripts.agent_fix.engine import _hunk_lines, is_test_path
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
     FailedTest,
@@ -194,6 +193,9 @@ def changed_places(patch: str) -> set[tuple[str, str]]:
     two changes that each add a test to one file do not change the same
     behaviour.
     """
+    # Imported here: the engine imports this module, for the test a fix branch was made for.
+    from scripts.agent_fix.engine import _hunk_lines, is_test_path
+
     places = set()
     for path, line in _hunk_lines(patch):
         heading = _HUNK_RE.match(line)
