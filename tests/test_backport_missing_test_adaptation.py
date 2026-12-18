@@ -244,45 +244,107 @@ def _writes(path: str, text: str):
 _CANDIDATE = BackportCandidate(
     source_pr_number=42, source_pr_title="test", source_pr_url="https://example.test/pull/42", target_branch="1.2",
 )
-# A build that takes its unit tests by pattern, as Valkey's does from 9.1, and one that lists them, as 8.0 to 9.0 do.
+# Valkey's unit tests from 9.1: the directory's makefile builds every file it finds there.
 _TAKEN_BY_PATTERN = {
-    "src/unit/Makefile": "SOURCES := $(wildcard *.cpp)\n",
+    "src/unit/Makefile": "SOURCES := $(filter-out generated_wrappers.cpp, $(wildcard *.cpp))\n",
     "src/unit/test_networking.cpp": "TEST_F(NetworkingTest, Writes) {}\n",
     "src/unit/test_dict.cpp": "TEST_F(DictTest, Finds) {}\n",
 }
+# The same directory with nothing that takes it by pattern: only a header that names each test.
 _LISTED = {
     "src/unit/test_files.h": "struct { const char *name; } files[] = {{\"test_networking\"}, {\"test_dict\"}};\n",
     "src/unit/test_networking.c": "int test_networking(void) { return 0; }\n",
     "src/unit/test_dict.c": "int test_dict(void) { return 0; }\n",
 }
+# Valkey's unit tests on 8.0 to 9.0: the makefile above builds every C file of the directory.
+_BUILT_FROM_ABOVE = {**_LISTED, "src/Makefile": "ENGINE_TEST_FILES:=$(wildcard unit/*.c)\n"}
+# Valkey's Tcl tests from 8.0. The harness globs the directories it lists, through a variable, and
+# runs a helper or a support file only when a test calls it.
+_TCL_HARNESS = {
+    "tests/test_helper.tcl": (
+        "source tests/support/util.tcl\n"
+        "set test_dirs {\n    unit\n    unit/type\n    integration\n}\n"
+        "foreach test_dir $test_dirs {\n"
+        "    set files [glob -nocomplain $dir/tests/$test_dir/*.tcl]\n"
+        "}\n"
+        "set files [glob -nocomplain [file join [file normalize $spec] *.tcl]]\n"
+    ),
+    "tests/unit/acl.tcl": "test {ACL works} {}\n",
+    "tests/integration/aof.tcl": "test {AOF loads} {}\n",
+    "tests/helpers/bg_complex_data.tcl": "source tests/support/valkey.tcl\n",
+    "tests/helpers/gen_write_load.tcl": "source tests/support/valkey.tcl\n",
+    "tests/support/util.tcl": "proc wait_for_sync {} {}\n",
+    "tests/support/valkey.tcl": "proc valkey {} {}\n",
+}
+# Valkey's Tcl tests on 7.2: the harness names each test.
+_TCL_LIST = {
+    "tests/test_helper.tcl": "set ::all_tests {\n    unit/acl\n    unit/dump\n}\n",
+    "tests/unit/acl.tcl": "test {ACL works} {}\n",
+    "tests/unit/dump.tcl": "test {DUMP works} {}\n",
+}
+# valkey-search: CMake names each unit test file, and pytest finds the integration tests by itself.
+_SEARCH = {
+    "testing/CMakeLists.txt": (
+        "set(SRCS_ACL_TEST ${CMAKE_CURRENT_LIST_DIR}/acl_test.cc)\n"
+        "set(SRCS_QUERY_TEST ${CMAKE_CURRENT_LIST_DIR}/query_test.cc)\n"
+    ),
+    "testing/acl_test.cc": "TEST(ACL, Works) {}\n",
+    "testing/query_test.cc": "TEST(Query, Works) {}\n",
+    "integration/run.sh": '"${PYTHON_PATH}" -m pytest "${TEST_ARGS[@]}"\n',
+    "integration/test_cancel.py": "def test_cancel(): pass\n",
+    "integration/test_query.py": "def test_query(): pass\n",
+}
+# Another layout: a runner above the tests that spells their directory out.
+_SPELLED_OUT = {
+    "checks/run.sh": "python3 -m pytest checks/api/test_*.py\n",
+    "checks/api/test_login.py": "def test_login(): pass\n",
+}
 
 
 @pytest.mark.parametrize(
-    ("files", "patterns", "path", "expected"),
+    ("files", "path", "expected"),
     [
-        (_TAKEN_BY_PATTERN, None, "src/unit/test_ae.cpp", True),
-        # A word one test file shares with some other file is not a list of them.
-        ({**_TAKEN_BY_PATTERN, "typos.toml": "test_dict = \"test_dict\"\n"}, None, "src/unit/test_ae.cpp", True),
-        (_LISTED, None, "src/unit/test_ae.c", False),
-        # No test file of that kind beside it: nothing shows the branch runs one from there.
-        (_LISTED, None, "src/unit/test_ae.cpp", False),
-        (
-            {"integration/test_cancel.py": "def test_cancel(): pass\n", "integration/run.sh": "pytest .\n"},
-            SEARCH_TEST_PATTERNS, "integration/test_flush.py", True,
-        ),
-        (
-            {"testing/acl_test.cc": "TEST(ACL, Works) {}\n", "testing/CMakeLists.txt": "add_test(acl_test)\n"},
-            SEARCH_TEST_PATTERNS, "testing/query_test.cc", False,
-        ),
+        (_TAKEN_BY_PATTERN, "src/unit/test_ae.cpp", True),
+        (_BUILT_FROM_ABOVE, "src/unit/test_ae.c", True),
+        (_SPELLED_OUT, "checks/api/test_logout.py", True),
+        # The pattern is for another suffix, another name, another directory or one level only.
+        (_BUILT_FROM_ABOVE, "src/unit/test_ae.cpp", False),
+        (_SPELLED_OUT, "checks/api/logout_test.py", False),
+        (_SPELLED_OUT, "checks/cli/test_logout.py", False),
+        (_BUILT_FROM_ABOVE, "src/unit/fuzz/test_ae.c", False),
+        # Nothing takes the directory by pattern.
+        (_LISTED, "src/unit/test_ae.c", False),
+        (_TCL_LIST, "tests/unit/auth.tcl", False),
+        (_SEARCH, "testing/index_test.cc", False),
+        (_SEARCH, "integration/test_flush.py", False),
+        # Files nothing lists run only when called: no name beside them is no sign that they run.
+        (_TCL_HARNESS, "tests/helpers/bg_block_op.tcl", False),
+        (_TCL_HARNESS, "tests/support/cluster_util.tcl", False),
+        # The harness reaches these through a variable, which may hold any directory.
+        (_TCL_HARNESS, "tests/unit/auth.tcl", False),
+        (_TCL_HARNESS, "tests/integration/rdb.tcl", False),
+        (_TCL_HARNESS, "tests/instances.tcl", False),
+        # A pattern in a file that runs nothing.
+        ({**_LISTED, "src/unit/README.md": "A file matching src/unit/*.c holds tests.\n"}, "src/unit/test_ae.c", False),
+        ({**_LISTED, "CODEOWNERS": "src/unit/*.c @valkey-io/core\n"}, "src/unit/test_ae.c", False),
+        ({**_LISTED, "src/unit/.gitattributes": "*.c text eol=lf\n"}, "src/unit/test_ae.c", False),
+        # A star that is no pattern.
+        ({**_LISTED, "src/unit/test_help.c": "int first(void) { return *(state->data.c); }\n"}, "src/unit/test_ae.c", False),
     ],
-    ids=["by pattern", "by pattern, one name shared", "listed in a header", "no test beside it", "pytest", "cmake"],
+    ids=[
+        "valkey unit tests from 9.1", "valkey unit tests 8.0 to 9.0", "a runner that spells the directory out",
+        "another suffix", "another name", "another directory", "a directory below",
+        "a header names each test", "valkey tcl tests on 7.2", "valkey-search unit tests", "valkey-search pytest",
+        "valkey tcl helpers", "valkey tcl support", "valkey tcl unit tests", "valkey tcl integration tests",
+        "a pattern joined to a variable", "a readme", "the root's owners file", "a dotfile", "a pointer in C",
+    ],
 )
-def test_a_branch_runs_a_new_test_file_only_when_no_file_lists_the_ones_beside_it(
-    tmp_path: Path, files: dict[str, str], patterns, path: str, expected: bool,
+def test_a_branch_runs_a_new_test_file_only_where_a_build_or_harness_file_takes_its_directory_by_pattern(
+    tmp_path: Path, files: dict[str, str], path: str, expected: bool,
 ) -> None:
     repo = _branch(tmp_path / "repo", files)
 
-    assert found_by_pattern(str(repo), path, test_path_patterns=patterns) is expected
+    assert found_by_pattern(str(repo), path) is expected
 
 
 def test_a_missing_test_file_is_written_at_its_upstream_path_where_the_branch_takes_tests_by_pattern(
@@ -307,23 +369,38 @@ def test_a_missing_test_file_is_written_at_its_upstream_path_where_the_branch_ta
 
 
 def test_a_missing_test_file_of_another_layout_is_written_at_its_upstream_path(tmp_path: Path) -> None:
-    repo = _branch(tmp_path / "repo", {
-        "integration/test_cancel.py": "def test_cancel(): pass\n",
-        "integration/test_query.py": "def test_query(): pass\n",
-    })
+    repo = _branch(tmp_path / "repo", _SPELLED_OUT)
+    patterns = ("checks/api/test_*.py",)
 
     result = adapt_target_missing_tests_with_claude(
-        str(repo), _CANDIDATE, {"integration/test_flush.py": "def test_flush(): pass\n"},
-        language="c++", test_path_patterns=SEARCH_TEST_PATTERNS,
-        run_agent_func=_writes("integration/test_flush.py", "def test_flush(): pass\n"),
+        str(repo), _CANDIDATE, {"checks/api/test_logout.py": "def test_logout(): pass\n"},
+        language="python", test_path_patterns=patterns,
+        run_agent_func=_writes("checks/api/test_logout.py", "def test_logout(): pass\n"),
     )
 
-    assert result.adapted_paths == ["integration/test_flush.py"]
-    assert (repo / "integration/test_flush.py").read_text(encoding="utf-8") == "def test_flush(): pass\n"
+    assert result.adapted_paths == ["checks/api/test_logout.py"]
+    assert (repo / "checks/api/test_logout.py").read_text(encoding="utf-8") == "def test_logout(): pass\n"
+
+
+def test_a_missing_test_file_is_not_written_into_a_directory_nothing_is_seen_to_run(tmp_path: Path) -> None:
+    """Valkey's helper files have no list naming them and run only when a test calls one: a test
+    written there would never execute."""
+    repo = _branch(tmp_path / "repo", _TCL_HARNESS)
+    agent = _writes("tests/helpers/bg_block_op.tcl", "test {blocks} {}\n")
+
+    result = adapt_target_missing_tests_with_claude(
+        str(repo), _CANDIDATE, {"tests/helpers/bg_block_op.tcl": "test {blocks} {}\n"},
+        language="c", run_agent_func=agent,
+    )
+
+    assert result.fatal is True
+    assert "invalid generated test path(s): tests/helpers/bg_block_op.tcl" in result.summary
+    assert not (repo / "tests/helpers/bg_block_op.tcl").exists()
+    assert "Do not create new files." in agent.prompt
 
 
 def test_a_missing_test_file_is_not_written_where_the_branch_lists_its_tests(tmp_path: Path) -> None:
-    """A new file no list names would not run, and would look like a pass."""
+    """A new file the list does not name would not run, and would look like a pass."""
     repo = _branch(tmp_path / "repo", _LISTED)
     agent = _writes("src/unit/test_ae.c", "int test_ae(void) { return 0; }\n")
 

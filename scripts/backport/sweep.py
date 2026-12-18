@@ -761,7 +761,8 @@ def _prepare_branch(
                     )
 
             # A clean cherry-pick is kept as it is. One that needed adapting
-            # may fix a fault this branch never had, and its own tests say so.
+            # may fix a fault this branch never had. Its own tests can hint at
+            # that and cannot prove it, so the pick stays and its line says so.
             if candidate_result.conflicting_files or candidate_result.resolved_by_ai:
                 if passes_without_source_change(
                     tmpdir,
@@ -772,23 +773,15 @@ def _prepare_branch(
                     test_path_patterns=test_path_patterns,
                     run_git=_run_git,
                 ):
-                    _run_git(tmpdir, "reset", "--hard", pre_candidate_head)
-                    candidate_result.outcome = "skipped-existing"
-                    candidate_result.detail = DETAIL_TESTS_PASS_WITHOUT_CHANGE
-                    candidate_result.skip_reason = (
-                        "Its tests pass on this branch without its source change, so "
-                        "the branch does not show the fault it fixes. To take it "
-                        "anyway, cherry-pick it onto this branch by hand."
+                    candidate_result.detail = "; ".join(
+                        part for part in (candidate_result.detail, DETAIL_TESTS_PASS_WITHOUT_CHANGE) if part
                     )
-                    candidate_result.resolved_commit_sha = None
-                    logger.warning(
-                        "BACKPORT NOT APPLIED: PR #%d | %s | its tests pass on %s "
-                        "without its source change; removed candidate and continuing",
+                    logger.info(
+                        "PR #%d: the tests it adds passed on %s without its source "
+                        "change; it is kept, and its line in the description says so",
                         candidate.source_pr_number,
-                        compact_log_value(candidate.source_pr_title),
                         target_branch,
                     )
-                    continue
                 _note_prerequisites(candidate_result, tmpdir, source_sha, test_path_patterns, on_board)
             logger.info(
                 "BACKPORT ACCEPTED: PR #%d | %s | target=%s",
@@ -1319,11 +1312,9 @@ _OUTCOME_WORDS = {
 
 
 def _outcome_word(item: CandidateResult) -> str:
-    """The summary's word for ``item``: a change reverted or left out is not "already on the branch"."""
+    """The summary's word for ``item``: a reverted change is not "already on the branch"."""
     if item.outcome == "skipped-existing" and item.detail == DETAIL_REVERTED_ON_SWEEP_BRANCH:
         return "reverted on the branch"
-    if item.outcome == "skipped-existing" and item.detail == DETAIL_TESTS_PASS_WITHOUT_CHANGE:
-        return "whose tests pass without it"
     return _OUTCOME_WORDS.get(item.outcome, item.outcome)
 
 

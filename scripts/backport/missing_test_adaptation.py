@@ -7,14 +7,16 @@ import fnmatch
 import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
 from scripts.ai.runtime import AgentRunResult, run_agent
+from scripts.backport.eligibility_evidence import DOC_PATTERNS
 from scripts.backport.git_commands import (
     index_stage_exists,
     read_index_stage,
@@ -103,48 +105,70 @@ def build_missing_test_context(
     return "Full upstream test content for a new missing test file:\n" + source_content
 
 
+# ``$name``, ``${name}`` or ``$(name)``: a variable in make, shell, Tcl and CMake alike.
+_VARIABLE_RE = re.compile(r"\$(?:\w|\{\w+\}|\(\w+\))")
+# What a file pattern in a build or harness file ends at.
+_PATTERN_END_RE = re.compile(r"""[\s"'()\[\]{},;:=]+""")
+
+
 def found_by_pattern(
     repo_dir: str,
     path: str,
     *,
-    test_path_patterns: tuple[str, ...] | list[str] | None = None,
     run_process: RunProcess = subprocess.run,
 ) -> bool:
-    """Whether the branch would run a new test file at ``path`` with no list naming it.
+    """Whether a tracked build or harness file takes every file like ``path`` from its directory by pattern.
 
-    The test files already beside it, of the same suffix, show how the branch
-    finds its tests. A build that lists them has a tracked file naming most of
-    them; one that takes them by pattern has none. A new file where tests are
-    listed would not run, and would look like a pass. With no test file
-    beside it, nothing shows the branch runs tests from there.
+    Only on positive evidence: a file in that directory or in one above it
+    holds a wildcard pattern that spells the directory out, from the file's
+    own directory or from the root, and matches ``path``. ``$(wildcard
+    *.cpp)`` in the directory's makefile is one, ``tests/unit/*.tcl`` in a
+    runner above it another. That no file names the files already there
+    shows nothing: helper files are named nowhere and run only when called,
+    and a test written beside them would never execute.
+
+    A pattern on a line with a variable does not count, since the variable
+    may hold the directory. Nor does one in a documentation file or a
+    dotfile, which run nothing, or in a file at the root, where most
+    patterns say who owns or ignores a path. A harness that reaches its
+    tests through a variable is therefore not seen to run them.
     """
-    beside = {
-        existing
-        for existing in list_existing_test_paths(
-            repo_dir, limit=None, test_path_patterns=test_path_patterns, run_process=run_process,
-        )
-        if existing != path
-        and Path(existing).parent == Path(path).parent
-        and Path(existing).suffix == Path(path).suffix
-    }
-    if not beside:
+    target = PurePosixPath(path)
+    above = [parent.as_posix() for parent in target.parents if parent.as_posix() != "."]
+    if not target.suffix or not above:
         return False
-    names = {Path(existing).stem for existing in beside}
     result = run_process(
-        ["git", "grep", "-I", "-w", "-F", "-o", *(arg for name in sorted(names) for arg in ("-e", name)), "--"],
+        [
+            "git", "grep", "-I", "-E", "-e", r"\*[^/[:space:]]*" + re.escape(target.suffix),
+            "--", *(f":(glob){directory}/*" for directory in above),
+        ],
         cwd=repo_dir,
         capture_output=True,
         text=True,
         errors="replace",
     )
-    if result.returncode not in (0, 1):
+    if result.returncode != 0:
         return False
-    named_in: dict[str, set[str]] = {}
     for line in result.stdout.splitlines():
-        holder, _, name = line.rpartition(":")
-        if holder not in beside:
-            named_in.setdefault(holder, set()).add(name)
-    return all(2 * len(found) <= len(names) for found in named_in.values())
+        holder, _, text = line.partition(":")
+        name = PurePosixPath(holder).name
+        if (
+            name.startswith(".")
+            or any(fnmatch.fnmatch(holder, pattern) for pattern in DOC_PATTERNS)
+            or _VARIABLE_RE.search(text)
+        ):
+            continue
+        for pattern in _PATTERN_END_RE.split(text):
+            # A lone ``*`` is what C calls a pointer.
+            if "*" not in pattern or not pattern.endswith(target.suffix):
+                continue
+            for base in (PurePosixPath(holder).parent, PurePosixPath()):
+                wanted = (base / pattern).parts
+                if len(wanted) == len(target.parts) and all(
+                    fnmatch.fnmatchcase(part, want) for part, want in zip(target.parts, wanted)
+                ):
+                    return True
+    return False
 
 
 def adapt_target_missing_tests_with_claude(
@@ -166,7 +190,7 @@ def adapt_target_missing_tests_with_claude(
         path
         for path in set(missing_test_sources) - set(excluded_test_paths)
         if is_test_path(path, test_path_patterns)
-        and found_by_pattern(repo_dir, path, test_path_patterns=test_path_patterns, run_process=run_process)
+        and found_by_pattern(repo_dir, path, run_process=run_process)
     }
     existing_test_paths = set(
         list_existing_test_paths(

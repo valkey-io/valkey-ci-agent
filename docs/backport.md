@@ -125,22 +125,24 @@ more is asked of it. One that needed a conflict resolved, its tests adapted
 or a repair is asked two more things, because that is where a release branch
 is given a fix it did not need, or a test rewritten for it.
 
-First, does the branch have the fault? When the backport changes tests the
-branch already runs, the agent takes the rest of the change out again and
-runs those tests once more. Files beside the tests stay, such as a list of
-them or a generated header, since they decide whether the test runs at all.
-If the tests pass without the fix, the branch shows no fault for it to
-remove: the backport is left out and listed under "Skipped" with that
-reason. Nothing is remembered, so the next sweep asks again, and a
-maintainer who wants it anyway cherry-picks it onto the sweep branch by
-hand. The answer is only as good as the test. A test that mostly passes
-without the fix, or that fails only on another platform, gets a needed fix
-left out, which is one reason a clean cherry-pick is never asked. The tests
-are run only when some validation command is theirs alone: one tied to their
-paths in `repos.yml`, or one the `valkey-core` profile adds for a changed
-test. A repository with a single build command for everything has none, and
-its backports are not asked. A backport that adds a test file is not asked
-either, since the branch may not run a new file.
+First, does the branch have the fault? When the backport adds tests, the
+agent takes the rest of the change out again and runs those tests once more.
+Files beside the tests stay, such as a list of them or a generated header,
+since they may decide whether a test runs. If the run shows every test the
+backport adds running and passing without the fix, the backport's line in
+the PR description says so and asks the reviewer to check that the branch
+needs it. The backport stays in the sweep either way: one passing run is a
+hint, not proof, because a test can pass most of the time without its fix,
+or fail only on another platform. Dropping it is the reviewer's decision.
+
+The agent says this only when it saw the tests run. Commands that pass prove
+nothing by themselves: a test that a build list outside its directory
+enables is not run once that list has gone back with the rest of the change.
+So the agent looks in the run's output for the result line of each added
+test, as Valkey's Tcl and unit test runners print them. Where no such line
+can name the backport's tests, as in a repository whose runner prints
+results another way, or where no validation command is the tests' own,
+nothing is run and nothing is said.
 
 Second, what would have let it apply? The agent reads that from history,
 without Claude, and adds it to the backport's line in the PR description:
@@ -159,14 +161,18 @@ is known by its pull request and its card, so a maintainer adds the named one
 to the board if it belongs on the branch.
 
 A backport can also change a test file the branch does not have. Claude then
-ports the tests it changes. Where the branch runs every test file it finds
-in that directory, they go into a new file at the upstream path, with only
-those tests, so that the next backport of that file applies. The agent takes
-a directory's tests to be found by pattern when no tracked file names most
-of the test files already there. A branch that lists its tests, in a
-makefile or a generated header, would not run a new file, so there the tests
-go into an existing one, as they do when validation finds the branch cannot
-run the new file after all.
+ports the tests it changes. They go into a new file at the upstream path,
+with only those tests, when the branch is seen to run every file of that
+directory: a tracked build or harness file in the directory, or in one above
+it, holds a wildcard pattern that spells the directory out and matches the
+file, as `$(wildcard *.cpp)` does in the makefile of Valkey's unit tests.
+The next backport of that file then applies. Without such a pattern the
+tests go into an existing file, as before. That no file names the tests
+already in a directory is not taken as a sign that they are found by
+pattern: Valkey's test helpers are named nowhere and run only when a test
+calls them. A pattern on a line with a variable is not read either, so the
+Tcl tests, which Valkey's harness globs through one, still go into existing
+files, as do valkey-search's.
 
 ## When a backport fails its checks
 

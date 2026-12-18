@@ -13,6 +13,8 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Callable, Iterable, Union
 
+from scripts.agent_fix.engine import added_tests
+from scripts.agent_fix.verification import ran_tests
 from scripts.ai.claude_code import assisted_by
 from scripts.ai.runtime import run_agent
 from scripts.backport.git_commands import (
@@ -302,20 +304,24 @@ def passes_without_source_change(
     test_path_patterns: tuple[str, ...] | list[str] | None = None,
     run_git: RunGit = run_git_default,
 ) -> bool:
-    """Whether the tests a candidate changes pass on the branch without the rest of its change.
+    """Whether a run shows the tests a candidate adds passing on the branch without the rest of its change.
 
-    A fix can be picked onto a branch that never had the fault. Its own tests
-    say so: every file it changes outside the tests' directories goes back to
-    ``base_ref``, and the commands those tests select run once more. A pass
-    means the branch shows no fault for the fix to remove. Files beside the
-    tests stay, since a list of tests or a generated header there decides
-    whether the changed test runs at all.
+    A fix can be picked onto a branch that never had the fault, and its own
+    tests are the place to look: every file it changes outside the tests'
+    directories goes back to ``base_ref``, and the commands those tests
+    select run once more. Files beside the tests stay, since a list of tests
+    or a generated header there may decide whether a test runs.
 
-    Nothing is run, and nothing concluded, when no command is selected by the
-    tests alone, because the base commands passing says nothing about one
-    test, or when the candidate adds a test file, which a branch may run only
-    once a file outside the tests names it. The worktree is put back to the
-    candidate before returning.
+    The commands passing is not the answer. A test that a file outside its
+    directory enables does not run once that file has gone back, and the
+    commands pass without it. So the answer is yes only when the run's own
+    result lines show every test the candidate adds finishing, read as the
+    fix engine reads them (``added_tests``, ``ran_tests``). Where they name
+    no test the candidate adds, or no command is selected by the tests
+    alone, nothing is run and the answer is no. A yes is one run's: a test
+    that fails only some of the time passes this way too.
+
+    The worktree is put back to the candidate before returning.
     """
     status = git_output(repo_dir, "diff", "--no-renames", "--name-status", "-z", base_ref, "HEAD").split("\0")
     changed = dict(zip(status[1::2], status[::2]))
@@ -327,7 +333,12 @@ def passes_without_source_change(
         path for path in changed
         if not is_test_path(path, test_path_patterns) and Path(path).parent not in test_dirs
     )
-    if not tests or not source or any(changed[path] == "A" for path in tests):
+    if not tests or not source:
+        return False
+    added = added_tests(
+        git_output(repo_dir, "diff", "--no-ext-diff", "--no-renames", base_ref, "HEAD", "--", *tests), limit=None,
+    )
+    if not added:
         return False
 
     def select(paths: tuple[str, ...]) -> list[str]:
@@ -343,16 +354,21 @@ def passes_without_source_change(
         "Running %d changed test file(s) without the %d other file(s) the candidate changes",
         len(tests), len(source),
     )
+    log_path = create_validation_log_path()
     try:
-        added = [path for path in source if changed[path] == "A"]
-        if added:
-            run_git(repo_dir, "rm", "-q", "-f", "--", *added)
-        if len(added) < len(source):
+        new = [path for path in source if changed[path] == "A"]
+        if new:
+            run_git(repo_dir, "rm", "-q", "-f", "--", *new)
+        if len(new) < len(source):
             run_git(repo_dir, "checkout", base_ref, "--", *(path for path in source if changed[path] != "A"))
-        ok, _output = run_test_commands(repo_dir, commands)
+        ok, _output = run_test_commands(repo_dir, commands, log_path=log_path)
+        ran = ok and ran_tests(_read_text_file(Path(log_path)), added)
     finally:
         run_git(repo_dir, "reset", "--hard", "HEAD")
-    return ok
+        remove_validation_log_path(log_path)
+    if ok and not ran:
+        logger.info("The commands passed without running every test the candidate adds, which shows nothing")
+    return ran
 
 
 def repair_validation_failure_with_claude(

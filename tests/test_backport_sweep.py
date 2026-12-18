@@ -2149,8 +2149,8 @@ def _green_only_process_branch(
     Tests supply how each candidate applies (apply_fn) and how the branch
     validates after each kept cherry-pick (validate_fn). Returns
     (result, pushed, upserts, reset_count, reset_refs). Unless a test says
-    otherwise (without_source, prerequisites), an adapted pick's tests fail
-    without it and it leans on nothing the branch lacks.
+    otherwise (without_source, prerequisites), an adapted pick's tests are not
+    seen to pass without it and it leans on nothing the branch lacks.
     """
     _mock_phase_boundary(monkeypatch)
     if plan_error_for:
@@ -2487,8 +2487,12 @@ def _adapted(_repo_dir, candidate, *_args, **_kwargs):
     )
 
 
-def test_process_branch_leaves_out_an_adapted_pick_whose_tests_pass_without_its_source_change(monkeypatch):
-    """Valkey's pull request 5864: a fix was resolved onto 8.0 although its new test passed on unpatched 8.0."""
+def test_process_branch_keeps_an_adapted_pick_whose_tests_pass_without_its_source_change_and_says_so(monkeypatch):
+    """Valkey's pull request 5864: a fix was resolved onto 8.0 although its new test passed on unpatched 8.0.
+
+    One passing run does not show the branch has no fault, so the pick is never left out for it:
+    its line says what was seen, and whether to drop it is the reviewer's to decide.
+    """
     asked: list[tuple[str, list[str]]] = []
 
     def without_source(_repo_dir, base_ref, test_commands, _validation_rules, **_kwargs):
@@ -2496,7 +2500,7 @@ def test_process_branch_leaves_out_an_adapted_pick_whose_tests_pass_without_its_
         # The first pick's tests pass without it. The second's fail: the branch has that fault.
         return len(asked) == 1
 
-    result, pushed, upserts, resets, reset_refs = _green_only_process_branch(
+    result, pushed, upserts, resets, _reset_refs = _green_only_process_branch(
         monkeypatch,
         candidates=[_candidate(5803), _candidate(4792)],
         apply_fn=_adapted,
@@ -2505,19 +2509,23 @@ def test_process_branch_leaves_out_an_adapted_pick_whose_tests_pass_without_its_
         without_source=without_source,
     )
 
-    left_out, kept = result.results
+    flagged, plain = result.results
     assert asked == [("pre-candidate-head", ["make"]), ("pre-candidate-head", ["make"])]
-    assert left_out.outcome == "skipped-existing"
-    assert left_out.detail == DETAIL_TESTS_PASS_WITHOUT_CHANGE
-    assert left_out.skip_reason.startswith("Its tests pass on this branch without its source change")
-    assert left_out.resolved_commit_sha is None
-    assert resets == 1 and reset_refs == ["pre-candidate-head"]
-    assert kept.outcome == "applied"
+    assert [item.outcome for item in result.results] == ["applied", "applied"]
+    assert resets == 0
+    assert flagged.detail == f"{DETAIL_RESOLVED_BY_AI}; {DETAIL_TESTS_PASS_WITHOUT_CHANGE}"
+    assert DETAIL_TESTS_PASS_WITHOUT_CHANGE == (
+        "the tests it adds passed on this branch without its source change, in one run: "
+        "check that the branch needs it"
+    )
+    assert plain.detail == DETAIL_RESOLVED_BY_AI
     assert pushed and len(upserts) == 1
-    # It is listed where the sweep lists what it skipped, with the reason.
-    skipped = build_pr_body(result).split("## Skipped", 1)[1]
-    assert "| #5803 |" in skipped and "Its tests pass on this branch without its source change" in skipped
-    assert "#4792" not in skipped
+    # Both are in the sweep, and the reviewer reads the note on the one line.
+    body = build_pr_body(result)
+    assert "## Skipped" not in body
+    applied = body.split("## Applied", 1)[1]
+    assert f"| #5803 | PR 5803 | {DETAIL_RESOLVED_BY_AI}; {DETAIL_TESTS_PASS_WITHOUT_CHANGE} |" in applied
+    assert f"| #4792 | PR 4792 | {DETAIL_RESOLVED_BY_AI} |" in applied
 
 
 def test_process_branch_asks_a_pick_repaired_in_validation_but_never_a_clean_one(monkeypatch):
@@ -4505,21 +4513,6 @@ def test_sweep_outcome_counts_reverted_changes_apart_from_those_on_the_branch():
     assert level == logging.INFO
     assert text == ("Backport sweep of 8.1: 4 candidate(s), 1 applied, 1 already on the branch, "
                     "2 reverted on the branch; PR https://example.test/pull/9")
-
-
-def test_sweep_outcome_counts_a_pick_whose_tests_pass_without_it_apart_from_those_on_the_branch():
-    result = BranchSweepResult(
-        target_branch="8.0", candidates_found=2,
-        pr_url="https://example.test/pull/9",
-        results=[
-            CandidateResult(1, "new", "applied"),
-            CandidateResult(2, "no fault here", "skipped-existing", DETAIL_TESTS_PASS_WITHOUT_CHANGE),
-        ],
-    )
-    level, text = backport_sweep.sweep_outcome(result)
-    assert level == logging.INFO
-    assert text == ("Backport sweep of 8.0: 2 candidate(s), 1 applied, 1 whose tests pass without it; "
-                    "PR https://example.test/pull/9")
 
 
 def test_the_sweep_pr_names_its_open_ci_sweep_pr_even_without_a_plan(monkeypatch, tmp_path):
