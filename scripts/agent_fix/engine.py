@@ -1427,21 +1427,20 @@ def _verify_product_change(
     if failed:
         return f"The tests your patch adds or changes have to pass with it. {failed}"
     with _taken_out(repo_dir, build_approved_patch(repo_dir, product, strict=True)):
-        # To the end, not to the first failure: which test fails every run is what is asked.
-        own, runs = _runs_before(to_the_end(own, repo_dir), repo_dir, run_test, deadline)
+        # To the end, not to the first failure: which test fails every run is what is asked. The
+        # rule that picks the command is the one that counts its runs (:func:`_failed_on`).
+        own, runs = _runs_before(
+            to_the_end(own, repo_dir), repo_dir, run_test, deadline, shows=lambda plan, run: _failed_on(plan.tests, run),
+        )
     command, first = own.quoted(1), runs[0]
-    # A run counts for a test by that test's own result, or an exception while it ran. Not by a
-    # crash alone, as a labelled issue's evidence does: here the tree without the product change
-    # may simply not start, and that is no test failing.
     failing = [
-        test for test in own.tests
-        if len(runs) == EVIDENCE_RUNS and all(shows_failure_of(run.report, (test,), attributed=True) for run in runs)
+        test for test in own.tests if len(runs) == EVIDENCE_RUNS and all(_failed_on((test,), run) for run in runs)
     ]
     if not failing:
         output = "" if first.passed else f"\n\nIts output:\n{first.output}"
         if first.passed:
             seen = f"without it, `{command}` passes"
-        elif any(shows_failure_of(run.report, own.tests, attributed=True) for run in runs):
+        elif any(_failed_on(own.tests, run) for run in runs):
             seen = f"without it, no test failed every one of {EVIDENCE_RUNS} runs of `{command}`"
         elif first.crashed:
             return _CRASHED_WITHOUT_PRODUCT_CHANGE.format(paths=paths, command=command) + output
@@ -1472,19 +1471,23 @@ EVIDENCE_RUNS = 3
 
 def _runs_before(
     plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float,
+    *, shows: Callable[[VerifyPlan, TestRun], bool] | None = None,
 ) -> tuple[VerifyPlan, list[TestRun]]:
     """Run ``plan``'s tests on code that should fail them: the plan that reached them, and its runs.
 
     A plan that cannot run a test alone is followed by its fallbacks, as a
     fix's verification is. One run when it does not show the tests failing,
-    else ``EVIDENCE_RUNS``.
+    else ``EVIDENCE_RUNS``. ``shows`` is whether a run shows them failing:
+    by default :func:`_shows_failure`, a labelled issue's reading.
     """
+    if shows is None:
+        shows = _shows_failure
     while True:
         first = _run(run_test, repo_dir, plan.command(1), deadline)
-        if _shows_failure(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
+        if shows(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
             break
         plan = plan.fallback
-    if not _shows_failure(plan, first):
+    if not shows(plan, first):
         return plan, [first]
     return plan, [first, *(_run(run_test, repo_dir, plan.command(1), deadline) for _ in range(EVIDENCE_RUNS - 1))]
 
@@ -1497,6 +1500,17 @@ def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
     (:func:`scripts.agent_fix.change._runners`), and one with the change in the tree is the change's.
     """
     return not run.passed and (plan.failed(run) or run.crashed)
+
+
+def _failed_on(tests: tuple[FailedTest, ...], run: TestRun) -> bool:
+    """Whether ``run`` failed, and its output puts the failure on one of ``tests``.
+
+    By the test's own result line, or an exception whose stack names it. For
+    a run without a fix's product change, where a crash alone is no
+    test failing (the tree may simply not start), and a run that passed
+    shows none, whatever lines a retry left in its output.
+    """
+    return not run.passed and shows_failure_of(run.report, tests, attributed=True)
 
 
 def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
@@ -1718,7 +1732,10 @@ def _without_fix(
     result = unfixed[command]
     if result.timed_out:
         return f"Without the fix, the same {loops} loop(s) did not finish in the time for them, so nothing was compared."
-    counts = [(test, *loop_counts(result.report, test, loops)) for test in plan.tests if not test.whole_file]
+    # A run that passed failed no loop, whatever lines a retry left in its output.
+    counts = [] if result.passed else [
+        (test, *loop_counts(result.report, test, loops)) for test in plan.tests if not test.whole_file
+    ]
     if any(failed for _test, failed, _ran in counts):
         return "Without the fix, " + " and ".join(
             f"{f'`{test.name}`' if len(counts) > 1 else 'the test'} failed {failed} of {ran} loop(s)"

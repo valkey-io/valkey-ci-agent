@@ -1171,6 +1171,42 @@ def test_a_crash_in_one_run_does_not_stand_for_the_test_failing_in_it(tmp_path):
     assert checks == [] and "no test failed every one of 3 runs" in feedback
 
 
+def test_a_filtered_command_that_crashed_before_any_test_ran_falls_back_to_the_tests_whole_file(tmp_path, monkeypatch):
+    """A crash with no result says nothing about the test, so the next plan is tried, as for a run that cannot reach it."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    seen, checks = [], []
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+
+    def run(repo_dir, command, _timeout):
+        name = command.split(" && ")[-1].split()[0]
+        if (Path(repo_dir) / "value.txt").read_text() == "right\n":
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        seen.append(name)
+        return crashed if name in ("only", "isolated") else TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, checks, None,
+    )
+
+    assert seen == ["only", "isolated", "whole", "whole", "whole"]
+    assert feedback == ""
+    assert checks == [
+        "The failing test, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
+    ]
+
+
+def test_a_run_that_passed_counts_for_nothing_whatever_its_output_holds(tmp_path):
+    """A wrapper that retries the tests exits 0 with the failed attempt's lines still in its output."""
+    failed = TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+    retried = TestRun(True, "", "[err]: t in tests/unit/a.tcl\n[ok]: t (1 ms)")
+
+    feedback, checks = _without_product_change(tmp_path, [failed, retried, retried])
+
+    assert checks == [] and "no test failed every one of 3 runs" in feedback
+
+
 def test_a_failing_test_the_patch_also_changes_is_reported_as_changed(tmp_path):
     """The report says whose test told the fix: the failing test as it was, or one the patch touched."""
     source, _ = _source_repo(tmp_path)
@@ -2331,6 +2367,12 @@ def test_the_run_without_the_fix_takes_the_loops_that_fit_and_leaves_the_review_
     # A server that cannot start, or a build that breaks, is not the test failing.
     (False, TestRun(False, "", "[exception]: Executing test client: couldn't open socket"),
      "Without the fix, the same command could not run the failing test, so nothing was compared."),
+    # Nor is a crash before any test gave a result.
+    (False, TestRun(False, "crashed by signal: 11", "", crashed=True),
+     "Without the fix, the same command could not run the failing test, so nothing was compared."),
+    # A run that passed counts no failure, whatever lines a retry left in its output.
+    (False, TestRun(True, "", "[err]: t in tests/unit/a.tcl\n" + "[ok]: t (1 ms)\n" * 39),
+     "Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works."),
 ])
 def test_a_run_without_the_fix_that_counts_no_loops_says_what_it_shows(tmp_path, valgrind, result, said):
     repo, candidate = _fixed_checkout(tmp_path)

@@ -241,8 +241,11 @@ flaky test cannot show that a change to the server is the fix. The tests the
 patch adds or changes, and the failing test, are run once with the whole
 patch, where they have to pass, and then three times with only its product
 change taken out. One of them has to fail all three of those runs, on its own
-assertion. A run that crashes before any test gives a result does not count,
-since without the change the code may simply not start. A failing test that
+assertion. A run counts only when the command failed and its output puts the
+failure on that test. A run that passed counts for nothing, whatever its output
+holds, and a run that crashes before any test gives a result does not count,
+since without the change the code may simply not start: the next command is
+tried, as for one that cannot reach the test. A failing test that
 fails every run without the change is that test already. When none does, the patch goes back to Claude, which is told to
 add a test that reaches the defect on purpose, since the failing test only
 meets it by chance, or to fix the test if the fault is there. The report says
