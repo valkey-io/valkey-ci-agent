@@ -650,6 +650,19 @@ def test_a_detector_issues_pr_is_titled_by_what_the_change_does():
     assert publish_mod._draft_title(task, None) == "Fix unit tests"
 
 
+def test_a_detector_issues_pr_opens_with_the_agents_two_paragraphs():
+    """valkey 6018: the description, the squash commit's message, opened with the failed job and its run."""
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    summary = "The test reads the replica before it has synced.\n\nThis waits for the sync."
+
+    body = publish_mod._draft_body(task, replace(_candidate(), summary=summary))
+
+    assert body.startswith(f"{summary}\n\nFixes #9\n\n## AI generated details\n\n`unit tests` failed in a ")
+    # An upstream commit has its own message, and a patch with no summary has nothing to open with.
+    for other in (_candidate(), replace(_candidate(CandidateAction.PORT), summary="Ported it.")):
+        assert publish_mod._draft_body(task, other).startswith("Fixes #9\n\n`unit tests` failed in a ")
+
+
 def test_a_daily_draft_closes_its_issue():
     from scripts.agent_fix.models import Failure, FixPolicy, FixTarget, FixTask, TargetKind
     from scripts.common.valkey_ci import Source
@@ -1076,6 +1089,15 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     assert "- It replies with an error." in body and "- Before any change, it failed 3 of 3 runs." in body
     assert body.endswith(f"{SIGN_BEFORE_MERGE}\n\n{assisted_by()}") and "sign-off" not in body
     assert "Written by the CI agent for #9, which a committer labelled for it." in body
+
+
+def test_a_labelled_issues_pr_body_holds_the_whole_summary() -> None:
+    wrong = " ".join(["The redirection is refused for a client of another user."] * 14)
+
+    body = publish_mod._draft_body(_request_task(), replace(_candidate(), summary=f"{wrong}\n\nThis patch refuses it."))
+
+    # Both paragraphs, then the line that closes the issue.
+    assert len(wrong) > 500 and body.startswith(f"{wrong}\n\nThis patch refuses it.\n\nFixes #9\n\n## AI generated details\n")
 
 
 def test_the_footer_says_the_bot_itself_labelled_an_issue_it_published_from_a_report() -> None:
