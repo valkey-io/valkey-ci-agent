@@ -588,6 +588,71 @@ def test_a_crash_reports_test_may_crash_and_a_refusal_carries_its_questions(tmp_
     assert candidate.questions == ("What does GET reply for a missing key?",)
 
 
+_WROTE_A_TEST = {
+    "action": "test", "kind": "bug", "summary": "Wrote the test.",
+    "failing_tests": [{"file": "tests/unit/tracking.tcl", "name": "a redirect to another user's client is refused"}],
+    "changed_paths": ["tests/unit/tracking.tcl"],
+}
+
+
+@pytest.mark.parametrize("ends", [
+    # valkey 6026: the issue's own proposed fix refused a redirect that works today, and no committer had said so.
+    "CLIENT TRACKING REDIRECT to a client of another user is accepted today and would be refused.",
+    # Another shape of the same: a default nobody decided to change.
+    "A server started without `maxclients` accepts 10000 clients today and would accept 1000.",
+])
+def test_a_test_whose_fix_ends_a_use_that_works_and_nobody_decided_is_a_question_and_no_test(
+    tmp_path, monkeypatch, ends,
+) -> None:
+    seen = _capture(monkeypatch, {**_WROTE_A_TEST, "ends": ends, "decided": ""})
+
+    candidate = agent_mod.write_failing_test(_issue_task(), str(tmp_path))
+
+    # The session is asked before it writes the test, and code holds it to its own answer.
+    assert "Then, before you write the test, say what else the fix would end" in seen["prompt"]
+    assert "a fix the issue proposes is one candidate, not a\ndecision" in seen["prompt"]
+    assert '"ends": ' in seen["prompt"] and '"decided": ' in seen["prompt"]
+    assert candidate.action is CandidateAction.REFUSE
+    assert candidate.summary == "The fix would end a use that works today, and nothing a committer wrote decides that it ends."
+    assert candidate.questions == (f"Does this have to keep working? {ends}",)
+
+
+@pytest.mark.parametrize("stated", [
+    # A plain bug fix: the only behaviour that changes is the bug.
+    {},
+    {"ends": "", "decided": ""},
+    # A use the fix ends, which the repository's own documentation already says must not work.
+    {"ends": "SET with a negative EX is accepted today.", "decided": "docs/commands/set.md: the expiry is positive."},
+    # One a committer decided on the issue.
+    {"ends": "GET of a missing key replies nil today.", "decided": "alice's comment: reply with -ERR no such key."},
+])
+def test_a_fix_that_ends_only_the_bug_or_what_a_committer_decided_gets_its_test(tmp_path, monkeypatch, stated) -> None:
+    _capture(monkeypatch, {**_WROTE_A_TEST, **stated})
+
+    candidate = agent_mod.write_failing_test(_issue_task(), str(tmp_path))
+
+    assert candidate.action is CandidateAction.PATCH and not candidate.questions
+    assert candidate.failing_tests == (FailedTest("a redirect to another user's client is refused", "tests/unit/tracking.tcl"),)
+
+
+def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> None:
+    """All six of valkey's pull requests 6026 to 6059 came from reports the bot published and labelled itself."""
+    seen = _capture(monkeypatch, {"action": "refuse", "summary": "Not settled.", "questions": ["Which redirects stay?"]})
+
+    refusal = agent_mod.write_failing_test(_issue_task(), str(tmp_path))
+    labelled = seen["prompt"]
+    agent_mod.write_failing_test(_issue_task(promoted=True), str(tmp_path))
+    promoted = seen["prompt"]
+
+    # The session's own refusal is its answer as it gave it.
+    assert refusal.summary == "Not settled." and refusal.questions == ("Which redirects stay?",)
+    assert "A committer labelled the issue, and so asked for what it reports as wrong" in labelled
+    assert "the label is the bot's own" not in labelled
+    assert "Here the label is the bot's own: it published the issue from a report made\nin private" in promoted
+    assert "What the issue reports as wrong is\na use to name like any other." in promoted
+    assert "A committer labelled the issue" not in promoted
+
+
 def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
     """valkey 6026: the summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
     paragraph = " ".join(["The redirection is refused for a client of another user."] * 14)

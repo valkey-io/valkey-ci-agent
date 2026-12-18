@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scripts.agent_fix import agent as agent_mod
 from scripts.agent_fix import change as change_mod
 from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix.agent import AgentTimeout
@@ -227,6 +229,44 @@ def test_a_feature_the_issue_does_not_settle_is_refused_with_its_questions(tmp_p
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
     assert candidate.questions == ("What does the command reply for a missing key?",)
+
+
+def _session_writing_the_test(monkeypatch, **stated):
+    """The real test-writing step, with a session that writes the issue's test and says what its fix would end."""
+
+    def run_agent(_profile, _prompt, *, cwd, **_kwargs):
+        target = Path(cwd) / _TEST_FILE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f'test "{_TEST_NAME}" {{\n    assert_equal right [value]\n}}\n', encoding="utf-8")
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+            "action": "test", "kind": "bug", "summary": "Wrote the test.", "changed_paths": [_TEST_FILE],
+            "failing_tests": [{"file": _TEST_FILE, "name": _TEST_NAME}], **stated,
+        }))
+
+    monkeypatch.setattr(agent_mod, "run_agent", run_agent)
+    return agent_mod.write_failing_test
+
+
+def test_a_fix_that_would_end_a_use_nobody_decided_is_one_question_and_no_change(tmp_path, monkeypatch):
+    """valkey 6026: the test fixed in place a rule the issue proposed, that a redirect which works today is refused."""
+    writer = _session_writing_the_test(monkeypatch, ends="A redirect to another user's client works today.", decided="")
+    author = _value_agent("right")
+
+    candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=author)
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.patch and not candidate.changed_paths
+    assert candidate.questions == ("Does this have to keep working? A redirect to another user's client works today.",)
+    # The test was never run as evidence, and no change was made from it.
+    assert author.feedback == []
+
+
+def test_a_plain_bug_fix_whose_only_behaviour_change_is_the_bug_still_gets_its_change(tmp_path, monkeypatch):
+    writer = _session_writing_the_test(monkeypatch, ends="", decided="")
+
+    candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=writer)
+
+    assert candidate.action is CandidateAction.PATCH and candidate.changed_paths == (_TEST_FILE, "value.txt")
+    assert not candidate.questions
 
 
 def test_a_crash_nobody_reported_stops_the_run_and_publishes_nothing(tmp_path, monkeypatch, caplog):

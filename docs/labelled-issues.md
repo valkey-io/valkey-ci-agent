@@ -120,6 +120,19 @@ writes down acceptance criteria, from the issue and the committers' comments
 alone. If it would have to guess a reply, an error, a default or a limit, it
 stops there, and the bot posts the questions a committer has to answer.
 
+Before it writes the test, Claude also says what else the fix would end: a
+use that works today and would fail, or reply differently, once the test
+passes. Ending one is a committer's decision, and a fix the issue proposes is
+not one. A committer's comment on the issue decides it, and so does a page of
+documentation or a test that already says the use must not work. On an issue
+a committer labelled, what the issue reports as wrong is decided by the
+label. On a report the bot published and labelled itself, no committer has
+read the issue, and it is not. When Claude names such a use and nothing that
+decides it, there is no test and no change, whatever Claude went on to do:
+the bot asks one question on the issue, whether that use has to keep working.
+Answer it in a comment and apply the label again. A fix whose only change of
+behaviour is the bug is not asked about.
+
 **Code checks that the test is evidence.** Only test files may have changed.
 The bot builds `unstable` and runs the test three times. It has to fail every
 time, on its own assertion: a build that breaks, a missing command or a server

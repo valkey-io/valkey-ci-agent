@@ -237,6 +237,17 @@ First decide what the issue asks for.
 - Neither: a question, a discussion, a new command, a breaking change, a
   refactor, or work whose outcome nobody has agreed on. Choose `refuse` and
   say which.
+
+Then, before you write the test, say what else the fix would end: a use that
+works today and would fail, or reply differently, once your test passes. What
+the code does against its own documentation or tests is the bug, and is not
+such a use. Anything else that works today somebody may rely on, and ending
+it is a committer's decision: a fix the issue proposes is one candidate, not a
+decision. {vouched} Name the use in `ends`, and in `decided` where a committer
+decided that it ends: a committer's comment on the issue, or the document or
+the test in the repository that already says it must not work. When nothing
+decides it, do not write the test: choose `refuse`, and put in `questions` the
+one question a committer has to answer, whether that use has to keep working.
 {crash}{decision}
 The test:
 
@@ -271,6 +282,8 @@ Finish with only this JSON object:
   "root_cause": "what the issue reports, and where in the code it comes from as far as you can tell",
   "criteria": ["for a feature: each acceptance criterion, one sentence, with where the issue or a committer says it"],
   "questions": ["on a refusal for missing information: each question a committer has to answer"],
+  "ends": "the use that works today and the fix would end, in one sentence; empty when it ends none",
+  "decided": "where a committer decided that it ends: their comment, or the document or test that says so; empty when nothing does",
   "failing_tests": [{{"file": "the file of a test you wrote", "name": "its exact name"}}],
   "changed_paths": ["path/of/a/test/file/you/edited"],
   "validation": "optional notes: what you ruled out, what a maintainer should know"
@@ -284,11 +297,24 @@ you write is published with the server's crash report, stack trace or
 sanitizer output in it, and a line of those in your text is left out.
 """
 
+# Whose word the issue is, for what its fix may end: a committer's who labelled it, or nobody's yet, when the bot
+# published it from a private report and labelled it itself (IssueRequest.promoted).
+_LABELLED = """A committer labelled the issue, and so asked for what it reports as wrong
+to be fixed, or for the feature it asks for: that much is decided, and is not
+a use to name."""
+_PROMOTED = """Here the label is the bot's own: it published the issue from a report made
+in private, and no committer has read it. What the issue reports as wrong is
+a use to name like any other."""
+# What a session's test is turned down with when it named a use its fix ends and nothing that decided it.
+_UNDECIDED = "The fix would end a use that works today, and nothing a committer wrote decides that it ends."
+_KEEP_WORKING = "Does this have to keep working? {ends}"
+
 # A committer put `major-decision-approved` on the issue (IssueRequest.decision_approved).
 _DECISION_APPROVED = """
 A committer put the `major-decision-approved` label on the issue: the project
 has decided to do what it asks for. A new command or a breaking change it
 asks for is then not a reason to refuse; what it leaves unsettled still is.
+A use the issue asks to end is decided by that label: name it in `decided`.
 """
 _NO_NEW_COMMAND = ",\nand never add a command"
 _APPROVED_COMMAND = """. A committer put the
@@ -813,7 +839,10 @@ def write_failing_test(
     A ``patch`` candidate is the test, in the working tree, with the tests
     it names, whether the issue asks for a feature, and its acceptance
     criteria. A refusal says why, and for a feature the issue does not
-    settle, lists the questions.
+    settle, lists the questions. A test whose session named a use that works
+    today and its fix would end, and nothing a committer wrote that decides
+    it, is a refusal too, whatever the session chose: that use is its one
+    question.
     """
     request = task.request
     context = context or FixContext()
@@ -823,6 +852,7 @@ def write_failing_test(
             repo=task.failure.repo_full_name,
             working_sha=task.target.expected_sha or task.failure.head_sha,
             base_branch=task.failure.base_branch or "(unknown)",
+            vouched=_PROMOTED if request is not None and request.promoted else _LABELLED,
             crash=_CRASH_REPORT if request is not None and request.crash_report else "",
             decision=_DECISION_APPROVED if request is not None and request.decision_approved else "",
             context=_context_prompt(context, Path(log_dir), False),
@@ -831,7 +861,14 @@ def write_failing_test(
         payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, quiet=_may_find_a_crash(request))
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
-    return _candidate_from_payload(payload)
+    candidate = _candidate_from_payload(payload)
+    ends = _text(payload.get("ends"), 500)
+    if candidate.action is CandidateAction.PATCH and ends and not _text(payload.get("decided"), 500):
+        # By the session's own account its test would fix in place what no committer decided: the test is not run.
+        return replace(
+            candidate, action=CandidateAction.REFUSE, summary=_UNDECIDED, questions=(_KEEP_WORKING.format(ends=ends),),
+        )
+    return candidate
 
 
 def _log_dir(repo_dir: str, prefix: str) -> tempfile.TemporaryDirectory[str]:
