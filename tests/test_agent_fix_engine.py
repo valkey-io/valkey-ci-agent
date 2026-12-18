@@ -1266,6 +1266,28 @@ def test_a_command_that_ran_the_tests_only_without_the_product_change_has_to_pas
     assert (Path(repo) / "value.txt").read_text() == "right\n"
 
 
+def test_a_later_command_is_run_with_the_product_change_only_before_its_failures_count(tmp_path, monkeypatch):
+    """Without the change every command crashed before a result: nothing is credited, so nothing more is run with it."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+    fixed_runs = []
+
+    def run(repo_dir, command, _timeout):
+        if (Path(repo_dir) / "value.txt").read_text() == "right\n":
+            fixed_runs.append(command)
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        return crashed
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, [], None,
+    )
+
+    assert feedback.startswith("Your patch changes `value.txt`. Without that change, `make && whole` crashed")
+    assert fixed_runs == ["make", "make && only"]
+
+
 def test_a_run_that_passed_counts_for_nothing_whatever_its_output_holds(tmp_path):
     """A wrapper that retries the tests exits 0 with the failed attempt's lines still in its output."""
     failed = TestRun(False, "", "[err]: t in tests/unit/a.tcl")

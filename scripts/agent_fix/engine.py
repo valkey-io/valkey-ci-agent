@@ -1442,14 +1442,6 @@ def _verify_product_change(
             start, repo_dir, run_test, deadline, shows=lambda plan, run: _failed_on(plan.tests, run),
         )
     command, first = own.quoted(1), runs[0]
-    if own is not start:
-        # Without the change, that command gave no result for the tests, and a later one ran in its
-        # place: the same command has to pass with the change too.
-        with_change = _run(run_test, repo_dir, own.command(1), deadline)
-        if not (with_change.passed and own.ran(with_change)):
-            return _OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE.format(
-                paths=paths, first=start.quoted(1), command=command,
-            ) + f"\n\nIts output with the change:\n{with_change.output}"
     failing = [
         test for test in own.tests if len(runs) == EVIDENCE_RUNS and all(_failed_on((test,), run) for run in runs)
     ]
@@ -1467,6 +1459,14 @@ def _verify_product_change(
                 "server that does not start shows nothing"
             )
         return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen=seen) + output
+    if own is not start:
+        # Without the change, that command gave no result for the tests, and a later one ran in its
+        # place: before that one's failures count, it has to pass with the change too.
+        with_change = _run(run_test, repo_dir, own.command(1), deadline)
+        if not (with_change.passed and own.ran(with_change)):
+            return _OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE.format(
+                paths=paths, first=start.quoted(1), command=command,
+            ) + f"\n\nIts output with the change:\n{with_change.output}"
     # Which test it was: one the patch brings, before the failing test, which the patch left as it is.
     added_names, brought_names = {test.name for test in added}, {test.name for test in brought}
     test = min(failing, key=lambda test: (test.name not in added_names, test.name not in brought_names))
