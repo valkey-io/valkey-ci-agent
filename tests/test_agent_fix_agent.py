@@ -328,10 +328,15 @@ def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, mon
     assert "when the server itself is wrong, fix the server and keep the test as its coverage" in prompt
     assert "When other tests have the same fault, fix them in the same change." in prompt
     assert "Prefer a fix in the test" not in prompt
+    # The finding that sends the release branch's fix alone is asked for by name, and read back.
+    assert '"unaffected": "for a refusal only:' in prompt and "say in `unaffected` what in this branch's code" in prompt
+    found = agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "  Unstable has no such\nwindow. "})
+    assert found.unaffected == "Unstable has no such window."
 
-    # A release branch still takes the test fix.
+    # A release branch still takes the test fix, and is asked for no such finding.
     agent_mod.run_fix_agent(replace(_task(), policy=FixPolicy.BACKPORT), str(tmp_path), "log")
     assert "Prefer a fix in the test or the test harness." in " ".join(seen["prompt"].split())
+    assert '"unaffected"' not in seen["prompt"]
 
 
 def test_the_agent_titles_its_patch(tmp_path, monkeypatch) -> None:

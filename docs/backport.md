@@ -223,9 +223,10 @@ reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
 and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
 committer signs its commit before it merges. The sweep PR is told to backport it once
-it merges, and the job is left alone until then. When the agent finds that
-unstable needs no fix, because its code differs, the fix is the release
-branch's own and goes to the CI-sweep PR, which says why. When no fix for
+it merges, and the job is left alone until then. When the agent shows from
+unstable's code that it needs no fix, the fix is the release branch's own
+and goes to the CI-sweep PR, which says why. A refusal that leaves open
+whether unstable has the fault is not that. When no fix for
 unstable can be made, or the bot's own review rejected the diagnosis and the
 agent then made none, nothing is published, and the sweep PR says why: no
 cause found on unstable is not a finding that unstable needs no fix.

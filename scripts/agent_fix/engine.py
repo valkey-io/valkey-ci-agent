@@ -239,7 +239,7 @@ def upstream_task(task: FixTask, sha: str) -> FixTask:
         failure=replace(task.failure, base_branch=branch, head_sha=sha, workflow_sha="", description=(
             f"{task.failure.description} It failed on release branch `{release}`, where the fix below was made. "
             f"The working tree is the default branch, `{branch}`, which has the failing test: fix it here, "
-            f"or refuse and say why this branch needs none."
+            f"or refuse and show why this branch needs none."
         )),
         target=FixTarget(
             kind=TargetKind.DRAFT_PR, repo_full_name=task.target.repo_full_name,
@@ -272,10 +272,10 @@ def prepare_upstream(
     make: that one was held to tests and to the release branch's helpers. It
     is checked and reviewed like any other, looped at least
     ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
-    the agent finds the default branch needs none, ``release`` is the release
-    branch's own fix, and says why in its verification; when no fix can be
-    made there, or its review rejected the diagnosis and the agent then made
-    none, ``release.upstream_refusal`` says why and nothing is published.
+    the agent shows from the default branch's code that it needs none
+    (``FixCandidate.unaffected``), ``release`` is the release branch's own
+    fix, and says why in its verification. Any other refusal holds the fix:
+    ``release.upstream_refusal`` says why and nothing is published.
     """
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
@@ -286,13 +286,16 @@ def prepare_upstream(
             agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
             deadline=time.monotonic() + PREPARE_BUDGET_S, job=job,
         )
-    if made.agent_refused and not made.undiagnosed:
-        # The default branch needs no fix: the release branch's is its own. A
-        # refusal after a rejected diagnosis found no cause, which is not that.
+    if made.agent_refused and made.unaffected and not made.undiagnosed:
+        # The agent showed that the default branch needs no fix: the release
+        # branch's is its own. Not knowing, or a diagnosis the review turned
+        # down, is not that.
         return replace(release, verification="\n".join(filter(None, (
-            release.verification, f"On `{branch}`, which has the failing test, the agent made no fix: {made.summary}",
+            release.verification,
+            f"On `{branch}`, which has the failing test, the agent found that it needs no fix: {made.unaffected}",
         ))))
     if made.action is not CandidateAction.PATCH or made.not_run:
+        # Unaffected or not, the release branch's own fix waits: a person decides.
         return replace(release, upstream_refusal=(
             f"`{branch}` has the failing test, but no fix for it could be made there. {made.summary}"
         ))

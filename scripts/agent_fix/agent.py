@@ -152,10 +152,15 @@ Finish with only this JSON object:
   "port_commit": "{port_instruction}",
   "adapts_commit": "full SHA of the merged upstream commit a patch adapts, otherwise empty",
   "open_fix": 0,
-  "failing_tests": [{{"file": "tests/... or src/unit/... file of a test the log shows failing", "name": "the test's exact name, or empty for the whole file"}}],
+  "failing_tests": [{{"file": "tests/... or src/unit/... file of a test the log shows failing", "name": "the test's exact name, or empty for the whole file"}}],{unaffected}
   "validation": "optional notes: what you ruled out, what a maintainer should know"
 }}
 """
+
+# For the default branch's fix of a release branch's failure: the one answer
+# that lets the release branch's fix go alone (engine.prepare_upstream).
+_UNAFFECTED_FIELD = """
+  "unaffected": "for a refusal only: what in this branch's code shows it does not have the fault, with the file and function; empty when you could not establish that","""
 
 
 _UNTRUSTED_ISSUE = """\
@@ -541,7 +546,9 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
             "name the failing test "
             "differently, as when a test was split into variants: then list this branch's tests that are the "
             "failing one in `failing_tests`, each with its exact name as this branch's file builds it, and "
-            "code runs those instead."
+            "code runs those instead. When this branch does not have the fault, choose `refuse` and say in "
+            "`unaffected` what in this branch's code shows it: only that sends the release branch's fix on alone. "
+            "A refusal that leaves open whether this branch has the fault holds the fix for a person."
         )
     if context.open_fixes:
         open_fixes = context_dir / "open-pull-requests.md"
@@ -679,6 +686,7 @@ def run_fix_agent(
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
             opening=f"\n{_OPENING}" if opens_pr else "",
             summary=_OPENING_FIELD if opens_pr else "short result for a maintainer",
+            unaffected=_UNAFFECTED_FIELD if context.release_fix else "",
         )
         payload = _session_result(profile, prompt, repo_dir, log_dir, timeout)
         candidate = _candidate_from_payload(payload)
@@ -971,6 +979,7 @@ def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
         validation=_text(payload.get("validation"), 2_000),
         title=_text(payload.get("title"), 120),
         open_fix=_number(payload.get("open_fix")),
+        unaffected=_text(payload.get("unaffected"), 1_000),
         replies=_replies(payload.get("replies")),
         feature=_text(payload.get("kind"), 32).lower() == "feature",
         criteria=_sentences(payload.get("criteria")),

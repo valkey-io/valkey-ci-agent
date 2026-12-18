@@ -179,16 +179,34 @@ def test_a_fix_the_agent_finds_unstable_does_not_need_is_the_release_branchs_own
 ) -> None:
     repo, patch = _repo(tmp_path, "other\n")
     _adapted["made"] = FixCandidate(
-        action=CandidateAction.REFUSE, summary="Unstable ends a split vote with a NACK.", agent_refused=True,
+        action=CandidateAction.REFUSE, summary="No fix is needed here.", agent_refused=True,
+        unaffected="Unstable ends a split vote with a NACK, which 8.0 does not.",
     )
 
     candidate = _prepare_upstream(repo, patch, _passing)
 
-    # Published as the release branch's fix, to its CI-sweep PR, with the agent's reason.
+    # Published as the release branch's fix, to its CI-sweep PR, with what the agent found on unstable.
     assert candidate == _candidate(upstream=None, patch=patch, verification=(
         "With the fix, `make && ./runtest` passed 40 loop(s).\n"
-        "On `unstable`, which has the failing test, the agent made no fix: Unstable ends a split vote with a NACK."
+        "On `unstable`, which has the failing test, the agent found that it needs no fix: "
+        "Unstable ends a split vote with a NACK, which 8.0 does not."
     ))
+
+
+def test_a_refusal_that_does_not_say_unstable_is_unaffected_holds_the_fix(tmp_path, _no_isolation, _adapted) -> None:
+    """Not knowing whether unstable has the fault is not knowing that it does not: nothing goes ahead."""
+    repo, patch = _repo(tmp_path, "other\n")
+    _adapted["made"] = FixCandidate(
+        action=CandidateAction.REFUSE, summary="The log cannot tell whether unstable is affected.", agent_refused=True,
+    )
+
+    candidate = _prepare_upstream(repo, patch, _passing)
+
+    assert candidate.upstream is None and candidate.verification == "With the fix, `make && ./runtest` passed 40 loop(s)."
+    assert candidate.upstream_refusal == (
+        "`unstable` has the failing test, but no fix for it could be made there. "
+        "The log cannot tell whether unstable is affected."
+    )
 
 
 def test_a_refusal_after_a_rejected_diagnosis_does_not_send_the_release_branchs_fix_ahead(

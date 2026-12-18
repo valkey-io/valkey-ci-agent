@@ -403,6 +403,10 @@ class FixCandidate:
     # report names. The bot closes nothing: a maintainer decides.
     withdrawn: bool = False
     instead: str = ""
+    # On the default branch, for a release branch's failure: what in this
+    # branch's code shows it does not have the fault. Only this sends the
+    # release branch's fix alone (``engine.prepare_upstream``).
+    unaffected: str = ""
     # A refusal that follows a review rejecting the diagnosis: the agent
     # looked again and made no fix. That is not a finding that the branch
     # needs none.
