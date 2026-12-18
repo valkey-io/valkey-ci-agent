@@ -479,6 +479,103 @@ def test_a_finding_the_same_as_one_created_in_the_batch_is_added_to_it():
     known_issues[0].create_comment.assert_called_once()
 
 
+@pytest.mark.parametrize("recorded, missed", [("fpA", "fpB"), ("fpB", "fpA")])
+def test_a_batch_cut_short_is_finished_by_the_next_one_over_the_same_event(recorded, missed):
+    """The issue itself says which findings of the event it holds. A batch
+    that stopped after recording one of two leaves the other to the retry,
+    which must not take the event's key on the issue for both."""
+    existing = _editable(_mock_issue(
+        5, body=f"<!-- {NAMESPACE}:fpA -->\n<!-- {NAMESPACE}:occurrences:1 -->\ndisk full", title="A",
+    ))
+    mock_gh, _ = _mock_gh(open_issues=[existing])
+
+    def _upsert(publisher: IssueDedupPublisher, fingerprint: str) -> str:
+        return publisher.upsert(
+            "o/r", fingerprint=fingerprint, render=_render_static(), idempotency_key="run-42", same_as=_disk_full,
+        )[0]
+
+    assert _upsert(IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE), recorded) == "updated"
+
+    retry = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    assert (_upsert(retry, recorded), _upsert(retry, missed)) == ("skipped-duplicate", "updated")
+    assert existing.create_comment.call_count == 2
+    assert f"<!-- {NAMESPACE}:occurrences:3 -->" in existing.body
+
+    again = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    assert (_upsert(again, recorded), _upsert(again, missed)) == ("skipped-duplicate", "skipped-duplicate")
+    # The key is still read where it was: one marker, with the event's key alone.
+    assert existing.body.count(f"<!-- {NAMESPACE}:last-key:run-42 -->") == 1
+
+
+def test_a_batch_cut_short_after_creating_the_issue_is_finished_by_the_next_one():
+    known_issues: list = []
+    mock_gh, mock_repo = _mock_gh(open_issues=known_issues)
+
+    def _create_issue(title, body):
+        issue = _editable(_mock_issue(1, body=body, title=title))
+        known_issues.append(issue)
+        return issue
+
+    mock_repo.create_issue.side_effect = _create_issue
+
+    def _upsert(publisher: IssueDedupPublisher, fingerprint: str) -> str:
+        return publisher.upsert(
+            "o/r", fingerprint=fingerprint, render=_render_static(body="disk full"), idempotency_key="run-42",
+            same_as=_disk_full,
+        )[0]
+
+    assert _upsert(IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE), "fpA") == "created"
+
+    retry = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    assert (_upsert(retry, "fpA"), _upsert(retry, "fpB")) == ("skipped-duplicate", "updated")
+    mock_repo.create_issue.assert_called_once()
+
+
+def test_the_findings_an_issue_holds_are_those_of_its_last_event_only():
+    """A finding recorded for one event is recorded again for the next."""
+    existing = _editable(_mock_issue(
+        5, body=f"<!-- {NAMESPACE}:fpA -->\n<!-- {NAMESPACE}:occurrences:1 -->\ndisk full", title="A",
+    ))
+    mock_gh, _ = _mock_gh(open_issues=[existing])
+
+    for key in ("run-42", "run-43"):
+        publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+        actions = [
+            publisher.upsert(
+                "o/r", fingerprint=fingerprint, render=_render_static(), idempotency_key=key, same_as=_disk_full,
+            )[0]
+            for fingerprint in ("fpA", "fpB")
+        ]
+        assert actions == ["updated", "updated"]
+
+    assert f"<!-- {NAMESPACE}:occurrences:5 -->" in existing.body
+    assert "run-42" not in existing.body
+
+
+def test_an_issue_written_before_findings_were_recorded_holds_its_own_finding():
+    """Such an issue has the event's key and names no finding. The key was
+    written for the issue's own finding, the only one an issue then had: that
+    one is a duplicate, and one that is the same as it is still to record."""
+    existing = _editable(_mock_issue(
+        5,
+        body=(
+            f"<!-- {NAMESPACE}:fpA -->\n<!-- {NAMESPACE}:occurrences:1 -->\ndisk full\n"
+            f"<!-- {NAMESPACE}:last-key:run-42 -->"
+        ),
+        title="A",
+    ))
+    mock_gh, _ = _mock_gh(open_issues=[existing])
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    own, _ = publisher.upsert("o/r", fingerprint="fpA", render=_render_static(), idempotency_key="run-42")
+    other, _ = publisher.upsert(
+        "o/r", fingerprint="fpB", render=_render_static(), idempotency_key="run-42", same_as=_disk_full,
+    )
+
+    assert (own, other) == ("skipped-duplicate", "updated")
+    assert existing.create_comment.call_count == 1
+
+
 # --- A finding fixed before it is filed ---
 
 

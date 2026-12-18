@@ -439,7 +439,7 @@ class TestOneIssueForOneCause:
         assert created == [] and result["updated"] == 1 and result["created"] == 0
         # It stays the issue of the test it was opened for, and says which test failed this time.
         assert issue.title == title_for(first)
-        assert fingerprint_for(second) not in issue.body
+        assert f"<!-- {MARKER_NAMESPACE}:{fingerprint_for(second)} -->" not in issue.body
         assert "`test-ubuntu-latest`, `test-alpine-32bit`" in issue.body
         comment = issue.create_comment.call_args.kwargs["body"]
         assert comment.startswith(f"`Crash report generated on DEBUG SEGFAULT` in `{_LOGGING}` failed with the same error on ")
@@ -520,6 +520,17 @@ class TestOneIssueForOneCause:
         created, result = _detect([issue], [other])
 
         assert result["created"] == 1 and result["updated"] == 0
+
+    def test_a_run_cut_short_after_the_first_of_two_tests_records_the_second_when_it_is_read_again(self) -> None:
+        first = _make_failure("Server is able to generate a stack trace on selected systems", _LOGGING, _SIGNAL_MASK)
+        second = _make_failure("Crash report generated on SIGABRT", _LOGGING, _SIGNAL_MASK)
+        open_issues: list = []
+
+        created, _ = _detect(open_issues, [first], run_id=31852700671)
+        _, result = _detect(open_issues, [first, second], run_id=31852700671)
+
+        assert result["skipped"] == 1 and result["updated"] == 1 and result["created"] == 0
+        assert "`Crash report generated on SIGABRT`" in created[0].create_comment.call_args.kwargs["body"]
 
     def test_two_new_tests_with_one_cause_open_one_issue_and_a_second_look_at_the_run_adds_nothing(self) -> None:
         # valkey's issues 4435 and 4436, filed two seconds apart from one run.

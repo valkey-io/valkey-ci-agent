@@ -74,8 +74,10 @@ one of six things happens:
   one comment too, naming the run the failure was seen again in, so whoever
   reviews it learns the failure came back; one comment per pull request,
   however many runs see the failure again, and no new issue or pull request.
-- If the issue already records this exact run, nothing happens. Running the
-  detector twice on the same night doesn't double-count.
+- If the issue already records this failure for this exact run, nothing
+  happens. Running the detector twice on the same night doesn't double-count,
+  and a run that stopped partway is finished the second time: the issue says
+  which failures of its last run it holds.
 - If there's no open issue but a matching one was closed within the last day,
   the detector doesn't open a new one, because the failure has most likely
   just been fixed and the fix hasn't reached that night's run yet.
