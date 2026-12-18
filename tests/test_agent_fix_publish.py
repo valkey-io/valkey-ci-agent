@@ -1002,6 +1002,21 @@ def test_a_credential_is_looked_for_in_everything_an_agent_wrote(fields) -> None
     assert publish_mod.leaked_secret(replace(_candidate(), **fields)) == "an AWS access key"
 
 
+@pytest.mark.parametrize("fields", [
+    {"patch": f"+++ b/tests/unit/x.tcl\n+set key {_KEY}\n"}, {"title": _KEY}, {"summary": _KEY},
+    {"root_cause": _KEY}, {"reasoning": _KEY}, {"validation": _KEY}, {"verification": f"Review: {_KEY}"},
+])
+def test_a_credential_is_looked_for_in_the_fix_made_for_the_default_branch(fields) -> None:
+    """A pull request into the default branch publishes that fix and its text, not the release branch's."""
+    run = UpstreamRun(sha=_NEW, tests=(), **{"verification": "", **fields})
+
+    assert publish_mod.leaked_secret(replace(_candidate(), upstream=run)) == "an AWS access key"
+
+
+def test_a_credential_is_looked_for_in_why_no_fix_could_be_made_on_the_default_branch() -> None:
+    assert publish_mod.leaked_secret(replace(_candidate(), upstream_refusal=f"It needs {_KEY}.")) == "an AWS access key"
+
+
 def test_a_fine_grained_github_token_is_a_credential_too() -> None:
     candidate = replace(_candidate(), root_cause="github_pat_" + "a" * 40)
 

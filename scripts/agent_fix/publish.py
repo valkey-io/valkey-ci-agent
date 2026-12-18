@@ -88,13 +88,21 @@ def leaked_secret(candidate: FixCandidate) -> str:
 
     The lines a patch adds, and every text an agent wrote, the reviewer's
     in the checks too; a patch's context lines are the repository's own.
+    The fix made for the default branch, which a pull request into it
+    publishes in place of the release branch's, and why none could be, too.
     """
+    run = candidate.upstream
+    upstream = (
+        (run.title, run.summary, run.root_cause, run.reasoning, run.validation, run.verification) if run else ()
+    )
     added = "\n".join(
-        line for patch in (candidate.patch, candidate.test_patch) for line in patch.splitlines() if line.startswith("+")
+        line for patch in (candidate.patch, candidate.test_patch, run.patch if run else "")
+        for line in patch.splitlines() if line.startswith("+")
     )
     text = "\n".join((
         added, candidate.summary, candidate.title, candidate.opening, candidate.root_cause, candidate.reasoning,
         candidate.validation, candidate.verification, candidate.instead, *candidate.criteria, *candidate.questions,
+        candidate.upstream_refusal, *upstream,
     ))
     return secret_in(text)
 
