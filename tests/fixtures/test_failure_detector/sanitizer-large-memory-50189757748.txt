@@ -1,0 +1,16 @@
+2026-12-18T00:17:52.3611491Z [1056/1065] ZmallocTest.TestZmallocExternalUsedMemoryBounds (32 ms)
+2026-12-18T00:17:52.4257340Z [1057/1065] ConnTypes/SocketPrioritizationConnTest.ConnectionPriorityMetadataAndHelpers/0 (64 ms)
+2026-12-18T00:17:52.4899990Z [1058/1065] ConnTypes/SocketPrioritizationConnTest.ConnectionPriorityMetadataAndHelpers/1 (64 ms)
+2026-12-18T00:17:52.5550317Z [1059/1065] ConnTypes/SocketPrioritizationConnTest.DynamicPriorityUpdateOnActiveConnection/0 (64 ms)
+2026-12-18T00:17:52.6196733Z [1060/1065] ConnTypes/SocketPrioritizationConnTest.DynamicPriorityUpdateOnActiveConnection/1 (64 ms)
+2026-12-18T00:17:52.6869484Z [1061/1065] ConnTypes/SocketPrioritizationConnTest.WriteHandlerPriorityPreemption/0 (66 ms)
+2026-12-18T00:17:52.7517055Z [1062/1065] ConnTypes/SocketPrioritizationConnTest.WriteHandlerPriorityPreemption/1 (64 ms)
+2026-12-18T00:18:37.2001319Z make[1]: *** [Makefile:876: test-unit] Terminated
+2026-12-18T00:18:37.2051670Z make: *** [Makefile:6: test-unit] Terminated
+2026-12-18T00:18:37.2060944Z make[2]: *** wait: No child processes.  Stop.
+2026-12-18T00:18:37.2082228Z make[2]: *** Waiting for unfinished jobs....
+2026-12-18T00:18:37.2101286Z make[2]: *** wait: No child processes.  Stop.
+2026-12-18T00:18:37.3428135Z ##[error]Process completed with exit code 143.
+2026-12-18T00:18:37.3432882Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-12-18T00:18:37.6343793Z Cleaning up orphan processes
+2026-12-18T00:18:37.9181302Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
