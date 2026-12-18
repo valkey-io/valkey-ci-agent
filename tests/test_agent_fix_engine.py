@@ -37,9 +37,12 @@ def _approving_review_and_no_tests(monkeypatch):
 
     Every failure gets a plan whose build and test pass, unless a test plans
     its own. The real review and test runner start agents and processes;
-    these tests use their own scripts directly instead.
+    these tests use their own scripts directly instead. Their fixes change
+    one product file and bring no test, so the rule for a product change is
+    off unless a test is about it.
     """
     monkeypatch.setattr(engine_mod, "review_candidate", lambda *a, **k: (True, "looks right"))
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
     monkeypatch.setattr(engine_mod, "isolated_user", lambda: "")
     monkeypatch.setattr(
         engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: VerifyPlan(build="true", test="true", tests=tests),
@@ -48,6 +51,7 @@ def _approving_review_and_no_tests(monkeypatch):
 
 _LOG = "exact failed job log"
 _REAL_PLAN_FOR = engine_mod.plan_for
+_REAL_VERIFY_PRODUCT_CHANGE = engine_mod._verify_product_change
 
 
 def test_a_c_unit_tests_file_is_located_in_the_checkout(tmp_path):
@@ -812,6 +816,8 @@ def test_the_fix_is_verified_with_the_jobs_command(tmp_path, monkeypatch):
     assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
     assert contexts[0].verification.startswith("Code checks your change with")
     assert contexts[0].verified_by_code
+    # The agent is told before it starts what a change to product source has to bring.
+    assert engine_mod._PRODUCT_NEEDS_TEST in contexts[0].verification
     assert "passed 40 loop(s)" in candidate.verification
     # What is published is what ran, with the plan's note, not what the agent was told.
     assert "Code checks" not in candidate.verification
@@ -965,6 +971,198 @@ def test_the_run_without_the_fix_is_made_once_for_all_rounds(tmp_path, monkeypat
     assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
     assert runs == [("right", 1), ("right", 40), ("before", 40), ("right", 1), ("right", 40)]
     assert candidate.verification.count("Without the fix") == 1
+
+
+# --- a fix to product source: a test has to fail without it -------------------------
+
+_ADDED_TEST = "tests/unit/value.tcl"
+
+
+def _product_fix_task(head_sha: str) -> FixTask:
+    task = _task(head_sha)
+    return replace(task, failure=replace(task.failure, failed_tests=(FailedTest("value is right", _ADDED_TEST),)))
+
+
+def test_a_product_fix_whose_failing_test_fails_every_run_without_it_needs_no_other_test(tmp_path, monkeypatch):
+    """A failing test that reaches the defect every run is already the test of the fix."""
+    monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    runs = []
+
+    candidate = engine_mod.prepare_fix(
+        _product_fix_task(head_sha), _LOG_WITH_FAILURE, agent_func=_value_agent("right"),
+        test_func=_runs_value_check(runs),
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    # Once with the patch, then every run of the evidence without its product change.
+    assert runs[-4:] == [("right", "1")] + [("before", "1")] * engine_mod.EVIDENCE_RUNS
+    assert (
+        "The failing test, `value is right`, fails without the change to `value.txt` (3 of 3 runs) and passes with it."
+        in candidate.verification.splitlines()
+    )
+
+
+def _flaky_runner(seen):
+    """The failing test passes whatever the tree holds, as a flaky one mostly does; an added test tells the fix."""
+    def run(repo_dir, command, _timeout):
+        if "loops=" not in command:  # the build
+            return TestRun(True, "")
+        fixed = (Path(repo_dir) / "value.txt").read_text().splitlines()[0] == "right"
+        added = (Path(repo_dir) / _ADDED_TEST).exists()
+        seen.append((fixed, added))
+        report = ["[ok]: value is right (1 ms)"]
+        if added:
+            report.append("[ok]: value is fixed (1 ms)" if fixed else f"[err]: value is fixed in {_ADDED_TEST}")
+        return TestRun(fixed or not added, "", "\n".join(report))
+
+    return run
+
+
+def _product_fix_agent(*, with_test: bool):
+    """A fix to ``value.txt``; with its own test from the start, or only once it is sent back for one."""
+    feedback_seen = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        feedback_seen.append(feedback)
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        changed = ["value.txt"]
+        if with_test or feedback:
+            (Path(repo_dir) / _ADDED_TEST).parent.mkdir(parents=True, exist_ok=True)
+            (Path(repo_dir) / _ADDED_TEST).write_text('test "value is fixed" {\n    assert_fixed\n}\n', encoding="utf-8")
+            changed.append(_ADDED_TEST)
+        return FixCandidate(
+            action=CandidateAction.PATCH, failing_check="value check", root_cause="stale value",
+            reasoning="set the right value", changed_paths=tuple(changed),
+        )
+
+    agent.feedback = feedback_seen
+    return agent
+
+
+def test_a_product_fix_brings_a_test_that_fails_without_it_and_passes_with_it(tmp_path, monkeypatch):
+    """Valkey's pull request 6003: the server fix, with a test built to fail without it."""
+    monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    seen = []
+    agent = _product_fix_agent(with_test=True)
+
+    candidate = engine_mod.prepare_fix(
+        _product_fix_task(head_sha), _LOG_WITH_FAILURE, agent_func=agent, test_func=_flaky_runner(seen),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and agent.feedback == [""]
+    assert candidate.changed_paths == (_ADDED_TEST, "value.txt")
+    # Only the product change is left out: the patch's own test stays, and fails every run there.
+    assert seen[-engine_mod.EVIDENCE_RUNS:] == [(False, True)] * engine_mod.EVIDENCE_RUNS
+    assert (
+        "A test the patch adds, `value is fixed`, fails without the change to `value.txt` (3 of 3 runs) and passes with it."
+        in candidate.verification.splitlines()
+    )
+    assert "+right" in candidate.patch and '+test "value is fixed"' in candidate.patch
+
+
+def test_a_product_fix_with_no_test_that_fails_without_it_goes_back_for_one(tmp_path, monkeypatch):
+    """The failing test passes without the fix too: nothing shows that the change to the product is the fix."""
+    monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    agent = _product_fix_agent(with_test=False)
+
+    candidate = engine_mod.prepare_fix(
+        _product_fix_task(head_sha), _LOG_WITH_FAILURE, agent_func=agent, test_func=_flaky_runner([]),
+    )
+
+    assert agent.feedback[1].startswith(
+        "Your patch changes `value.txt`, and nothing shows that change is the fix: without it, `true && test"
+    )
+    assert "passes. The failing test only meets the defect by chance. Add a test that reaches it on purpose" in agent.feedback[1]
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
+    assert "A test the patch adds, `value is fixed`, fails without the change to `value.txt`" in candidate.verification
+
+
+@pytest.mark.parametrize(("results", "seen"), [
+    # Now and then is chance, not a test of the defect.
+    ([TestRun(False, "", "[err]: t in tests/unit/a.tcl"), TestRun(True, "", "[ok]: t (1 ms)"),
+      TestRun(False, "", "[err]: t in tests/unit/a.tcl")],
+     "without it, no test failed every one of 3 runs of `true && true`"),
+    # Nor is a build the test's own file breaks, or a server that does not start.
+    ([TestRun(False, "a.c:1:5: error: unknown type name bool", "")],
+     "fails, but not on a test's own assertion"),
+])
+def test_a_test_that_does_not_fail_every_run_on_its_own_assertion_is_not_the_test_of_a_product_fix(tmp_path, results, seen):
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    without = iter(results)
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else next(without)
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _LOOPED, run, time.monotonic() + 600, [], None,
+    )
+
+    assert feedback.startswith("Your patch changes `value.txt`") and seen in feedback
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+
+
+def test_a_failing_test_the_patch_also_changes_is_reported_as_changed(tmp_path):
+    """The report says whose test told the fix: the failing test as it was, or one the patch touched."""
+    source, _ = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / "tests" / "unit" / "a.tcl").write_text('test "t" {\n    assert_old\n}\n', encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-qm", "the test")
+    (source / "tests" / "unit" / "a.tcl").write_text('test "t" {\n    assert_new\n}\n', encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    candidate = FixCandidate(
+        action=CandidateAction.PATCH, patch=engine_mod.tree_patch(str(source)),
+        changed_paths=("tests/unit/a.tcl", "value.txt"),
+    )
+    seen, checks = [], []
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        seen.append((fixed, "assert_new" in (Path(repo_dir) / "tests" / "unit" / "a.tcl").read_text()))
+        return TestRun(fixed, "", "[ok]: t (1 ms)" if fixed else "[err]: t in tests/unit/a.tcl")
+
+    assert _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, str(source), _LOOPED, run, time.monotonic() + 600, checks, None,
+    ) == ""
+
+    # The test stays as the patch has it while the product change is out.
+    assert seen[-engine_mod.EVIDENCE_RUNS:] == [(False, True)] * engine_mod.EVIDENCE_RUNS
+    assert checks == [
+        "A test the patch changes, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
+    ]
+
+
+def test_only_a_fix_written_here_for_a_failing_test_is_asked_for_a_test_of_its_product_change(tmp_path):
+    """A merged commit was reviewed where it merged; a revision and a labelled issue's change have rules of their own."""
+    from scripts.agent_fix.models import Revision
+
+    task = _task("a" * 40)
+    written = FixCandidate(action=CandidateAction.PATCH, changed_paths=("src/server.c", "tests/unit/a.tcl"))
+    no_run = lambda *_args: pytest.fail("nothing is run")  # noqa: E731
+
+    for exempt_task, candidate, plan in (
+        (task, replace(written, adapts="d" * 40), _LOOPED),
+        (task, replace(written, action=CandidateAction.PORT, changed_paths=()), _LOOPED),
+        (task, replace(written, changed_paths=("tests/unit/a.tcl",)), _LOOPED),
+        (replace(task, revision=Revision(title="t", body="", base_sha="b" * 40, threads=())), written, _LOOPED),
+        (replace(task, request=IssueRequest(number=7, title="t", body="")), written, _LOOPED),
+        # A job that failed in its build names no test, and its build is the check.
+        (task, written, VerifyPlan(build="make", test="", build_only=True)),
+    ):
+        assert _REAL_VERIFY_PRODUCT_CHANGE(
+            exempt_task, candidate, str(tmp_path), plan, no_run, time.monotonic() + 600, [], None,
+        ) == ""
 
 
 def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_path, monkeypatch):
@@ -1902,6 +2100,7 @@ def test_a_build_break_no_test_names_is_fixed_and_verified_by_the_jobs_build(tmp
 
     assert candidate.action is CandidateAction.PATCH
     assert f"`{build}`: it must pass." in seen[0].verification
+    assert engine_mod._PRODUCT_NEEDS_TEST not in seen[0].verification  # the build is the check: no test fails
     assert "the job failed in its step `make`" in seen[0].verification
     assert f"With the fix, `{build}` passes." in candidate.verification
 

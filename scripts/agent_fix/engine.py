@@ -19,7 +19,8 @@ that job's own setup and build (``scripts/agent_fix/job.sh``):
    to revise its patch, or, when the review rejects the diagnosis under it,
    to start again from the log on a clean tree. The loops a candidate
    passed are then run without it, and the report says how many failed
-   there.
+   there. A patch that changes product source also needs a test that fails
+   every run without that change.
 
 On a backport branch, and for a failure no command here can run, a change
 already merged upstream comes first: a port, or a patch that adapts one
@@ -95,6 +96,7 @@ from scripts.agent_fix.verification import (
     loop_counts,
     plan_for,
     shows_crash,
+    shows_failure_of,
     to_the_end,
     upstream_plan,
 )
@@ -713,6 +715,7 @@ def _establish(
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the failing test "
             f"must run and pass, once and then looped (up to {loops} loop(s), fewer when one loop is slow).",
             *plan.notes,
+            *([_PRODUCT_NEEDS_TEST] if task.policy is FixPolicy.GENERAL and not plan.build_only else []),
         ])
     history = failing_test_history(repo_dir, tests)
     found = find_prior_fixes(
@@ -987,6 +990,8 @@ def _fix_loop(
                 )
                 if not failed:
                     failed = _verify_added_tests(task, reviewed, repo_dir, run_test, deadline, checks, job)
+                if not failed:
+                    failed = _verify_product_change(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
                 if not failed and also is not None:
                     failed = also(reviewed, checks)
             if not failed:
@@ -1131,6 +1136,19 @@ _PRODUCT_NEEDS_UPSTREAM = (
     "default branch needs."
 )
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
+# A flaky test passes most runs with no fix at all, so its loops cannot show
+# that a change to the server is the fix; and review was the only other check.
+_PRODUCT_NEEDS_TEST = (
+    "A patch that changes product source also needs a test that fails without that change: code takes the "
+    "product change out and runs the tests the patch adds or changes, and the failing test, and one of them "
+    "has to fail every run there."
+)
+_UNTESTED_PRODUCT_CHANGE = (
+    "Your patch changes {paths}, and nothing shows that change is the fix: {seen}. The failing test only meets "
+    "the defect by chance. Add a test that reaches it on purpose, by holding still what the failure depends on, "
+    "so that it fails every run without your change to the product and passes with it. If the fault is in the "
+    "test, fix it there and leave the product as it is."
+)
 _NOTHING_INSTEAD = (
     "You chose `withdraw` but `instead` does not say what should happen in this pull request's place. Name it: "
     "the merged change to backport and the branch that needs it, say. If nothing should, choose `refuse`."
@@ -1323,6 +1341,122 @@ def _verify_added_tests(
         if failed:
             return f"Your patch adds {named}, which does not pass. {failed}"
     return ""
+
+
+def _verify_product_change(
+    task: FixTask,
+    candidate: FixCandidate,
+    repo_dir: str,
+    plan: VerifyPlan,
+    run_test: TestFunc,
+    deadline: float,
+    checks: list[str],
+    job: JobCommands | None,
+) -> str:
+    """Whether a patch that changes product source has a test that fails without that change; feedback when not.
+
+    The failing test usually meets a defect in the product by chance and
+    passes most runs with no fix, so its loops cannot show that a change to
+    the product is the fix. A test that reaches the defect on purpose can.
+    The tests the patch adds or changes, and the failing ones of ``plan``,
+    are run once with the whole patch, where they have to pass, and then
+    with its product change taken out, where one of them has to fail every
+    run, as a labelled issue's test has to before its change
+    (:mod:`scripts.agent_fix.change`). A failing test that fails every run
+    is that test already, and the report says which it was. Not asked of a
+    port or an adaptation, whose commit was reviewed where it merged, of a
+    revision, of a labelled issue's change, nor where the check is the job's
+    build.
+    """
+    product = tuple(path for path in candidate.changed_paths if not is_test_path(path))
+    if (
+        not product or plan.build_only or candidate.action is not CandidateAction.PATCH or candidate.adapts
+        or task.revision is not None or task.request is not None
+    ):
+        return ""
+    paths = ", ".join(f"`{path}`" for path in product)
+    added = added_tests(candidate.patch)
+    # A change outside every named test is no test of the defect.
+    brought = (*added, *(test for test in changed_tests(repo_dir, candidate.patch) if test.name))
+    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*brought, *plan.tests)))[:_MAX_TESTS])
+    own = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job) if tests else None
+    if own is None:
+        return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes")
+    failed = _verify_with_plan(replace(own, single_run=True), repo_dir, run_test, deadline, [])
+    if failed:
+        return f"The tests your patch adds or changes have to pass with it. {failed}"
+    with _taken_out(repo_dir, build_approved_patch(repo_dir, product, strict=True)):
+        # To the end, not to the first failure: which test fails every run is what is asked.
+        own, runs = _runs_before(to_the_end(own, repo_dir), repo_dir, run_test, deadline)
+    command, first = own.quoted(1), runs[0]
+    every_run = len(runs) == EVIDENCE_RUNS and all(_shows_failure(own, run) for run in runs)
+    failing = [test for test in own.tests if test not in _passing(own, runs)] if every_run else []
+    if not failing:
+        if first.passed:
+            seen = f"without it, `{command}` passes"
+        elif not _shows_failure(own, first):
+            seen = (
+                f"without it, `{command}` fails, but not on a test's own assertion, and a build that breaks or a "
+                "server that does not start shows nothing"
+            )
+        else:
+            seen = f"without it, no test failed every one of {EVIDENCE_RUNS} runs of `{command}`"
+        output = "" if first.passed else f"\n\nIts output:\n{first.output}"
+        return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen=seen) + output
+    # Which test it was: one the patch brings, before the failing test, which the patch left as it is.
+    added_names, brought_names = {test.name for test in added}, {test.name for test in brought}
+    test = min(failing, key=lambda test: (test.name not in added_names, test.name not in brought_names))
+    kind = (
+        "A test the patch adds" if test.name in added_names else
+        "A test the patch changes" if test.name in brought_names else "The failing test"
+    )
+    checks.append(
+        f"{kind}, `{test.name or test.file}`, fails without the change to {paths} "
+        f"({EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs) and passes with it."
+    )
+    return ""
+
+
+# How many runs in a row a test has to fail on code that should fail it, to
+# be a test of that code's defect and not of chance.
+EVIDENCE_RUNS = 3
+
+
+def _runs_before(
+    plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float,
+) -> tuple[VerifyPlan, list[TestRun]]:
+    """Run ``plan``'s tests on code that should fail them: the plan that reached them, and its runs.
+
+    A plan that cannot run a test alone is followed by its fallbacks, as a
+    fix's verification is. One run when it does not show the tests failing,
+    else ``EVIDENCE_RUNS``.
+    """
+    while True:
+        first = _run(run_test, repo_dir, plan.command(1), deadline)
+        if _shows_failure(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
+            break
+        plan = plan.fallback
+    if not _shows_failure(plan, first):
+        return plan, [first]
+    return plan, [first, *(_run(run_test, repo_dir, plan.command(1), deadline) for _ in range(EVIDENCE_RUNS - 1))]
+
+
+def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
+    """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
+
+    A crash is the failure a crash report's test shows. Anywhere else, one on
+    the unchanged code has stopped the run before this is asked
+    (:func:`scripts.agent_fix.change._runners`), and one with the change in the tree is the change's.
+    """
+    return not run.passed and (plan.failed(run) or run.crashed)
+
+
+def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
+    """The tests of ``plan`` that ``runs``, each of which shows a failure, do not all show failing."""
+    return [
+        test for test in plan.tests
+        if not all(shows_failure_of(run.report, (test,), attributed=True) or run.crashed for run in runs)
+    ]
 
 
 def changed_lines(patch: str) -> dict[str, set[int]]:
@@ -1531,14 +1665,8 @@ def _without_fix(
         except subprocess.CalledProcessError:
             # The build or the tests changed the files the fix is in, which the caller sends back.
             return "The tree no longer holds the fix as it was made, so the loops were not run without it."
-        in_deps = any(path.startswith("deps/") for path in changed_lines(patch))
         with _taken_out(repo_dir, patch):
-            if in_deps:
-                _rebuild_dependencies(repo_dir)
             unfixed[command] = run_test(repo_dir, command, int(available))
-        if in_deps:
-            # Whatever builds next has the fix again, and must not link the library built without it.
-            _rebuild_dependencies(repo_dir)
     result = unfixed[command]
     if result.timed_out:
         return f"Without the fix, the same {loops} loop(s) did not finish in the time for them, so nothing was compared."
@@ -1634,12 +1762,22 @@ def restore(repo_dir: str) -> None:
 
 @contextmanager
 def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
-    """The working tree without ``patch``, which is put back on the way out."""
+    """The working tree without ``patch``, which is put back on the way out.
+
+    A patch under ``deps/`` makes the next build on either side rebuild them:
+    the run without it must not link the library built with it, nor a later
+    run the one built without.
+    """
+    in_deps = any(path.startswith("deps/") for path in changed_lines(patch))
     run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
     try:
+        if in_deps:
+            _rebuild_dependencies(repo_dir)
         yield
     finally:
         run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
+        if in_deps:
+            _rebuild_dependencies(repo_dir)
 
 
 def _remove_ignored(repo_dir: str) -> None:

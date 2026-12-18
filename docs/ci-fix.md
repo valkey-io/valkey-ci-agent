@@ -233,6 +233,22 @@ because its patch is a change to the fix and not the fix, nor is a
 [labelled issue](labelled-issues.md)'s change, whose test the bot sees fail
 before it makes the change.
 
+A fix that changes product source has one more check, because looping a
+flaky test cannot show that a change to the server is the fix. The tests the
+patch adds or changes, and the failing test, are run once with the whole
+patch, where they have to pass, and then three times with only its product
+change taken out. One of them has to fail all three of those runs, on its own
+assertion. A failing test that fails every run without the change is that
+test already. When none does, the patch goes back to Claude, which is told to
+add a test that reaches the defect on purpose, since the failing test only
+meets it by chance, or to fix the test if the fault is there. The report says
+which test it was, the failing test or one the patch adds or changes, for
+example "A test the patch adds, `<test>`, fails without the change to
+`src/cluster_legacy.c` (3 of 3 runs) and passes with it." Claude is told this
+rule before it starts. It is not asked of a port or an adaptation of a merged
+upstream commit, which was reviewed where it merged, of a revision, of a
+labelled issue's change, or of a fix whose check is the job's build.
+
 Finally a second Claude session, which can read the code but not change it,
 reviews the fix with the same conventions and the test results in front of
 it, and has to approve. It is told to check Claude's diagnosis against the

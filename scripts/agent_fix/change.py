@@ -48,6 +48,7 @@ from scripts.agent_fix.engine import (
     _RESET_TREE,
     _TEST_OUTPUT_CHARS,
     _TREE_CHANGED,
+    EVIDENCE_RUNS,
     PREPARE_BUDGET_S,
     AgentFunc,
     ReviewFunc,
@@ -59,9 +60,12 @@ from scripts.agent_fix.engine import (
     _hunk_lines,
     _ignore_generated_copies,
     _log_failed_output,
+    _passing,
     _refusal,
     _retried,
     _run,
+    _runs_before,
+    _shows_failure,
     _taken_out,
     _verify_with_plan,
     added_tests,
@@ -94,7 +98,6 @@ from scripts.agent_fix.verification import (
     crash_named,
     default_commands,
     plan_for,
-    shows_failure_of,
     to_the_end,
 )
 from scripts.ai.runtime import discard_kept_sessions
@@ -110,10 +113,9 @@ from scripts.common.proc import (
 logger = logging.getLogger(__name__)
 
 
-# A labelled issue's evidence is a test written first. It has to fail this
-# many runs in a row on the unchanged code, and the agent gets this many
-# attempts at writing one.
-EVIDENCE_RUNS = 3
+# A labelled issue's evidence is a test written first. It has to fail
+# ``EVIDENCE_RUNS`` runs in a row on the unchanged code, and the agent gets
+# this many attempts at writing one.
 EVIDENCE_ATTEMPTS = 5
 
 
@@ -671,43 +673,6 @@ _LOG_ASSERTION_RE = re.compile(r"wait_for_log_messages|verify_log_message")
 def _asserts_on_the_log(patch: str) -> bool:
     """Whether a line ``patch`` adds asserts on the server log: a test about a drop, which a drop is then evidence for."""
     return any(sign == "+" and _LOG_ASSERTION_RE.search(line) for _path, sign, line in _changes(patch))
-
-
-def _runs_before(
-    plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float,
-) -> tuple[VerifyPlan, list[TestRun]]:
-    """Run ``plan``'s tests on code that should fail them: the plan that reached them, and its runs.
-
-    A plan that cannot run a test alone is followed by its fallbacks, as a
-    fix's verification is. One run when it does not show the tests failing,
-    else ``EVIDENCE_RUNS``.
-    """
-    while True:
-        first = _run(run_test, repo_dir, plan.command(1), deadline)
-        if _shows_failure(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
-            break
-        plan = plan.fallback
-    if not _shows_failure(plan, first):
-        return plan, [first]
-    return plan, [first, *(_run(run_test, repo_dir, plan.command(1), deadline) for _ in range(EVIDENCE_RUNS - 1))]
-
-
-def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
-    """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
-
-    A crash is the failure a crash report's test shows. Anywhere else, one on
-    the unchanged code has stopped the run before this is asked
-    (:func:`_runners`), and one with the change in the tree is the change's.
-    """
-    return not run.passed and (plan.failed(run) or run.crashed)
-
-
-def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
-    """The tests of ``plan`` that ``runs``, each of which shows a failure, do not all show failing."""
-    return [
-        test for test in plan.tests
-        if not all(shows_failure_of(run.report, (test,), attributed=True) or run.crashed for run in runs)
-    ]
 
 
 def _fails_without(

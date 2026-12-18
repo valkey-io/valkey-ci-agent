@@ -37,8 +37,12 @@ from tests.test_agent_fix_engine import _LOG, _install_clone, _source_repo, _tas
 
 @pytest.fixture(autouse=True)
 def _a_passing_plan_and_no_real_sessions(monkeypatch):
-    """As in the engine's tests: every test gets a plan whose build and test pass, unless it plans its own."""
+    """As in the engine's tests: every test gets a plan whose build and test pass, unless it plans its own.
+
+    And, as there, a CI fix that changes one product file and brings no test is not asked for one.
+    """
     monkeypatch.setattr(engine_mod, "review_candidate", lambda *a, **k: (True, "looks right"))
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
     monkeypatch.setattr(engine_mod, "isolated_user", lambda: "")
     for module in (engine_mod, change_mod):
         monkeypatch.setattr(
