@@ -17,10 +17,10 @@ that job's own setup and build (``scripts/agent_fix/job.sh``):
    its whole file), and a separate read-only review must approve it.
    Otherwise the result goes back to the agent, up to ``MAX_ROUNDS`` times:
    to revise its patch, or, when the review rejects the diagnosis under it,
-   to start again from the log on a clean tree. The loops a candidate
-   passed are then run without it, and the report says how many failed
-   there. A patch that changes product source also needs a test that fails
-   every run without that change.
+   to start again from the log on a clean tree. The loops it passed are
+   then run without it, and the report says how many failed there. A patch
+   that changes product source also needs a test that fails every run
+   without that change.
 
 On a backport branch, and for a failure no command here can run, a change
 already merged upstream comes first: a port, or a patch that adapts one
