@@ -180,7 +180,7 @@ def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
     """
     return replace(
         candidate,
-        title=unlinked(candidate.title), summary=unlinked(candidate.summary),
+        title=unlinked(candidate.title), summary=unlinked(candidate.summary), opening=unlinked(candidate.opening),
         root_cause=unlinked(candidate.root_cause), reasoning=unlinked(candidate.reasoning),
         validation=unlinked(candidate.validation), verification=unlinked(candidate.verification),
         criteria=tuple(unlinked(item) for item in candidate.criteria),

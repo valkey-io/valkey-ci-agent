@@ -871,9 +871,10 @@ def test_a_revision_is_asked_for_with_the_pull_request_and_its_threads_not_a_job
         "thread": "T1", "path": "tests/unit/wait.tcl", "line": 6, "diff_hunk": "@@ -5 +5 @@",
         "conversation": [{"author": "alice", "authorized": False, "body": "Say why the wait matters."}],
     }]
-    # One answer a thread, and a commit subject of its own when the agent gives none.
+    # One answer a thread. The title is the whole pull request's: with none given, the one it has stands.
     assert candidate.replies == (ThreadReply("T1", True, "Added the reason."),)
-    assert candidate.title == "Address review comments" and candidate.failing_check == "the review comments"
+    assert candidate.title == "Wait for the child" and candidate.failing_check == "the review comments"
+    assert candidate.opening == ""
 
 
 def test_a_labelled_issues_pull_request_is_revised_from_its_threads_not_from_the_issue(tmp_path, monkeypatch) -> None:
@@ -886,6 +887,32 @@ def test_a_labelled_issues_pull_request_is_revised_from_its_threads_not_from_the
 
     assert seen["prompt"].startswith("Revise a pull request")
     assert "review-threads.json" in seen["files"] and "issue-7.md" not in seen["files"]
+
+
+def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_description(
+    tmp_path, monkeypatch,
+) -> None:
+    """Valkey's pull request 6064: titled "Wait for replica ack without a deadline", then revised to wait 30 seconds."""
+    seen = _capture(monkeypatch, {
+        "action": "patch", "summary": "Bounded the wait.", "changed_paths": ["tests/unit/wait.tcl"],
+        "title": "Bound the replica ack wait to 30 seconds in SETSLOT exclusivity test",
+        "opening": "`SETSLOT` waits two seconds for a  replica's ack.\n\n\nThe test now passes a 30 second timeout.",
+    })
+
+    candidate = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    assert candidate.title == "Bound the replica ack wait to 30 seconds in SETSLOT exclusivity test"
+    assert candidate.opening == (
+        "`SETSLOT` waits two seconds for a replica's ack.\n\nThe test now passes a 30 second timeout."
+    )
+    prompt = seen["prompt"]
+    assert "say what the whole pull\nrequest does with your patch on it, not what the patch alone does" in prompt
+    assert '"title": "for a patch: what the whole pull request does with it' in prompt
+    assert '"opening": "for a patch: the description\'s opening paragraphs written again' in prompt
+    assert "leaves alone what\nsomeone else has edited" in prompt
+    # Only a patch changes what the pull request does: a refusal rewrites nothing.
+    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "opening": "Another opening."})
+    assert agent_mod.write_revision(_revision_task(), str(tmp_path)).opening == ""
 
 
 def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:

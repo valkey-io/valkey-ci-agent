@@ -93,6 +93,8 @@ def render_revision(result: FixResult, count: int) -> str:
     if result.kind is ResultKind.PUSHED:
         answered = " Each thread has its answer." if count else ""
         body = [f"Pushed {result.commit_sha} to this branch for {comments}.{answered}", ""]
+        if result.described:
+            body += [result.described, ""]
         checks = check_items(candidate.verification) if candidate is not None else []
         if checks:
             body += ["**What the bot checked**", "", *checks, ""]
@@ -287,6 +289,10 @@ def _context(result: FixResult, *, include_reasoning: bool = True) -> list[str]:
             lines += [f"- and {hidden} more"]
         lines += [""]
     return lines
+
+
+# The heading a description's opening ends at: below it is what the bot generated for a reviewer.
+DETAILS = "## AI generated details"
 
 
 def opening(candidate: FixCandidate) -> list[str]:

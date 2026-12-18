@@ -376,6 +376,20 @@ When it holds, no patch answers it and keeping the fix is not the answer:
 choose `withdraw`. A reviewer's doubt or question is not that: answer it, with
 what the code shows.
 
+Title and description:
+The project squash-merges with the pull request's title and the paragraphs
+that open its description as the commit message, and both were written for
+the change as it was before your patch. In `title`, say what the whole pull
+request does with your patch on it, not what the patch alone does: the title
+it has, when that still holds. When the opening paragraphs no longer say
+what the change does, write them again in `opening`, the way the project's
+maintainers write theirs: two short paragraphs with a blank line between
+them, the first what is wrong or missing and how it shows, the second what
+the change does, in the present tense with the code as the subject, and
+nothing of the review or of how the change was made or checked. Code puts
+both on the pull request once the patch is pushed, and leaves alone what
+someone else has edited.
+
 Publication:
 {target}
 {context}
@@ -400,7 +414,8 @@ Finish with only this JSON object, with a reply for every thread:
   "action": "patch|refuse|withdraw",
   "summary": "short result for a maintainer",
   "instead": "for a withdraw: what should happen in this pull request's place, in one sentence; otherwise empty",
-  "title": "a patch's commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
+  "title": "for a patch: what the whole pull request does with it, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
+  "opening": "for a patch: the description's opening paragraphs written again, when the ones it has no longer say what the change does; otherwise empty",
   "reasoning": "what the patch changes and why, for its commit message",
   "changed_paths": ["path/edited/by/the/patch"],
   "replies": [{{"thread": "the thread's id", "addressed": true or false, "reply": "one or two sentences for the reviewer: what changed, or why nothing did"}}],
@@ -408,8 +423,7 @@ Finish with only this JSON object, with a reply for every thread:
 }}
 """
 
-# A revision's commit subject when the agent gives none, and what it is a fix for.
-_REVISION_TITLE = "Address review comments"
+# What a revision is a fix for.
 _REVISION_CHECK = "the review comments"
 # A revision's own action: the pull request is given up, and nothing is changed.
 _WITHDRAW = "withdraw"
@@ -719,8 +733,11 @@ def write_revision(
     candidate = _candidate_from_payload(payload)
     if candidate.action is CandidateAction.PORT:
         raise ValueError("a revision is a patch or a refusal, not a port")
+    patched = candidate.action is CandidateAction.PATCH
     return replace(
-        candidate, title=candidate.title or _REVISION_TITLE, failing_check=_REVISION_CHECK,
+        # The title is the whole pull request's, and its commit's subject: with none given, the one it has stands.
+        candidate, title=candidate.title or task.revision.title, failing_check=_REVISION_CHECK,
+        opening=_paragraphs(payload.get("opening"), 2_000) if patched else "",
         withdrawn=withdrawn, instead=_text(payload.get("instead"), 500) if withdrawn else "",
     )
 

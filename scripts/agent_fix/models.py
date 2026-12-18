@@ -353,6 +353,11 @@ class FixCandidate:
     validation: str = ""
     # The agent's commit subject for a patch: what the change does.
     title: str = ""
+    # For a revision's patch: the paragraphs that open the pull request's
+    # description, written again for the change as the patch leaves it; ""
+    # while the ones it has still hold. ``title`` is then what the whole
+    # pull request does, and its title too.
+    opening: str = ""
     # The merged upstream commit a patch adapts to this branch, checked by
     # code; set only where an upstream change comes first (FixContext.upstream_first).
     adapts: str = ""
@@ -483,6 +488,9 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
+    # For a pushed revision: what became of the pull request's title and
+    # description, as a sentence of its report; "" when neither had to change.
+    described: str = ""
 
 
 @dataclass(frozen=True)

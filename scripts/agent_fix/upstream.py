@@ -23,7 +23,7 @@ from typing import Any, Callable, Iterable
 
 from github.GithubException import GithubException
 
-from scripts.agent_fix.comment import candidate_context, opening, prose
+from scripts.agent_fix.comment import DETAILS, candidate_context, opening, prose
 from scripts.agent_fix.engine import _hunk_lines, is_test_path
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
@@ -432,7 +432,7 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
     made = on_upstream(candidate)
     lines = [
         *opening(made),
-        "## AI generated details",
+        DETAILS,
         "",
         f"{tests} failed in `{prose(failure.job_name, 300)}` on `{release}` ([run]({failure.run_url})). "
         f"No change on `{branch}` fixes it, so the fix is made here first, and backported to `{release}` once "

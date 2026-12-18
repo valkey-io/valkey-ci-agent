@@ -428,6 +428,28 @@ def test_a_pushed_revision_answers_every_thread_and_the_pull_request(monkeypatch
     assert summary == {"repo": "valkey-io/valkey", "pr": 5440, "action": "pushed", "summary": "Pushed."}
 
 
+def test_the_report_of_a_pushed_revision_says_what_became_of_the_title_and_description(monkeypatch) -> None:
+    """They are the squash commit's message: a maintainer is told when they were rewritten, and when they may be
+    stale."""
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES, verification="`make` passed.")
+    stale = (
+        "Did not rewrite the pull request's description, which may be out of date now: the bot rewrites only what "
+        "it can tell nobody else has edited."
+    )
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA,
+                       described=stale)
+
+    _summary, _replies, status = _report(plan, result)
+
+    assert status.startswith(
+        f"Pushed {_SHA} to this branch for 3 review comments. Each thread has its answer.\n\n{stale}\n\n"
+        "**What the bot checked**"
+    )
+    # Nothing is said when neither had to change.
+    assert "rewrite" not in _report(plan, replace(result, described=""))[2]
+
+
 def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
     plan = _planned(monkeypatch)
     candidate = FixCandidate(action=CandidateAction.REFUSE, replies=_REPLIES[1:], agent_refused=True)

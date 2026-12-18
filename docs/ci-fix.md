@@ -365,6 +365,18 @@ is, and a second Claude session checks that every change is one a thread
 asked for and that the fix still holds. Then the bot pushes it as a new
 commit.
 
+The PR's title and the paragraphs that open its description become the
+squash commit's message, and they were written for the first version. So
+Claude also says what the whole PR does once it is revised, and writes the
+opening paragraphs again when they no longer hold. After the push the bot
+puts both on the PR, and leaves everything below the opening as it was. It
+never overwrites what someone else wrote: GitHub records who renamed a PR
+and who edited its description, and the bot rewrites the title only while
+nobody else has renamed the PR, and the opening only while nobody else has
+edited the description. Otherwise, or when it cannot read that record, it
+changes nothing and its comment says that the title or the description may
+be out of date.
+
 A review can also show that the PR should not merge at all: a change already
 on `unstable` fixes the failure, or the diagnosis behind the fix is wrong.
 Claude checks that against the code, and when it holds it gives the PR up
@@ -391,6 +403,9 @@ There are a few limits:
   review of an earlier commit. To say something another way, comment
   `@valkeyrie-ops address` followed by it: that starts a revision now, and
   what you added is answered in the bot's comment.
+- The title and the description are rewritten only with a revision that is
+  pushed. A comment that asks for a new description and no change to the
+  code gets an answer, and the description stays.
 - The revision runs on the bot's own runner with plain `make` and `runtest`,
   not in a recreated CI job, and only the Tcl tests whose own blocks the PR
   changes, and the C unit tests it adds, are run. A changed test whose name is
