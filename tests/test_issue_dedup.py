@@ -479,6 +479,48 @@ def test_a_finding_the_same_as_one_created_in_the_batch_is_added_to_it():
     known_issues[0].create_comment.assert_called_once()
 
 
+# --- A finding fixed before it is filed ---
+
+
+def test_a_finding_already_fixed_is_not_created_and_the_fix_is_returned():
+    mock_gh, mock_repo = _mock_gh()
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    action, fix = publisher.upsert(
+        "o/r", fingerprint="fp1", render=_render_static(), already_fixed=lambda: "4b41ec7fd6e6 Fix the test",
+    )
+
+    assert (action, fix) == ("skipped-already-fixed", "4b41ec7fd6e6 Fix the test")
+    mock_repo.create_issue.assert_not_called()
+
+
+def test_a_finding_nothing_fixed_is_created():
+    mock_gh, mock_repo = _mock_gh()
+    mock_repo.create_issue.return_value = _mock_issue(1)
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    action, _ = publisher.upsert("o/r", fingerprint="fp1", render=_render_static(), already_fixed=lambda: "")
+
+    assert action == "created"
+
+
+def test_already_fixed_is_asked_only_when_an_issue_would_be_created():
+    """The answer can be costly to find, and an open or just-closed issue
+    settles what happens without it."""
+    def _never() -> str:
+        raise AssertionError("asked although no issue would be created")
+
+    marker = f"<!-- {NAMESPACE}:fp1 -->"
+    mock_gh, _ = _mock_gh(open_issues=[_mock_issue(5, body=marker, title="open")])
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    assert publisher.upsert("o/r", fingerprint="fp1", render=_render_static(), already_fixed=_never)[0] == "updated"
+
+    mock_gh, _ = _mock_gh(closed_issues=[_mock_issue(6, body=marker, closed_at=_recent())])
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE, closed_lookback=timedelta(days=1))
+    action, _ = publisher.upsert("o/r", fingerprint="fp1", render=_render_static(), already_fixed=_never)
+    assert action == "skipped-recently-closed"
+
+
 # --- Recently-closed issue suppression ---
 
 

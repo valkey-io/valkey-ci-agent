@@ -337,6 +337,30 @@ class TestUnrecordedJobFailures:
         assert "| Job failures without a test record | 1 |" in mock_emit.call_args.args[0]
 
     @patch("scripts.test_failure_detector.main.process_failures")
+    @patch("scripts.test_failure_detector.main.parse_and_deduplicate")
+    @patch("scripts.test_failure_detector.main.jobs_for_run_attempt")
+    @patch("scripts.test_failure_detector.main.emit_job_summary")
+    @patch("scripts.test_failure_detector.main.download_all_test_failures")
+    @patch("scripts.test_failure_detector.main.ArtifactClient")
+    @patch("scripts.test_failure_detector.main.Github")
+    def test_issues_are_processed_with_the_commit_and_branch_the_run_tested(
+        self, mock_gh, _client, mock_download, mock_emit, _jobs, mock_parse, mock_process,
+    ) -> None:
+        mock_gh.return_value.get_repo.return_value.get_workflow_run.return_value = SimpleNamespace(
+            run_attempt=1, head_sha="019ec0bc275bbf7917e2cd6ce1a6d88232e51a34", head_branch="unstable",
+        )
+        mock_download.return_value = b'{"job": {"suite": []}}'
+        mock_parse.return_value = [MagicMock(display_name="t", jobs=[])]
+        mock_process.return_value = {"skipped_fixed": 1}
+
+        rc = detector_main.run(github_token="t", repo_full_name="valkey-io/valkey", run_id=35937777413)
+
+        assert rc == 0
+        assert mock_process.call_args.kwargs["tested_sha"] == "019ec0bc275bbf7917e2cd6ce1a6d88232e51a34"
+        assert mock_process.call_args.kwargs["branch"] == "unstable"
+        assert "| Issues skipped (fixed since the run) | 1 |" in mock_emit.call_args.args[0]
+
+    @patch("scripts.test_failure_detector.main.process_failures")
     @patch("scripts.test_failure_detector.main.find_unrecorded_failures")
     @patch("scripts.test_failure_detector.main.jobs_for_run_attempt")
     @patch("scripts.test_failure_detector.main.emit_job_summary")

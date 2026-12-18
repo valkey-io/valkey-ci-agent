@@ -54,6 +54,7 @@ def _build_job_summary(
         f"| Issues created | {result.get('created', 0)} |",
         f"| Issues skipped (duplicate run) | {result.get('skipped', 0)} |",
         f"| Issues skipped (recently closed) | {result.get('skipped_closed', 0)} |",
+        f"| Issues skipped (fixed since the run) | {result.get('skipped_fixed', 0)} |",
         f"| Issues updated | {result.get('updated', 0)} |",
         f"| Errors | {result.get('errors', 0)} |",
         "",
@@ -337,6 +338,9 @@ def run(
         unique_failures,
         run_id=run_id,
         job_failures=job_failures,
+        # What the branch has gained since this commit may already fix a failure.
+        tested_sha=str(getattr(source_run, "head_sha", "") or ""),
+        branch=str(getattr(source_run, "head_branch", "") or ""),
     )
     emit_job_summary(_build_job_summary(
         run_id, repo_full_name, len(unique_failures), result, damaged, len(job_failures), unread, unexplained,
@@ -346,7 +350,8 @@ def run(
         "Run %d: %d unique failure(s) and %d job failure(s): %d issue(s) created, %d updated, "
         "%d skipped, %d error(s)",
         run_id, len(unique_failures), len(job_failures), result.get("created", 0), result.get("updated", 0),
-        result.get("skipped", 0) + result.get("skipped_closed", 0), result.get("errors", 0),
+        result.get("skipped", 0) + result.get("skipped_closed", 0) + result.get("skipped_fixed", 0),
+        result.get("errors", 0),
     )
 
     # process_failures isolates per-failure errors so one bad failure can't

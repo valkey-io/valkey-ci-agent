@@ -54,7 +54,7 @@ because it would no longer know which jobs to ignore.
 
 Each issue carries a hidden marker built from the test's name and file, and
 the detector matches on that marker rather than the title. For every failure,
-one of five things happens:
+one of six things happens:
 
 - If there is no issue yet, the detector opens one titled
   `[TEST-FAILURE] <test> in <file>`, labelled `test-failure`, with the error,
@@ -79,10 +79,19 @@ one of five things happens:
 - If there's no open issue but a matching one was closed within the last day,
   the detector doesn't open a new one, because the failure has most likely
   just been fixed and the fix hasn't reached that night's run yet.
+- If a new issue would be opened, the detector first reads what `unstable`
+  has gained since the commit the run tested, the way the CI fix bot
+  [looks for an existing fix](ci-fix.md#what-the-bot-does-with-a-failure).
+  When a commit there names the test, or changes the test's file and calls
+  itself a fix, no issue is opened, and the log names the commit. That commit
+  may have fixed a different test of the file; the issue is then only a
+  night late, since the next run tests the commit and a failure there is
+  filed. A fix that names neither the test nor its file is not found, and
+  job-level failures are not looked up.
 
 At the end of every run, including runs that stop early, the detector writes a
 summary to the workflow run with how many failures it found and how many
-issues it opened and updated.
+issues it opened, updated and left unopened.
 
 ## Running it by hand
 
@@ -99,7 +108,9 @@ opening or changing any issue.
 
 The detector uses the shared GitHub App described in [setup.md](setup.md). It
 needs to read Actions artifacts and logs and write issues on
-`valkey-io/valkey`.
+`valkey-io/valkey`. To read what was merged since a run it clones the
+repository without credentials, and only on a night when a new issue would be
+opened.
 
 ## Where the code lives
 

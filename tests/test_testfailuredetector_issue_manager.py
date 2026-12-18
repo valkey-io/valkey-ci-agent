@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -26,9 +28,11 @@ try:
     from scripts.test_failure_detector.manage_issues import (
         CLOSED_ISSUE_LOOKBACK,
         SEEN_AGAIN_MARKER,
+        fixed_since,
         process_failures,
     )
     from scripts.test_failure_detector.parse_failures import JobReference, UniqueFailure
+    from tests.git_helpers import commit, git
     from tests.test_issue_dedup import _mock_gh, _mock_issue
 
     _SKIP_REASON = None
@@ -175,6 +179,7 @@ class TestProcessFailures:
             ("updated", "https://x/issues/2"),
             ("skipped-duplicate", "https://x/issues/3"),
             ("skipped-recently-closed", "https://x/issues/4"),
+            ("skipped-already-fixed", "4b41ec7fd6e6 Fix the test"),
         ]
 
         failures = [
@@ -182,11 +187,12 @@ class TestProcessFailures:
             _make_failure(test_name="b"),
             _make_failure(test_name="c"),
             _make_failure(test_name="d"),
+            _make_failure(test_name="e"),
         ]
         result = process_failures(MagicMock(), "valkey-io/valkey", failures)
 
         assert result == {
-            "created": 1, "updated": 1, "skipped": 1, "skipped_closed": 1, "errors": 0,
+            "created": 1, "updated": 1, "skipped": 1, "skipped_closed": 1, "skipped_fixed": 1, "errors": 0,
         }
 
     @patch("scripts.test_failure_detector.manage_issues.IssueDedupPublisher")
@@ -208,7 +214,7 @@ class TestProcessFailures:
         result = process_failures(MagicMock(), "valkey-io/valkey", failures)
 
         assert result == {
-            "created": 1, "updated": 1, "skipped": 0, "skipped_closed": 0, "errors": 1,
+            "created": 1, "updated": 1, "skipped": 0, "skipped_closed": 0, "skipped_fixed": 0, "errors": 1,
         }
         # All three were attempted despite the middle one raising.
         assert publisher.upsert.call_count == 3
@@ -229,7 +235,7 @@ class TestProcessFailures:
         )
 
         assert result == {
-            "created": 1, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 1,
+            "created": 1, "updated": 0, "skipped": 0, "skipped_closed": 0, "skipped_fixed": 0, "errors": 1,
         }
 
     @patch("scripts.test_failure_detector.manage_issues.IssueDedupPublisher")
@@ -365,7 +371,9 @@ class TestRecurrenceNoteOnTheOpenFix:
 
         result = process_failures(SimpleNamespace(get_repo=down), "o/r", [_make_failure()], run_id=1)
 
-        assert result == {"created": 0, "updated": 1, "skipped": 0, "skipped_closed": 0, "errors": 0}
+        assert result == {
+            "created": 0, "updated": 1, "skipped": 0, "skipped_closed": 0, "skipped_fixed": 0, "errors": 0,
+        }
 
 
 # Two errors of valkey's tests/integration/logging.tcl. Issues 4227, 4289, 4358
@@ -395,7 +403,9 @@ def _filed(number: int, failure: UniqueFailure) -> MagicMock:
     return issue
 
 
-def _detect(open_issues: list, failures: list[UniqueFailure], *, run_id: int = 1) -> tuple[list, dict[str, int]]:
+def _detect(
+    open_issues: list, failures: list[UniqueFailure], *, run_id: int = 1, tested_sha: str = "", branch: str = "",
+) -> tuple[list, dict[str, int]]:
     """Process ``failures`` of one run against ``open_issues``: the issues created, and the counts."""
     gh, repo = _mock_gh(open_issues=open_issues)
     created: list = []
@@ -409,7 +419,7 @@ def _detect(open_issues: list, failures: list[UniqueFailure], *, run_id: int = 1
 
     repo.create_issue.side_effect = create_issue
     with patch("scripts.test_failure_detector.manage_issues.note_recurrence"):
-        result = process_failures(gh, "o/r", failures, run_id=run_id)
+        result = process_failures(gh, "o/r", failures, run_id=run_id, tested_sha=tested_sha, branch=branch)
     return created, result
 
 
@@ -527,6 +537,146 @@ class TestOneIssueForOneCause:
 
         assert created_again == [] and result["skipped"] == 2 and result["updated"] == 0
         assert created[0].create_comment.call_count == 1
+
+
+_RDB = "tests/integration/rdb.tcl"
+_TTL = _make_failure(
+    "TTL expiration during forkless bgsave", _RDB,
+    "Expected '1' to be equal to '0' (context: type eval line 56 cmd {assert_equal [r exists before_${i}] 0} proc ::test)",
+) if _SKIP_REASON is None else None
+
+
+def _target(tmp_path: Path, default_branch: str = "unstable") -> tuple[Path, str]:
+    """The repository the detector watches, and the commit its failing run tested."""
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    git(upstream, "init", "-q", "-b", default_branch)
+    git(upstream, "config", "user.name", "T")
+    git(upstream, "config", "user.email", "t@example.com")
+    commit(upstream, "src/debug.c", "v1\n", "Add the crash report")
+    return upstream, commit(upstream, _RDB, "test v1\n", "Add forkless bgsave (#4300)")
+
+
+def _cloned_from(upstream: Path, calls: list | None = None):
+    """Stands in for the clone from GitHub: the same checkout, made from ``upstream``."""
+    def clone(_repo: str, dest: Path, sha: str | None = None) -> bool:
+        if calls is not None:
+            calls.append(sha)
+        git(dest.parent, "clone", "-q", str(upstream), str(dest))
+        git(dest, "checkout", "-q", "--detach", str(sha))
+        return True
+
+    return clone
+
+
+def _checkout(tmp_path: Path, upstream: Path, tested: str) -> str:
+    dest = tmp_path / "clone"
+    _cloned_from(upstream)("o/r", dest, tested)
+    return str(dest)
+
+
+class TestAFailureFixedSinceTheRunIsNotFiled:
+    """A run tests one commit; by the time it is read the branch may hold the fix."""
+
+    def test_a_fix_to_the_tests_file_merged_after_the_tested_commit_holds_the_issue(self, tmp_path, caplog) -> None:
+        """valkey's issue 4786: filed on 2026-09-27 from a run of the commit
+        of 2026-09-24, two days after pull request 4673 had deflaked the test."""
+        upstream, tested = _target(tmp_path)
+        fix = commit(
+            upstream, _RDB, "test v2\n", "Deflake the TTL-expiration and eviction tests for forkless bgsave (#4673)",
+        )
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream)), \
+                caplog.at_level(logging.INFO):
+            created, result = _detect([], [_TTL], tested_sha=tested, branch="unstable")
+
+        assert created == [] and result["created"] == 0 and result["skipped_fixed"] == 1
+        said = f"Skipped {_TTL.display_name} (fixed since the run by {fix[:12]} Deflake the TTL-expiration"
+        assert any(said in record.getMessage() for record in caplog.records)
+
+    def test_a_fix_elsewhere_that_names_the_test_holds_the_issue(self, tmp_path) -> None:
+        # Not valkey's layout: the fix is to the code, and its message says which test it is for.
+        upstream, tested = _target(tmp_path)
+        commit(
+            upstream, "exporter/handle.py", "fixed\n",
+            "Close the export handle before the reader starts\n\n"
+            "`test_export_survives_a_restart` read a file that was still being written.",
+        )
+        failure = _make_failure("test_export_survives_a_restart", "tests/test_export.py", "AssertionError: 3 != 4")
+
+        assert fixed_since(_checkout(tmp_path, upstream, tested), failure).endswith(
+            "Close the export handle before the reader starts"
+        )
+
+    @pytest.mark.parametrize("path, message", [
+        # A change to the test's file that fixes nothing: it adds tests, as pull request 4941 did to rdb.tcl.
+        (_RDB, "Skip post-snapshot keys when expediting for MOVE and COPY in forkless BGSAVE (#4941)"),
+        # A fix to something else.
+        ("tests/unit/slowlog.tcl", "Fix flaky EXEC command log tests (#4423)"),
+        # A fix that says nothing of the test: pull request 4415 fixed issue 4436's test from src/debug.c.
+        ("src/debug.c", "Fix signal mask parsing on 32-bit systems (#4415)"),
+    ])
+    def test_a_later_commit_that_does_not_say_it_fixes_the_test_holds_nothing(self, tmp_path, path, message) -> None:
+        upstream, tested = _target(tmp_path)
+        commit(upstream, path, "changed\n", message)
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream)):
+            created, result = _detect([], [_TTL], tested_sha=tested, branch="unstable")
+
+        assert len(created) == 1 and result["created"] == 1 and result["skipped_fixed"] == 0
+
+    def test_a_fix_the_run_already_tested_holds_nothing(self, tmp_path) -> None:
+        upstream, _ = _target(tmp_path)
+        tested = commit(upstream, _RDB, "test v2\n", "Deflake the TTL-expiration tests (#4673)")
+
+        assert fixed_since(_checkout(tmp_path, upstream, tested), _TTL) == ""
+
+    def test_an_open_issue_is_updated_without_looking_for_a_fix(self, tmp_path) -> None:
+        upstream, tested = _target(tmp_path)
+        commit(upstream, _RDB, "test v2\n", "Deflake the TTL-expiration tests (#4673)")
+        issue = _filed(4611, _TTL)
+        cloned: list = []
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream, cloned)):
+            created, result = _detect([issue], [_TTL], tested_sha=tested, branch="unstable")
+
+        assert created == [] and result["updated"] == 1 and cloned == []
+
+    def test_the_history_is_cloned_once_for_all_the_new_issues_of_a_run(self, tmp_path) -> None:
+        upstream, tested = _target(tmp_path)
+        cloned: list = []
+        failures = [_TTL, _make_failure("Crash report generated on SIGABRT", _LOGGING, _SIGNAL_MASK)]
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream, cloned)):
+            created, result = _detect([], failures, tested_sha=tested, branch="unstable")
+
+        assert result["created"] == 2 and cloned == [tested]
+
+    def test_a_history_that_cannot_be_cloned_files_the_issue(self, tmp_path) -> None:
+        _, tested = _target(tmp_path)
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", return_value=False):
+            created, result = _detect([], [_TTL], tested_sha=tested, branch="unstable")
+
+        assert len(created) == 1 and result["skipped_fixed"] == 0 and result["errors"] == 0
+
+    def test_a_run_of_another_branch_is_not_held_by_what_the_default_branch_gained(self, tmp_path) -> None:
+        # A fix on unstable is no fix on 9.0 until it is backported.
+        upstream, tested = _target(tmp_path)
+        git(upstream, "branch", "9.0")
+        commit(upstream, _RDB, "test v2\n", "Deflake the TTL-expiration tests (#4673)")
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream)):
+            created, result = _detect([], [_TTL], tested_sha=tested, branch="9.0")
+
+        assert len(created) == 1 and result["skipped_fixed"] == 0
+
+    @patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha")
+    def test_no_tested_commit_means_no_search(self, clone) -> None:
+        created, result = _detect([], [_TTL])
+
+        assert len(created) == 1
+        clone.assert_not_called()
 
 
 class TestRecurrenceCommentNewlyFailing:

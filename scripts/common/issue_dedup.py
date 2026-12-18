@@ -19,7 +19,8 @@ recurrence, such as the fuzzer monitor, are unaffected.
 
 A caller can also say that two findings with different fingerprints are
 one (``same_as``): the second is then added to the first's open issue
-instead of getting its own.
+instead of getting its own. And it can say that a finding was fixed after
+the event that showed it (``already_fixed``): no issue is then created.
 
 Existing issues are discovered by listing the repository's issues via the
 REST list endpoint and matching markers and titles locally, not via the
@@ -109,6 +110,7 @@ class IssueDedupPublisher:
         body_transform: Callable[[str], str] | None = None,
         title_fallback: str | None = None,
         same_as: Callable[[str], bool] | None = None,
+        already_fixed: Callable[[], str] | None = None,
     ) -> tuple[str, str]:
         """Create or update the issue for ``fingerprint``.
 
@@ -119,7 +121,8 @@ class IssueDedupPublisher:
         ``"skipped-duplicate"`` (when ``idempotency_key`` matches the last
         recorded key on an existing issue), or ``"skipped-recently-closed"``
         (when no open issue exists but a matching issue was closed within the
-        lookback window).
+        lookback window). For ``"skipped-already-fixed"`` it returns
+        ``(action, fix)``.
 
         If ``idempotency_key`` is set, the publisher records it in the issue
         body as ``<!-- <ns>:last-key:<value> -->`` and refuses to bump the
@@ -153,6 +156,11 @@ class IssueDedupPublisher:
         hold several findings for one issue, so the idempotency key does not
         stop the later ones of a batch. It still stops a second run over the
         same event.
+
+        ``already_fixed`` is asked only when a new issue is about to be
+        created. It returns what fixed the finding since its source event,
+        as text for a log, or "" when nothing did. With a fix, no issue is
+        created and ``"skipped-already-fixed"`` is returned with that text.
         """
         repo = retry_github_call(
             lambda: self._gh.get_repo(repo_name),
@@ -190,6 +198,10 @@ class IssueDedupPublisher:
                     recently_closed.number, fingerprint,
                 )
                 return "skipped-recently-closed", recently_closed.html_url
+
+            if already_fixed is not None and (fix := already_fixed()):
+                logger.info("%s was fixed by %s; skipping creation", fingerprint, fix)
+                return "skipped-already-fixed", fix
 
             content = render(marker, 1)
             body = content.body

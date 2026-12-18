@@ -7,6 +7,10 @@ specific title/body/comment rendering lives in
 failing environments is carried forward across recurrences via the publisher's
 ``body_transform`` hook so it can read and edit the previously published body.
 
+A failure that would open an issue is first looked up in the target's
+history (:func:`fixed_since`): the run tested one commit, and the branch may
+have gained the fix by the time the run is read.
+
 A recurrence is also noted on the bot's own open pull request for the issue,
 when there is one (:func:`note_recurrence`): the fix dispatcher skips an issue
 an open pull request links, so without the note nothing would show a reviewer
@@ -16,16 +20,22 @@ of that pull request that the failure came back.
 from __future__ import annotations
 
 import logging
+import tempfile
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable
 
 from github import Github
 
 from scripts.agent_fix.issue_state import open_linked_prs
+from scripts.agent_fix.models import FailedTest
+from scripts.agent_fix.prior_fixes import find_prior_fixes
+from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
 from scripts.common.issue_dedup import IssueDedupPublisher
+from scripts.common.proc import default_branch_ref
 from scripts.test_failure_detector import issue_renderer
 from scripts.test_failure_detector.job_failures import JobFailure
 from scripts.test_failure_detector.parse_failures import UniqueFailure
@@ -49,6 +59,8 @@ def process_failures(
     *,
     run_id: int | None = None,
     job_failures: list[JobFailure] | None = None,
+    tested_sha: str = "",
+    branch: str = "",
 ) -> dict[str, int]:
     """Create or update GitHub issues for each unique failure.
 
@@ -56,12 +68,17 @@ def process_failures(
     re-triggered cron analyzing the same CI run does not inflate the
     occurrence counter or post a duplicate comment.
 
+    ``tested_sha`` and ``branch`` are the commit the run tested and the branch
+    it was on. With them, a test failure that would open an issue is not filed
+    when the branch has since gained a fix for it (:func:`fixed_since`).
+
     Returns a summary dict with counts:
-    ``{created, updated, skipped, skipped_closed, errors}``. ``skipped_closed``
-    counts failures whose matching issue was recently closed (the failure was
-    likely already fixed). ``errors`` counts failures whose issue could not be
-    processed; they are logged and skipped so one bad failure cannot abort the
-    rest of the batch.
+    ``{created, updated, skipped, skipped_closed, skipped_fixed, errors}``.
+    ``skipped_closed`` counts failures whose matching issue was recently
+    closed (the failure was likely already fixed), ``skipped_fixed`` those a
+    commit fixed after the run. ``errors`` counts failures whose issue could
+    not be processed; they are logged and skipped so one bad failure cannot
+    abort the rest of the batch.
     """
     publisher = IssueDedupPublisher(
         gh,
@@ -74,7 +91,16 @@ def process_failures(
     idempotency_key = str(run_id) if run_id is not None else None
     bot_login = f"{APP_LOGIN}[bot]"
 
-    summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 0}
+    summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "skipped_fixed": 0, "errors": 0}
+    # The target's history, cloned when the first new issue is about to be
+    # opened: most runs only update issues, and need none.
+    scratch = tempfile.TemporaryDirectory()
+    history: list[str] = []
+
+    def fixed_by(failure: UniqueFailure) -> str:
+        if not history:
+            history.append(_history(repo_full_name, branch, tested_sha, Path(scratch.name) / "repo"))
+        return fixed_since(history[0], failure) if history[0] else ""
 
     def upsert_test(failure: UniqueFailure) -> tuple[str, str]:
         # The render and body_transform hooks are coupled (they share the set
@@ -89,6 +115,7 @@ def process_failures(
             # A test without an issue of its own joins the open issue of
             # another test of its file that failed with the same error.
             same_as=renderer.same_cause,
+            already_fixed=partial(fixed_by, failure),
             # The title is unchanged by the switch to hashed fingerprints, so
             # an exact title match adopts issues from the old raw-fingerprint
             # scheme and re-stamps them instead of creating duplicates.
@@ -133,6 +160,9 @@ def process_failures(
                     display_name, url,
                 )
                 summary["skipped_closed"] += 1
+            elif action == "skipped-already-fixed":
+                logger.info("Skipped %s (fixed since the run by %s)", display_name, url)
+                summary["skipped_fixed"] += 1
             else:
                 raise RuntimeError(f"Unexpected upsert action: {action}")
         except Exception:
@@ -142,13 +172,41 @@ def process_failures(
             )
             summary["errors"] += 1
             continue
+    scratch.cleanup()
 
     logger.info(
-        "Done. Created %d, updated %d, skipped %d, skipped-closed %d, errored %d issue(s).",
+        "Done. Created %d, updated %d, skipped %d, skipped-closed %d, skipped-fixed %d, errored %d issue(s).",
         summary["created"], summary["updated"], summary["skipped"],
-        summary["skipped_closed"], summary["errors"],
+        summary["skipped_closed"], summary["skipped_fixed"], summary["errors"],
     )
     return summary
+
+
+def _history(repo_full_name: str, branch: str, tested_sha: str, dest: Path) -> str:
+    """A clone of the target at the commit the run tested, or "" when there is no history to search.
+
+    Only a run of the default branch has one: what that branch has gained
+    since the commit is then what was merged after the run. A fix there is
+    no fix on a release branch until it is backported.
+    """
+    if not is_full_sha(tested_sha) or not shallow_clone_at_sha(repo_full_name, dest, tested_sha):
+        return ""
+    return str(dest) if default_branch_ref(str(dest)) == f"origin/{branch}" else ""
+
+
+def fixed_since(repo_dir: str, failure: UniqueFailure) -> str:
+    """The commit that fixed ``failure``'s test after the commit checked out in ``repo_dir``, or "".
+
+    Found as the fix bot finds an existing fix
+    (:mod:`scripts.agent_fix.prior_fixes`): a commit the default branch has
+    gained that names the test, or that changes its file and calls itself a
+    fix. Such a commit may fix another test of the file. The issue is then
+    held for one run only: the next run tests that commit, and a failure
+    there is filed.
+    """
+    test = FailedTest.from_report(failure.test_name, failure.test_file)
+    fixes = find_prior_fixes(repo_dir, (test,)) or ()
+    return next((f"{fix.sha[:12]} {fix.subject}" for fix in fixes if not fix.on_target), "")
 
 
 def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int, bot_login: str) -> None:
