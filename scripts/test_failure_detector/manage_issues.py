@@ -7,10 +7,11 @@ specific title/body/comment rendering lives in
 failing environments is carried forward across recurrences via the publisher's
 ``body_transform`` hook so it can read and edit the previously published body.
 
-A failure that would open an issue is first looked up in the target's
-history (:func:`fixed_since`): the run tested one commit, and the branch may
-have gained the fix by the time the run is read. A commit that names the test
-holds the issue; one that may be the fix is named in it.
+A new issue says what else is known about its failure, as notes
+(:func:`_add_notes`): the open issues of other tests it may be another
+sighting of, and the commits merged since the run that may already fix it.
+Nothing is decided on either. A failure always gets the issue of its own
+test, which the fix bot reads the run and the test from.
 
 A recurrence is also noted on the bot's own open pull request for the issue,
 when there is one (:func:`note_recurrence`): the fix dispatcher skips an issue
@@ -35,7 +36,7 @@ from scripts.agent_fix.prior_fixes import find_prior_fixes
 from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN
-from scripts.common.issue_dedup import IssueDedupPublisher
+from scripts.common.issue_dedup import IssueContent, IssueDedupPublisher
 from scripts.common.proc import default_branch_ref
 from scripts.test_failure_detector import issue_renderer
 from scripts.test_failure_detector.job_failures import JobFailure
@@ -70,17 +71,15 @@ def process_failures(
     occurrence counter or post a duplicate comment.
 
     ``tested_sha`` and ``branch`` are the commit the run tested and the branch
-    it was on. With them, a test failure that would open an issue is not filed
-    when the branch has since gained a fix that names its test, and its issue
-    names the commits that may fix it otherwise (:func:`fixed_since`).
+    it was on. With them, a new test-failure issue names the commits merged
+    since that may fix it.
 
     Returns a summary dict with counts:
-    ``{created, updated, skipped, skipped_closed, skipped_fixed, errors}``.
-    ``skipped_closed`` counts failures whose matching issue was recently
-    closed (the failure was likely already fixed), ``skipped_fixed`` those a
-    commit fixed after the run. ``errors`` counts failures whose issue could
-    not be processed; they are logged and skipped so one bad failure cannot
-    abort the rest of the batch.
+    ``{created, updated, skipped, skipped_closed, errors}``. ``skipped_closed``
+    counts failures whose matching issue was recently closed (the failure was
+    likely already fixed). ``errors`` counts failures whose issue could not be
+    processed; they are logged and skipped so one bad failure cannot abort the
+    rest of the batch.
     """
     publisher = IssueDedupPublisher(
         gh,
@@ -93,40 +92,38 @@ def process_failures(
     idempotency_key = str(run_id) if run_id is not None else None
     bot_login = f"{APP_LOGIN}[bot]"
 
-    summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "skipped_fixed": 0, "errors": 0}
-    # The target's history, cloned when the first new issue is about to be
-    # opened: most runs only update issues, and need none.
+    summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 0}
+    # What a new issue's notes are worked out from, fetched when the first
+    # new issue is about to be opened: most runs only update issues.
     scratch = tempfile.TemporaryDirectory()
-    history: list[str] = []
-
-    def fixed_by(failure: UniqueFailure, renderer: Any) -> str:
-        if not history:
-            history.append(_history(repo_full_name, branch, tested_sha, Path(scratch.name) / "repo"))
-        if not history[0]:
-            return ""
-        # What may be a fix is for the issue to say: it is opened next.
-        fix, renderer.possible_fixes = fixed_since(history[0], failure)
-        return fix
+    known = _Known(gh, repo_full_name, branch, tested_sha, Path(scratch.name) / "repo")
 
     def upsert_test(failure: UniqueFailure) -> tuple[str, str]:
         # The render and body_transform hooks are coupled (they share the set
         # of newly failing environments), so they come from one renderer.
         renderer = issue_renderer.renderer_for(failure)
-        return publisher.upsert(
+
+        def render(marker: str, occurrences: int) -> IssueContent:
+            # The publisher renders a first occurrence only to open an issue.
+            if occurrences == 1:
+                _add_notes(renderer, failure, known)
+            return renderer.render(marker, occurrences)
+
+        action, url = publisher.upsert(
             repo_full_name,
             fingerprint=issue_renderer.fingerprint_for(failure),
-            render=renderer.render,
+            render=render,
             idempotency_key=idempotency_key,
             body_transform=renderer.merge_environments,
-            # A test without an issue of its own joins the open issue of
-            # another test of its file that failed with the same error.
-            same_as=renderer.same_cause,
-            already_fixed=partial(fixed_by, failure, renderer),
             # The title is unchanged by the switch to hashed fingerprints, so
             # an exact title match adopts issues from the old raw-fingerprint
             # scheme and re-stamps them instead of creating duplicates.
             title_fallback=issue_renderer.title_for(failure),
         )
+        if action == "created":
+            # A later failure of this run may be the same fault as this one.
+            known.opened(int(url.rstrip("/").rsplit("/", 1)[-1]), failure)
+        return action, url
 
     def upsert_job(failure: JobFailure) -> tuple[str, str]:
         # No title fallback: job issues have no legacy scheme to adopt, and a
@@ -166,9 +163,6 @@ def process_failures(
                     display_name, url,
                 )
                 summary["skipped_closed"] += 1
-            elif action == "skipped-already-fixed":
-                logger.info("Skipped %s (fixed since the run by %s)", display_name, url)
-                summary["skipped_fixed"] += 1
             else:
                 raise RuntimeError(f"Unexpected upsert action: {action}")
         except Exception:
@@ -181,43 +175,91 @@ def process_failures(
     scratch.cleanup()
 
     logger.info(
-        "Done. Created %d, updated %d, skipped %d, skipped-closed %d, skipped-fixed %d, errored %d issue(s).",
+        "Done. Created %d, updated %d, skipped %d, skipped-closed %d, errored %d issue(s).",
         summary["created"], summary["updated"], summary["skipped"],
-        summary["skipped_closed"], summary["skipped_fixed"], summary["errors"],
+        summary["skipped_closed"], summary["errors"],
     )
     return summary
 
 
-def _history(repo_full_name: str, branch: str, tested_sha: str, dest: Path) -> str:
-    """A clone of the target at the commit the run tested, or "" when there is no history to search.
+class _Known:
+    """What the notes of a run's new issues are worked out from, each fetched once and only when first needed.
 
-    Only a run of the default branch has one: what that branch has gained
-    since the commit is then what was merged after the run. A fix there is
-    no fix on a release branch until it is backported.
+    ``open_failures`` are the open test-failure issues, each as its number and
+    the test file and error it was opened with, and after them the issues this
+    run has opened. ``history`` is a clone of the target at the commit the run
+    tested, or "" when there is no history to search. Only a run of the default
+    branch has one: what that branch has gained since the commit is then what
+    was merged after the run, and a fix there is no fix on a release branch
+    until it is backported.
     """
-    if not is_full_sha(tested_sha) or not shallow_clone_at_sha(repo_full_name, dest, tested_sha):
-        return ""
-    return str(dest) if default_branch_ref(str(dest)) == f"origin/{branch}" else ""
+
+    def __init__(self, gh: Any, repo_full_name: str, branch: str, tested_sha: str, dest: Path) -> None:
+        self._gh, self._repo_full_name = gh, repo_full_name
+        self._branch, self._tested_sha, self._dest = branch, tested_sha, dest
+        self._open_failures: list[tuple[int, str, str]] | None = None
+        self._history: str | None = None
+
+    @property
+    def open_failures(self) -> list[tuple[int, str, str]]:
+        if self._open_failures is None:
+            repo = retry_github_call(
+                lambda: self._gh.get_repo(self._repo_full_name), retries=2, description=f"get {self._repo_full_name}",
+            )
+            issues = retry_github_call(
+                lambda: list(repo.get_issues(state="open", labels=[issue_renderer.LABEL_NAME])),
+                retries=2, description="list open test-failure issues",
+            )
+            self._open_failures = [
+                (int(issue.number), *issue_renderer.recorded_failure(str(issue.body or ""))) for issue in issues
+            ]
+        return self._open_failures
+
+    def opened(self, number: int, failure: UniqueFailure) -> None:
+        """Count the issue this run opened for ``failure`` among the open ones, once they have been listed."""
+        if self._open_failures is not None:
+            self._open_failures.append((number, failure.test_file, failure.error))
+
+    @property
+    def history(self) -> str:
+        if self._history is None:
+            cloned = is_full_sha(self._tested_sha) and shallow_clone_at_sha(
+                self._repo_full_name, self._dest, self._tested_sha,
+            )
+            on_default = cloned and default_branch_ref(str(self._dest)) == f"origin/{self._branch}"
+            self._history = str(self._dest) if on_default else ""
+        return self._history
 
 
-def fixed_since(repo_dir: str, failure: UniqueFailure) -> tuple[str, tuple[tuple[str, str], ...]]:
-    """What fixed ``failure``'s test after the commit checked out in ``repo_dir``, and what may have.
+def _add_notes(renderer: Any, failure: UniqueFailure, known: _Known) -> None:
+    """Give the renderer of a new issue the notes the issue carries.
 
-    Both are among what the fix bot's search for an existing fix
+    A note is a hint and changes nothing about what is filed, so one that
+    cannot be worked out is left out: the issue is opened without it.
+    """
+    try:
+        renderer.same_fault = issue_renderer.same_fault_as(failure, known.open_failures)
+    except Exception:  # noqa: BLE001 - the issue is what the detector is for; the note is a courtesy
+        logger.warning("Could not look for the same fault as %s", failure.display_name, exc_info=True)
+    try:
+        renderer.possible_fixes = possible_fixes(known.history, failure) if known.history else ()
+    except Exception:  # noqa: BLE001 - as above
+        logger.warning("Could not look for a fix of %s", failure.display_name, exc_info=True)
+
+
+def possible_fixes(repo_dir: str, failure: UniqueFailure) -> tuple[tuple[str, str], ...]:
+    """The commits that may fix ``failure``'s test, merged after the commit checked out in ``repo_dir``.
+
+    They are what the fix bot's search for an existing fix
     (:mod:`scripts.agent_fix.prior_fixes`) finds in the commits the default
-    branch has gained. The first is a commit that names the test, or "": its
-    issue is not filed. The second are the other commits found, each as its
-    short id and subject: one that changes the test's file and calls itself a
-    fix may be for another test of the file, so it holds nothing, and the
-    issue names it for a reader to judge. They are empty when the first is
-    found.
+    branch has gained: one that names the test, or that changes its file and
+    calls itself a fix. Each is its short id and subject. None is known to
+    fix the failure: a commit that names the test may be the revert of its
+    fix, and one that changes its file may be for another test.
     """
     test = FailedTest.from_report(failure.test_name, failure.test_file)
-    fixes = [fix for fix in find_prior_fixes(repo_dir, (test,)) or () if not fix.on_target]
-    for fix in fixes:
-        if any(reason.startswith("names the test ") for reason in fix.reasons):
-            return f"{fix.sha[:12]} {fix.subject}", ()
-    return "", tuple((fix.sha[:12], fix.subject) for fix in fixes)
+    fixes = find_prior_fixes(repo_dir, (test,)) or ()
+    return tuple((fix.sha[:12], fix.subject) for fix in fixes if not fix.on_target)
 
 
 def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int, bot_login: str) -> None:

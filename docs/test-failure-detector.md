@@ -54,46 +54,55 @@ because it would no longer know which jobs to ignore.
 
 Each issue carries a hidden marker built from the test's name and file, and
 the detector matches on that marker rather than the title. For every failure,
-one of six things happens:
+one of four things happens:
 
 - If there is no issue yet, the detector opens one titled
   `[TEST-FAILURE] <test> in <file>`, labelled `test-failure`, with the error,
   links to the failing jobs, and the environments it failed in.
-- If the test has no issue, but another test of the same file has an open
-  one that was opened for the same error, the failure is added to that issue
-  instead: a comment naming the test and its jobs, the new environments, and
-  the count. One fault often fails several tests of a file, such as a tool
-  they all call timing out, and that is one problem. Two errors are the same
-  when they differ only in what changes from run to run: addresses, ids and
-  numbers. The issue keeps the title of the test it was opened for. A
-  different error, the same error in another file, and an error that only
-  names the failed test each still get their own issue.
 - If an issue is already open, the detector adds any new environments and a
   comment noting that it failed again, and bumps the count. When the bot has
   an open pull request that says it fixes the issue, that pull request gets
   one comment too, naming the run the failure was seen again in, so whoever
   reviews it learns the failure came back; one comment per pull request,
   however many runs see the failure again, and no new issue or pull request.
-- If the issue already records this failure for this exact run, nothing
-  happens. Running the detector twice on the same night doesn't double-count,
-  and a run that stopped partway is finished the second time: the issue says
-  which failures of its last run it holds.
+- If the issue already records this exact run, nothing happens. Running the
+  detector twice on the same night doesn't double-count.
 - If there's no open issue but a matching one was closed within the last day,
   the detector doesn't open a new one, because the failure has most likely
   just been fixed and the fix hasn't reached that night's run yet.
-- If a new issue would be opened, the detector first reads what `unstable`
-  has gained since the commit the run tested, the way the CI fix bot
-  [looks for an existing fix](ci-fix.md#what-the-bot-does-with-a-failure).
-  When a commit there names the test, no issue is opened, and the log names
-  the commit. A commit that only changes the test's file and calls itself a
-  fix may be for another test of the file, so it holds nothing: the issue is
-  opened and lists the commit under "Possible fix", for a reader to close
-  the issue if it is. A fix that names neither the test nor its file is not
-  found, and job-level failures are not looked up.
+
+### Notes on a new issue
+
+A failure always gets the issue of its own test, whatever else is known, and
+the [CI fix bot](ci-fix.md#fixing-detector-issues) reads the run and the test
+from that issue. What the detector suspects but can't confirm goes into a new
+issue's body as a note, for whoever reads it. A wrong note costs a reader a
+glance; acting on it would cost a report.
+
+- **Possibly the same fault as #N** names the open issues of other tests in
+  the same file that were opened with the same error text. One fault often
+  fails several tests of a file, such as a tool they all call timing out. Two
+  errors are the same when they differ only in what changes from run to run:
+  addresses, ids and numbers. That can also match two different assertions,
+  which is why it is only a note, and the note says what it rests on. No
+  issue is named for an error that quotes nothing of the failing test, such
+  as a bare timeout or a helper's fixed message, because the harness prints
+  those for any number of faults, or for one that only names the test.
+- **Possible fix** lists the commits `unstable` has gained since the commit
+  the run tested that may already fix the failure, found the way the CI fix
+  bot [looks for an existing fix](ci-fix.md#what-the-bot-does-with-a-failure):
+  a commit that names the test, or that changes the test's file and calls
+  itself a fix. A run tests one commit, and the fix may have been merged by
+  the time the run is read. The commit may just as well be for another test
+  of the file, or be the revert of a fix, so the issue is opened all the
+  same. A fix that names neither the test nor its file is not found, and
+  job-level issues carry no notes.
+
+If a note can't be worked out, the issue is opened without it.
 
 At the end of every run, including runs that stop early, the detector writes a
 summary to the workflow run with how many failures it found and how many
-issues it opened, updated and left unopened.
+issues it opened and updated.
 
 ## Running it by hand
 
@@ -110,9 +119,8 @@ opening or changing any issue.
 
 The detector uses the shared GitHub App described in [setup.md](setup.md). It
 needs to read Actions artifacts and logs and write issues on
-`valkey-io/valkey`. To read what was merged since a run it clones the
-repository without credentials, and only on a night when a new issue would be
-opened.
+`valkey-io/valkey`. For the "Possible fix" note it clones the repository
+without credentials, and only on a night when a new issue is opened.
 
 ## Where the code lives
 

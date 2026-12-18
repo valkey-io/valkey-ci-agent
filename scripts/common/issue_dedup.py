@@ -7,9 +7,7 @@ and appends a comment.
 
 Optional ``idempotency_key`` records the source event (e.g. a workflow run
 id) and skips the update if the same key has already been seen, so a
-re-triggered cron does not inflate the counter. The issue also records which
-findings of that event it holds, so a batch that was cut short is finished
-by the next one and nothing in it is recorded twice.
+re-triggered cron does not inflate the counter.
 
 When no open issue matches and ``closed_lookback`` is set, the publisher
 checks for a recently closed issue with the same marker (or, for legacy
@@ -18,11 +16,6 @@ and ``"skipped-recently-closed"`` is returned, avoiding duplicates for
 failures that were fixed between the CI run and the detector. The check is
 opt-in (disabled by default) so workflows that must never suppress a
 recurrence, such as the fuzzer monitor, are unaffected.
-
-A caller can also say that two findings with different fingerprints are
-one (``same_as``): the second is then added to the first's open issue
-instead of getting its own. And it can say that a finding was fixed after
-the event that showed it (``already_fixed``): no issue is then created.
 
 Existing issues are discovered by listing the repository's issues via the
 REST list endpoint and matching markers and titles locally, not via the
@@ -107,8 +100,6 @@ class IssueDedupPublisher:
         idempotency_key: str | None = None,
         body_transform: Callable[[str], str] | None = None,
         title_fallback: str | None = None,
-        same_as: Callable[[str], bool] | None = None,
-        already_fixed: Callable[[], str] | None = None,
     ) -> tuple[str, str]:
         """Create or update the issue for ``fingerprint``.
 
@@ -119,19 +110,13 @@ class IssueDedupPublisher:
         ``"skipped-duplicate"`` (when ``idempotency_key`` matches the last
         recorded key on an existing issue), or ``"skipped-recently-closed"``
         (when no open issue exists but a matching issue was closed within the
-        lookback window). For ``"skipped-already-fixed"`` it returns
-        ``(action, fix)``.
+        lookback window).
 
         If ``idempotency_key`` is set, the publisher records it in the issue
         body as ``<!-- <ns>:last-key:<value> -->`` and refuses to bump the
         occurrence counter when the same key is seen again. Use this to
         guard against re-runs of the same source event (e.g. the same
-        workflow run id) inflating the count. Beside the key it records each
-        finding of that event the issue holds, as
-        ``<!-- <ns>:last-key-finding:<fingerprint> -->``: the key is seen
-        again only for a finding named there. An issue that has the key and
-        names no finding was written before they were recorded, and holds
-        its own.
+        workflow run id) inflating the count.
 
         ``body_transform`` is an optional hook applied only on the *update*
         path: it receives the existing issue body and returns a modified
@@ -149,22 +134,6 @@ class IssueDedupPublisher:
         case-sensitive. Pass the same title ``render`` produces. The same
         fallback applies to the recently-closed check, so a legacy issue
         closed within the lookback window also suppresses creation.
-
-        ``same_as`` lets the caller say that two findings are one although
-        their fingerprints differ. When neither the marker nor the title
-        finds an open issue, the oldest open issue whose body ``same_as``
-        accepts is updated instead of a new one being created. That issue
-        keeps its title and is not stamped with this marker: it stays the
-        issue of the finding it was opened for. One source event can then
-        hold several findings for one issue, which is why the issue records
-        each of them beside the key: a batch cut short after the first is
-        finished by the next run over the same event, which skips what is
-        recorded and adds the rest.
-
-        ``already_fixed`` is asked only when a new issue is about to be
-        created. It returns what fixed the finding since its source event,
-        as text for a log, or "" when nothing did. With a fix, no issue is
-        created and ``"skipped-already-fixed"`` is returned with that text.
         """
         repo = retry_github_call(
             lambda: self._gh.get_repo(repo_name),
@@ -185,13 +154,6 @@ class IssueDedupPublisher:
                     existing.number, fingerprint,
                 )
 
-        joined = False
-        if existing is None and same_as is not None:
-            existing = self._find_same(repo, repo_name, same_as)
-            joined = existing is not None
-            if joined:
-                logger.info("Adding %s to issue #%s, the same finding", fingerprint, existing.number)
-
         if existing is None:
             recently_closed = self._find_recently_closed(
                 repo, repo_name, marker, title_fallback,
@@ -203,15 +165,10 @@ class IssueDedupPublisher:
                 )
                 return "skipped-recently-closed", recently_closed.html_url
 
-            if already_fixed is not None and (fix := already_fixed()):
-                logger.info("%s was fixed by %s; skipping creation", fingerprint, fix)
-                return "skipped-already-fixed", fix
-
             content = render(marker, 1)
             body = content.body
             if idempotency_key is not None:
-                recorded = (_last_key_marker(self._ns, idempotency_key), _finding_marker(self._ns, fingerprint))
-                body = "\n".join([body, *recorded])
+                body = f"{body}\n{_last_key_marker(self._ns, idempotency_key)}"
             # Labels ride along on the create call so they are atomic with creation
             create_kwargs: dict[str, Any] = {"title": content.title, "body": body}
             if content.labels:
@@ -231,24 +188,18 @@ class IssueDedupPublisher:
         if body_transform is not None:
             body = body_transform(body)
 
-        # The findings of this event the issue already holds.
-        held: list[str] = []
         if idempotency_key is not None:
             last = _last_key_re(self._ns).search(body)
             if last and last.group(1) == idempotency_key:
-                held = _finding_re(self._ns).findall(body)
-                # An issue written before findings were recorded has the key
-                # and names none: the key is then for its own finding.
-                if fingerprint in held or (not held and not joined):
-                    logger.info(
-                        "Issue #%s already records key %s; skipping update",
-                        existing.number, idempotency_key,
-                    )
-                    return "skipped-duplicate", existing.html_url
+                logger.info(
+                    "Issue #%s already records key %s; skipping update",
+                    existing.number, idempotency_key,
+                )
+                return "skipped-duplicate", existing.html_url
 
         # Re-inject the marker if the body lost it (e.g. an editor stripped
         # HTML comments) so future runs continue to dedupe against this issue.
-        if marker not in body and not joined:
+        if marker not in body:
             body = f"{marker}\n{body}".rstrip()
         m = _occurrence_re(self._ns).search(body)
         count = int(m.group(1)) + 1 if m else 2
@@ -258,18 +209,14 @@ class IssueDedupPublisher:
             if m else f"{body}\n{marker_occurrences}"
         )
         if idempotency_key is not None:
-            new_body = _finding_re(self._ns).sub("", new_body)
-            replacement = "\n".join([
-                _last_key_marker(self._ns, idempotency_key),
-                *(_finding_marker(self._ns, finding) for finding in [*held, fingerprint]),
-            ])
+            replacement = _last_key_marker(self._ns, idempotency_key)
             if _last_key_re(self._ns).search(new_body):
-                new_body = _last_key_re(self._ns).sub(lambda _match: replacement, new_body)
+                new_body = _last_key_re(self._ns).sub(replacement, new_body)
             else:
                 new_body = f"{new_body}\n{replacement}"
         content = render(marker, count)
         retry_github_call(
-            lambda: existing.edit(body=new_body, title=existing.title if joined else content.title),
+            lambda: existing.edit(body=new_body, title=content.title),
             retries=2, description=f"update issue #{existing.number}",
         )
         retry_github_call(
@@ -353,11 +300,6 @@ class IssueDedupPublisher:
                 return self._reload(repo, issue.number)
         return None
 
-    def _find_same(self, repo: Any, repo_name: str, same_as: Callable[[str], bool]) -> Any:
-        """Find the oldest open issue whose body ``same_as`` accepts, or None."""
-        numbers = [issue.number for issue in self._open_issues_for(repo, repo_name) if same_as(issue.body or "")]
-        return self._reload(repo, min(numbers)) if numbers else None
-
     def _find_recently_closed(
         self, repo: Any, repo_name: str, marker: str, title_fallback: str | None,
     ) -> Any:
@@ -420,13 +362,3 @@ def _last_key_marker(namespace: str, key: str) -> str:
 
 def _last_key_re(namespace: str) -> re.Pattern[str]:
     return re.compile(rf"<!-- {re.escape(namespace)}:last-key:([^\s>]+) -->")
-
-
-def _finding_marker(namespace: str, fingerprint: str) -> str:
-    """Says the issue holds ``fingerprint``'s finding of the event its last-key marker names."""
-    return f"<!-- {namespace}:last-key-finding:{fingerprint} -->"
-
-
-def _finding_re(namespace: str) -> re.Pattern[str]:
-    """A finding marker, with the line break before it, so that removing one leaves no blank line."""
-    return re.compile(rf"\n?<!-- {re.escape(namespace)}:last-key-finding:(.+?) -->")

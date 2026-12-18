@@ -11,15 +11,17 @@ environments (CI jobs) into the issue body; because the dedup publisher's
 via the publisher's ``body_transform`` hook (see
 :meth:`_FailureRenderer.merge_environments`).
 
-One fault can fail several tests of a file, each with the same error. A
-failure whose test has no open issue is therefore added to the open issue
-that was opened for the same error in the same file, when there is one (see
-:meth:`_FailureRenderer.same_cause`).
+A new issue can carry two notes: the open issues its failure may be another
+sighting of (:func:`same_fault_as`), and the commits merged since the run
+that may already fix it. They are hints for a reader and are never acted
+on: neither is evidence the detector can confirm, so what an issue is for,
+and whether there is one, never depends on them.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from urllib.parse import quote, unquote
 
@@ -54,15 +56,66 @@ def fingerprint_for(failure: UniqueFailure) -> str:
 
 
 def cause_for(test_file: str, error: str) -> str:
-    """Key for what went wrong in ``test_file``, whichever of its tests hit it.
+    """Key for an error in ``test_file``, whichever of its tests printed it.
 
     It is the error text as :func:`scripts.common.incidents.compute_fingerprint`
     normalizes it, so what differs from run to run (addresses, ids, counts,
-    line numbers) does not make two errors out of one. The file is part of
-    the key: a helper's message such as "replica offset didn't match in
-    time" is printed for unrelated faults in different files.
+    line numbers) does not make two errors out of one. That also makes one
+    error of two assertions that differ only in a number, which is why two
+    failures with one key are only possibly one fault.
     """
     return compute_fingerprint(namespace=(MARKER_NAMESPACE, "cause", test_file), shapes=(error,))
+
+
+# The label the detector's own failures open a message with (``[err]: ``).
+_STATUS_RE = re.compile(r"^\[\w+\]:\s*")
+# What a message quotes: text inside quotes or brackets. A quote opens at the
+# start of a word, which an apostrophe ("didn't") does not.
+_QUOTED_RE = re.compile(
+    r"""(?<![A-Za-z0-9])'[^']*'|"[^"]*"|`[^`]*`|\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\)"""
+)
+# A letter that is not also a hexadecimal digit: an id or a number has none.
+_WORD_RE = re.compile(r"[g-zG-Z]")
+
+
+def _says_what_failed(failure: UniqueFailure) -> bool:
+    """Whether ``failure``'s error carries information of its own about the fault.
+
+    It does when it quotes something of the failing test: a value, a name or
+    the code that failed, inside quotes or brackets, and more than an id or a
+    number. A sentence that quotes nothing ("replica offset didn't match in
+    time", a timeout, a lost connection) is one the harness prints for any
+    number of faults. So is a message that only names the test that failed,
+    which is all a job log gives for some failures, and an empty one.
+    """
+    error = _STATUS_RE.sub("", failure.error.strip())
+    if not error or failure.display_name in error:
+        return False
+    return any(_WORD_RE.search(quoted) for quoted in _QUOTED_RE.findall(error))
+
+
+def recorded_failure(body: str) -> tuple[str, str]:
+    """The test file and the error a test-failure issue was opened with, or empty strings."""
+    file = re.search(r"^- Test file: `(.+)`\s*$", body, re.MULTILINE)
+    return (file.group(1) if file else "", _extract_error_from_body(body))
+
+
+def same_fault_as(failure: UniqueFailure, open_issues: Iterable[tuple[int, str, str]]) -> tuple[int, ...]:
+    """The open issues ``failure`` may be another sighting of, oldest first.
+
+    ``open_issues`` are other tests' issues, each as its number and its
+    :func:`recorded_failure`. One is named when it is for a test of the same
+    file and was opened with the same error text (:func:`cause_for`): one
+    fault often fails several tests of a file. None is named for an error
+    that says nothing of the fault (:func:`_says_what_failed`).
+    """
+    if not _says_what_failed(failure):
+        return ()
+    cause = cause_for(failure.test_file, failure.error)
+    return tuple(sorted(
+        number for number, file, error in open_issues
+        if file == failure.test_file and cause_for(file, error) == cause
+    ))
 
 
 def title_for(failure: UniqueFailure) -> str:
@@ -76,9 +129,8 @@ def title_for(failure: UniqueFailure) -> str:
 
 
 def renderer_for(failure: UniqueFailure) -> _FailureRenderer:
-    """Return a renderer supplying the ``render``, ``body_transform`` and
-    ``same_as`` hooks that :class:`IssueDedupPublisher.upsert` expects for
-    one failure.
+    """Return a renderer supplying the ``render`` and ``body_transform`` hooks
+    that :class:`IssueDedupPublisher.upsert` expects for one failure.
 
     The two hooks are coupled so the recurrence comment can name the *newly*
     failing environments. ``upsert`` runs ``body_transform`` (which diffs the
@@ -105,12 +157,11 @@ class _FailureRenderer:
         # on the update path. ``None`` when the trace is unchanged or absent, so
         # :meth:`render` only calls it out when there is something new to show.
         self._new_error: str | None = None
-        # Whether the issue being updated is another test's, opened for the
-        # same cause, set by ``same_cause``. The comment then names this test.
-        self._same_cause = False
-        # Commits merged since the run that may fix the failure, each as its
-        # short id and subject, set by the caller before a new issue is
-        # rendered. The issue names them.
+        # The notes of a new issue, set by the caller before it is rendered:
+        # the open issues the failure may be another sighting of, and the
+        # commits merged since the run that may fix it, each as its short id
+        # and subject.
+        self.same_fault: tuple[int, ...] = ()
         self.possible_fixes: tuple[tuple[str, str], ...] = ()
 
     def render(self, marker: str, occurrences: int) -> IssueContent:
@@ -118,40 +169,16 @@ class _FailureRenderer:
         return IssueContent(
             title=title_for(self._failure),
             body=_build_body(
-                self._failure, marker, occurrences=occurrences, possible_fixes=self.possible_fixes,
+                self._failure, marker, occurrences=occurrences,
+                same_fault=self.same_fault, possible_fixes=self.possible_fixes,
             ),
             comment=_build_comment(
                 self._failure,
                 newly_failing=self._newly_failing,
                 new_error=self._new_error,
-                same_cause=self._same_cause,
             ),
             labels=(LABEL_NAME,),
         )
-
-    def same_cause(self, existing_body: str) -> bool:
-        """The ``same_as`` callback: whether the issue with this body was
-        opened for the fault this failure shows.
-
-        It was when it is an issue for a test of the same file whose recorded
-        error is this failure's (see :func:`cause_for`). The recorded error is
-        the one the issue was opened for: an error its test showed later is
-        in a comment, and is not what the issue is about.
-
-        An error that only names the failed test, which is all a job log gives
-        for some failures, says nothing of the cause, and neither does a
-        missing one: such a failure is the same as no other test's.
-        """
-        error = self._failure.error.strip()
-        if not error or self._failure.display_name in error:
-            return False
-        if f"- Test file: `{self._failure.test_file}`" not in existing_body:
-            return False
-        recorded = _extract_error_from_body(existing_body)
-        if cause_for(self._failure.test_file, recorded) != cause_for(self._failure.test_file, error):
-            return False
-        self._same_cause = True
-        return True
 
     def merge_environments(self, existing_body: str) -> str:
         """The ``body_transform`` callback: fold this failure's environments
@@ -165,8 +192,7 @@ class _FailureRenderer:
         original trace is left intact — the body is the first-seen record, the
         comment timeline carries each subsequent change.
         """
-        # A failure added to another test's issue for its error has no new one.
-        self._new_error = None if self._same_cause else self._detect_new_error(existing_body)
+        self._new_error = self._detect_new_error(existing_body)
         existing_envs = _extract_environments_from_body(existing_body)
         self._newly_failing = [
             j.job for j in self._failure.jobs if j.job not in existing_envs
@@ -212,14 +238,14 @@ def _build_body(
     marker: str,
     *,
     occurrences: int,
+    same_fault: tuple[int, ...] = (),
     possible_fixes: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Build the issue body for a test failure.
 
-    ``possible_fixes`` are commits merged after the one the run tested that
-    may already fix the failure, each as its short id and subject. GitHub
-    links a bare commit id; the subject is in a code span, where it can
-    mention nobody.
+    ``same_fault`` and ``possible_fixes`` are the notes described at the top
+    of this module. Each says what it is based on, so that a reader can tell
+    how far to trust it.
     """
     ci_links = "\n".join(
         f"- `{j.job}`: [CI link]({j.url})" for j in failure.jobs
@@ -249,24 +275,36 @@ def _build_body(
         "",
         f"**Environments:** {env_list}",
         "",
-        *_possible_fix_lines(possible_fixes),
+        *_note_lines(same_fault, possible_fixes),
         "---",
         "*Auto-created by Test Failure Detector*",
     ])
 
 
-def _possible_fix_lines(possible_fixes: tuple[tuple[str, str], ...]) -> list[str]:
-    if not possible_fixes:
-        return []
-    commits = [(sha, subject.replace("`", "'")) for sha, subject in possible_fixes]
-    return [
-        "**Possible fix**",
-        "",
-        "Merged after the commit this run tested. If it fixes this test, the issue can be closed:",
-        "",
-        *(f"- {sha} `{subject}`" for sha, subject in commits),
-        "",
-    ]
+def _note_lines(same_fault: tuple[int, ...], possible_fixes: tuple[tuple[str, str], ...]) -> list[str]:
+    lines: list[str] = []
+    if same_fault:
+        issues = ", ".join(f"#{number}" for number in same_fault)
+        lines += [
+            f"**Possibly the same fault as {issues}**",
+            "",
+            "Based only on the same error text in the same test file. Not checked: the cause may differ.",
+            "",
+        ]
+    if possible_fixes:
+        # GitHub links a bare commit id. The subject is in a code span, where
+        # it can mention nobody.
+        commits = [(sha, subject.replace("`", "'")) for sha, subject in possible_fixes]
+        lines += [
+            "**Possible fix**",
+            "",
+            "Merged after the commit this run tested. Based only on the commit naming this test, or changing "
+            "its file and calling itself a fix. Not checked: it may not fix this failure.",
+            "",
+            *(f"- {sha} `{subject}`" for sha, subject in commits),
+            "",
+        ]
+    return lines
 
 
 def _build_comment(
@@ -274,12 +312,8 @@ def _build_comment(
     *,
     newly_failing: list[str],
     new_error: str | None = None,
-    same_cause: bool = False,
 ) -> str:
     """Build a comment for an existing issue that failed again.
-
-    With ``same_cause``, the issue is another test's and this failure was
-    added to it for its error: the comment names the test that failed.
 
     When ``newly_failing`` names environments not recorded on the issue before,
     the comment calls them out so a triager can spot a regression spreading to
@@ -293,10 +327,7 @@ def _build_comment(
     ci_links = "\n".join(
         f"- `{j.job}`: [CI link]({j.url})" for j in failure.jobs
     )
-    if same_cause:
-        lines = [f"`{failure.test_name}` in `{failure.test_file}` failed with the same error on {today}."]
-    else:
-        lines = [f"Test failed again on {today}."]
+    lines = [f"Test failed again on {today}."]
     if newly_failing:
         new_envs = ", ".join(f"`{e}`" for e in newly_failing)
         lines.append(f"\n**Newly failing in:** {new_envs}")
