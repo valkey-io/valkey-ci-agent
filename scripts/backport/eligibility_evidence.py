@@ -25,6 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Callable, Collection, Iterable, Sequence
 
+from scripts.backport.mark_done import branch_pr_index, present_in_index
 from scripts.backport.utils import pr_numbers_from_commit_subjects
 from scripts.common.proc import PROCESS_BASICS, filter_env, git_output, run_git
 
@@ -242,7 +243,8 @@ def missing_prerequisites(
       Without the pick on the branch, every name its own tests bring would
       count;
     * a test file the pick adds that upstream changed again later, unless
-      that change is *on_board* and so about to be picked.
+      that change is *on_board* and so about to be picked, or the branch's
+      history has it, as the board's reconcile reads that history.
     """
     parent = f"{sha}^"
     notes: list[str] = []
@@ -295,13 +297,21 @@ def missing_prerequisites(
         repo_dir, "diff", "--name-only", "--no-renames", "--diff-filter=A", parent, sha, "--",
     ).splitlines()
     waiting = {f"#{number}" for number in on_board}
-    for path in added:
-        if not is_test(path):
-            continue
+    tests_added = [path for path in added if is_test(path)]
+    history = branch_pr_index(repo_dir, "HEAD") if tests_added else {}
+    for path in tests_added:
         commits = git_output(
-            repo_dir, "log", "--reverse", "--format=%H %s", f"{sha}..origin/HEAD", "--", path,
+            repo_dir, "log", "--reverse", "--format=%H %cI %s", f"{sha}..origin/HEAD", "--", path,
         ).splitlines()
-        later = [change for change in map(_change, commits) if change not in waiting]
+        later = []
+        for line in commits:
+            commit, merged_at, subject = (line.split(" ", 2) + [""])[:3]
+            numbers = pr_numbers_from_commit_subjects([subject])
+            change = _change(f"{commit} {subject}")
+            # About to be picked, or picked already: no change this branch lacks.
+            if change in waiting or (numbers and present_in_index(history, dict.fromkeys(numbers, merged_at)) == numbers):
+                continue
+            later.append(change)
         if later:
             notes.append(
                 f"upstream changed {path} again in {', '.join(later[:_MAX_PREREQUISITES])}, "

@@ -274,6 +274,17 @@ def test_a_later_change_already_waiting_on_the_board_is_not_named(picked):
     assert not any("epoch.tcl" in note for note in notes) and len(notes) == 2
 
 
+def test_a_later_change_the_branch_already_has_is_not_named(picked):
+    """The repair of the pick's test file was backported with ``-x`` before this pick: the branch is not missing it."""
+    clone = Path(picked["clone"])
+    repair = _git(clone, "rev-parse", "origin/HEAD").strip()
+    _git(clone, "cherry-pick", "-x", repair)
+
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True)
+
+    assert not any("epoch.tcl" in note for note in notes) and len(notes) == 2
+
+
 def test_a_pick_that_was_not_applied_is_not_asked_which_names_the_branch_lacks(picked):
     """Without the pick on the branch, every name its own tests bring would count as one the branch lacks."""
     _git(Path(picked["clone"]), "reset", "-q", "--hard", picked["before"])
