@@ -385,10 +385,15 @@ There are a few limits:
 - The revision runs on the bot's own runner with plain `make` and `runtest`,
   not in a recreated CI job, and only the Tcl tests whose own blocks the PR
   changes, and the C unit tests it adds, are run. A changed test whose name is
-  built at run time is run with its whole file. A PR with none, such as one
-  that only touches the test harness, is not changed: the bot never pushes a
-  change it could not run. Claude still answers each thread, and says what it
-  would change.
+  built at run time is run with its whole file. A PR that changes none the
+  bot can run, because its fix is in the server or in the test harness, is
+  checked with the test it was made for: a detector issue's test, or the
+  test a fix made on `unstable` for a release branch was written for. That
+  one the bot finds from the PR's branch, whose name is a digest of the
+  test, by matching it against the tests in the checkout. It finds none
+  when the test was renamed since or its name is built at run time, and
+  then the PR is not changed: the bot never pushes a change it could not
+  run. Claude still answers each thread, and says what it would change.
 - One revision takes up at most 20 threads, oldest first; what was added to
   an `address` command takes one of those places. The threads left over are
   taken up by the next run.

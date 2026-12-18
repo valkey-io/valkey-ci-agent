@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from scripts.agent_fix import engine as engine_mod
+from scripts.agent_fix import upstream as upstream_mod
 from scripts.agent_fix.agent import WRONG_DIAGNOSIS, AgentTimeout
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
@@ -2892,3 +2893,111 @@ def test_a_fix_that_changes_only_the_server_is_revised_with_the_tests_it_was_mad
 
     assert planned == {"tests": (fixed,)}
     assert "the tests this pull request fixes must run and pass" in seen["context"].verification
+
+
+def _harness_pr(tmp_path: Path, monkeypatch, *, changed: str, tests: dict[str, str], branch: str) -> FixTask:
+    """A pull request from ``branch`` whose one commit changes ``changed`` alone, in a checkout that has ``tests``."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    source, _initial = _source_repo(tmp_path)
+    for path, text in {**tests, changed: "# before\n", "runtest": "#!/bin/sh\n"}.items():
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text(text, encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the base")
+    base_sha = git(source, "rev-parse", "HEAD")
+    git(source, "branch", "upstream", base_sha)
+    (source / changed).write_text("# after\n", encoding="utf-8")
+    git(source, "commit", "-am", "The fix")
+    head_sha = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(node_id="T1", comment_id=11, path=changed, line=1, diff_hunk="",
+                          comments=(ThreadComment("alice", "Say why."),))
+    task = _task(head_sha)
+    return replace(
+        task, target=replace(task.target, branch=branch),
+        revision=Revision(title="The fix", body="", base_sha=base_sha, threads=(thread,)),
+    )
+
+
+def test_a_fix_that_changes_only_the_test_harness_is_revised_with_the_test_its_branch_is_named_for(
+    tmp_path, monkeypatch,
+):
+    """Valkey's pull request 6012 changes tests/support/cluster_util.tcl alone, which no command runs, and its
+    revision was declined for want of a test. Its branch is named for the suite it was made for."""
+    suite = "tests/unit/cluster/replica-migration.tcl"
+    task = _harness_pr(
+        tmp_path, monkeypatch, changed="tests/support/cluster_util.tcl", branch="agent/fix/upstream/741f1522e006f682",
+        tests={suite: 'test "Migrated replica reports zero repl offset" {\n    assert 1\n}\n'},
+    )
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    seen: dict = {}
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    # The real plan: the harness file is no test, and the suite the failure timed out in is run whole.
+    assert seen["context"].verified_by_code
+    assert "--single unit/cluster/replica-migration " in seen["context"].verification
+    assert "--only" not in seen["context"].verification
+    assert "the tests this pull request fixes must run and pass" in seen["context"].verification
+    assert candidate.action is CandidateAction.REFUSE
+
+
+def test_a_fix_that_changes_only_the_server_is_revised_with_the_test_its_branch_is_named_for(tmp_path, monkeypatch):
+    """Another shape: a named test, written with braces, behind a fix to the server, from the branch's earlier name."""
+    fixed = FailedTest("child is killed", _REVISED_TEST)
+    branch = upstream_mod.branch_for((fixed,)).replace("agent/fix/", "agent/ci-fix/")
+    task = _harness_pr(
+        tmp_path, monkeypatch, changed="src/server.c", branch=branch,
+        tests={_REVISED_TEST: 'test "server starts" {\n}\n\ntest {child is killed} {\n    wait_for_child\n}\n'},
+    )
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: dict = {}
+
+    engine_mod.prepare_revision(task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE), test_func=_ran)
+
+    assert planned == [(fixed,)]
+    assert "the tests this pull request fixes must run and pass" in seen["context"].verification
+
+
+def test_a_branch_named_for_a_test_the_checkout_does_not_name_leaves_the_revision_unchecked(tmp_path, monkeypatch):
+    """The test was renamed since, or its name is built at run time: nothing stands in, and nothing is pushed unrun."""
+    gone = upstream_mod.branch_for((FailedTest("child is killed (mode lz4)", _REVISED_TEST),))
+    task = _harness_pr(
+        tmp_path, monkeypatch, changed="tests/support/util.tcl", branch=gone,
+        tests={_REVISED_TEST: 'foreach mode {no lz4} {\n    test "child is killed (mode $mode)" {\n    }\n}\n'},
+    )
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    seen: dict = {}
+
+    engine_mod.prepare_revision(
+        task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert not seen["context"].verified_by_code
+    assert seen["context"].verification == engine_mod._UNCHECKED_REVISION
+
+
+def test_the_tests_a_checkout_names_are_its_tcl_files_and_tests_and_its_c_unit_tests(tmp_path):
+    for path, text in {
+        _REVISED_TEST: (
+            'test "server starts" {\n}\nforeach m {a b} {\n    test "child $m" {\n    }\n}\ntest {child is killed} {\n}\n'
+        ),
+        "src/unit/test_value.cpp": "TEST_F(ValueTest, is_right) {\n}\n",
+    }.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text, encoding="utf-8")
+
+    assert list(engine_mod.checkout_tests(str(tmp_path))) == [
+        FailedTest("", _REVISED_TEST), FailedTest("server starts", _REVISED_TEST),
+        FailedTest("child is killed", _REVISED_TEST),
+        # A log names a C unit test's file by its base name, the checkout by its path: a branch may be named for either.
+        FailedTest("ValueTest.is_right", "src/unit/test_value.cpp"), FailedTest("ValueTest.is_right", "test_value.cpp"),
+    ]

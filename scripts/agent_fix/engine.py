@@ -51,6 +51,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol, TypeVar
 
+from scripts.agent_fix import upstream
 from scripts.agent_fix.agent import (
     API_ERROR_PAUSE_S,
     WRONG_DIAGNOSIS,
@@ -372,7 +373,8 @@ def revise(
     The working commit is the pull request's head, which already holds the
     fix. The agent makes what the reviewers ask for on top of it, and answers
     each thread. The revision has to build and pass the tests the pull
-    request changes or adds, looped, and a separate review, like any fix. A
+    request changes or adds, looped, and a separate review, like any fix.
+    Where it has none that can be run, the tests it was made for stand in. A
     pull request with no test the bot can run is not revised: a change that
     was not run is never pushed. ``reject`` and ``also`` are the caller's own
     rules for the revision (:func:`_fix_loop`).
@@ -388,12 +390,16 @@ def revise(
     base = branch_point(repo_dir)
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
     tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, diff), *added_tests(diff)))))
-    # A fix that changes only the server names no test of its own: the tests
-    # it was made for (a detector issue's) stand in.
+    plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
-    if not tests and task.failure.failed_tests:
-        tests, what = locate_unit_tests(repo_dir, task.failure.failed_tests), "fixes"
-    plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB)
+    if plan is None:
+        # A fix that changes only the server, or the test harness, has no test of its own that can be run: the
+        # tests it was made for stand in, a detector issue's or the one its branch is named for.
+        made_for = locate_unit_tests(
+            repo_dir, task.failure.failed_tests or upstream.fixed_tests(task.target.branch, checkout_tests(repo_dir)),
+        )
+        if made_for:
+            plan, what = plan_for(repo_dir, made_for[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB), "fixes"
     if plan is None:
         # A change that was not run is never pushed, but a reviewer is still answered.
         checked = _UNCHECKED_REVISION
@@ -428,7 +434,7 @@ def revise(
     ))
 
 
-# For a pull request with no test code can run: a harness file's change, which no one test covers.
+# For a pull request with no test code can run: it changes none, and none it was made for is found.
 _UNCHECKED_REVISION = (
     "No command here can run a test this pull request changes, so no change to it can be checked and none is "
     "pushed: choose `refuse`, or `withdraw` when the pull request should not merge. Answer every thread all the "
@@ -482,6 +488,25 @@ def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
         if len(tests) == named:
             tests.append(FailedTest("", path))
     return tuple(dict.fromkeys(tests))[:_MAX_TESTS]
+
+
+def checkout_tests(repo_dir: str) -> Iterator[FailedTest]:
+    """Every test the checkout names: each Tcl test file under ``tests/``, whole and by each test in it with a
+    literal name, and each C unit test under ``src/unit/``, by its file's path and by its base name as a log has it."""
+    for path in sorted(Path(repo_dir, "tests").rglob("*.tcl")):
+        file = path.relative_to(repo_dir).as_posix()
+        yield FailedTest("", file)
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _ADDED_TEST_RE.match(f"+{line}")
+            if match:
+                yield FailedTest(match.group(1) or match.group(2), file)
+    for path in sorted(Path(repo_dir, "src", "unit").rglob("*.cpp")):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _ADDED_UNIT_TEST_RE.match(f"+{line}")
+            if match:
+                name = f"{match.group(1)}.{match.group(2)}"
+                yield FailedTest(name, path.relative_to(repo_dir).as_posix())
+                yield FailedTest(name, path.name)
 
 
 def _unverifiable_refusal(context: FixContext, plan: VerifyPlan | None) -> FixCandidate | None:

@@ -406,6 +406,21 @@ def test_the_bots_open_pull_request_for_the_test_is_the_fix(monkeypatch) -> None
     push.assert_not_called()
 
 
+def test_a_fix_branch_names_its_test_among_the_tests_a_checkout_has() -> None:
+    """The name is a digest, so the test is matched, not read: by nothing a person can edit on the pull request."""
+    whole_file = FailedTest("", "tests/unit/cluster/replica-migration.tcl")
+    tests = (FailedTest("Another test", _TEST.file), _TEST, whole_file)
+
+    assert upstream.fixed_tests(upstream.branch_for((_TEST,)), iter(tests)) == (_TEST,)
+    # Valkey's pull request 6012, made for a suite that timed out, and a branch under the earlier name.
+    assert upstream.fixed_tests("agent/fix/upstream/741f1522e006f682", tests) == (whole_file,)
+    assert upstream.fixed_tests("agent/ci-fix/upstream/741f1522e006f682", tests) == (whole_file,)
+    # A test the checkout no longer names, and a branch that is named for no test.
+    assert upstream.fixed_tests(upstream.branch_for((_TEST,)), tests[:1]) == ()
+    assert upstream.fixed_tests("agent/fix/ci-issue-5301-99", tests) == ()
+    assert upstream.fixed_tests("agent/fix/issue-7-500", tests) == ()
+
+
 def test_a_pull_request_from_the_branchs_earlier_name_still_answers_for_the_test(monkeypatch) -> None:
     """Opened under agent/ci-fix/, before the package was renamed: no second one is opened for the same test."""
     pull = SimpleNamespace(number=9, state="open", merged_at=None)

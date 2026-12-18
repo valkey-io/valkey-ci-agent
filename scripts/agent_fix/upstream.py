@@ -19,7 +19,7 @@ import logging
 import re
 from dataclasses import replace
 from itertools import islice
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from github.GithubException import GithubException
 
@@ -61,6 +61,19 @@ def branch_for(tests: tuple[FailedTest, ...]) -> str:
     """The one branch for a fix of ``tests``' first test, whichever release branch failed it."""
     test = tests[0]
     return BRANCH_PREFIX + hashlib.sha256(f"{test.file}\0{test.name}".encode()).hexdigest()[:16]
+
+
+def fixed_tests(branch: str, tests: Iterable[FailedTest]) -> tuple[FailedTest, ...]:
+    """The one of ``tests`` that ``branch`` is the fix branch of (:func:`branch_for`), or none.
+
+    The name is a digest of the test, so it does not say which: it can only
+    be matched against the tests a checkout has. That names the test a pull
+    request was made for from nothing a person can edit.
+    """
+    if not branch.startswith((BRANCH_PREFIX, _EARLIER_BRANCH_PREFIX)):
+        return ()
+    named = BRANCH_PREFIX + branch.rsplit("/", 1)[-1]
+    return next(((test,) for test in tests if branch_for((test,)) == named), ())
 
 
 def _author_query(bot_login: str) -> str:
