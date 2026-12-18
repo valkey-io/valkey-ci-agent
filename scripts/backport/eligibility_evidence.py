@@ -25,7 +25,6 @@ import tempfile
 from dataclasses import dataclass
 from typing import Callable, Collection, Iterable, Sequence
 
-from scripts.backport.mark_done import branch_pr_index, present_in_index
 from scripts.backport.utils import pr_numbers_from_commit_subjects
 from scripts.common.proc import PROCESS_BASICS, filter_env, git_output, run_git
 
@@ -244,7 +243,7 @@ def missing_prerequisites(
       count;
     * a test file the pick adds that upstream changed again later, unless
       that change is *on_board* and so about to be picked, or the branch's
-      history has it, as the board's reconcile reads that history.
+      copy of the file is already upstream's as of that change or a later one.
     """
     parent = f"{sha}^"
     notes: list[str] = []
@@ -297,27 +296,34 @@ def missing_prerequisites(
         repo_dir, "diff", "--name-only", "--no-renames", "--diff-filter=A", parent, sha, "--",
     ).splitlines()
     waiting = {f"#{number}" for number in on_board}
-    tests_added = [path for path in added if is_test(path)]
-    history = branch_pr_index(repo_dir, "HEAD") if tests_added else {}
-    for path in tests_added:
+    for path in added:
+        if not is_test(path):
+            continue
         commits = git_output(
-            repo_dir, "log", "--reverse", "--format=%H %cI %s", f"{sha}..origin/HEAD", "--", path,
+            repo_dir, "log", "--reverse", "--format=%H %s", f"{sha}..origin/HEAD", "--", path,
         ).splitlines()
-        later = []
-        for line in commits:
-            commit, merged_at, subject = (line.split(" ", 2) + [""])[:3]
-            numbers = pr_numbers_from_commit_subjects([subject])
-            change = _change(f"{commit} {subject}")
-            # About to be picked, or picked already: no change this branch lacks.
-            if change in waiting or (numbers and present_in_index(history, dict.fromkeys(numbers, merged_at)) == numbers):
-                continue
-            later.append(change)
+        # The file as upstream had it after each change. The branch has a change when its copy is
+        # that one or a later one, by whatever route it came, and not once a revert took it out.
+        after = [_blob(repo_dir, f"{commit.split(' ', 1)[0]}:{path}") for commit in commits]
+        here = _blob(repo_dir, f"HEAD:{path}")
+        later = [
+            change for index, change in enumerate(map(_change, commits))
+            if change not in waiting and here not in after[index:]
+        ]
         if later:
             notes.append(
                 f"upstream changed {path} again in {', '.join(later[:_MAX_PREREQUISITES])}, "
                 "which this branch does not have"
             )
     return notes
+
+
+def _blob(repo_dir: str, spec: str) -> str:
+    """The object *spec*, a ``<rev>:<path>``, names; "" where the path is not in that tree."""
+    try:
+        return git_output(repo_dir, "rev-parse", "--verify", "--quiet", spec).strip()
+    except subprocess.CalledProcessError:
+        return ""
 
 
 def _holders(repo_dir: str, rev: str, names: Sequence[str]) -> dict[str, list[str]]:

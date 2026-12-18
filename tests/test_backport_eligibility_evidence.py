@@ -285,6 +285,17 @@ def test_a_later_change_the_branch_already_has_is_not_named(picked):
     assert not any("epoch.tcl" in note for note in notes) and len(notes) == 2
 
 
+def test_a_later_change_the_branch_took_and_reverted_is_named(picked):
+    """The branch's history names the repair, but a revert took it out again: the file is not upstream's."""
+    clone = Path(picked["clone"])
+    _git(clone, "cherry-pick", "-x", _git(clone, "rev-parse", "origin/HEAD").strip())
+    _git(clone, "revert", "--no-edit", "HEAD")
+
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True)
+
+    assert "upstream changed tests/unit/epoch.tcl again in #5, which this branch does not have" in notes
+
+
 def test_a_pick_that_was_not_applied_is_not_asked_which_names_the_branch_lacks(picked):
     """Without the pick on the branch, every name its own tests bring would count as one the branch lacks."""
     _git(Path(picked["clone"]), "reset", "-q", "--hard", picked["before"])
