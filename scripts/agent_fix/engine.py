@@ -1035,9 +1035,9 @@ def _fix_loop(
                 )
                 restart = not approved and grounds == [WRONG_DIAGNOSIS]
                 if not approved:
-                    rejected = "diagnosis" if restart else _noun(candidate)
-                    failed = f"A reviewer rejected the {rejected}: {reasoning}"
-                    logger.info("Agent-fix round %d: review rejected the %s", attempt, rejected)
+                    what = "diagnosis" if restart else _noun(candidate)
+                    failed = f"A reviewer rejected the {what}: {reasoning}"
+                    logger.info("Agent-fix round %d: review rejected the %s", attempt, what)
                 else:
                     checks.append(f"Review: {reasoning}" if reasoning else f"Review approved the {_noun(candidate)}.")
             if not failed:

@@ -669,6 +669,20 @@ def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_re
     assert f"Earlier round: A reviewer rejected the diagnosis: {_UNNEEDED}" in candidate.verification
 
 
+def test_a_refusal_after_a_rejected_patch_is_not_one_after_a_rejected_diagnosis(tmp_path, monkeypatch):
+    """Only a review that turns down the diagnosis leaves the cause unestablished; one that turns down a patch does not."""
+    rounds = iter([None, FixCandidate(action=CandidateAction.REFUSE, summary="This branch never had the fault.")])
+    patching = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        return next(rounds) or patching(task, repo_dir, job_log, **kwargs)
+
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, "skips the assertion"))
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and not candidate.undiagnosed
+    assert "Earlier round" not in candidate.verification
+
+
 
 def test_rounds_that_end_on_a_rejected_diagnosis_say_the_cause_was_not_established(tmp_path, monkeypatch):
     agent = _value_agent("right", "right", "right")
