@@ -1176,6 +1176,11 @@ _UNTESTED_PRODUCT_CHANGE = (
     "so that it fails every run without your change to the product and passes with it. If the fault is in the "
     "test, fix it there and leave the product as it is."
 )
+_CRASHED_WITHOUT_PRODUCT_CHANGE = (
+    "Your patch changes {paths}. Without that change, `{command}` crashed before any test gave a result, which "
+    "says nothing about a test: the tree may simply not start without the change. A test of the fix has to run "
+    "there and fail on its own result, every run."
+)
 _NOTHING_INSTEAD = (
     "You chose `withdraw` but `instead` does not say what should happen in this pull request's place. Name it: "
     "the merged change to backport and the branch that needs it, say. If nothing should, choose `refuse`."
@@ -1389,11 +1394,12 @@ def _verify_product_change(
     are run once with the whole patch, where they have to pass, and then
     with its product change taken out, where one of them has to fail every
     run, as a labelled issue's test has to before its change
-    (:mod:`scripts.agent_fix.change`). A failing test that fails every run
-    is that test already, and the report says which it was. Not asked of a
-    port or an adaptation, whose commit was reviewed where it merged, of a
-    revision, of a labelled issue's change, nor where the check is the job's
-    build.
+    (:mod:`scripts.agent_fix.change`), and by its own result: a run that
+    crashed before any test gave one shows nothing. A failing test that
+    fails every run is that test already, and the report says which it was.
+    Not asked of a port or an adaptation, whose commit was reviewed where it
+    merged, of a revision, of a labelled issue's change, nor where the check
+    is the job's build.
     """
     product = tuple(path for path in candidate.changed_paths if not is_test_path(path))
     if (
@@ -1416,19 +1422,26 @@ def _verify_product_change(
         # To the end, not to the first failure: which test fails every run is what is asked.
         own, runs = _runs_before(to_the_end(own, repo_dir), repo_dir, run_test, deadline)
     command, first = own.quoted(1), runs[0]
-    every_run = len(runs) == EVIDENCE_RUNS and all(_shows_failure(own, run) for run in runs)
-    failing = [test for test in own.tests if test not in _passing(own, runs)] if every_run else []
+    # A run counts for a test by that test's own result, or an exception while it ran. Not by a
+    # crash alone, as a labelled issue's evidence does: here the tree without the product change
+    # may simply not start, and that is no test failing.
+    failing = [
+        test for test in own.tests
+        if len(runs) == EVIDENCE_RUNS and all(shows_failure_of(run.report, (test,), attributed=True) for run in runs)
+    ]
     if not failing:
+        output = "" if first.passed else f"\n\nIts output:\n{first.output}"
         if first.passed:
             seen = f"without it, `{command}` passes"
-        elif not _shows_failure(own, first):
+        elif any(shows_failure_of(run.report, own.tests, attributed=True) for run in runs):
+            seen = f"without it, no test failed every one of {EVIDENCE_RUNS} runs of `{command}`"
+        elif first.crashed:
+            return _CRASHED_WITHOUT_PRODUCT_CHANGE.format(paths=paths, command=command) + output
+        else:
             seen = (
                 f"without it, `{command}` fails, but not on a test's own assertion, and a build that breaks or a "
                 "server that does not start shows nothing"
             )
-        else:
-            seen = f"without it, no test failed every one of {EVIDENCE_RUNS} runs of `{command}`"
-        output = "" if first.passed else f"\n\nIts output:\n{first.output}"
         return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen=seen) + output
     # Which test it was: one the patch brings, before the failing test, which the patch left as it is.
     added_names, brought_names = {test.name for test in added}, {test.name for test in brought}

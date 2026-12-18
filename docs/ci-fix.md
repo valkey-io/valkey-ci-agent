@@ -241,8 +241,9 @@ flaky test cannot show that a change to the server is the fix. The tests the
 patch adds or changes, and the failing test, are run once with the whole
 patch, where they have to pass, and then three times with only its product
 change taken out. One of them has to fail all three of those runs, on its own
-assertion. A failing test that fails every run without the change is that
-test already. When none does, the patch goes back to Claude, which is told to
+assertion. A run that crashes before any test gives a result does not count,
+since without the change the code may simply not start. A failing test that
+fails every run without the change is that test already. When none does, the patch goes back to Claude, which is told to
 add a test that reaches the defect on purpose, since the failing test only
 meets it by chance, or to fix the test if the fault is there. The report says
 which test it was, the failing test or one the patch adds or changes, for

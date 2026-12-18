@@ -1113,6 +1113,64 @@ def test_a_test_that_does_not_fail_every_run_on_its_own_assertion_is_not_the_tes
     assert (Path(repo) / "value.txt").read_text() == "right\n"
 
 
+def _without_product_change(tmp_path, results):
+    """What the check makes of ``results``, the runs with the product change taken out: (feedback, checks)."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    without, checks = iter(results), []
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else next(without)
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _LOOPED, run, time.monotonic() + 600, checks, None,
+    )
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+    return feedback, checks
+
+
+def test_a_crash_before_any_test_gave_a_result_is_not_a_test_failing_without_the_product_change(tmp_path):
+    """Without the product change the tree may simply not start: that says nothing about a test."""
+    crashed = TestRun(False, "=== VALKEY BUG REPORT START ===\ncrashed by signal: 11", "", crashed=True)
+
+    feedback, checks = _without_product_change(tmp_path, [crashed] * engine_mod.EVIDENCE_RUNS)
+
+    assert checks == []
+    assert feedback.startswith(
+        "Your patch changes `value.txt`. Without that change, `true && true` crashed before any test gave a result"
+    )
+    # Said apart from a test that does not fail without the change, which asks for another test.
+    assert "nothing shows that change is the fix" not in feedback and "crashed by signal: 11" in feedback
+
+
+@pytest.mark.parametrize("report", [
+    # runtest's own line for the test, as --durable reports a crash under it.
+    "[err]: t in tests/unit/a.tcl",
+    # The test client lost its server while the test ran: the stack names the test.
+    '[exception]: Executing test client: I/O error reading reply.\n"test "t" {',
+])
+def test_a_crash_the_report_ties_to_a_test_is_that_test_failing_without_the_product_change(tmp_path, report):
+    crashed = TestRun(False, "crashed by signal: 11", report, crashed=True)
+
+    feedback, checks = _without_product_change(tmp_path, [crashed] * engine_mod.EVIDENCE_RUNS)
+
+    assert feedback == ""
+    assert checks == [
+        "The failing test, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
+    ]
+
+
+def test_a_crash_in_one_run_does_not_stand_for_the_test_failing_in_it(tmp_path):
+    """Every run has to show the test's own failure: a crash with no result is not one of them."""
+    failed = TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+
+    feedback, checks = _without_product_change(tmp_path, [failed, crashed, failed])
+
+    assert checks == [] and "no test failed every one of 3 runs" in feedback
+
+
 def test_a_failing_test_the_patch_also_changes_is_reported_as_changed(tmp_path):
     """The report says whose test told the fix: the failing test as it was, or one the patch touched."""
     source, _ = _source_repo(tmp_path)
