@@ -16,9 +16,9 @@ what marks one as answered, and a maintainer who replies again asks again. A
 failed attempt answers nothing, and is tried again. The bot resolves no
 thread: the reviewer decides whether the answer settles it.
 
-A review's summary has no thread. It is a request while the review is of the
-pull request's head, and the bot answers it in its own comment on the pull
-request, which records the review it answered (:func:`unanswered_summaries`).
+A review's summary has no thread. The bot answers it in its own comment on
+the pull request, which records the review it answered, and until then it
+waits, whatever commit it was left on (:func:`unanswered_summaries`).
 
 The bot's pull request for a labelled issue is revised the same way, with
 one difference in when: once a committer has reviewed it the bot acts there
@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from scripts.agent_fix import issues, labelled
@@ -89,6 +90,9 @@ _ASKING = frozenset({"COMMENTED", "CHANGES_REQUESTED"})
 # Ends the bot's comment that answered reviews' summaries, with their numbers: they wait no longer.
 _ANSWERED = "<!-- valkey-ci-agent:review-summary answered={reviews} -->"
 _ANSWERED_RE = re.compile(r"<!-- valkey-ci-agent:review-summary answered=(?P<reviews>\d+(?:,\d+)*) -->")
+# What the agent is shown of the commits pushed since a review: the newest of them, and this much of a subject.
+_MAX_PUSHED = 20
+_SUBJECT_CHARS = 100
 
 
 def not_revisable(pr: Any, repo: Any) -> str:
@@ -155,21 +159,30 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
     """The summaries of ``pr``'s reviews that wait for the bot's answer, each as a thread with no place in the diff.
 
     A reviewer says there what is about no one line, such as "fix every
-    test with the same race". It is a request while its review is of the
-    pull request's head, since an older one is about code that has changed,
-    and until the bot's comment on the pull request records an answer to it
-    (``_ANSWERED``). One that is also the text of one of its review's inline
-    comments is that thread's request, not a second one.
+    test with the same race". It is a request until the bot's comment on the
+    pull request records an answer to it (``_ANSWERED``), whatever commit its
+    review was of: one submitted while a revision is being made is of the
+    old head once that revision is on the branch, and is still to be
+    answered. The agent is shown what was pushed since
+    (``ReviewThread.pushed_since``), and may answer that it is done. Only
+    its author's own later approval takes a summary back: a later summary of
+    theirs is one more request, not a replacement. One that is also the text
+    of one of its review's inline comments is that thread's request, not a
+    second one.
     """
     head = str(pr.head.sha)
+    reviews = retry_github_call(lambda: list(pr.get_reviews()), retries=2, description=f"list PR #{pr.number} reviews")
+    approved: dict[str, datetime] = {}
+    for review in reviews:
+        if str(getattr(review, "state", "") or "") == "APPROVED":
+            login, at = _login(review), utc(review.submitted_at)
+            approved[login] = max(approved.get(login, at), at)
     asking = [
-        review for review in retry_github_call(
-            lambda: list(pr.get_reviews()), retries=2, description=f"list PR #{pr.number} reviews",
-        )
+        review for review in reviews
         if str(getattr(review, "state", "") or "") in _ASKING
-        and str(getattr(review, "commit_id", "") or "") == head
         and str(getattr(review, "body", "") or "").strip()
-        and authorized(str(getattr(getattr(review, "user", None), "login", "") or ""))
+        and not (_login(review) in approved and approved[_login(review)] > utc(review.submitted_at))
+        and authorized(_login(review))
     ]
     if not asking:
         return ()
@@ -183,6 +196,7 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
         for number in match.group("reviews").split(",")
     }
     summaries: list[ReviewThread] = []
+    commits: list[Any] | None = None
     for review in asking:
         body = str(review.body).strip()
         if int(review.id) in answered:
@@ -193,12 +207,37 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
         )
         if any(str(getattr(comment, "body", "") or "").strip() == body for comment in inline):
             continue
+        reviewed = str(getattr(review, "commit_id", "") or "")
+        if reviewed != head and commits is None:
+            commits = retry_github_call(
+                lambda: list(pr.get_commits()), retries=2, description=f"list PR #{pr.number} commits",
+            )
         summaries.append(ReviewThread(
             node_id=f"{SUMMARY_THREAD}{int(review.id)}", comment_id=0, path="", line=0, diff_hunk="",
-            comments=(ThreadComment(str(review.user.login), body[:_COMMENT_CHARS], authorized=True),),
+            comments=(ThreadComment(_login(review), body[:_COMMENT_CHARS], authorized=True),),
             asked_at=utc(review.submitted_at).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            pushed_since=_pushed_since(commits, reviewed) if commits is not None and reviewed != head else (),
         ))
     return tuple(summaries)
+
+
+def _login(review: Any) -> str:
+    return str(getattr(getattr(review, "user", None), "login", "") or "")
+
+
+def _pushed_since(commits: list[Any], reviewed: str) -> tuple[str, ...]:
+    """The pull request's ``commits`` after the one a review was of, oldest first, each as its short SHA and subject.
+
+    All of them when the branch no longer has that commit: a change made
+    again on the base branch replaces it. At most the newest ``_MAX_PUSHED``.
+    """
+    shas = [str(commit.sha) for commit in commits]
+    later = commits[shas.index(reviewed) + 1:] if reviewed in shas else commits
+    pushed = []
+    for commit in later[-_MAX_PUSHED:]:
+        subject = str(commit.commit.message or "").split("\n", 1)[0][:_SUBJECT_CHARS]
+        pushed.append(f"{str(commit.sha)[:12]} {subject}")
+    return tuple(pushed)
 
 
 def select_unanswered(

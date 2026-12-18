@@ -829,6 +829,33 @@ def _revision_task() -> FixTask:
     ))
 
 
+def test_a_request_left_on_an_earlier_commit_is_shown_with_what_was_pushed_since(tmp_path, monkeypatch) -> None:
+    """A review's summary is taken up whatever commit it was left on: the head may already do what it asks."""
+    from dataclasses import replace
+
+    from scripts.agent_fix.models import ReviewThread, ThreadComment
+
+    task = _revision_task()
+    stale = ReviewThread(
+        node_id="review-79", comment_id=0, path="", line=0, diff_hunk="",
+        comments=(ThreadComment("alice", "Scale the timeout for valgrind too.", authorized=True),),
+        pushed_since=("aaaaaaaaaaaa Use the suite's helper",),
+    )
+    task = replace(task, revision=replace(task.revision, threads=(*task.revision.threads, stale)))
+    seen = _capture(monkeypatch, {"action": "refuse", "summary": "The head already does it."})
+
+    agent_mod.write_revision(task, str(tmp_path), context=FixContext(
+        revision_threads=agent_mod.review_threads_json(task.revision),
+    ))
+
+    on_head, earlier = json.loads(seen["files"]["review-threads.json"])
+    assert "pushed_since" not in on_head
+    assert earlier["pushed_since"] == ["aaaaaaaaaaaa Use the suite's helper"]
+    prompt = seen["prompt"]
+    assert 'A thread with "pushed_since"\nwas left on an earlier commit of the pull request' in prompt
+    assert "change nothing for it and name the commit that did\nit in your reply" in prompt
+
+
 def test_a_revision_is_asked_for_with_the_pull_request_and_its_threads_not_a_job_log(tmp_path, monkeypatch) -> None:
     from scripts.agent_fix.models import FixContext, ThreadReply
 

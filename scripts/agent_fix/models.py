@@ -290,6 +290,10 @@ class ReviewThread:
     comments: tuple[ThreadComment, ...]
     # When that comment was made (ISO 8601): attempts are counted from it.
     asked_at: str = ""
+    # For a request left on a commit that is no longer the pull request's
+    # head: the commits pushed since, oldest first, each as its short SHA and
+    # subject. The head may already do what it asks.
+    pushed_since: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

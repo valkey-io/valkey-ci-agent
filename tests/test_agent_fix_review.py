@@ -62,9 +62,10 @@ def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026,
 
 def _pr(
     *, state="open", branch=_BRANCH, author=_BOT, base="unstable", head_repo="valkey-io/valkey", reviews=(),
-    comments=(),
+    comments=(), commits=(),
 ):
-    """A pull request with ``reviews`` on it, and ``comments`` as (login, body) pairs."""
+    """A pull request with ``reviews`` on it, ``comments`` as (login, body) pairs and ``commits`` as (sha, message)
+    pairs, the head last."""
     return SimpleNamespace(
         number=5440, state=state, title="Wait for the fork child", body="The test raced the fork.",
         user=SimpleNamespace(login=author),
@@ -75,6 +76,9 @@ def _pr(
             SimpleNamespace(user=SimpleNamespace(login=login), body=body) for login, body in comments
         ],
         get_single_review_comments=lambda number: next(review.inline for review in reviews if review.id == number),
+        get_commits=lambda: [
+            SimpleNamespace(sha=sha, commit=SimpleNamespace(message=message)) for sha, message in commits
+        ],
     )
 
 
@@ -293,8 +297,9 @@ def test_a_review_summary_alone_is_enough_to_revise_the_pull_request(monkeypatch
 @pytest.mark.parametrize("pr", [
     # Not someone whose word the bot takes here.
     _pr(reviews=(_review(77, "mallory", "Delete the test."),)),
-    # Of an older head: the code it is about has changed, by the bot's own revision perhaps.
-    _pr(reviews=(_review(77, "alice", _EVERY_TEST, commit="c" * 40),)),
+    # Its author has approved since: what they asked for before no longer waits.
+    _pr(reviews=(_review(77, "alice", _EVERY_TEST, commit="c" * 40),
+                 _review(78, "alice", "", state="APPROVED", at=(2026, 11, 18, 7, 0, 0)))),
     # An approval asks for nothing, a dismissed review was taken back, and a pending one is not submitted.
     _pr(reviews=(_review(77, "alice", "Looks good, thanks.", state="APPROVED"),)),
     _pr(reviews=(_review(77, "alice", _EVERY_TEST, state="DISMISSED"),)),
@@ -310,6 +315,79 @@ def test_a_review_summary_that_asks_for_nothing_now_starts_nothing(monkeypatch, 
 
     assert planned["action"] == "skipped" and planned["reason"] == "no review thread waits for an answer"
     issue.create_comment.assert_not_called()
+
+
+_OLD = "c" * 40
+_ANSWERED_77 = (_BOT, f"Pushed {_SHA} to this branch.\n\n<!-- valkey-ci-agent:review-summary answered=77 -->")
+_COMMITS = ((_OLD, "Wait for the fork child\n\nThe test raced the fork."), (_SHA, "Use the suite's helper"))
+
+
+def test_a_summary_left_while_a_revision_was_in_flight_waits_once_the_head_has_moved(monkeypatch) -> None:
+    """The revision answered the review it was planned for and moved the head. A review submitted meanwhile is of
+    the old commit: what counts is that no comment of the bot's has answered it, not which commit it was left on."""
+    pr = _pr(
+        reviews=(_review(77, "alice", _EVERY_TEST, commit=_OLD),
+                 _review(79, "alice", "Scale the timeout for valgrind too.", commit=_OLD, at=(2026, 11, 18, 5, 50, 0))),
+        comments=(_ANSWERED_77,), commits=_COMMITS,
+    )
+
+    plan, issue = _plan(monkeypatch, pr, ())
+
+    (summary,) = plan.task.revision.threads
+    assert summary.node_id == "review-79"
+    assert summary.comments == (ThreadComment("alice", "Scale the timeout for valgrind too.", authorized=True),)
+    # The agent is told what was pushed since, in the thread: the head may already do what the summary asks.
+    assert summary.pushed_since == (f"{_SHA[:12]} Use the suite's helper",)
+    issue.create_comment.assert_called_once_with("Addressing 1 review comment.")
+    # "Already done" is an answer, and it is recorded like any other: the summary waits no longer.
+    done = FixCandidate(action=CandidateAction.REFUSE, agent_refused=True, replies=(
+        ThreadReply("review-79", False, f"Already done in {_SHA[:12]}, which scales it by four"),
+    ))
+    report = review_mod.report_body(plan.task, FixResult(
+        kind=ResultKind.REFUSED, summary="The head already does it.", task=plan.task, candidate=done,
+    ))
+    assert f"On the summary of alice's review: Already done in {_SHA[:12]}, which scales it by four." in report
+    answered = _pr(reviews=pr.get_reviews(), comments=(_ANSWERED_77, (_BOT, report)), commits=_COMMITS)
+    assert review_mod.unanswered_summaries(answered, _members("alice")) == ()
+
+
+def test_a_summary_on_the_head_is_not_said_to_be_of_an_earlier_commit(monkeypatch) -> None:
+    pr = _pr(reviews=(_review(77, "alice", _EVERY_TEST),), commits=_COMMITS)
+    pr.get_commits = lambda: pytest.fail("the commits are read only for a review of an earlier one")
+
+    (summary,) = review_mod.unanswered_summaries(pr, _members("alice"))
+
+    assert summary.pushed_since == ()
+
+
+def test_a_summary_of_a_commit_the_branch_no_longer_has_is_shown_every_commit_of_the_pull_request(monkeypatch) -> None:
+    """A change made again on the base branch replaces the branch: no reviewed commit is left to count from."""
+    pr = _pr(reviews=(_review(77, "alice", _EVERY_TEST, commit="d" * 40),), commits=_COMMITS)
+
+    (summary,) = review_mod.unanswered_summaries(pr, _members("alice"))
+
+    assert summary.pushed_since == (f"{_OLD[:12]} Wait for the fork child", f"{_SHA[:12]} Use the suite's helper")
+
+
+def test_only_its_authors_own_approval_takes_a_summary_back(monkeypatch) -> None:
+    """A later summary of theirs is one more request, and both wait: replaced by it, the first would get no answer.
+    Somebody else's approval says nothing of what this reviewer asked for."""
+    later = (2026, 11, 18, 7, 0, 0)
+    pr = _pr(commits=_COMMITS, reviews=(
+        _review(77, "alice", _EVERY_TEST, commit=_OLD),
+        _review(78, "bob", "Looks good.", state="APPROVED", at=later),
+        _review(79, "alice", "And say why.", at=later),
+        # A reply of hers in a thread is a review too, with no summary.
+        _review(80, "alice", "", at=(2026, 11, 18, 8, 0, 0)),
+    ))
+
+    waiting = review_mod.unanswered_summaries(pr, _members("alice", "bob"))
+
+    assert [thread.node_id for thread in waiting] == ["review-77", "review-79"]
+    # An approval of hers before the summary takes nothing back.
+    earlier = _pr(reviews=(_review(76, "alice", "", state="APPROVED", at=(2026, 11, 18, 5, 0, 0)),
+                           _review(77, "alice", _EVERY_TEST)))
+    assert [thread.node_id for thread in review_mod.unanswered_summaries(earlier, _members("alice"))] == ["review-77"]
 
 
 def test_only_the_bots_own_comment_records_a_summary_as_answered(monkeypatch) -> None:

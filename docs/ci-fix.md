@@ -349,13 +349,18 @@ summaries that wait for an answer, and starts a revision for a PR that has
 one.
 
 A thread waits for an answer while it is unresolved and its last comment is
-from a member of `valkey-io/contributors`. A review's summary waits while the
-review is a member's, is of the PR's latest commit and has not been answered
-by the bot. An approval's summary asks for nothing, and neither does a
-dismissed review's. A summary that is also the text of one of the review's
-inline comments is that thread's request, not a second one. When the bot
-picks the comments up it says so on the PR ("Addressing 2 review
-comments."), and that comment becomes the result when it is done.
+from a member of `valkey-io/contributors`. A member's review summary waits
+until the bot's comment on the PR has answered it, whatever commit the
+review was of: one you submit while a revision is being made is taken up by
+the next. For a summary left on an earlier commit Claude is shown the
+commits pushed since, and when one of them already did what it asks, the
+answer names it and nothing changes. An approval's summary asks for
+nothing, and neither does a dismissed review's. Approving takes back what
+your earlier summaries asked for and the bot has not answered; a later
+summary does not, and both are answered. A summary that is also the text of
+one of the review's inline comments is that thread's request, not a second
+one. When the bot picks the comments up it says so on the PR ("Addressing 2
+review comments."), and that comment becomes the result when it is done.
 
 The revision is made like any other fix. Claude gets the PR's description,
 its whole change and the threads, and works on the PR's head, which already
@@ -400,10 +405,10 @@ reply settles it. To ask again, reply in the thread.
 There are a few limits:
 
 - Review threads and review summaries are read. A plain PR comment and a
-  suggested PR description are not, nor is the summary of an approval or of a
-  review of an earlier commit. To say something another way, comment
-  `@valkeyrie-ops address` followed by it: that starts a revision now, and
-  what you added is answered in the bot's comment.
+  suggested PR description are not, nor is the summary of an approval. To say
+  something another way, comment `@valkeyrie-ops address` followed by it:
+  that starts a revision now, and what you added is answered in the bot's
+  comment.
 - The title and the description are rewritten only with a revision that is
   pushed. A comment that asks for a new description and no change to the
   code gets an answer, and the description stays.
