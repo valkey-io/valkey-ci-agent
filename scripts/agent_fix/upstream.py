@@ -171,7 +171,7 @@ query($owner: String!, $name: String!, $branch: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, baseRefName: $branch, first: 100, after: $after,
                  orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { number title headRefName files(first: 100) { nodes { path } } }
+      nodes { number title headRefName author { __typename login } files(first: 100) { nodes { path } } }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -212,14 +212,15 @@ def find_overlapping_changes(gh: Any, task: FixTask, patch: str) -> tuple[OpenFi
     function. A file in common is not the same code. The pull request opened
     for ``patch`` names them (``publish._change_body``), and none of them
     keeps it from being opened: which of two changes to one function is
-    right is a reviewer's to say.
+    right is a reviewer's to say. Each is its number and the place, in the
+    words of ``patch``'s own hunks: no title or diff of theirs is kept.
     """
     places = changed_places(patch)
     files = {path for path, _function in places}
     return _open_changes(gh, task, files.__contains__, lambda path, function: (path, function) in places)
 
 
-def find_named_changes(gh: Any, task: FixTask) -> tuple[OpenFix, ...]:
+def find_named_changes(gh: Any, task: FixTask, vouched: Callable[[str], bool]) -> tuple[OpenFix, ...]:
     """Open pull requests into ``task``'s branch, anyone's, that change code its labelled issue names.
 
     For the session that makes the change, before there is a change to
@@ -227,6 +228,11 @@ def find_named_changes(gh: Any, task: FixTask) -> tuple[OpenFix, ...]:
     function it names too, or in that file's own lines where git names no
     function. A file the issue names is not enough by itself, or an issue
     about a large file would be shown every pull request to it.
+
+    Anyone can open a pull request that changes what an issue names, so only
+    one whose author ``vouched`` accepts (a committer, the bot) keeps its
+    title and diff. Anyone else's is its number and the place, which is in
+    words the issue already has: nothing its author wrote reaches the session.
     """
     request = task.request
     if request is None:
@@ -236,18 +242,23 @@ def find_named_changes(gh: Any, task: FixTask) -> tuple[OpenFix, ...]:
     def named(_path: str, function: str) -> bool:
         return not function or re.search(rf"\b{re.escape(function)}\b", text) is not None
 
-    return _open_changes(gh, task, lambda path: path in text, named)
+    return _open_changes(gh, task, lambda path: path in text, named, vouched)
 
 
 def _open_changes(
-    gh: Any, task: FixTask, in_file: Callable[[str], bool], in_place: Callable[[str, str], bool],
+    gh: Any,
+    task: FixTask,
+    in_file: Callable[[str], bool],
+    in_place: Callable[[str, str], bool],
+    vouched: Callable[[str], bool] | None = None,
 ) -> tuple[OpenFix, ...]:
     """The open pull requests into ``task``'s branch that change a place ``in_place`` accepts.
 
     Only one that changes a file ``in_file`` accepts has its diff read. The
-    most recently updated come first, each with its diff to those files and
-    the places named (``OpenFix.where``). When they cannot be read, none are
-    found: the change is made and opened all the same.
+    most recently updated come first, each with the places named
+    (``OpenFix.where``), and with its title and its diff to those files when
+    ``vouched`` accepts its author's login. When they cannot be read, none
+    are found: the change is made and opened all the same.
     """
     repo_full_name, branch = task.failure.repo_full_name, task.failure.base_branch
     try:
@@ -289,14 +300,28 @@ def _open_changes(
             where = ", ".join(
                 f"`{function}` in `{path}`" if function else f"`{path}`" for path, function in places[:_MAX_PLACES]
             )
-            diff = "".join(diffs[path] for path in dict.fromkeys(path for path, _function in places))
-            changes.append(OpenFix(number=number, title=str(pull["title"]), diff=diff[:_MAX_DIFF_CHARS], where=where))
+            title = diff = ""
+            if vouched is not None and vouched(_author(pull)):
+                title = str(pull["title"])
+                diff = "".join(diffs[path] for path in dict.fromkeys(path for path, _function in places))
+            changes.append(OpenFix(number=number, title=title, diff=diff[:_MAX_DIFF_CHARS], where=where))
             if len(changes) == _MAX_OPEN_FIXES:
                 break
         return tuple(changes)
     except Exception as exc:  # noqa: BLE001 - without them the change is made and opened all the same
         logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
         return ()
+
+
+def _author(pull: dict[str, Any]) -> str:
+    """Who opened ``pull``, as the REST API names them; "" for an account that is gone.
+
+    GraphQL names an App by its slug, which a person may have as a login too:
+    only an author it says is a bot is ``slug[bot]``.
+    """
+    author = pull.get("author") or {}
+    login = str(author.get("login") or "")
+    return f"{login}[bot]" if login and author.get("__typename") == "Bot" else login
 
 
 def _file_diff(file: Any) -> str:

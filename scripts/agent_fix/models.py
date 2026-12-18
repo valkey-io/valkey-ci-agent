@@ -190,6 +190,7 @@ class OpenFix:
     # Its diff to the files the failure names, or its whole diff, shortened.
     diff: str = ""
     # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
+    # There ``title`` and ``diff`` are a committer's or the bot's own, and "" for anyone else's pull request.
     where: str = ""
 
 

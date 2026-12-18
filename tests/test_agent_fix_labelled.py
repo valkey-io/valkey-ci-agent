@@ -256,12 +256,22 @@ def test_the_plan_carries_the_open_pull_requests_that_change_what_the_issue_name
     """valkey 6058 made part of a person's open pull request again: the job that makes the change has no token to
     look with, so the plan looks for it."""
     shown = (OpenFix(number=5778, title="Fix MIGRATE", diff="+x\n", where="`migrateCommand` in `src/cluster.c`"),)
-    asked = []
-    monkeypatch.setattr(labelled, "find_named_changes", lambda _gh, task: asked.append(task.request) or shown)
+    asked, vouched = [], []
+
+    def find(_gh, task, vouched_for):
+        asked.append(task.request)
+        vouched.append(vouched_for)
+        return shown
+
+    monkeypatch.setattr(labelled, "find_named_changes", find)
 
     plan = _plan(_issue(comments=[_comment("committer", "The reply should be 0.")]), monkeypatch)
 
     assert plan.task.open_fixes == shown
+    # Whose pull request is shown with its own text: a committer's, as for the label, and the bot's.
+    assert [login for login in ("committer", "admin", _BOT, "triager", "stranger", "dependabot[bot]", "") if vouched[0](login)] == [
+        "committer", "admin", _BOT,
+    ]
     # By the text the session will read: the issue, and what committers said on it.
     assert [(request.body, request.comments) for request in asked] == [
         ("It says before.", ("committer: The reply should be 0.",)),

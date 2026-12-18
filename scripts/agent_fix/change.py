@@ -369,7 +369,9 @@ def _make_change(
         ),
         verified_by_code=True,
         open_changes="".join(
-            f"## #{fix.number}: {fix.title}\n\nIt changes {fix.where}.\n\n```diff\n{fix.diff.rstrip()}\n```\n\n"
+            # With its title and diff when the plan kept them: a committer's, or the bot's own.
+            f"## #{fix.number}{f': {fix.title}' if fix.title else ''}\n\nIt changes {fix.where}.\n\n"
+            + (f"```diff\n{fix.diff.rstrip()}\n```\n\n" if fix.diff else "")
             for fix in task.open_fixes
         ),
     )

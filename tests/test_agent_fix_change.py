@@ -163,7 +163,9 @@ def test_an_open_pull_request_to_the_same_code_is_shown_to_the_change_and_never_
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     shown = OpenFix(number=5778, title="Fix MIGRATE", diff="+++ b/value.txt\n+other\n", where="`value.txt`")
-    task = replace(_issue_task(head_sha), open_fixes=(shown,))
+    # A stranger's: the plan kept its number and the place, and nothing its author wrote.
+    strangers = OpenFix(number=5779, title="", where="`value.txt`")
+    task = replace(_issue_task(head_sha), open_fixes=(shown, strangers))
 
     candidate = change_mod.prepare_change(
         task, agent_func=agent, review_func=_approves, test_func=_value_test(),
@@ -172,6 +174,7 @@ def test_an_open_pull_request_to_the_same_code_is_shown_to_the_change_and_never_
 
     assert seen["context"].open_changes == (
         "## #5778: Fix MIGRATE\n\nIt changes `value.txt`.\n\n```diff\n+++ b/value.txt\n+other\n```\n\n"
+        "## #5779\n\nIt changes `value.txt`.\n\n"
     )
     assert candidate.action is CandidateAction.PATCH and "value.txt" in candidate.changed_paths
 

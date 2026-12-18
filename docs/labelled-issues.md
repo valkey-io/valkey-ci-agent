@@ -150,12 +150,16 @@ the bot's guide for a change, which ends with Valkey's own guidelines. The
 test is frozen: the change may add tests, to the same file too. It may not
 remove a line of what code saw fail, or change anything inside that test.
 
-Claude is also shown the open pull requests, anyone's, that change the code
+Claude is also told of the open pull requests, anyone's, that change the code
 the issue is about: a function the issue or a committer's comment names, in a
 file it names, or that file's own lines where git names no function, as in a
 command's JSON. The bot lists them when it picks the issue up, because the job
-that runs Claude has no token to look with. Claude is told not to make again
-what one of them makes, and that none of them is a reason to make no change.
+that runs Claude has no token to look with. Anyone can open a pull request
+that touches what an issue names, so Claude sees the title and the diff only
+of one a committer or the bot itself opened. Anyone else's is its number and
+the place it changes, in the issue's own words for it. They are context:
+Claude is told not to make again what one it is shown makes, and that none of
+them is a reason to make no change or to refuse.
 
 **Code checks the change.** The change is made in Valkey's own pull request
 job, `test-ubuntu-latest`, replayed on the bot's runner, so it is built the
@@ -264,7 +268,8 @@ change the same code as this one, when there are any: the same function of
 the same file, by the name git gives a hunk, or the same file where git names
 none. The bot looks for them, among everyone's, right before it pushes. A
 file in common is not enough, and test files are not compared. They are
-named and nothing more: the pull request is opened all the same, and which
+named by number and place, never by a title somebody else wrote, and
+nothing more: the pull request is opened all the same, and which
 of two changes to one function is right is a reviewer's to say. Two runs
 that start together do not see each other until one has opened its pull
 request, which the other then names. The commit ends with

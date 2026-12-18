@@ -295,8 +295,11 @@ def plan_request(
         _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
         return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
     # Somebody's open pull request may change the code the issue is about without saying it fixes the issue.
-    # The session is shown those: the job it runs in holds no token to look with.
-    return replace(plan, task=replace(plan.task, open_fixes=find_named_changes(gh, plan.task)))
+    # The session is shown those: the job it runs in holds no token to look with. Anyone can open one, so only
+    # a committer's or the bot's own is shown with what its author wrote.
+    is_committer = committer_check(repo)
+    shown = find_named_changes(gh, plan.task, lambda login: login == bot_login or is_committer(login))
+    return replace(plan, task=replace(plan.task, open_fixes=shown))
 
 
 def give_up(issue: Any, applied: Labelling, attempts: int) -> None:
