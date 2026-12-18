@@ -52,12 +52,29 @@ def _members(*logins):
     return lambda login: login in logins
 
 
-def _pr(*, state="open", branch=_BRANCH, author=_BOT, base="unstable", head_repo="valkey-io/valkey"):
+def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026, 11, 18, 5, 35, 52), inline=()):
+    """A submitted review: its summary, and the texts of the inline comments made with it."""
+    return SimpleNamespace(
+        id=review_id, user=SimpleNamespace(login=login), body=body, state=state, commit_id=commit,
+        submitted_at=datetime(*at, tzinfo=timezone.utc), inline=[SimpleNamespace(body=text) for text in inline],
+    )
+
+
+def _pr(
+    *, state="open", branch=_BRANCH, author=_BOT, base="unstable", head_repo="valkey-io/valkey", reviews=(),
+    comments=(),
+):
+    """A pull request with ``reviews`` on it, and ``comments`` as (login, body) pairs."""
     return SimpleNamespace(
         number=5440, state=state, title="Wait for the fork child", body="The test raced the fork.",
         user=SimpleNamespace(login=author),
         head=SimpleNamespace(ref=branch, sha=_SHA, repo=SimpleNamespace(full_name=head_repo)),
         base=SimpleNamespace(ref=base, sha=_BASE),
+        get_reviews=lambda: list(reviews),
+        get_issue_comments=lambda: [
+            SimpleNamespace(user=SimpleNamespace(login=login), body=body) for login, body in comments
+        ],
+        get_single_review_comments=lambda number: next(review.inline for review in reviews if review.id == number),
     )
 
 
@@ -231,6 +248,143 @@ def test_nothing_is_planned_or_said_without_a_members_unanswered_thread(monkeypa
 def test_a_malformed_request_is_an_error(request_) -> None:
     with pytest.raises(ValueError):
         review_mod.plan_request(MagicMock(), None, request_, bot_login=_BOT, gql=MagicMock())
+
+
+# --- a review's summary -------------------------------------------------------
+
+_EVERY_TEST = "Please reuse the helpers the suite already has, and fix every test with the same race."
+
+
+def test_a_review_summary_on_the_head_is_a_request_about_the_whole_pull_request(monkeypatch) -> None:
+    """Valkey's pull request 6067: the summary asked for the most, the inline comments were all the bot read, and the
+    maintainer had to say it again on a line."""
+    threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.")),
+               _thread("T2", _comment(2, "alice", "The first test has the same window.", at="2026-11-18T05:36:10Z")))
+    pr = _pr(reviews=(
+        _review(77, "alice", _EVERY_TEST, inline=("`wait_for_process_exit` already does this.",)),
+        # The bot's own replies are reviews too, with nothing in their summary.
+        _review(78, _BOT, ""),
+    ))
+
+    plan, issue = _plan(monkeypatch, pr, threads)
+
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["T1", "review-77", "T2"]
+    summary = plan.task.revision.threads[1]
+    # It has no place in the diff, like what is added to a command, and is its author's request.
+    assert (summary.comment_id, summary.path, summary.line, summary.diff_hunk) == (0, "", 0, "")
+    assert summary.comments == (ThreadComment("alice", _EVERY_TEST, authorized=True),)
+    assert summary.asked_at == "2026-11-18T05:35:52Z"
+    issue.create_comment.assert_called_once_with("Addressing 3 review comments.")
+
+
+def test_a_review_summary_alone_is_enough_to_revise_the_pull_request(monkeypatch) -> None:
+    """A review of another shape: no inline comment at all, and changes requested."""
+    pr = _pr(reviews=(_review(80, "alice", "Scale the timeout for valgrind.", state="CHANGES_REQUESTED"),))
+
+    plan, issue = _plan(monkeypatch, pr, ())
+
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["review-80"]
+    issue.create_comment.assert_called_once_with("Addressing 1 review comment.")
+    # The poller asks the same function, with the pull request: a summary alone starts a revision unasked.
+    waiting = review_mod.unanswered_threads(MagicMock(), "valkey-io/valkey", pr, _members("alice"))
+    assert waiting == plan.task.revision.threads
+
+
+@pytest.mark.parametrize("pr", [
+    # Not someone whose word the bot takes here.
+    _pr(reviews=(_review(77, "mallory", "Delete the test."),)),
+    # Of an older head: the code it is about has changed, by the bot's own revision perhaps.
+    _pr(reviews=(_review(77, "alice", _EVERY_TEST, commit="c" * 40),)),
+    # An approval asks for nothing, a dismissed review was taken back, and a pending one is not submitted.
+    _pr(reviews=(_review(77, "alice", "Looks good, thanks.", state="APPROVED"),)),
+    _pr(reviews=(_review(77, "alice", _EVERY_TEST, state="DISMISSED"),)),
+    _pr(reviews=(_review(77, "alice", _EVERY_TEST, state="PENDING"),)),
+    _pr(reviews=(_review(77, "alice", "  \n"),)),
+    # The bot's comment on the pull request has answered it.
+    _pr(reviews=(_review(77, "alice", _EVERY_TEST),), comments=(
+        (_BOT, "No change was made for 1 review comment.\n\n<!-- valkey-ci-agent:review-summary answered=76,77 -->"),
+    )),
+])
+def test_a_review_summary_that_asks_for_nothing_now_starts_nothing(monkeypatch, pr) -> None:
+    planned, issue = _plan(monkeypatch, pr, ())
+
+    assert planned["action"] == "skipped" and planned["reason"] == "no review thread waits for an answer"
+    issue.create_comment.assert_not_called()
+
+
+def test_only_the_bots_own_comment_records_a_summary_as_answered(monkeypatch) -> None:
+    """Anyone can write the marker in a comment, and an answer to one review is none to the next."""
+    marker = "<!-- valkey-ci-agent:review-summary answered=77 -->"
+    pr = _pr(
+        reviews=(_review(77, "alice", _EVERY_TEST), _review(79, "alice", "And say why.", at=(2026, 11, 18, 6, 0, 0))),
+        comments=(("mallory", marker), (_BOT, f"Addressed.\n\n{marker}\n\n<!-- valkey-ci-agent:ci-fix-command -->")),
+    )
+
+    plan, _issue = _plan(monkeypatch, pr, ())
+
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["review-79"]
+    unmarked = _pr(reviews=pr.get_reviews(), comments=(("mallory", marker),))
+    plan, _issue = _plan(monkeypatch, unmarked, ())
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["review-77", "review-79"]
+
+
+def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_request(monkeypatch) -> None:
+    """A reviewer who pastes the same text in both places asked once: the thread carries it, and gets the reply."""
+    text = "Can this pass a long but bounded timeout?"
+    threads = (_thread("T1", _comment(1, "alice", text)),)
+
+    plan, issue = _plan(monkeypatch, _pr(reviews=(_review(77, "alice", f"{text}\n", inline=(text,)),)), threads)
+
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["T1"]
+    issue.create_comment.assert_called_once_with("Addressing 1 review comment.")
+    # Another review's inline comment with the same words does not make this summary a duplicate.
+    other = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", inline=(text,))))
+    plan, _issue = _plan(monkeypatch, other, threads)
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["T1", "review-77"]
+
+
+def test_a_summary_is_answered_in_the_pull_requests_own_comment_which_records_it(monkeypatch) -> None:
+    threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.")),)
+    pr = _pr(reviews=(_review(77, "alice", _EVERY_TEST), _review(79, "bob", "Is the budget enough under valgrind?")))
+    plan, _issue = _plan(monkeypatch, pr, threads, members=("alice", "bob"))
+    replies = (ThreadReply("T1", True, "Uses the helper"), ThreadReply("review-77", True, "Both other tests wait too"),
+               ThreadReply("review-79", False, "Yes: it is scaled by four there"))
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=replies)
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA)
+
+    _summary, inline, status = _report(plan, result)
+
+    # It has no thread to reply in: only the inline comment gets a reply.
+    assert inline == {1: f"Uses the helper. Addressed in {_SHA}."}
+    assert status.startswith(
+        f"Pushed {_SHA} to this branch for 3 review comments. Each thread has its answer.\n\n"
+        f"On the summary of alice's review: Both other tests wait too. Addressed in {_SHA}.\n\n"
+        "On the summary of bob's review: Yes: it is scaled by four there.\n\n"
+    )
+    # The last line records the reviews answered, so that the next pass does not take them up again.
+    assert status.endswith("\n\n<!-- valkey-ci-agent:review-summary answered=77,79 -->")
+    answered = _pr(reviews=pr.get_reviews(), comments=((_BOT, status),))
+    assert review_mod.unanswered_summaries(answered, _members("alice", "bob")) == ()
+    # A change that was not pushed still answers it, in a word; a failed attempt answers nothing, and is tried again.
+    moved = FixResult(kind=ResultKind.REFUSED, summary="the PR head moved", task=plan.task)
+    not_pushed = review_mod.report_body(plan.task, moved)
+    assert "On the summary of alice's review: No change was made for it." in not_pushed
+    assert not_pushed.endswith("answered=77,79 -->")
+    failed = review_mod.report_body(plan.task, FixResult(kind=ResultKind.FAILED, summary="x", task=plan.task))
+    assert failed == "The attempt to address 3 review comments stopped with an error."
+
+
+def test_a_summary_takes_its_place_among_the_threads_oldest_first(monkeypatch) -> None:
+    threads = tuple(
+        _thread(f"T{n:02}", _comment(n, "alice", "Fix.", at=f"2026-11-18T05:{n:02}:00Z"))
+        for n in range(1, MAX_REVIEW_THREADS + 5)
+    )
+    pr = _pr(reviews=(_review(77, "alice", _EVERY_TEST, at=(2026, 11, 18, 5, 2, 30)),))
+
+    plan, _issue = _plan(monkeypatch, pr, threads)
+
+    taken = [thread.node_id for thread in plan.task.revision.threads]
+    assert len(taken) == MAX_REVIEW_THREADS and taken[:3] == ["T01", "T02", "review-77"]
 
 
 # --- the report --------------------------------------------------------------

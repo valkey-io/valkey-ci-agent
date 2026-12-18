@@ -277,8 +277,10 @@ class ReviewThread:
     """An unresolved review thread on the bot's own pull request, as the agent is shown it."""
 
     node_id: str
-    # The thread's first comment, which a reply answers; 0 for what a
-    # maintainer added to the command that asked for the revision.
+    # The thread's first comment, which a reply answers; 0 for a request
+    # with no place in the diff, which the pull request's own comment
+    # answers: a review's summary, or what a maintainer added to the command
+    # that asked for the revision.
     comment_id: int
     path: str
     # 0 when the line it was left on has since changed.

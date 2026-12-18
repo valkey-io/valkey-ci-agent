@@ -340,15 +340,21 @@ runs while `AGENT_FIX_DISPATCH` is `true`.
 ## Review comments on the bot's own fixes
 
 When the bot opens a pull request into `unstable` to fix something, review it
-the way you would review any other: leave inline comments on the change. You
-don't need a command. Every half hour, together with the check for fix
-requests, the bot looks at its open fix PRs into `unstable` for review
-threads that wait for an answer, and starts a revision for a PR that has one.
+the way you would review any other: leave inline comments on the change, and
+say in the review's summary what is not about one line. You don't need a
+command. Every half hour, together with the check for fix requests, the bot
+looks at its open fix PRs into `unstable` for review threads and review
+summaries that wait for an answer, and starts a revision for a PR that has
+one.
 
 A thread waits for an answer while it is unresolved and its last comment is
-from a member of `valkey-io/contributors`. When the bot picks the threads up
-it says so on the PR ("Addressing 2 review comments."), and that comment
-becomes the result when it is done.
+from a member of `valkey-io/contributors`. A review's summary waits while the
+review is a member's, is of the PR's latest commit and has not been answered
+by the bot. An approval's summary asks for nothing, and neither does a
+dismissed review's. A summary that is also the text of one of the review's
+inline comments is that thread's request, not a second one. When the bot
+picks the comments up it says so on the PR ("Addressing 2 review
+comments."), and that comment becomes the result when it is done.
 
 The revision is made like any other fix. Claude gets the PR's description,
 its whole change and the threads, and works on the PR's head, which already
@@ -370,7 +376,9 @@ replies in the thread to disagree. A question or a doubt is not enough for
 this: it gets an answer.
 
 The bot replies in every thread it picked up, with what changed and the
-commit, or with why nothing did. A question gets an answer and no change.
+commit, or with why nothing did. A review's summary has no thread, so it is
+answered in the bot's comment on the PR. A question gets an answer and no
+change.
 When no revision could be made at all, for example because none passed its
 tests and review, each thread points to the bot's comment on the PR, which
 says why. The bot does not resolve threads: whoever asked decides whether the
@@ -378,10 +386,11 @@ reply settles it. To ask again, reply in the thread.
 
 There are a few limits:
 
-- Only inline review threads are read. A review's summary, a plain PR comment
-  and a suggested PR description are not. To say something that is not about
-  one line, comment `@valkeyrie-ops address` followed by it: that starts a
-  revision now, and what you added is answered in the bot's comment.
+- Review threads and review summaries are read. A plain PR comment and a
+  suggested PR description are not, nor is the summary of an approval or of a
+  review of an earlier commit. To say something another way, comment
+  `@valkeyrie-ops address` followed by it: that starts a revision now, and
+  what you added is answered in the bot's comment.
 - The revision runs on the bot's own runner with plain `make` and `runtest`,
   not in a recreated CI job, and only the Tcl tests whose own blocks the PR
   changes, and the C unit tests it adds, are run. A changed test whose name is
@@ -394,9 +403,9 @@ There are a few limits:
   when the test was renamed since or its name is built at run time, and
   then the PR is not changed: the bot never pushes a change it could not
   run. Claude still answers each thread, and says what it would change.
-- One revision takes up at most 20 threads, oldest first; what was added to
-  an `address` command takes one of those places. The threads left over are
-  taken up by the next run.
+- One revision takes up at most 20 threads, oldest first; a review's summary,
+  and what was added to an `address` command, each take one of those places.
+  The threads left over are taken up by the next run.
 - Every comment of a thread is shown to Claude, but only a member's is a
   request: anyone can open a thread or reply in one, and a member's "+1"
   under a stranger's comment does not make that comment the request. A

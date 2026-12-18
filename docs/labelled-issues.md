@@ -352,9 +352,10 @@ fixes a failed CI job, as on any pull request the bot owns, and
 
 addresses the review comments, the way the bot addresses them on its other
 fixes ([Review comments on the bot's own fixes](ci-fix.md#review-comments-on-the-bots-own-fixes)):
-it takes up the inline review threads that wait for an answer, plus anything
-you add after `address`, makes the changes in one commit, and replies in each
-thread. Three things differ on these pull requests:
+it takes up the inline review threads and the review summaries that wait for
+an answer, plus anything you add after `address`, makes the changes in one
+commit, and replies in each thread. Three things differ on these pull
+requests:
 
 - It starts only with this command, never by itself: once a committer has
   reviewed the pull request, the bot acts there only when asked.
@@ -366,9 +367,8 @@ thread. Three things differ on these pull requests:
   test, the tests the pull request adds have to fail again with the product
   change taken out.
 
-A review's summary is not read, only its inline threads: put what a summary
-would say after `address`. The issue's text is not read again either, so an
-issue edited since it was labelled does not stop a review.
+The issue's text is not read again, so an issue edited since it was labelled
+does not stop a review.
 
 ## Keeping the bot contained
 
