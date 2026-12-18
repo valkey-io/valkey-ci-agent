@@ -716,7 +716,7 @@ def _runs_value_check(results):
 
 
 def test_the_fix_is_verified_with_the_jobs_command(tmp_path, monkeypatch):
-    """CI's failure is the evidence: the unfixed code is never run, only the patched one."""
+    """The fix is run with the plan made from the failed job, and the same loops are then run without it."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     seen, runs = {}, []
@@ -737,7 +737,8 @@ def test_the_fix_is_verified_with_the_jobs_command(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH
     assert seen["tests"] == (FailedTest("value is right", "tests/unit/value.tcl"),)
-    assert runs == [("right", "1"), ("right", "40")]  # only with the fix: once, then looped
+    # With the fix once, then looped; then the same loops with the fix taken out.
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
     assert contexts[0].verification.startswith("Code checks your change with")
     assert contexts[0].verified_by_code
     assert "passed 40 loop(s)" in candidate.verification
@@ -788,9 +789,11 @@ def test_a_detector_issue_for_a_c_unit_test_is_verified_with_gtest(tmp_path, mon
     candidate = engine_mod.prepare_fix(task, _LOG, agent_func=recording_agent, test_func=gtest_runner)
 
     assert candidate.action is CandidateAction.PATCH
-    assert runs == [("right", "1"), ("right", "40")]
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
     assert "--repeat=40 --gtest_filter=Crc64Test.TestCrc64)`" in contexts[0].verification
     assert "passed 40 loop(s)" in candidate.verification
+    # The one failing line stands for a run that stopped there.
+    assert "Without the fix, the test failed 1 of 1 loop(s); with it, 0 of 40." in candidate.verification
 
 
 def test_a_flaky_fix_is_verified_with_a_flakes_loops(tmp_path, monkeypatch):
@@ -808,7 +811,7 @@ def test_a_flaky_fix_is_verified_with_a_flakes_loops(tmp_path, monkeypatch):
     )
 
     assert candidate.action is CandidateAction.PATCH
-    assert runs == [("right", "1"), ("right", "40")]
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
 
 
 def test_a_fix_that_does_not_stop_the_failure_goes_back(tmp_path, monkeypatch):
@@ -824,6 +827,73 @@ def test_a_fix_that_does_not_stop_the_failure_goes_back(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH
     assert "the failing test still fails within 1 loop(s)" in agent.feedback[1]
+
+
+def _fails_without_the_fix(runs, failed=3):
+    """A runner whose test passes every loop with the fix, and fails ``failed`` of them without it."""
+    def run(repo_dir, command, _timeout):
+        if "loops=" not in command:  # the build, which runs first and alone
+            return TestRun(True, "")
+        value = (Path(repo_dir) / "value.txt").read_text().splitlines()[0]
+        loops = int(command.split("loops=", 1)[-1].split()[0])
+        runs.append((value, loops))
+        bad = 0 if value == "right" else min(failed, loops)
+        report = ["[err]: value is right in tests/unit/value.tcl"] * bad + ["[ok]: value is right (1 ms)"] * (loops - bad)
+        return TestRun(not bad, "", "\n".join(report))
+
+    return run
+
+
+def test_a_fix_is_run_without_it_too_and_both_counts_are_reported(tmp_path, monkeypatch):
+    """A test that fails once in hundreds of runs passes 40 loops without any fix: the report says which it was."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    runs, reviewed = [], []
+    task = _task(head_sha)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("value is right", "tests/unit/value.tcl"),)))
+
+    def review(candidate, *_args, **_kwargs):
+        reviewed.append(candidate.verification)
+        return True, "ok"
+
+    candidate = engine_mod.prepare_fix(
+        task, _LOG_WITH_FAILURE, agent_func=_value_agent("right"), review_func=review,
+        test_func=_fails_without_the_fix(runs),
+    )
+
+    assert runs == [("right", 1), ("right", 40), ("before", 40)]
+    # The fix is put back: the patch is still the one that was checked.
+    assert candidate.action is CandidateAction.PATCH and "+right" in candidate.patch
+    counts = "Without the fix, the test failed 3 of 40 loop(s); with it, 0 of 40."
+    assert counts in candidate.verification.splitlines() and counts in reviewed[0].splitlines()
+
+
+def test_a_test_that_does_not_fail_without_the_fix_either_is_said_so_and_the_fix_stands(tmp_path, monkeypatch):
+    """A flaky test rarely fails on demand: that is a result, and the fix is still reviewed and published."""
+    runs = []
+    candidate = _prepare(tmp_path, monkeypatch, _value_agent("right"), test=_fails_without_the_fix(runs, failed=0))
+
+    assert candidate.action is CandidateAction.PATCH
+    assert runs[-1] == ("before", 40)
+    assert (
+        "Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works."
+        in candidate.verification.splitlines()
+    )
+
+
+def test_the_run_without_the_fix_is_made_once_for_all_rounds(tmp_path, monkeypatch):
+    """The code without the fix is the same in every round, and so is what its loops show."""
+    verdicts = iter([(False, "skips the assertion"), (True, "fixes the cause")])
+    runs = []
+    candidate = _prepare(
+        tmp_path, monkeypatch, _value_agent("right", "right"), review=lambda *a, **k: next(verdicts),
+        test=_fails_without_the_fix(runs, failed=0),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
+    assert runs == [("right", 1), ("right", 40), ("before", 40), ("right", 1), ("right", 40)]
+    assert candidate.verification.count("Without the fix") == 1
 
 
 def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_path, monkeypatch):
@@ -873,6 +943,7 @@ def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):
     calls = iter([
         built, TestRun(True, "", ""),  # with the fix: nothing ran
         built, ran, ran,
+        ran,  # the loops again, without the fix
     ])
     agent = _value_agent("skip it", "right")
 
@@ -893,6 +964,7 @@ def test_a_harness_error_with_the_fix_is_not_reported_as_the_same_failure(tmp_pa
     calls = iter([
         built, TestRun(False, "", "[exception]: Executing test client: broken pipe"),
         built, ran, ran,
+        ran,  # the loops again, without the fix
     ])
     agent = _value_agent("broken", "right")
 
@@ -1841,6 +1913,115 @@ def test_a_slow_test_gets_the_loops_that_fit(tmp_path):
     assert seen == ["make", "make && only --loops 1"] and "passed 1 loop(s)" in checks[0]
 
 
+def _fixed_checkout(tmp_path: Path, path: str = "value.txt") -> tuple[str, FixCandidate]:
+    """A checkout whose tree holds a fix to ``path``, and that fix as a candidate."""
+    source, _ = _source_repo(tmp_path)
+    (source / path).parent.mkdir(parents=True, exist_ok=True)
+    (source / path).write_text("before\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "--allow-empty", "-qm", "the file to fix")
+    (source / path).write_text("right\n", encoding="utf-8")
+    return str(source), FixCandidate(action=CandidateAction.PATCH, patch=engine_mod.tree_patch(str(source)))
+
+
+_LOOPED = VerifyPlan(
+    build="make", test=f"only --fastfail --loops {LOOPS}", tests=(FailedTest("t", "tests/unit/a.tcl"),),
+)
+
+
+def test_the_run_without_the_fix_goes_to_the_end_of_its_loops(tmp_path):
+    """Stopping at the first failure, as the fix's own loops do, would count one failure whatever the rate."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    seen, checks = [], []
+
+    def run(repo_dir, command, _timeout):
+        value = (Path(repo_dir) / "value.txt").read_text().strip()
+        seen.append((value, command))
+        failed = 0 if value == "right" or command == "make" else 12
+        report = ["[err]: t in tests/unit/a.tcl"] * failed + ["[ok]: t (1 ms)"] * (40 - failed) + ["[ok]: u (1 ms)"] * 40
+        return TestRun(not failed, "", "\n".join(report))
+
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, checks, unfixed={}) == ""
+
+    assert seen[-2:] == [("right", "make && only --fastfail --loops 40"), ("before", "make && only --loops 40")]
+    assert checks[-1] == "Without the fix, the test failed 12 of 40 loop(s); with it, 0 of 40."
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+    # Several tests are each named with their own count.
+    both = replace(_LOOPED, tests=(*_LOOPED.tests, FailedTest("u", "tests/unit/a.tcl")))
+    assert engine_mod._verify(candidate, repo, both, run, time.monotonic() + 7200, checks, unfixed={}) == ""
+    assert checks[-1] == "Without the fix, `t` failed 12 of 40 loop(s) and `u` failed 0 of 40 loop(s); with it, 0 of 40."
+    # Without the asking, as for a revision, whose patch is not the fix: nothing is taken out.
+    seen.clear()
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, []) == ""
+    assert [value for value, _command in seen] == ["right"] * 3
+
+
+def test_the_run_without_the_fix_takes_the_loops_that_fit_and_leaves_the_review_its_time(tmp_path):
+    """Under valgrind or a sanitizer one loop is slow: fewer loops run, and the count says how many."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    seen, checks = [], []
+
+    def run(_repo_dir, command, timeout):
+        seen.append((command, timeout))
+        return TestRun(True, "", "[ok]: t (1 ms)", seconds=79.0)
+
+    # 18 loops of 79s fit in the 25 minutes left; without the fix, 7 in what is not the review's.
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 1500, checks, unfixed={}) == ""
+    command, timeout = seen[-1]
+    assert command == "make && only --loops 7" and timeout <= 1500 - engine_mod._REVIEW_RESERVE_S
+    assert "passed 18 loop(s)" in checks[0]
+    assert checks[-1].startswith("Without the fix, the same 7 loop(s) did not fail either")
+
+    # With no time for one loop, none is run, and that is said.
+    seen.clear(), checks.clear()
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 960, checks, unfixed={}) == ""
+    assert [command for command, _timeout in seen] == ["make", "make && only --fastfail --loops 1", "make && only --fastfail --loops 12"]
+    assert checks[-1] == "No time was left to run the same loops without the fix."
+
+
+@pytest.mark.parametrize(("valgrind", "result", "said"), [
+    # A valgrind or sanitizer report is no one loop's.
+    (True, TestRun(False, "", "*** [err]: Valgrind error in tests/unit/a.tcl\n[ok]: t (1 ms)"),
+     "Without the fix, the same 4 loop(s) did not pass; with it, they did."),
+    # Killed from outside, it says nothing, and is not the fix's failed attempt.
+    (False, TestRun(False, "timed out after 2700s", timed_out=True),
+     "Without the fix, the same 40 loop(s) did not finish in the time for them, so nothing was compared."),
+    # A server that cannot start, or a build that breaks, is not the test failing.
+    (False, TestRun(False, "", "[exception]: Executing test client: couldn't open socket"),
+     "Without the fix, the same command could not run the failing test, so nothing was compared."),
+])
+def test_a_run_without_the_fix_that_counts_no_loops_says_what_it_shows(tmp_path, valgrind, result, said):
+    repo, candidate = _fixed_checkout(tmp_path)
+    checks = []
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else result
+
+    plan = replace(_LOOPED, valgrind=valgrind)
+    assert engine_mod._verify(candidate, repo, plan, run, time.monotonic() + 7200, checks, unfixed={}) == ""
+    assert checks[-1] == said
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+
+
+def test_a_fix_under_deps_is_taken_out_of_the_libraries_too(tmp_path):
+    """The run without the fix must not link the library built with it, nor a later run the one built without."""
+    repo, candidate = _fixed_checkout(tmp_path, "deps/libvalkey/src/net.c")
+    settings = Path(repo, "src", ".make-settings")
+    settings.parent.mkdir()
+    seen = []
+
+    def run(repo_dir, _command, _timeout):
+        seen.append((Path(repo_dir, "deps/libvalkey/src/net.c").read_text().strip(), settings.exists()))
+        settings.write_text("PREV_FINAL_CFLAGS=-O2\n", encoding="utf-8")  # as the build leaves it
+        return TestRun(True, "", "[ok]: t (1 ms)")
+
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, [], unfixed={}) == ""
+
+    assert seen == [("right", False), ("right", True), ("right", True), ("before", False)]
+    assert not settings.exists()
+
+
 def test_a_change_that_does_not_build_is_told_so(tmp_path):
     seen = []
 
@@ -2276,6 +2457,8 @@ def test_a_revision_is_made_on_the_pull_requests_head_and_run_with_the_tests_it_
     assert "+    # The handler must be installed first." in candidate.patch
     assert "after 100" not in candidate.patch
     assert "passed 40 loop(s)" in candidate.verification
+    # The revision is not the fix, so nothing is run without it.
+    assert "Without the fix" not in candidate.verification
     # Only a thread the agent was shown is answered.
     assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", True)]
 

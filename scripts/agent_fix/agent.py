@@ -1013,8 +1013,10 @@ that makes a test or the harness ignore an error, a warning or a finding it
 reports, or accept an outcome it rejected, unless the author shows that every
 outcome it would then accept is correct behaviour: the fix to approve removes
 why the report happens. {rules}
-Code never runs the failing test before the fix, so a failure that was not
-reproduced first is the normal case and no reason to reject. A fix that is
+The checks may say how the loops the fix passed did without it. A flaky test
+rarely fails on demand, so loops that did not fail there either are the
+normal case and no reason to reject; they then show only that the fix breaks
+nothing, and the diagnosis has to stand on the log. A fix that is
 correct under every cause the evidence leaves open is acceptable when its
 author says what is not established. When you reject, say what change you
 would approve.""".format(rules=_REVIEW_RULES)

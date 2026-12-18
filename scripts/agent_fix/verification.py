@@ -255,6 +255,23 @@ def _is(result: ResultLine, test: FailedTest) -> bool:
     return result.name == test.name and result.file in ("", test.file)
 
 
+def loop_counts(report: str, test: FailedTest, loops: int) -> tuple[int, int]:
+    """Of ``loops`` loops run to the end, how many ``report`` shows ``test`` failing, and how many finishing.
+
+    A loop that passed prints the test's result once. One that failed prints
+    it twice (runtest lists every failure again when it ends, and
+    gtest-parallel adds its own line to the test's), so no more loops failed
+    than did not pass. A run that stopped early (runtest's watchdog) finished
+    fewer loops than it was asked for. A test its file runs more than once a
+    loop passes more often than there are loops, and none of its failures
+    can be given a loop.
+    """
+    results = [result for result in map(parse_result_line, report.splitlines()) if result and _is(result, test)]
+    passed = sum(result.status == "ok" for result in results)
+    failed = min(sum(result.status in ("err", "TIMEOUT") for result in results), max(loops - passed, 0))
+    return failed, passed + failed
+
+
 def shows_failure_of(report: str, tests: tuple[FailedTest, ...], *, attributed: bool = False) -> bool:
     """Whether ``report`` shows one of ``tests`` failing, not something else.
 

@@ -152,8 +152,10 @@ def test_a_fix_that_applies_upstream_is_run_there(tmp_path, _no_isolation, _adap
     run = candidate.upstream
     assert run is not None and run.tests == (_TEST,) and run.patch == patch and not run.adapted
     assert run.sha == git(Path(repo), "rev-parse", "HEAD")
-    assert seen and all(value == "after\n" for value, _command in seen)
-    assert "passed 40 loop(s)" in run.verification
+    # The build, the test once and looped, all with the fix; then the loops without it, and it is put back.
+    assert [value for value, _command in seen] == ["after\n"] * 3 + ["before\n"]
+    assert Path(repo, "value.txt").read_text(encoding="utf-8") == "after\n"
+    assert "passed 40 loop(s)" in run.verification and "Without the fix, the same 40 loop(s)" in run.verification
     assert not _adapted  # no session on unstable
 
 
