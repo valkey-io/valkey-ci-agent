@@ -62,6 +62,7 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, ORG, push_repo
 from scripts.agent_fix.publish import reconcile_draft_pr
+from scripts.agent_fix.upstream import find_named_changes
 from scripts.agent_fix.verification import shows_crash
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
@@ -293,7 +294,9 @@ def plan_request(
     if rejection:
         _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
         return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
-    return plan
+    # Somebody's open pull request may change the code the issue is about without saying it fixes the issue.
+    # The session is shown those: the job it runs in holds no token to look with.
+    return replace(plan, task=replace(plan.task, open_fixes=find_named_changes(gh, plan.task)))
 
 
 def give_up(issue: Any, applied: Labelling, attempts: int) -> None:

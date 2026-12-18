@@ -368,6 +368,10 @@ def _make_change(
             "every test file the change touches in full, and the test once in a build with AddressSanitizer."
         ),
         verified_by_code=True,
+        open_changes="".join(
+            f"## #{fix.number}: {fix.title}\n\nIt changes {fix.where}.\n\n```diff\n{fix.diff.rstrip()}\n```\n\n"
+            for fix in task.open_fixes
+        ),
     )
 
     def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:

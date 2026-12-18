@@ -40,6 +40,7 @@ from scripts.agent_fix.models import (
     FixResult,
     FixTask,
     IssueRequest,
+    OpenFix,
     ResultKind,
     TargetKind,
 )
@@ -478,6 +479,9 @@ def _publish_draft(
         return _failed(task, candidate, str(exc))
     if rejection:
         return _refused(task, None if task.request is not None else candidate, rejection)
+    if task.request is not None:
+        # Named in the pull request's description (``_change_body``). None of them keeps it from being opened.
+        task = replace(task, open_fixes=upstream.find_overlapping_changes(gh, task, candidate.patch))
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)
@@ -816,8 +820,15 @@ def _assisted(candidate: FixCandidate | None) -> list[str]:
     return ["", assisted_by()]
 
 
-def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
-    """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against."""
+def _change_body(
+    request: IssueRequest, candidate: FixCandidate | None, overlapping: tuple[OpenFix, ...] = (),
+) -> str:
+    """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against.
+
+    First of that, the open pull requests that change the same code as
+    ``candidate`` (``overlapping``, from :func:`upstream.find_overlapping_changes`):
+    a reviewer decides between two changes to one function only when told of both.
+    """
     lines = []
     if candidate is not None:
         lines += opening(candidate)
@@ -825,6 +836,13 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
     if candidate is None:
         lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
     else:
+        if overlapping:
+            # By number and place: a pull request's title is anyone's text.
+            named = ", ".join(f"#{fix.number} ({prose(fix.where, 300)})" for fix in overlapping)
+            lines += [
+                f"**Open pull requests that change the same code:** {named}. This change was checked without them.",
+                "",
+            ]
         lines += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True)
     # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
     labelled = (
@@ -845,7 +863,7 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
 
 def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
     if task.request is not None:
-        return _change_body(task.request, candidate)
+        return _change_body(task.request, candidate, task.open_fixes)
     failure = task.failure
     # A patch's own two paragraphs first (agent._OPENING). An upstream commit has its own message.
     opens = opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []

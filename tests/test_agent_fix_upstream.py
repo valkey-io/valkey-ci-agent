@@ -493,3 +493,133 @@ def test_open_pull_requests_that_cannot_be_listed_are_not_shown() -> None:
     gh.search_issues.side_effect = RuntimeError("down")
     assert upstream.find_open_fixes(gh, _task(), (_TEST,)) == ()
 
+
+
+# --- the open pull requests that change what a labelled issue's change does ---
+
+
+_MIGRATE = "@@ -563,6 +563,33 @@ void migrateCommand(client *c) {\n     int copy = 0;\n+    int authed = 0;\n"
+_SLOTS = "@@ -90,6 +90,7 @@ void clusterCommand(client *c) {\n     int j;\n+    int k;\n"
+_KEY_SPEC = '@@ -20,8 +20,9 @@\n                 "flags": [\n-                    "RO",\n+                    "RW",\n'
+
+
+def _change_task(**request) -> FixTask:
+    from scripts.agent_fix.models import IssueRequest
+
+    return FixTask(
+        failure=Failure(
+            repo_full_name="valkey-io/valkey", run_id=0, head_sha=_HEAD, job_id=0, job_name="test-ubuntu-latest",
+            base_branch="unstable", issue_number=6051, workflow="ci",
+        ),
+        target=FixTarget(
+            kind=TargetKind.DRAFT_PR, repo_full_name="valkey-io/valkey", base_repo_full_name="valkey-io/valkey",
+            branch="agent/fix/issue-6051-5", expected_sha=_HEAD,
+        ),
+        policy=FixPolicy.GENERAL,
+        request=IssueRequest(**{"number": 6051, "title": "MIGRATE reuses a login", "body": "It does.", **request}),
+    )
+
+
+def _open_pulls(*pulls):
+    """A repository whose open pull requests are ``pulls``: (number, head branch, {file: its patch})."""
+    gh, repo = MagicMock(), MagicMock()
+    gh.get_repo.return_value = repo
+    repo.full_name = "valkey-io/valkey"
+    nodes = [
+        {"number": number, "title": f"Pull request {number}", "headRefName": head,
+         "files": {"nodes": [{"path": path} for path in files]}}
+        for number, head, files in pulls
+    ]
+    repo.requester.graphql_query.return_value = ({}, {"data": {"repository": {"pullRequests": {
+        "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None},
+    }}}})
+    by_number = {
+        number: SimpleNamespace(get_files=lambda files=files: [
+            SimpleNamespace(filename=path, patch=patch) for path, patch in files.items()
+        ])
+        for number, _head, files in pulls
+    }
+    repo.get_pull.side_effect = by_number.__getitem__
+    return gh, repo
+
+
+def _patch(*files: tuple[str, str]) -> str:
+    return "".join(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}" for path, hunks in files)
+
+
+def test_an_open_pull_request_that_changes_the_same_function_is_found_whoever_wrote_it() -> None:
+    """valkey 6058 changed ``migrateCommand`` while a person's pull request 5778 for the same command was open."""
+    gh, repo = _open_pulls(
+        (5778, "fix-migrate-auth", {"src/cluster.c": _MIGRATE, "tests/unit/dump.tcl": "@@ -1 +1,2 @@ start_server {\n+x\n"}),
+        # The same file and another function, another file, and the change's own pull request: none is the same code.
+        (5800, "slots", {"src/cluster.c": _SLOTS}),
+        (5900, "other", {"src/db.c": _MIGRATE}),
+        (6058, "agent/fix/issue-6051-5", {"src/cluster.c": _MIGRATE}),
+    )
+    # A pull request GitHub cannot compute the diff of has no files, and is passed over.
+    repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"].append(
+        {"number": 5999, "title": "No diff", "headRefName": "gone", "files": None},
+    )
+    change = _patch(
+        ("src/cluster.c", "@@ -553,6 +569,30 @@ void migrateCommand(client *c) {\n+    int reused = 0;\n"),
+        ("tests/unit/dump.tcl", "@@ -439,6 +439,68 @@ start_server {\n+test {x} {}\n"),
+    )
+
+    (found,) = upstream.find_overlapping_changes(gh, _change_task(), change)
+
+    assert (found.number, found.title, found.where) == (5778, "Pull request 5778", "`migrateCommand` in `src/cluster.c`")
+    # The session and the description are shown what it changes there, not its tests.
+    assert found.diff == _patch(("src/cluster.c", _MIGRATE))
+    (query, variables), _ = repo.requester.graphql_query.call_args
+    assert "pullRequests(states: OPEN, baseRefName: $branch" in query
+    assert variables == {"owner": "valkey-io", "name": "valkey", "branch": "unstable", "after": None}
+    # Only a pull request that shares a file has its diff read.
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [5778, 5800]
+
+
+def test_two_changes_to_the_same_lines_of_a_file_without_functions_are_the_same_code() -> None:
+    """valkey 6056 and 6057 changed one command's key specification in opposite ways, from two issues."""
+    gh, _repo = _open_pulls((6056, "agent/fix/issue-6054-9", {"src/commands/xreadgroup.json": _KEY_SPEC}))
+    change = _patch(("src/commands/xreadgroup.json", '@@ -21,7 +21,8 @@\n+                    "INCOMPLETE",\n'))
+
+    (found,) = upstream.find_overlapping_changes(gh, _change_task(), change)
+
+    assert (found.number, found.where) == (6056, "`src/commands/xreadgroup.json`")
+
+
+def test_a_file_or_a_test_file_in_common_is_not_the_same_code() -> None:
+    gh, _repo = _open_pulls(
+        (5800, "slots", {"src/cluster.c": _SLOTS, "tests/unit/dump.tcl": "@@ -1 +1,2 @@ start_server {\n+x\n"}),
+    )
+    change = _patch(
+        ("src/cluster.c", "@@ -553,6 +569,30 @@ void migrateCommand(client *c) {\n+    int reused = 0;\n"),
+        ("tests/unit/dump.tcl", "@@ -1 +1,2 @@ start_server {\n+y\n"),
+    )
+
+    assert upstream.find_overlapping_changes(gh, _change_task(), change) == ()
+
+
+def test_before_the_change_is_made_the_open_pull_requests_are_the_ones_changing_what_the_issue_names() -> None:
+    gh, _repo = _open_pulls(
+        (5778, "fix-migrate-auth", {"src/cluster.c": _MIGRATE}),
+        (5800, "slots", {"src/cluster.c": _SLOTS}),
+        (6056, "agent/fix/issue-6054-9", {"src/commands/xreadgroup.json": _KEY_SPEC}),
+    )
+    named = _change_task(body="The lookup is in migrateGetSocket() in src/cluster.c, which migrateCommand() calls.")
+
+    (found,) = upstream.find_named_changes(gh, named)
+
+    assert (found.number, found.where) == (5778, "`migrateCommand` in `src/cluster.c`")
+    # A file the issue names and no function of it: every pull request to that file would be shown.
+    assert upstream.find_named_changes(gh, _change_task(body="Something in src/cluster.c is wrong.")) == ()
+    # A committer's comment names code as the issue does, and a file git names no function in is named by itself.
+    comment = _change_task(comments=("alice: the key spec in src/commands/xreadgroup.json is what is wrong",))
+    assert [fix.number for fix in upstream.find_named_changes(gh, comment)] == [6056]
+
+
+def test_open_pull_requests_that_cannot_be_read_are_none_and_stop_nothing() -> None:
+    gh, repo = _open_pulls((5778, "fix-migrate-auth", {"src/cluster.c": _MIGRATE}))
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+
+    assert upstream.find_overlapping_changes(gh, _change_task(), _patch(("src/cluster.c", _MIGRATE))) == ()
+    assert upstream.find_named_changes(gh, _change_task(body="migrateCommand in src/cluster.c")) == ()

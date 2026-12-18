@@ -27,6 +27,7 @@ from scripts.agent_fix.models import (
     FixTarget,
     FixTask,
     IssueRequest,
+    OpenFix,
     ReviewThread,
     Revision,
     TargetKind,
@@ -148,6 +149,31 @@ def test_a_labelled_issue_gets_its_test_first_and_then_the_change(tmp_path, monk
     assert f"+++ b/{_TEST_FILE}" in seen["context"].evidence_detail
     assert "It says right." in seen["context"].evidence_detail
     assert "assert_equal right" in seen["test"]
+
+
+def test_an_open_pull_request_to_the_same_code_is_shown_to_the_change_and_never_stops_it(tmp_path, monkeypatch):
+    """valkey 6058: a person's pull request to the same function was open, and the session was not shown it."""
+    seen = {}
+    author = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        seen.update(context=kwargs["context"])
+        return author(task, repo_dir, job_log, **kwargs)
+
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    shown = OpenFix(number=5778, title="Fix MIGRATE", diff="+++ b/value.txt\n+other\n", where="`value.txt`")
+    task = replace(_issue_task(head_sha), open_fixes=(shown,))
+
+    candidate = change_mod.prepare_change(
+        task, agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert seen["context"].open_changes == (
+        "## #5778: Fix MIGRATE\n\nIt changes `value.txt`.\n\n```diff\n+++ b/value.txt\n+other\n```\n\n"
+    )
+    assert candidate.action is CandidateAction.PATCH and "value.txt" in candidate.changed_paths
 
 
 def test_the_evidence_is_committed_in_the_scrubbed_environment(tmp_path, monkeypatch):

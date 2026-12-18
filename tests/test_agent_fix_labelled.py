@@ -17,6 +17,7 @@ from scripts.agent_fix.models import (
     FixPlan,
     FixResult,
     FrontDoor,
+    OpenFix,
     ResultKind,
     TargetKind,
     ThreadReply,
@@ -249,6 +250,27 @@ def test_a_committers_labelling_is_planned_on_the_default_branchs_tip(monkeypatc
     assert request.comments == ("committer: The reply should be 0.",)
     assert not request.crash_report and not request.replay
     assert issue.comments[4:] == [] and issue.removed == []
+
+
+def test_the_plan_carries_the_open_pull_requests_that_change_what_the_issue_names(monkeypatch):
+    """valkey 6058 made part of a person's open pull request again: the job that makes the change has no token to
+    look with, so the plan looks for it."""
+    shown = (OpenFix(number=5778, title="Fix MIGRATE", diff="+x\n", where="`migrateCommand` in `src/cluster.c`"),)
+    asked = []
+    monkeypatch.setattr(labelled, "find_named_changes", lambda _gh, task: asked.append(task.request) or shown)
+
+    plan = _plan(_issue(comments=[_comment("committer", "The reply should be 0.")]), monkeypatch)
+
+    assert plan.task.open_fixes == shown
+    # By the text the session will read: the issue, and what committers said on it.
+    assert [(request.body, request.comments) for request in asked] == [
+        ("It says before.", ("committer: The reply should be 0.",)),
+    ]
+    # A request that is turned down is not looked up, and nor is a replay: the fix it is compared with may be open.
+    _plan(_issue(assignees=("alice",)), monkeypatch)
+    commit = "c" * 40
+    replayed = _plan(_issue(state="closed", labels=(), events=[]), monkeypatch, request={"replay": commit})
+    assert replayed.task.open_fixes == () and len(asked) == 1
 
 
 def test_a_crash_report_is_planned_as_one(monkeypatch):

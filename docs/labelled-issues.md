@@ -150,6 +150,13 @@ the bot's guide for a change, which ends with Valkey's own guidelines. The
 test is frozen: the change may add tests, to the same file too. It may not
 remove a line of what code saw fail, or change anything inside that test.
 
+Claude is also shown the open pull requests, anyone's, that change the code
+the issue is about: a function the issue or a committer's comment names, in a
+file it names, or that file's own lines where git names no function, as in a
+command's JSON. The bot lists them when it picks the issue up, because the job
+that runs Claude has no token to look with. Claude is told not to make again
+what one of them makes, and that none of them is a reason to make no change.
+
 **Code checks the change.** The change is made in Valkey's own pull request
 job, `test-ubuntu-latest`, replayed on the bot's runner, so it is built the
 way CI builds it, with `-Werror`. If that job cannot be replayed, the bot
@@ -252,7 +259,15 @@ a pull request, ready for review, and one comment on the issue names it. The
 pull request's description starts with a short summary fit for the squash
 commit and the line that closes the issue. The root cause, the acceptance
 criteria if there were any, the checks and Claude's own notes follow under
-"AI generated details". The commit ends with
+"AI generated details". Those details start with the open pull requests that
+change the same code as this one, when there are any: the same function of
+the same file, by the name git gives a hunk, or the same file where git names
+none. The bot looks for them, among everyone's, right before it pushes. A
+file in common is not enough, and test files are not compared. They are
+named and nothing more: the pull request is opened all the same, and which
+of two changes to one function is right is a reviewer's to say. Two runs
+that start together do not see each other until one has opened its pull
+request, which the other then names. The commit ends with
 `Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
 signs it before the pull request merges, with the commands its description
 ends with
@@ -473,4 +488,7 @@ The change itself is made by `prepare_change` in `change.py`: the test first
 extra checks (`_change_checks`), the limits (`change_rejection`) and the
 counterexample review (`_counterexample_review`). The prompts for the three
 sessions are in `agent.py`. `publish.py` rechecks the issue and publishes,
-and `comment.py` writes the report.
+and `comment.py` writes the report. The open pull requests that change the
+same code are found in `upstream.py`: `find_named_changes` for the plan, by
+what the issue names, and `find_overlapping_changes` before publishing, by
+the change itself.

@@ -17,6 +17,7 @@ from scripts.agent_fix.models import (
     FixTarget,
     FixTask,
     IssueRequest,
+    OpenFix,
     ResultKind,
     TargetKind,
 )
@@ -1089,6 +1090,50 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     assert "- It replies with an error." in body and "- Before any change, it failed 3 of 3 runs." in body
     assert body.endswith(f"{SIGN_BEFORE_MERGE}\n\n{assisted_by()}") and "sign-off" not in body
     assert "Written by the CI agent for #9, which a committer labelled for it." in body
+
+
+def test_a_labelled_issues_pull_request_names_the_open_ones_that_change_the_same_code_and_is_opened_all_the_same(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """valkey 6058 changed ``migrateCommand`` while 5778, a person's, did; 6056 and 6057 changed one key spec two ways."""
+    gh, repo = _gh(issue=_labelled_issue())
+    lookups = iter([None, None])
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: next(lookups, None))
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: _NEW)
+    repo.create_pull.return_value = _draft_pr()
+    asked = []
+    overlapping = (
+        OpenFix(number=5778, title="Fix MIGRATE @someone", where="`migrateCommand` in `src/cluster.c`"),
+        OpenFix(number=6056, title="Require write", where="`src/commands/xreadgroup.json`"),
+    )
+    monkeypatch.setattr(
+        publish_mod.upstream, "find_overlapping_changes",
+        lambda _gh, task, patch: asked.append((task.target.branch, patch)) or overlapping,
+    )
+    # What the plan showed the session, by the issue's text, is not what the change turned out to share.
+    task = replace(_request_task(), open_fixes=(OpenFix(number=12, title="Named by the issue"),))
+
+    result = publish_candidate(gh, task, _candidate(), git_env={})
+
+    assert result.kind is ResultKind.OPENED
+    assert asked == [("agent/fix/issue-9-5", _candidate().patch)]
+    body = repo.create_pull.call_args.kwargs["body"]
+    assert (
+        "## AI generated details\n\n**Open pull requests that change the same code:** "
+        "#5778 (`migrateCommand` in `src/cluster.c`), #6056 (`src/commands/xreadgroup.json`). "
+        "This change was checked without them.\n\n"
+    ) in body
+    # Their titles are anyone's text, and are not repeated.
+    assert "someone" not in body and "#12" not in body
+
+
+def test_a_labelled_issues_pull_request_names_no_other_when_none_changes_the_same_code() -> None:
+    body = publish_mod._draft_body(_request_task(), _candidate())
+
+    assert "Open pull requests" not in body
+    # A branch an earlier attempt left is described without its change, and so without what that change shares.
+    recovered = publish_mod._draft_body(replace(_request_task(), open_fixes=(OpenFix(number=12, title="t"),)), None)
+    assert "Open pull requests" not in recovered and "#12" not in recovered
 
 
 def test_a_labelled_issues_pr_body_holds_the_whole_summary() -> None:

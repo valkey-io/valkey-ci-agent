@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import replace
 from itertools import islice
 from typing import Any, Callable
@@ -23,6 +24,7 @@ from typing import Any, Callable
 from github.GithubException import GithubException
 
 from scripts.agent_fix.comment import candidate_context, opening, prose
+from scripts.agent_fix.engine import _hunk_lines, is_test_path
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
     FailedTest,
@@ -147,6 +149,146 @@ def find_open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tu
     except Exception as exc:  # noqa: BLE001 - without them the agent simply is not shown any
         logger.warning("Could not list the open pull requests into %s: %s", branch, exc)
         return ()
+
+
+# --- the open pull requests that change what a labelled issue's change does ---
+
+
+_OPEN_PULLS_QUERY = """
+query($owner: String!, $name: String!, $branch: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, baseRefName: $branch, first: 100, after: $after,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title headRefName files(first: 100) { nodes { path } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+# Of the pull requests that share a file, how many have their diffs read; and how many places of one are named.
+_MAX_SHARING_A_FILE = 20
+_MAX_PLACES = 3
+# What git writes after a hunk's line numbers: the line it found above the hunk, a function's first in C.
+_HUNK_RE = re.compile(r"@@ [^@]* @@ ?(.*)")
+_FUNCTION_RE = re.compile(r"([A-Za-z_]\w*)\s*\(")
+
+
+def changed_places(patch: str) -> set[tuple[str, str]]:
+    """Where ``patch`` changes product source: each file, with the function git names above a hunk of it.
+
+    The function is "" where git names nothing above a hunk, as in a file of
+    data: the place is then the file's own lines. Test files are left out:
+    two changes that each add a test to one file do not change the same
+    behaviour.
+    """
+    places = set()
+    for path, line in _hunk_lines(patch):
+        heading = _HUNK_RE.match(line)
+        if heading is not None and not is_test_path(path):
+            function = _FUNCTION_RE.search(heading.group(1))
+            places.add((path, function.group(1) if function else heading.group(1).strip()))
+    return places
+
+
+def find_overlapping_changes(gh: Any, task: FixTask, patch: str) -> tuple[OpenFix, ...]:
+    """Open pull requests into ``task``'s branch, anyone's, that change code ``patch`` changes too.
+
+    The same function of the same file, or the same file where git names no
+    function. A file in common is not the same code. The pull request opened
+    for ``patch`` names them (``publish._change_body``), and none of them
+    keeps it from being opened: which of two changes to one function is
+    right is a reviewer's to say.
+    """
+    places = changed_places(patch)
+    files = {path for path, _function in places}
+    return _open_changes(gh, task, files.__contains__, lambda path, function: (path, function) in places)
+
+
+def find_named_changes(gh: Any, task: FixTask) -> tuple[OpenFix, ...]:
+    """Open pull requests into ``task``'s branch, anyone's, that change code its labelled issue names.
+
+    For the session that makes the change, before there is a change to
+    compare with: a file the issue or a committer's comment on it names, in a
+    function it names too, or in that file's own lines where git names no
+    function. A file the issue names is not enough by itself, or an issue
+    about a large file would be shown every pull request to it.
+    """
+    request = task.request
+    if request is None:
+        raise ValueError("only a labelled issue names the code it is about")
+    text = "\n".join((request.title, request.body, *request.comments))
+
+    def named(_path: str, function: str) -> bool:
+        return not function or re.search(rf"\b{re.escape(function)}\b", text) is not None
+
+    return _open_changes(gh, task, lambda path: path in text, named)
+
+
+def _open_changes(
+    gh: Any, task: FixTask, in_file: Callable[[str], bool], in_place: Callable[[str, str], bool],
+) -> tuple[OpenFix, ...]:
+    """The open pull requests into ``task``'s branch that change a place ``in_place`` accepts.
+
+    Only one that changes a file ``in_file`` accepts has its diff read. The
+    most recently updated come first, each with its diff to those files and
+    the places named (``OpenFix.where``). When they cannot be read, none are
+    found: the change is made and opened all the same.
+    """
+    repo_full_name, branch = task.failure.repo_full_name, task.failure.base_branch
+    try:
+        repo = gh.get_repo(repo_full_name)
+        owner, name = repo_full_name.split("/", 1)
+        sharing: list[dict[str, Any]] = []
+        after = None
+        for _page in range(_MAX_SEARCH_PAGES):
+            _headers, answer = retry_github_call(
+                lambda: repo.requester.graphql_query(
+                    _OPEN_PULLS_QUERY, {"owner": owner, "name": name, "branch": branch, "after": after},
+                ),
+                retries=2, description=f"list the open PRs into {branch}",
+            )
+            # Read as it is: an answer without them must not pass for there being none.
+            found = answer["data"]["repository"]["pullRequests"]
+            sharing += [
+                pull for pull in found["nodes"]
+                # Not the change's own pull request, when the change is made again for it.
+                if pull["headRefName"] != task.target.branch
+                # GitHub gives no files for a pull request whose diff it cannot compute.
+                and any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
+            ]
+            if len(sharing) >= _MAX_SHARING_A_FILE or not found["pageInfo"]["hasNextPage"]:
+                break
+            after = found["pageInfo"]["endCursor"]
+        changes: list[OpenFix] = []
+        for pull in sharing[:_MAX_SHARING_A_FILE]:
+            number = int(pull["number"])
+            files = retry_github_call(
+                lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
+            )
+            diffs = {file.filename: _file_diff(file) for file in files if in_file(file.filename)}
+            places = sorted(
+                place for diff in diffs.values() for place in changed_places(diff) if in_place(*place)
+            )
+            if not places:
+                continue
+            where = ", ".join(
+                f"`{function}` in `{path}`" if function else f"`{path}`" for path, function in places[:_MAX_PLACES]
+            )
+            diff = "".join(diffs[path] for path in dict.fromkeys(path for path, _function in places))
+            changes.append(OpenFix(number=number, title=str(pull["title"]), diff=diff[:_MAX_DIFF_CHARS], where=where))
+            if len(changes) == _MAX_OPEN_FIXES:
+                break
+        return tuple(changes)
+    except Exception as exc:  # noqa: BLE001 - without them the change is made and opened all the same
+        logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
+        return ()
+
+
+def _file_diff(file: Any) -> str:
+    """One file of a pull request as a diff of its own, from the hunks the API gives for it."""
+    path = str(file.filename)
+    hunks = str(file.patch or "").rstrip("\n")
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}\n"
 
 
 # --- publication --------------------------------------------------------------

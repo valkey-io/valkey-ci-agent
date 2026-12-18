@@ -189,6 +189,8 @@ class OpenFix:
     title: str
     # Its diff to the files the failure names, or its whole diff, shortened.
     diff: str = ""
+    # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
+    where: str = ""
 
 
 @dataclass(frozen=True)
@@ -321,7 +323,9 @@ class FixTask:
     # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
-    # test or close its detector issue: one may already fix the failure.
+    # test or close its detector issue: one may already fix the failure. For a
+    # labelled issue, the ones into its branch that change the code the issue
+    # names and, once its change is made, the ones that change the same code.
     open_fixes: tuple[OpenFix, ...] = ()
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.
@@ -425,6 +429,9 @@ class FixContext:
     # Open pull requests into the default branch that may fix the failure
     # (``FixTask.open_fixes``), with their diffs.
     open_fixes: str = ""
+    # For a labelled issue: the open pull requests, anyone's, that change the
+    # code the issue names (``FixTask.open_fixes``), with their diffs.
+    open_changes: str = ""
     # On the default branch: the fix made for the release branch that
     # failed, as evidence for the fix here (``engine.prepare_upstream``).
     release_fix: str = ""
