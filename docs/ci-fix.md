@@ -440,6 +440,30 @@ any:
 gh workflow run agent-fix-ci-issue-dispatch.yml --repo valkey-io/valkey-ci-agent --field dry_run=true
 ```
 
+To try a change to the prompts, the guide or the checks on a patch before it
+merges, replay past failures with it. Each case in
+`scripts/agent_fix/replay_cases.json` is a failure whose fix a committer
+reviewed, with what the review asked for: a change to the server, an existing
+helper, no change at all. One Claude session a case writes the fix on a clone
+at the case's commit, as a fix job's first attempt does, and code holds what
+it hands back to the case. Nothing is built, run or published.
+
+```bash
+TARGET_TOKEN="$(gh auth token)" python -m scripts.agent_fix.replay logs --logs /tmp/replay-logs
+python -m scripts.agent_fix.replay run --logs /tmp/replay-logs --out /tmp/replay.json --case 6003
+```
+
+It is run by hand for now: a workflow for it needs the fix job's isolated
+account, which it does not set up. A case marked open is one no instructions
+have met yet. One session says little about a change that helps only some of
+the time, so a case that turns is a reason to look. GitHub keeps a job's log
+for 90 days, after which its case expires and wants replacing.
+
+The checks themselves are held to past reviews in the tests: the patches in
+`tests/fixtures/agent_fix/reviewed/` are the bot's own as it opened them, and
+each check has to keep sending back the ones its reviewer sent back, and keep
+passing the ones that were approved as they were.
+
 ## Configuration
 
 The bot uses the shared secrets described in [setup.md](setup.md). Its
@@ -493,5 +517,6 @@ labelled issue's change in the same loop, from a test written first. The
 engine calls `prior_fixes.py` to
 search the history, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
 sessions that fix and review. `publish.py` and `push.py` check the destination again and publish.
-`comment.py` writes the bot's reply. `policy.py` lists what each kind of
+`comment.py` writes the bot's reply. `replay.py` tries a change on past
+failures. `policy.py` lists what each kind of
 target allows, and `models.py` has the shared data types.
