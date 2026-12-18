@@ -706,6 +706,8 @@ def test_the_change_is_made_from_the_failing_test_and_never_ported(tmp_path, mon
     assert not seen["quiet"]
     assert "Fix one exact failed GitHub Actions job" not in prompt and "actions/runs" not in prompt
     assert "never add a command" in prompt and "### The test that shows the issue" in prompt
+    # What code sends a change back for (change._unasked_documentation), said before the first round.
+    assert "Leave documentation the issue\ndoes not name as it is: it changes only where it is wrong." in prompt
     assert "`port`" not in prompt and "port_commit" not in prompt and '"action": "patch|refuse"' in prompt
     assert seen["files"]["failing-run.log"] == "[err]: the failing run"
     assert seen["files"]["failing-test.md"] == "Before any change it failed 3 of 3 runs."

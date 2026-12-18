@@ -1261,6 +1261,91 @@ def test_the_decision_the_project_approved_reaches_the_changes_rules(tmp_path, m
     assert "python3 utils/generate-command-code.py" in seen
 
 
+def _documented_repo(tmp_path):
+    """A source repository with two pages of documentation, as its default branch has them."""
+    source, _head = _source_repo(tmp_path)
+    for path in ("docs/commands/client-tracking.md", "README.md"):
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text("A redirect sends invalidations to another client.\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the documentation")
+    return source, git(source, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(("path", "issue", "sent_back"), [
+    # valkey 6026: two pages reworded for a change the issue asked of the server. They were not wrong.
+    ("docs/commands/client-tracking.md", {}, True),
+    # Documentation wherever the repository keeps it, not one repository's layout.
+    ("README.md", {}, True),
+    # The issue names the page, or a committer does on it: the page is then the issue's to have changed.
+    ("docs/commands/client-tracking.md", {"body": "docs/commands/client-tracking.md says the opposite."}, False),
+    ("docs/commands/client-tracking.md", {"comments": ("alice: correct client-tracking.md too",)}, False),
+    # A page the change adds is its own: nothing that was right is reworded.
+    ("docs/commands/client-caching.md", {}, False),
+    ("value.txt", {}, False),
+])
+def test_a_labelled_issues_change_leaves_documentation_the_issue_does_not_name(tmp_path, path, issue, sent_back):
+    source, head_sha = _documented_repo(tmp_path)
+    (source / path).write_text("A redirect has to be to a client of the same user.\n", encoding="utf-8")
+    request = _issue_task(head_sha, **issue).request
+
+    problem = change_mod._unasked_documentation(str(source), (path, "value.txt"), request)
+
+    assert bool(problem) == sent_back
+    if sent_back:
+        assert problem == (
+            f"The change edits documentation the issue does not name (`{path}`). Documentation changes only where "
+            "it is wrong: leave it as it is, and say in `validation` what a person should correct in it, if anything."
+        )
+
+
+def _documenting_agent(*pages):
+    """An agent that makes the change, rewording each of ``pages`` on its first round only."""
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        agent.feedback.append(feedback)
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        reworded = pages if len(agent.feedback) == 1 else ()
+        for page in pages:
+            text = "Reworded.\n" if page in reworded else "A redirect sends invalidations to another client.\n"
+            (Path(repo_dir) / page).write_text(text, encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, changed_paths=("value.txt", *reworded))
+
+    agent.feedback = []
+    return agent
+
+
+def test_documentation_the_issue_does_not_ask_for_goes_back_to_the_agent_and_the_change_is_still_made(
+    tmp_path, monkeypatch,
+):
+    source, head_sha = _documented_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    agent = _documenting_agent("docs/commands/client-tracking.md")
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha), agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert "The change edits documentation the issue does not name (`docs/commands/client-tracking.md`)." in agent.feedback[1]
+    assert candidate.action is CandidateAction.PATCH and candidate.changed_paths == (_TEST_FILE, "value.txt")
+
+
+def test_documentation_the_issue_names_is_changed_with_the_fix(tmp_path, monkeypatch):
+    source, head_sha = _documented_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    agent = _documenting_agent("docs/commands/client-tracking.md")
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha, body="It says before, and docs/commands/client-tracking.md says so too."),
+        agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert agent.feedback == [""]
+    assert candidate.changed_paths == ("docs/commands/client-tracking.md", _TEST_FILE, "value.txt")
+
+
 def test_an_outage_or_the_time_running_out_is_a_failed_attempt_not_an_answer(tmp_path, monkeypatch):
     """Neither says anything about the issue: the run fails, and is retried."""
     from scripts.agent_fix.agent import ModelUnavailable

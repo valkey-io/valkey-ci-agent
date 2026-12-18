@@ -101,6 +101,7 @@ from scripts.agent_fix.verification import (
     to_the_end,
 )
 from scripts.ai.runtime import discard_kept_sessions
+from scripts.backport.eligibility_evidence import DOC_PATTERNS
 from scripts.common.proc import (
     EmptyPatch,
     build_approved_patch,
@@ -375,7 +376,7 @@ def _make_change(
         return change_rejection(
             repo_dir, changed_paths, patch, evidence.patch, evidence.tests,
             decision_approved=_request(task).decision_approved,
-        )
+        ) or _unasked_documentation(repo_dir, changed_paths, _request(task))
 
     def checks(candidate: FixCandidate, found: list[str]) -> str:
         return _fails_as_it_was(candidate, repo_dir, plan, run_test, deadline) or _change_checks(
@@ -1141,6 +1142,31 @@ def change_rejection(
             "`wait_for_condition` or a `wait_for_*` helper:\n" + "\n".join(sleeps[:_MAX_SLEEPS_SHOWN])
         )
     return ""
+
+
+def _unasked_documentation(repo_dir: str, changed_paths: tuple[str, ...], request: IssueRequest) -> str:
+    """Why a labelled issue's change may not edit the documentation it edits, or "".
+
+    Documentation changes where it is wrong, and which page that is, is the
+    issue's to say, by naming the file in its text or in a committer's
+    comment on it. A change made for the server otherwise leaves the pages as
+    they are, however much more precise it could make them. A page the change
+    adds is its own. A revision is not held to this: a committer's review
+    may ask for a page (:func:`prepare_review`).
+    """
+    asked = "\n".join((request.title, request.body, *request.comments))
+    pages = [
+        path for path in changed_paths
+        if any(fnmatch.fnmatch(path, pattern) for pattern in DOC_PATTERNS)
+        and Path(path).name not in asked and _in_head(repo_dir, path)
+    ]
+    if not pages:
+        return ""
+    return (
+        "The change edits documentation the issue does not name (" + ", ".join(f"`{path}`" for path in pages) + "). "
+        "Documentation changes only where it is wrong: leave it as it is, and say in `validation` what a person "
+        "should correct in it, if anything."
+    )
 
 
 def _too_large(patch: str) -> str:
