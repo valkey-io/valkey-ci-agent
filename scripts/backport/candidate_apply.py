@@ -571,10 +571,8 @@ def _apply_plan(
 
         if _has_llm_resolutions(resolutions):
             _append_detail(state.detail_parts, DETAIL_RESOLVED_BY_AI)
-        # A file the adaptation wrote at its upstream path was not dropped.
-        dropped_paths = sorted(target_missing_paths - set(test_adaptation.adapted_paths))
-        if dropped_paths:
-            paths = ", ".join(dropped_paths)
+        if target_missing_paths:
+            paths = ", ".join(sorted(target_missing_paths))
             _append_detail(
                 state.detail_parts,
                 f"{DETAIL_DROPPED_TARGET_MISSING_TEST_PREFIX} {paths}",

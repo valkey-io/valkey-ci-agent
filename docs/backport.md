@@ -161,18 +161,12 @@ is known by its pull request and its card, so a maintainer adds the named one
 to the board if it belongs on the branch.
 
 A backport can also change a test file the branch does not have. Claude then
-ports the tests it changes. They go into a new file at the upstream path,
-with only those tests, when the branch is seen to run every file of that
-directory: a tracked build or harness file in the directory, or in one above
-it, holds a wildcard pattern that spells the directory out and matches the
-file, as `$(wildcard *.cpp)` does in the makefile of Valkey's unit tests.
-The next backport of that file then applies. Without such a pattern the
-tests go into an existing file, as before. That no file names the tests
-already in a directory is not taken as a sign that they are found by
-pattern: Valkey's test helpers are named nowhere and run only when a test
-calls them. A pattern on a line with a variable is not read either, so the
-Tcl tests, which Valkey's harness globs through one, still go into existing
-files, as do valkey-search's.
+ports the tests it changes into a test file the branch has, and never writes
+a new one: a build file whose wildcard matches the new file shows that
+something reads that directory, not that the branch's test run would execute
+the file. The backport's line names the upstream file the tests came from,
+and the first item above names the pull request that added it, so a reviewer
+can decide to bring that file over.
 
 ## When a backport fails its checks
 
