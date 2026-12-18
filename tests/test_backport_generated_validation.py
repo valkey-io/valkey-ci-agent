@@ -1204,8 +1204,8 @@ def test_a_fix_whose_new_test_runs_and_passes_on_the_branch_without_it_is_seen(t
 
     assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is True
 
-    # The run was on the source without the fix, and the pick is whole again after it.
-    assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\n"
+    # One run on the source without the fix, one with it to count each test's results, and the pick is whole again.
+    assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\nran\n"
     assert _git(tmp_path, "rev-parse", "HEAD") == picked
     assert _git(tmp_path, "status", "--porcelain") == ""
     assert (tmp_path / "src/replies.txt").read_text(encoding="utf-8").endswith("# PING is answered\n")
@@ -1271,9 +1271,9 @@ def test_commands_that_pass_without_running_the_new_test_show_nothing(tmp_path: 
     assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\n"
 
 
-def test_a_result_line_that_may_be_another_tests_of_the_same_name_shows_nothing(tmp_path: Path) -> None:
+def test_a_result_line_that_is_another_tests_of_the_same_name_shows_nothing(tmp_path: Path) -> None:
     """The list that enables the fix's test goes back with the source, and a test of the same name in another file
-    passes: its ``[ok]`` line names no file, so nothing tells it from the fix's."""
+    passes: its ``[ok]`` line names no file, and only the count of them with the whole change tells it apart."""
     base = _picked_fix(
         tmp_path,
         replies="ok\n",
@@ -1287,8 +1287,9 @@ def test_a_result_line_that_may_be_another_tests_of_the_same_name_shows_nothing(
 
     assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
 
-    # Nothing was run: no result line could have been told for the fix's test.
-    assert not (tmp_path / "ran.log").exists()
+    # Without the fix the namesake passed once; with it, it and the fix's test both did.
+    assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\nran\n"
+    assert _git(tmp_path, "status", "--porcelain") == ""
 
 
 def test_a_list_of_tests_beside_them_stays_when_the_source_change_is_taken_out(tmp_path: Path) -> None:

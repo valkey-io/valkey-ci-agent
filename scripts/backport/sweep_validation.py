@@ -39,6 +39,7 @@ from scripts.backport.validation import (
 )
 from scripts.common.build_validator import run_build_commands
 from scripts.common.proc import git_output
+from scripts.common.valkey_ci import parse_result_line
 
 logger = logging.getLogger(__name__)
 
@@ -318,10 +319,13 @@ def passes_without_source_change(
     commands pass without it. So the answer is yes only when the run's own
     result lines show every test the candidate adds finishing, read as the
     fix engine reads them (``added_tests``, ``ran_tests``). Where they name
-    no test the candidate adds, a test it adds has a name another test has
-    too (:func:`_named_once`), or no command is selected by the tests
-    alone, nothing is run and the answer is no. A yes is one run's: a test
-    that fails only some of the time passes this way too.
+    no test the candidate adds, or no command is selected by the tests
+    alone, nothing is run and the answer is no. A runtest ``[ok]`` line
+    names no file, so a test of the same name elsewhere, however its name is
+    built, can stand in for one the run did not reach. So the same commands
+    then run once with the whole change, and each test the candidate adds
+    has to pass as many times in both runs. A yes is one run's: a test that
+    fails only some of the time passes this way too.
 
     The worktree is put back to the candidate before returning.
     """
@@ -341,9 +345,6 @@ def passes_without_source_change(
         git_output(repo_dir, "diff", "--no-ext-diff", "--no-renames", base_ref, "HEAD", "--", *tests), limit=None,
     )
     if not added:
-        return False
-    if not all(_named_once(repo_dir, test) for test in added):
-        logger.info("A test the candidate adds shares its name with another, so its result lines cannot be told apart")
         return False
 
     def select(paths: tuple[str, ...]) -> list[str]:
@@ -367,29 +368,34 @@ def passes_without_source_change(
         if len(new) < len(source):
             run_git(repo_dir, "checkout", base_ref, "--", *(path for path in source if changed[path] != "A"))
         ok, _output = run_test_commands(repo_dir, commands, log_path=log_path)
-        ran = ok and ran_tests(_read_text_file(Path(log_path)), added)
+        without = _read_text_file(Path(log_path))
+        ran = ok and ran_tests(without, added)
     finally:
         run_git(repo_dir, "reset", "--hard", "HEAD")
         remove_validation_log_path(log_path)
     if ok and not ran:
         logger.info("The commands passed without running every test the candidate adds, which shows nothing")
-    return ran
-
-
-def _named_once(repo_dir: str, test: FailedTest) -> bool:
-    """Whether ``test`` is the only test in the checkout with its name.
-
-    runtest's ``[ok]`` line names no file, so where another Tcl test has the
-    same name, the line may be that one's: one the run did not disable. A C
-    unit test's name is its suite's and its own, which its binary holds once.
-    """
-    if not test.file.endswith(".tcl"):
-        return True
-    try:
-        found = git_output(repo_dir, "grep", "-z", "-F", "-e", f'test "{test.name}"', "-e", f"test {{{test.name}}}")
-    except subprocess.CalledProcessError:
+    if not ran:
         return False
-    return sum(line.partition("\0")[0].endswith(".tcl") for line in found.splitlines()) == 1
+    log_path = create_validation_log_path()
+    try:
+        run_test_commands(repo_dir, commands, log_path=log_path)
+        whole = _read_text_file(Path(log_path))
+    finally:
+        run_git(repo_dir, "reset", "--hard", "HEAD")
+        remove_validation_log_path(log_path)
+    if any(_passed(without, test) != _passed(whole, test) for test in added):
+        logger.info("A test of the same name passed in place of one the candidate adds, which shows nothing")
+        return False
+    return True
+
+
+def _passed(report: str, test: FailedTest) -> int:
+    """How many result lines in ``report`` show a test named as ``test`` is passing; an ``[ok]`` line names no file."""
+    return sum(
+        1 for result in map(parse_result_line, report.splitlines())
+        if result and result.status == "ok" and result.name == test.name
+    )
 
 
 def repair_validation_failure_with_claude(
