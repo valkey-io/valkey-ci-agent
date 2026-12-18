@@ -183,3 +183,44 @@ class PRFacts:
     cross_references: tuple[CrossReference, ...]
     # The job already posted its comment on this PR.
     job_comment_url: str | None
+
+
+# What the job found about a PR. The first four say the PR is no longer
+# needed; those claims must cite evidence that checks out.
+NO_LONGER_NEEDED_STATES = frozenset({"superseded", "implemented", "duplicate", "not-needed"})
+STATES = NO_LONGER_NEEDED_STATES | {"partly-implemented", "still-relevant", "waiting-on-maintainers"}
+# ask-author: comment, add to-be-closed and close if the author does not answer.
+# needs-decision: the job is not sure, so a maintainer decides.
+ACTIONS = frozenset({"ask-author", "needs-decision"})
+IMPLEMENTED_TODAY = frozenset({"no", "partly", "mostly", "yes"})
+REBASE_COSTS = frozenset({"trivial", "moderate", "large"})
+CITATION_KINDS = frozenset({"commit", "pr", "code", "pr-code", "comment"})
+
+
+@dataclass(frozen=True)
+class Citation:
+    """One piece of evidence the AI points to.
+
+    ``code`` is ``path:line`` on the base branch; ``pr-code`` is ``path:line``
+    in the PR itself; ``commit`` is a SHA; ``pr`` a PR number; ``comment`` a URL.
+    """
+
+    kind: str
+    ref: str
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The job's finding for one PR and what it would do about it."""
+
+    action: str
+    state: str
+    implemented_today: str
+    summary: str
+    evidence: tuple[Citation, ...]
+    rebase_cost: str
+    confidence: float
+    # Why the finding was changed after the AI gave it, if it was: a citation
+    # did not check out, or the answer was unusable.
+    notes: tuple[str, ...] = ()
