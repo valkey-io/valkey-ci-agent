@@ -1153,8 +1153,11 @@ _RUN_A_CHANGED_TEST = [
 _ANSWERS_PING = "test {PING is answered} {\nexpect pong\n}\n"
 
 
-def _picked_fix(repo: Path, *, replies: str, fix: dict[str, str]) -> str:
-    """A release branch whose source gives ``replies``, and ``fix`` picked onto it; returns the commit before the pick."""
+def _picked_fix(repo: Path, *, replies: str, fix: dict[str, str], branch: dict[str, str] | None = None) -> str:
+    """A release branch whose source gives ``replies``, and ``fix`` picked onto it; returns the commit before the pick.
+
+    ``branch`` replaces or adds files of the release branch.
+    """
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Test")
     _git(repo, "config", "user.email", "test@example.com")
@@ -1167,6 +1170,7 @@ def _picked_fix(repo: Path, *, replies: str, fix: dict[str, str]) -> str:
         "tests/unit/enabled.list": "replies.tcl\n",
         "tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\n",
         "tests/unit/ping.tcl": "test {OK is answered to a ping} {\nexpect ok\n}\n",
+        **(branch or {}),
     }
     for path, text in files.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
@@ -1265,6 +1269,26 @@ def test_commands_that_pass_without_running_the_new_test_show_nothing(tmp_path: 
 
     # The commands did run, and passed: only the result lines say the test was not among them.
     assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\n"
+
+
+def test_a_result_line_that_may_be_another_tests_of_the_same_name_shows_nothing(tmp_path: Path) -> None:
+    """The list that enables the fix's test goes back with the source, and a test of the same name in another file
+    passes: its ``[ok]`` line names no file, so nothing tells it from the fix's."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\n",
+        branch={"tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\ntest {PING is answered} {\nexpect ok\n}\n"},
+        fix={
+            "src/replies.txt": "ok\npong\n",
+            "build/tests.list": "ping.tcl\n",
+            "tests/unit/ping.tcl": _ANSWERS_PING,
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    # Nothing was run: no result line could have been told for the fix's test.
+    assert not (tmp_path / "ran.log").exists()
 
 
 def test_a_list_of_tests_beside_them_stays_when_the_source_change_is_taken_out(tmp_path: Path) -> None:

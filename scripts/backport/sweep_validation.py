@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Union
 
 from scripts.agent_fix.engine import added_tests
+from scripts.agent_fix.models import FailedTest
 from scripts.agent_fix.verification import ran_tests
 from scripts.ai.claude_code import assisted_by
 from scripts.ai.runtime import run_agent
@@ -317,7 +318,8 @@ def passes_without_source_change(
     commands pass without it. So the answer is yes only when the run's own
     result lines show every test the candidate adds finishing, read as the
     fix engine reads them (``added_tests``, ``ran_tests``). Where they name
-    no test the candidate adds, or no command is selected by the tests
+    no test the candidate adds, a test it adds has a name another test has
+    too (:func:`_named_once`), or no command is selected by the tests
     alone, nothing is run and the answer is no. A yes is one run's: a test
     that fails only some of the time passes this way too.
 
@@ -339,6 +341,9 @@ def passes_without_source_change(
         git_output(repo_dir, "diff", "--no-ext-diff", "--no-renames", base_ref, "HEAD", "--", *tests), limit=None,
     )
     if not added:
+        return False
+    if not all(_named_once(repo_dir, test) for test in added):
+        logger.info("A test the candidate adds shares its name with another, so its result lines cannot be told apart")
         return False
 
     def select(paths: tuple[str, ...]) -> list[str]:
@@ -369,6 +374,22 @@ def passes_without_source_change(
     if ok and not ran:
         logger.info("The commands passed without running every test the candidate adds, which shows nothing")
     return ran
+
+
+def _named_once(repo_dir: str, test: FailedTest) -> bool:
+    """Whether ``test`` is the only test in the checkout with its name.
+
+    runtest's ``[ok]`` line names no file, so where another Tcl test has the
+    same name, the line may be that one's: one the run did not disable. A C
+    unit test's name is its suite's and its own, which its binary holds once.
+    """
+    if not test.file.endswith(".tcl"):
+        return True
+    try:
+        found = git_output(repo_dir, "grep", "-z", "-F", "-e", f'test "{test.name}"', "-e", f"test {{{test.name}}}")
+    except subprocess.CalledProcessError:
+        return False
+    return sum(line.partition("\0")[0].endswith(".tcl") for line in found.splitlines()) == 1
 
 
 def repair_validation_failure_with_claude(
