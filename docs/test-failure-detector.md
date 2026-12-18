@@ -39,6 +39,9 @@ and at any `[exception]:` line.
   file the stack trace points at. For valgrind or a sanitizer, it is the first
   error and the frames under it. One cause gets one issue, however many jobs
   it broke.
+- A job whose runner shut down, which GitHub reports in the log, gets an issue
+  named after the job and the step it was in, such as
+  `[JOB-FAILURE] Runner shut down during step unittest of <job> in Daily`.
 - A job that failed without saying why, such as a broken build, a crash, or a
   package mirror being down, isn't filed, because there is nothing to tell one
   such failure from another. The run summary lists it instead.
