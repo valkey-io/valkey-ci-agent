@@ -805,6 +805,66 @@ def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:
         agent_mod.write_revision(_revision_task(), str(tmp_path))
 
 
+def test_a_revision_may_give_the_pull_request_up(tmp_path, monkeypatch) -> None:
+    """Valkey #5806: told to keep the fix, the bot agreed it was redundant and could say only that it may not undo it."""
+    seen = _capture(monkeypatch, {
+        "action": "withdraw", "summary": "The default branch already prevents the failure.",
+        "instead": "Backport #4092 to  8.0.",
+        "replies": [{"thread": "T1", "addressed": False, "reply": "You are right: this is redundant here."}],
+    })
+
+    candidate = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    # Giving the fix up is a refusal, with what should happen in its place: nothing is changed.
+    assert candidate.action is CandidateAction.REFUSE and candidate.withdrawn
+    assert candidate.instead == "Backport #4092 to 8.0."
+    assert candidate.summary == "The default branch already prevents the failure."
+    prompt = seen["prompt"]
+    assert "Keep the fix itself" not in prompt and '"action": "patch|refuse|withdraw"' in prompt
+    assert "- `withdraw`: make no edits, when the pull request should not merge" in prompt
+    assert "an existing\nchange already fixes the failure" in prompt and '"instead": ' in prompt
+    # A doubt is answered, and a comment is checked before it is agreed with.
+    assert "A reviewer's doubt or question is not that" in prompt and "check it against the code" in prompt
+    # A patch still does not take the fix apart.
+    assert "A patch does not undo the\nfix" in prompt
+
+
+def test_only_an_agent_that_chose_to_give_the_pull_request_up_did(tmp_path, monkeypatch) -> None:
+    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "instead": "Close it."})
+
+    candidate = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.withdrawn and candidate.instead == ""
+    # And only a revision has a pull request to give up.
+    _capture(monkeypatch, {"action": "withdraw", "summary": "Not needed.", "instead": "Close it."})
+    with pytest.raises(ValueError, match="unknown agent-fix action: 'withdraw'"):
+        agent_mod.run_fix_agent(_task(), str(tmp_path), "log")
+
+
+@pytest.mark.parametrize(("payload", "verdict"), [
+    ({"approved": False, "grounds": "Diagnosis", "reasoning": "The default branch already bumps the epoch."},
+     (False, "The default branch already bumps the epoch.", "diagnosis")),
+    # A fault in the patch, and anything else the reviewer calls its grounds, is the patch's: it is revised.
+    ({"approved": False, "grounds": "", "reasoning": "It skips the assertion."}, (False, "It skips the assertion.")),
+    ({"approved": False, "grounds": "style", "reasoning": "Too long."}, (False, "Too long.")),
+    ({"approved": False, "reasoning": "It skips the assertion."}, (False, "It skips the assertion.")),
+    ({"approved": True, "grounds": "diagnosis", "reasoning": "It holds."}, (True, "It holds.")),
+])
+def test_the_review_says_when_it_rejects_the_diagnosis_and_not_the_patch(tmp_path, monkeypatch, payload, verdict) -> None:
+    from scripts.agent_fix.models import FixCandidate, FixContext
+
+    seen = _capture(monkeypatch, payload)
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch="diff", failing_check="t", root_cause="race")
+
+    assert agent_mod.review_candidate(candidate, str(tmp_path), "log", context=FixContext()) == verdict
+    assert "set `grounds` to `diagnosis`" in seen["prompt"] and '"grounds": "diagnosis' in seen["prompt"]
+    assert "a change that\nis already merged fixes the failure without this patch" in seen["prompt"]
+    # A revision is judged against its threads: what it rests on is the reviewers' word.
+    revised = FixContext(revision_diff="diff", revision_threads="[]")
+    assert agent_mod.review_candidate(candidate, str(tmp_path), "", context=revised) == verdict[:2]
+    assert "grounds" not in seen["prompt"]
+
+
 def test_a_revisions_review_judges_it_against_the_threads(tmp_path, monkeypatch) -> None:
     from scripts.agent_fix.models import FixCandidate, FixContext
 

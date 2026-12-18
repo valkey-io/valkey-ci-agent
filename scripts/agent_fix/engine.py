@@ -15,7 +15,9 @@ that job's own setup and build (``scripts/agent_fix/job.sh``):
    looped, the way its CI job runs it (:mod:`scripts.agent_fix.verification`
    plans the command; when the test cannot run alone, its own block, then
    its whole file), and a separate read-only review must approve it.
-   Otherwise the result goes back to the agent, up to ``MAX_ROUNDS`` times.
+   Otherwise the result goes back to the agent, up to ``MAX_ROUNDS`` times:
+   to revise its patch, or, when the review rejects the diagnosis under it,
+   to start again from the log on a clean tree.
 
 On a backport branch, and for a failure no command here can run, a change
 already merged upstream comes first: a port, or a patch that adapts one
@@ -48,6 +50,7 @@ from typing import Callable, Protocol, TypeVar
 
 from scripts.agent_fix.agent import (
     API_ERROR_PAUSE_S,
+    WRONG_DIAGNOSIS,
     AgentTimeout,
     ModelUnavailable,
     review_candidate,
@@ -153,9 +156,11 @@ AgentFunc = Callable[..., FixCandidate]
 
 
 class ReviewFunc(Protocol):
+    """Whether a candidate is approved, and why; with ``WRONG_DIAGNOSIS`` third when its diagnosis is what is rejected."""
+
     def __call__(
         self, candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
-    ) -> tuple[bool, str]: ...
+    ) -> tuple[bool, str] | tuple[bool, str, str]: ...
 
 
 TestFunc = Callable[[str, str, int], TestRun]
@@ -365,6 +370,10 @@ def revise(
     pull request with no test the bot can run is not revised: a change that
     was not run is never pushed. ``reject`` and ``also`` are the caller's own
     rules for the revision (:func:`_fix_loop`).
+
+    When the review shows that the pull request is not needed, or that its
+    approach is wrong, the agent gives it up (``FixCandidate.withdrawn``):
+    nothing is changed, and the report says what should happen in its place.
     """
     revision = task.revision
     if revision is None:
@@ -416,8 +425,9 @@ def revise(
 # For a pull request with no test code can run: a harness file's change, which no one test covers.
 _UNCHECKED_REVISION = (
     "No command here can run a test this pull request changes, so no change to it can be checked and none is "
-    "pushed: choose `refuse`. Answer every thread all the same: a question with its answer, and a request "
-    "with the change you would make, saying that a maintainer has to make it."
+    "pushed: choose `refuse`, or `withdraw` when the pull request should not merge. Answer every thread all the "
+    "same: a question with its answer, and a request with the change you would make, saying that a maintainer "
+    "has to make it."
 )
 
 
@@ -874,10 +884,18 @@ def _fix_loop(
     ``reject`` for what it may not be, before anything runs, and ``also``
     for what it has to pass besides its test. Each returns feedback for the
     agent, or "".
+
+    A candidate that fails goes back to the agent with its edits still in the
+    tree, to be revised. One whose diagnosis the review rejects does not: no
+    revision of it is the fix, so the tree is reset and the next round reads
+    the log again. That round may find that no fix is needed, or that the
+    cause is not established: either is a result, reported as the agent's.
     """
     established = _established_checks(context)
     feedback = ""
     last = "no attempt was made"
+    # Whether the round before ended on the review rejecting its diagnosis, not its patch.
+    undiagnosed = False
     for attempt in range(1, MAX_ROUNDS + 1):
         remaining = int(deadline - time.monotonic())
         # Running out of time, or an agent crash, says nothing about the
@@ -912,12 +930,16 @@ def _fix_loop(
                 raise
             raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
         candidate = outcome.candidate
-        if candidate.action is CandidateAction.REFUSE:
-            return replace(candidate, verification="\n".join(established))
         if outcome.feedback:
             feedback = last = outcome.feedback
+            undiagnosed = False
             logger.info("Agent-fix round %d: %s", attempt, last)
             continue
+        if candidate.action is CandidateAction.REFUSE:
+            # What the review found is why the agent looked again, and part of what it then concluded.
+            return replace(candidate, verification="\n".join(
+                [*established, *([f"Earlier round: {last}"] if undiagnosed else [])],
+            ))
 
         checks = list(established)
         round_plan = plan
@@ -947,6 +969,7 @@ def _fix_loop(
         # accepted; a changed tree is a changed candidate, and goes back.
         checked_tree = tree_patch(repo_dir)
         touches: tuple[int, ...] = ()
+        restart = False
         try:
             failed = ""
             if run_test is not None and round_plan is not None:
@@ -957,13 +980,15 @@ def _fix_loop(
                     failed = also(reviewed, checks)
             if not failed:
                 # The reviewer sees what the checks showed, not only the plan.
-                approved, reasoning = review(
+                approved, reasoning, *grounds = review(
                     replace(reviewed, verification="\n".join(checks)), repo_dir, job_log,
                     context=context, timeout=_timeout(deadline),
                 )
+                restart = not approved and grounds == [WRONG_DIAGNOSIS]
                 if not approved:
-                    failed = f"A reviewer rejected the {_noun(candidate)}: {reasoning}"
-                    logger.info("Agent-fix round %d: review rejected the %s", attempt, _noun(candidate))
+                    rejected = "diagnosis" if restart else _noun(candidate)
+                    failed = f"A reviewer rejected the {rejected}: {reasoning}"
+                    logger.info("Agent-fix round %d: review rejected the %s", attempt, rejected)
                 else:
                     checks.append(f"Review: {reasoning}" if reasoning else f"Review approved the {_noun(candidate)}.")
             if not failed:
@@ -976,12 +1001,17 @@ def _fix_loop(
                 failed = _TREE_CHANGED
                 logger.info("Agent-fix round %d: the tree changed during verification", attempt)
         finally:
-            if candidate.action is CandidateAction.PORT:
+            # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
+            if candidate.action is CandidateAction.PORT or restart:
                 restore(repo_dir)
         if failed:
-            last = failed
-            tree = _RESET_TREE if candidate.action is CandidateAction.PORT else _KEPT_TREE
-            feedback = "\n\n".join(part for part in (failed, _earlier_diagnosis(candidate), tree) if part)
+            last, undiagnosed = failed, restart
+            if restart:
+                told, tree = _rejected_diagnosis(candidate), _RESET_TREE
+            else:
+                told = _earlier_diagnosis(candidate)
+                tree = _RESET_TREE if candidate.action is CandidateAction.PORT else _KEPT_TREE
+            feedback = "\n\n".join(part for part in (failed, told, tree) if part)
             logger.info("Agent-fix round %d: %s", attempt, failed.splitlines()[0])
             continue
         return replace(
@@ -989,7 +1019,8 @@ def _fix_loop(
             not_run=(context.reviewed_only or context.only_built) and named is None,
         )
     return _refusal(
-        f"No candidate passed its test and review in {MAX_ROUNDS} rounds. Last: {last}",
+        (_UNDIAGNOSED if undiagnosed else f"No candidate passed its test and review in {MAX_ROUNDS} rounds.")
+        + f" Last: {last}",
         verification="\n".join(established),
     )
 
@@ -1089,6 +1120,10 @@ _PRODUCT_NEEDS_UPSTREAM = (
     "default branch needs."
 )
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
+_NOTHING_INSTEAD = (
+    "You chose `withdraw` but `instead` does not say what should happen in this pull request's place. Name it: "
+    "the merged change to backport and the branch that needs it, say. If nothing should, choose `refuse`."
+)
 
 
 def _earlier_diagnosis(candidate: FixCandidate) -> str:
@@ -1101,6 +1136,26 @@ def _earlier_diagnosis(candidate: FixCandidate) -> str:
     if not found:
         return ""
     return "\n".join(["Your previous session concluded (the result above may show it wrong):", *found])
+
+
+# What the rounds end on when the last one's diagnosis was rejected: a finding, not a fix that failed.
+_UNDIAGNOSED = "No diagnosis of the failure held up in review, so its cause is not established and no fix was made."
+_START_AGAIN = (
+    "Do not make that patch again in another shape. Start again from the failed job's log, which is still the "
+    "evidence, and read it against what the review found. If that shows the real cause, fix it. If an existing "
+    "change already fixes the failure, choose the action that names it, or `refuse` and say which change it is "
+    "and which branch needs it. If the log and the code establish no cause, `refuse` and say what observation is "
+    "missing. Either is a result, not a failure."
+)
+
+
+def _rejected_diagnosis(candidate: FixCandidate) -> str:
+    """For the next session, when the review rejected the last one's diagnosis and not its patch: what that was."""
+    found = [
+        f"- {label}: {text}" for label, text in (("Root cause", candidate.root_cause), ("Change", candidate.reasoning))
+        if text
+    ]
+    return "\n".join(["Your previous session's diagnosis was rejected, and its patch with it:", *found, "", _START_AGAIN])
 
 
 def tree_patch(repo_dir: str) -> str:
@@ -1538,6 +1593,8 @@ def _checked_candidate(
         return _refusal(_COMMITTED)
 
     changed_paths = worktree_changed_paths(repo_dir, strict=True)
+    if candidate.withdrawn and not candidate.instead:
+        raise _Rejected(_NOTHING_INSTEAD)
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}

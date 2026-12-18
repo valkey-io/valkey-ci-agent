@@ -225,7 +225,21 @@ tests change any tracked file while the fix is being tested, the fix that was
 tested is no longer the fix in the tree, so that also goes back for another
 round.
 
-A fix that doesn't pass within three rounds is declined. A Claude session
+A reviewer that rejects a fix also says what it rejects: the patch, or the
+diagnosis under it. A fault in the patch goes back as above, and Claude
+revises the patch, which is still in its working copy. A wrong diagnosis is
+different. The log shows another cause, a change that is already merged fixes
+the failure without this patch, or the cause Claude named was never
+established. No revision of that patch is the fix, so the bot resets the
+working copy, and the next round reads the log again, told what the review
+found. That round may end without a patch. "An existing change already fixes
+this" and "the log does not establish the cause" are results: the bot reports
+them as what Claude found, with what the review said, and not as a fix that
+failed.
+
+A fix that doesn't pass within three rounds is declined. When the last round
+ended on a rejected diagnosis, the report says that the cause was not
+established, not that no fix passed. A Claude session
 that ends on a model API error judged nothing, so it is run once more, on a
 clean tree. If the bot runs out
 of time or crashes, that isn't treated as declining: the CI follow-up and
@@ -301,6 +315,16 @@ has to build and pass the tests the PR changes, looped the way a fix's test
 is, and a second Claude session checks that every change is one a thread
 asked for and that the fix still holds. Then the bot pushes it as a new
 commit.
+
+A review can also show that the PR should not merge at all: a change already
+on `unstable` fixes the failure, or the diagnosis behind the fix is wrong.
+Claude checks that against the code, and when it holds it gives the PR up
+instead of patching it or keeping it. Nothing is pushed. The thread gets its
+answer, and the bot's comment on the PR says why and what should happen
+instead, such as which merged change to backport to which release branch.
+The bot does not close the PR. It recommends, and a maintainer closes it, or
+replies in the thread to disagree. A question or a doubt is not enough for
+this: it gets an answer.
 
 The bot replies in every thread it picked up, with what changed and the
 commit, or with why nothing did. A question gets an answer and no change.

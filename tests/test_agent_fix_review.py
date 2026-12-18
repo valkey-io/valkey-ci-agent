@@ -286,6 +286,33 @@ def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
     assert status == "No change was made for 3 review comments. No comment needs a change."
 
 
+def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_instead(monkeypatch) -> None:
+    """Valkey #5806. The bot recommends and a maintainer closes: nothing on the pull request is changed but comments."""
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(
+        action=CandidateAction.REFUSE, agent_refused=True, withdrawn=True, instead="backport #4092 to 8.0",
+        summary="`unstable` already bumps the epoch on a tie since #4092, so this test change is redundant",
+        replies=(ThreadReply("T1", False, "You are right: `unstable` already prevents the tie."),),
+    )
+    result = FixResult(kind=ResultKind.REFUSED, summary=candidate.summary, task=plan.task, candidate=candidate)
+    pr = MagicMock()
+    client, _issue, status = _client(pr)
+
+    summary = review_mod.report_result(client, plan, result)
+
+    replies = {call.args[0]: call.args[1] for call in pr.create_review_comment_reply.call_args_list}
+    assert replies == {1: "You are right: `unstable` already prevents the tie.", 2: _NO_CHANGE, 3: _NO_CHANGE}
+    assert status.edit.call_args.args[0] == (
+        "No change was made for 3 review comments: the bot now recommends closing this pull request without merging "
+        "it. `unstable` already bumps the epoch on a tie since #4092, so this test change is redundant.\n\n"
+        "**Instead:** Backport #4092 to 8.0.\n\n"
+        "<sub>The bot does not close a pull request: a maintainer decides.</sub>"
+    )
+    pr.edit.assert_not_called()
+    # It answered the review: a result, not an attempt to make again.
+    assert summary["action"] == "refused"
+
+
 def test_a_revision_that_was_not_pushed_does_not_say_what_it_changed(monkeypatch) -> None:
     """Its threads are answered all the same, so the next pass does not start it again."""
     plan = _planned(monkeypatch)

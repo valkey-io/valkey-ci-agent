@@ -101,6 +101,16 @@ def render_revision(result: FixResult, count: int) -> str:
     if result.kind is ResultKind.FAILED:
         # Why stays in the bot's own workflow run, like every failed attempt's.
         return f"The attempt to address {comments} stopped with an error."
+    if candidate is not None and candidate.withdrawn:
+        # The agent gave the pull request up. Closing it is a maintainer's to do: the bot says what it would do.
+        return "\n".join([
+            f"No change was made for {comments}: the bot now recommends closing this pull request without merging "
+            f"it. {sentence(result.summary)}",
+            "",
+            f"**Instead:** {sentence(candidate.instead)}",
+            "",
+            _footer("The bot does not close a pull request: a maintainer decides."),
+        ])
     return f"No change was made for {comments}. {sentence(result.summary)}"
 
 

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from scripts.agent_fix import engine as engine_mod
-from scripts.agent_fix.agent import AgentTimeout
+from scripts.agent_fix.agent import WRONG_DIAGNOSIS, AgentTimeout
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -550,6 +550,8 @@ def _value_agent(*values, failure_type=None):
 
     def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
         agent.feedback.append(feedback)
+        agent.logs.append(job_log)
+        agent.found.append((Path(repo_dir) / "value.txt").read_text(encoding="utf-8"))
         (Path(repo_dir) / "value.txt").write_text(f"{next(rounds)}\n", encoding="utf-8")
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="value check", root_cause="stale value",
@@ -558,6 +560,8 @@ def _value_agent(*values, failure_type=None):
         )
 
     agent.feedback = feedback
+    # The job log and the tree each session was given.
+    agent.logs, agent.found = [], []
     return agent
 
 
@@ -607,6 +611,73 @@ def test_a_rejected_review_goes_back_to_the_agent(tmp_path, monkeypatch):
     assert candidate.action is CandidateAction.PATCH
     assert agent.feedback[1].startswith("A reviewer rejected the patch: skips the assertion")
     assert agent.feedback[1].endswith("The working tree still holds your previous edits; revise them.")
+    # The patch is revised, not written again: the second session finds it in the tree.
+    assert agent.found == ["before\n", "right\n"]
+
+
+_UNNEEDED = "the default branch already bumps the epoch since #4092"
+
+
+def test_a_rejected_diagnosis_starts_the_next_round_from_the_working_commit(tmp_path, monkeypatch):
+    """Valkey #5806: a patch whose premise is wrong is not refined; the log is read again."""
+    verdicts = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (True, "fixes the cause")])
+    agent = _value_agent("right", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: next(verdicts))
+
+    assert candidate.action is CandidateAction.PATCH
+    # The second session does not find the first one's patch in the tree.
+    assert agent.found == ["before\n", "before\n"]
+    told = agent.feedback[1]
+    assert told.startswith(f"A reviewer rejected the diagnosis: {_UNNEEDED}")
+    assert "Your previous session's diagnosis was rejected, and its patch with it" in told
+    assert "- Root cause: stale value\n- Change: set the right value" in told
+    # Both ways out are results: the log is still the evidence, and it is still given.
+    assert "the failed job's log, which is still the evidence" in told
+    assert "an existing change already fixes the failure" in told and "no cause" in told
+    assert told.endswith("The working tree was reset to the working commit; it holds no earlier edits.")
+    assert agent.logs == [_LOG, _LOG]
+
+
+def test_a_patch_that_fails_its_test_after_a_rejected_diagnosis_is_revised_like_any_other(tmp_path, monkeypatch):
+    verdicts = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (True, "fixes the cause")])
+    agent = _value_agent("right", "almost", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: next(verdicts))
+
+    assert candidate.action is CandidateAction.PATCH
+    # Only the round after the rejected diagnosis starts clean: the one after it finds the patch that failed.
+    assert agent.found == ["before\n", "before\n", "almost\n"]
+    assert "rejected the diagnosis" not in agent.feedback[2]
+    assert agent.feedback[2].endswith("The working tree still holds your previous edits; revise them.")
+
+
+def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_review_found(tmp_path, monkeypatch):
+    rounds = iter([None, FixCandidate(action=CandidateAction.REFUSE, summary="#4092 already fixes it here.")])
+    patching = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        return next(rounds) or patching(task, repo_dir, job_log, **kwargs)
+
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert candidate.summary == "#4092 already fixes it here."
+    assert f"Earlier round: A reviewer rejected the diagnosis: {_UNNEEDED}" in candidate.verification
+
+
+def test_rounds_that_end_on_a_rejected_diagnosis_say_the_cause_was_not_established(tmp_path, monkeypatch):
+    agent = _value_agent("right", "right", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.agent_refused
+    assert candidate.summary == (
+        "No diagnosis of the failure held up in review, so its cause is not established and no fix was made. "
+        f"Last: A reviewer rejected the diagnosis: {_UNNEEDED}"
+    )
+    # A patch a reviewer kept sending back for its lines is still a fix that did not pass.
+    (tmp_path / "again").mkdir()
+    sent_back = _prepare(tmp_path / "again", monkeypatch, _value_agent("right", "right", "right"),
+                         review=lambda *a, **k: (False, "skips the assertion"))
+    assert sent_back.summary.startswith("No candidate passed its test and review in 3 rounds. Last: ")
 
 
 def test_a_suggestion_is_reviewed_but_its_code_is_never_run(tmp_path, monkeypatch):
@@ -2311,6 +2382,51 @@ def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypat
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
     assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", False)]
+    assert not candidate.withdrawn
+
+
+def _withdrawing_agent(*instead: str):
+    """An agent that gives the pull request up each round, naming each of ``instead`` in turn as what to do."""
+    from scripts.agent_fix.models import ThreadReply
+
+    rounds = iter(instead)
+    feedback: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
+        return FixCandidate(
+            action=CandidateAction.REFUSE, withdrawn=True, instead=next(rounds),
+            summary="The default branch already prevents the failure since #4092.",
+            replies=(ThreadReply("T1", True, "You are right: this change is redundant here."),),
+        )
+
+    agent.feedback = feedback
+    return agent
+
+
+def test_a_revision_may_give_the_pull_request_up_and_say_what_should_happen_instead(tmp_path, monkeypatch):
+    """Valkey #5806: the reviewer showed the fix is not needed, and the bot agreed and could only keep it."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    agent = _withdrawing_agent("Backport #4092 to 8.0.")
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and candidate.withdrawn
+    assert candidate.instead == "Backport #4092 to 8.0." and candidate.patch == ""
+    assert candidate.summary == "The default branch already prevents the failure since #4092."
+    # Nothing was changed, so no thread is addressed by a commit: each has its answer.
+    assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", False)]
+    assert agent.feedback == [""]
+
+
+def test_giving_a_pull_request_up_without_saying_what_instead_goes_back_to_the_agent(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    agent = _withdrawing_agent("", "Backport #4092 to 8.0.")
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert candidate.withdrawn and candidate.instead == "Backport #4092 to 8.0."
+    assert agent.feedback[1].startswith("You chose `withdraw` but `instead` does not say what should happen")
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):

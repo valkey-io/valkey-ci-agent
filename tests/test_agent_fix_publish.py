@@ -990,7 +990,7 @@ _KEY = "AKIAABCDEFGHIJKLMNOP"
 
 @pytest.mark.parametrize("fields", [
     {"test_patch": f"+++ b/tests/unit/x.tcl\n+set key {_KEY}\n"}, {"summary": _KEY}, {"title": _KEY},
-    {"reasoning": _KEY}, {"validation": _KEY}, {"criteria": (_KEY,)}, {"questions": (_KEY,)},
+    {"reasoning": _KEY}, {"validation": _KEY}, {"criteria": (_KEY,)}, {"questions": (_KEY,)}, {"instead": _KEY},
     # The reviewer's own words are among the checks.
     {"verification": f"Review: it holds for {_KEY}."},
 ])

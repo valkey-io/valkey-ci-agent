@@ -93,7 +93,7 @@ def leaked_secret(candidate: FixCandidate) -> str:
     )
     text = "\n".join((
         added, candidate.summary, candidate.title, candidate.root_cause, candidate.reasoning,
-        candidate.validation, candidate.verification, *candidate.criteria, *candidate.questions,
+        candidate.validation, candidate.verification, candidate.instead, *candidate.criteria, *candidate.questions,
     ))
     return secret_in(text)
 
