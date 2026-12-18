@@ -305,10 +305,10 @@ def missing_prerequisites(
         # The file as upstream had it after each change. The branch has a change when its copy is
         # that one or a later one, by whatever route it came, and not once a revert took it out.
         after = [_blob(repo_dir, f"{commit.split(' ', 1)[0]}:{path}") for commit in commits]
-        here = _blob(repo_dir, f"HEAD:{path}")
+        branch_copy = _blob(repo_dir, f"HEAD:{path}")
         later = [
             change for index, change in enumerate(map(_change, commits))
-            if change not in waiting and here not in after[index:]
+            if change not in waiting and branch_copy not in after[index:]
         ]
         if later:
             notes.append(
