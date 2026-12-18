@@ -82,12 +82,12 @@ one of six things happens:
 - If a new issue would be opened, the detector first reads what `unstable`
   has gained since the commit the run tested, the way the CI fix bot
   [looks for an existing fix](ci-fix.md#what-the-bot-does-with-a-failure).
-  When a commit there names the test, or changes the test's file and calls
-  itself a fix, no issue is opened, and the log names the commit. That commit
-  may have fixed a different test of the file; the issue is then only a
-  night late, since the next run tests the commit and a failure there is
-  filed. A fix that names neither the test nor its file is not found, and
-  job-level failures are not looked up.
+  When a commit there names the test, no issue is opened, and the log names
+  the commit. A commit that only changes the test's file and calls itself a
+  fix may be for another test of the file, so it holds nothing: the issue is
+  opened and lists the commit under "Possible fix", for a reader to close
+  the issue if it is. A fix that names neither the test nor its file is not
+  found, and job-level failures are not looked up.
 
 At the end of every run, including runs that stop early, the detector writes a
 summary to the workflow run with how many failures it found and how many

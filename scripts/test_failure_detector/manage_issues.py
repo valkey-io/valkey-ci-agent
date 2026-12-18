@@ -9,7 +9,8 @@ failing environments is carried forward across recurrences via the publisher's
 
 A failure that would open an issue is first looked up in the target's
 history (:func:`fixed_since`): the run tested one commit, and the branch may
-have gained the fix by the time the run is read.
+have gained the fix by the time the run is read. A commit that names the test
+holds the issue; one that may be the fix is named in it.
 
 A recurrence is also noted on the bot's own open pull request for the issue,
 when there is one (:func:`note_recurrence`): the fix dispatcher skips an issue
@@ -70,7 +71,8 @@ def process_failures(
 
     ``tested_sha`` and ``branch`` are the commit the run tested and the branch
     it was on. With them, a test failure that would open an issue is not filed
-    when the branch has since gained a fix for it (:func:`fixed_since`).
+    when the branch has since gained a fix that names its test, and its issue
+    names the commits that may fix it otherwise (:func:`fixed_since`).
 
     Returns a summary dict with counts:
     ``{created, updated, skipped, skipped_closed, skipped_fixed, errors}``.
@@ -97,10 +99,14 @@ def process_failures(
     scratch = tempfile.TemporaryDirectory()
     history: list[str] = []
 
-    def fixed_by(failure: UniqueFailure) -> str:
+    def fixed_by(failure: UniqueFailure, renderer: Any) -> str:
         if not history:
             history.append(_history(repo_full_name, branch, tested_sha, Path(scratch.name) / "repo"))
-        return fixed_since(history[0], failure) if history[0] else ""
+        if not history[0]:
+            return ""
+        # What may be a fix is for the issue to say: it is opened next.
+        fix, renderer.possible_fixes = fixed_since(history[0], failure)
+        return fix
 
     def upsert_test(failure: UniqueFailure) -> tuple[str, str]:
         # The render and body_transform hooks are coupled (they share the set
@@ -115,7 +121,7 @@ def process_failures(
             # A test without an issue of its own joins the open issue of
             # another test of its file that failed with the same error.
             same_as=renderer.same_cause,
-            already_fixed=partial(fixed_by, failure),
+            already_fixed=partial(fixed_by, failure, renderer),
             # The title is unchanged by the switch to hashed fingerprints, so
             # an exact title match adopts issues from the old raw-fingerprint
             # scheme and re-stamps them instead of creating duplicates.
@@ -194,19 +200,24 @@ def _history(repo_full_name: str, branch: str, tested_sha: str, dest: Path) -> s
     return str(dest) if default_branch_ref(str(dest)) == f"origin/{branch}" else ""
 
 
-def fixed_since(repo_dir: str, failure: UniqueFailure) -> str:
-    """The commit that fixed ``failure``'s test after the commit checked out in ``repo_dir``, or "".
+def fixed_since(repo_dir: str, failure: UniqueFailure) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """What fixed ``failure``'s test after the commit checked out in ``repo_dir``, and what may have.
 
-    Found as the fix bot finds an existing fix
-    (:mod:`scripts.agent_fix.prior_fixes`): a commit the default branch has
-    gained that names the test, or that changes its file and calls itself a
-    fix. Such a commit may fix another test of the file. The issue is then
-    held for one run only: the next run tests that commit, and a failure
-    there is filed.
+    Both are among what the fix bot's search for an existing fix
+    (:mod:`scripts.agent_fix.prior_fixes`) finds in the commits the default
+    branch has gained. The first is a commit that names the test, or "": its
+    issue is not filed. The second are the other commits found, each as its
+    short id and subject: one that changes the test's file and calls itself a
+    fix may be for another test of the file, so it holds nothing, and the
+    issue names it for a reader to judge. They are empty when the first is
+    found.
     """
     test = FailedTest.from_report(failure.test_name, failure.test_file)
-    fixes = find_prior_fixes(repo_dir, (test,)) or ()
-    return next((f"{fix.sha[:12]} {fix.subject}" for fix in fixes if not fix.on_target), "")
+    fixes = [fix for fix in find_prior_fixes(repo_dir, (test,)) or () if not fix.on_target]
+    for fix in fixes:
+        if any(reason.startswith("names the test ") for reason in fix.reasons):
+            return f"{fix.sha[:12]} {fix.subject}", ()
+    return "", tuple((fix.sha[:12], fix.subject) for fix in fixes)
 
 
 def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int, bot_login: str) -> None:

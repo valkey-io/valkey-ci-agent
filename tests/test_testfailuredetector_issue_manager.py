@@ -578,12 +578,12 @@ def _checkout(tmp_path: Path, upstream: Path, tested: str) -> str:
 class TestAFailureFixedSinceTheRunIsNotFiled:
     """A run tests one commit; by the time it is read the branch may hold the fix."""
 
-    def test_a_fix_to_the_tests_file_merged_after_the_tested_commit_holds_the_issue(self, tmp_path, caplog) -> None:
-        """valkey's issue 4786: filed on 2026-09-27 from a run of the commit
-        of 2026-09-24, two days after pull request 4673 had deflaked the test."""
+    def test_a_commit_that_names_the_test_merged_after_the_tested_commit_holds_the_issue(self, tmp_path, caplog) -> None:
         upstream, tested = _target(tmp_path)
         fix = commit(
-            upstream, _RDB, "test v2\n", "Deflake the TTL-expiration and eviction tests for forkless bgsave (#4673)",
+            upstream, _RDB, "test v2\n",
+            "Deflake the forkless bgsave expiration test\n\n"
+            "`TTL expiration during forkless bgsave` read the keys before the snapshot had expired them.",
         )
 
         with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream)), \
@@ -591,8 +591,30 @@ class TestAFailureFixedSinceTheRunIsNotFiled:
             created, result = _detect([], [_TTL], tested_sha=tested, branch="unstable")
 
         assert created == [] and result["created"] == 0 and result["skipped_fixed"] == 1
-        said = f"Skipped {_TTL.display_name} (fixed since the run by {fix[:12]} Deflake the TTL-expiration"
+        said = f"Skipped {_TTL.display_name} (fixed since the run by {fix[:12]} Deflake the forkless bgsave"
         assert any(said in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.parametrize("message", [
+        # A fix to another test of the file: held, it would hide a failure nothing has fixed.
+        "Fix an unrelated snapshot test",
+        # valkey's issue 4786, filed two days after pull request 4673 had deflaked its test: the
+        # commit says which tests it is for in words of its own, so only a reader can tell.
+        "Deflake the TTL-expiration and eviction tests for forkless bgsave (#4673)\n\n"
+        "Harden forkless expiration/eviction tests.",
+    ])
+    def test_a_fix_to_the_tests_file_that_does_not_name_the_test_is_filed_as_a_possible_fix(
+        self, tmp_path, message,
+    ) -> None:
+        upstream, tested = _target(tmp_path)
+        fix = commit(upstream, _RDB, "test v2\n", message)
+
+        with patch("scripts.test_failure_detector.manage_issues.shallow_clone_at_sha", _cloned_from(upstream)):
+            created, result = _detect([], [_TTL], tested_sha=tested, branch="unstable")
+
+        assert len(created) == 1 and result["created"] == 1 and result["skipped_fixed"] == 0
+        subject = message.splitlines()[0]
+        assert "**Possible fix**" in created[0].body
+        assert f"- {fix[:12]} `{subject}`" in created[0].body
 
     def test_a_fix_elsewhere_that_names_the_test_holds_the_issue(self, tmp_path) -> None:
         # Not valkey's layout: the fix is to the code, and its message says which test it is for.
@@ -604,9 +626,9 @@ class TestAFailureFixedSinceTheRunIsNotFiled:
         )
         failure = _make_failure("test_export_survives_a_restart", "tests/test_export.py", "AssertionError: 3 != 4")
 
-        assert fixed_since(_checkout(tmp_path, upstream, tested), failure).endswith(
-            "Close the export handle before the reader starts"
-        )
+        fix, possible = fixed_since(_checkout(tmp_path, upstream, tested), failure)
+
+        assert fix.endswith("Close the export handle before the reader starts") and possible == ()
 
     @pytest.mark.parametrize("path, message", [
         # A change to the test's file that fixes nothing: it adds tests, as pull request 4941 did to rdb.tcl.
@@ -624,12 +646,13 @@ class TestAFailureFixedSinceTheRunIsNotFiled:
             created, result = _detect([], [_TTL], tested_sha=tested, branch="unstable")
 
         assert len(created) == 1 and result["created"] == 1 and result["skipped_fixed"] == 0
+        assert "Possible fix" not in created[0].body
 
     def test_a_fix_the_run_already_tested_holds_nothing(self, tmp_path) -> None:
         upstream, _ = _target(tmp_path)
         tested = commit(upstream, _RDB, "test v2\n", "Deflake the TTL-expiration tests (#4673)")
 
-        assert fixed_since(_checkout(tmp_path, upstream, tested), _TTL) == ""
+        assert fixed_since(_checkout(tmp_path, upstream, tested), _TTL) == ("", ())
 
     def test_an_open_issue_is_updated_without_looking_for_a_fix(self, tmp_path) -> None:
         upstream, tested = _target(tmp_path)

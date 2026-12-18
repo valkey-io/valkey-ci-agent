@@ -108,12 +108,18 @@ class _FailureRenderer:
         # Whether the issue being updated is another test's, opened for the
         # same cause, set by ``same_cause``. The comment then names this test.
         self._same_cause = False
+        # Commits merged since the run that may fix the failure, each as its
+        # short id and subject, set by the caller before a new issue is
+        # rendered. The issue names them.
+        self.possible_fixes: tuple[tuple[str, str], ...] = ()
 
     def render(self, marker: str, occurrences: int) -> IssueContent:
         """The ``render`` callback: title/body/comment/labels for the issue."""
         return IssueContent(
             title=title_for(self._failure),
-            body=_build_body(self._failure, marker, occurrences=occurrences),
+            body=_build_body(
+                self._failure, marker, occurrences=occurrences, possible_fixes=self.possible_fixes,
+            ),
             comment=_build_comment(
                 self._failure,
                 newly_failing=self._newly_failing,
@@ -201,8 +207,20 @@ def _build_title(failure: UniqueFailure) -> str:
     return f"[TEST-FAILURE] {failure.test_name} in {failure.test_file}"
 
 
-def _build_body(failure: UniqueFailure, marker: str, *, occurrences: int) -> str:
-    """Build the issue body for a test failure."""
+def _build_body(
+    failure: UniqueFailure,
+    marker: str,
+    *,
+    occurrences: int,
+    possible_fixes: tuple[tuple[str, str], ...] = (),
+) -> str:
+    """Build the issue body for a test failure.
+
+    ``possible_fixes`` are commits merged after the one the run tested that
+    may already fix the failure, each as its short id and subject. GitHub
+    links a bare commit id; the subject is in a code span, where it can
+    mention nobody.
+    """
     ci_links = "\n".join(
         f"- `{j.job}`: [CI link]({j.url})" for j in failure.jobs
     )
@@ -231,9 +249,24 @@ def _build_body(failure: UniqueFailure, marker: str, *, occurrences: int) -> str
         "",
         f"**Environments:** {env_list}",
         "",
+        *_possible_fix_lines(possible_fixes),
         "---",
         "*Auto-created by Test Failure Detector*",
     ])
+
+
+def _possible_fix_lines(possible_fixes: tuple[tuple[str, str], ...]) -> list[str]:
+    if not possible_fixes:
+        return []
+    commits = [(sha, subject.replace("`", "'")) for sha, subject in possible_fixes]
+    return [
+        "**Possible fix**",
+        "",
+        "Merged after the commit this run tested. If it fixes this test, the issue can be closed:",
+        "",
+        *(f"- {sha} `{subject}`" for sha, subject in commits),
+        "",
+    ]
 
 
 def _build_comment(
