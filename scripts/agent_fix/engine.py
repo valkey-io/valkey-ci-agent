@@ -1189,6 +1189,11 @@ _CRASHED_WITHOUT_PRODUCT_CHANGE = (
     "says nothing about a test: the tree may simply not start without the change. A test of the fix has to run "
     "there and fail on its own result, every run."
 )
+_OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE = (
+    "Your patch changes {paths}. Without that change, `{first}` gave no result for the tests, so `{command}` ran in "
+    "its place, and with the change `{command}` does not pass: no one command fails without the change and passes "
+    "with it. A test of the fix has to do both."
+)
 _NOTHING_INSTEAD = (
     "You chose `withdraw` but `instead` does not say what should happen in this pull request's place. Name it: "
     "the merged change to backport and the branch that needs it, say. If nothing should, choose `refuse`."
@@ -1399,9 +1404,9 @@ def _verify_product_change(
     passes most runs with no fix, so its loops cannot show that a change to
     the product is the fix. A test that reaches the defect on purpose can.
     The tests the patch adds or changes, and the failing ones of ``plan``,
-    are run once with the whole patch, where they have to pass, and then
-    with its product change taken out, where one of them has to fail every
-    run, as a labelled issue's test has to before its change
+    are run once with the whole patch, where they have to pass, and then, by
+    the command that passed, with its product change taken out, where one of
+    them has to fail every run, as a labelled issue's test has to before its change
     (:mod:`scripts.agent_fix.change`), and by its own result: a run that
     crashed before any test gave one shows nothing. A failing test that
     fails every run is that test already, and the report says which it was.
@@ -1423,16 +1428,28 @@ def _verify_product_change(
     own = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job) if tests else None
     if own is None:
         return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes")
-    failed = _verify_with_plan(replace(own, single_run=True), repo_dir, run_test, deadline, [])
+    reached: list[VerifyPlan] = []
+    failed = _verify_with_plan(replace(own, single_run=True), repo_dir, run_test, deadline, [], passed=reached)
     if failed:
         return f"The tests your patch adds or changes have to pass with it. {failed}"
+    # From the command that passed with the change: one before it (the test alone, where only its
+    # whole file passed) can fail without the change for want of what the tests it skips set up.
+    start = to_the_end(reached[0], repo_dir)
     with _taken_out(repo_dir, build_approved_patch(repo_dir, product, strict=True)):
         # To the end, not to the first failure: which test fails every run is what is asked. The
         # rule that picks the command is the one that counts its runs (:func:`_failed_on`).
         own, runs = _runs_before(
-            to_the_end(own, repo_dir), repo_dir, run_test, deadline, shows=lambda plan, run: _failed_on(plan.tests, run),
+            start, repo_dir, run_test, deadline, shows=lambda plan, run: _failed_on(plan.tests, run),
         )
     command, first = own.quoted(1), runs[0]
+    if own is not start:
+        # Without the change, that command gave no result for the tests, and a later one ran in its
+        # place: the same command has to pass with the change too.
+        with_change = _run(run_test, repo_dir, own.command(1), deadline)
+        if not (with_change.passed and own.ran(with_change)):
+            return _OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE.format(
+                paths=paths, first=start.quoted(1), command=command,
+            ) + f"\n\nIts output with the change:\n{with_change.output}"
     failing = [
         test for test in own.tests if len(runs) == EVIDENCE_RUNS and all(_failed_on((test,), run) for run in runs)
     ]
@@ -1651,6 +1668,7 @@ def _verify_with_plan(
     min_loops: int = 1,
     patch: str = "",
     unfixed: dict[str, TestRun] | None = None,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -1661,7 +1679,8 @@ def _verify_with_plan(
     whose first run does not pass is followed by its fallbacks, the test's own
     block and then its whole file. The plan that passed once is then looped,
     as many times as fit, and has to pass every loop. With ``unfixed``, those
-    loops are then run without ``patch``, the change in the tree.
+    loops are then run without ``patch``, the change in the tree. With
+    ``passed``, the plan that passed is added to it.
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
@@ -1690,6 +1709,8 @@ def _verify_with_plan(
         checks.append(f"One loop takes {first.seconds:.0f}s, so {loops} loop(s) ran, not {current.loops}.")
     if unfixed is not None:
         checks.append(_without_fix(patch, repo_dir, current, loops, first.seconds, run_test, deadline, unfixed))
+    if passed is not None:
+        passed.append(current)
     return ""
 
 

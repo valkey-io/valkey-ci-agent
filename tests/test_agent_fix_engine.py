@@ -669,6 +669,7 @@ def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_re
     assert f"Earlier round: A reviewer rejected the diagnosis: {_UNNEEDED}" in candidate.verification
 
 
+
 def test_rounds_that_end_on_a_rejected_diagnosis_say_the_cause_was_not_established(tmp_path, monkeypatch):
     agent = _value_agent("right", "right", "right")
     candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
@@ -1195,6 +1196,60 @@ def test_a_filtered_command_that_crashed_before_any_test_ran_falls_back_to_the_t
     assert checks == [
         "The failing test, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
     ]
+
+
+def test_a_test_that_passes_only_in_its_whole_file_is_run_there_without_the_product_change_too(tmp_path, monkeypatch):
+    """Alone it fails for want of an earlier test's setup, with the change or without: that is no test of the change."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    seen, checks = [], []
+
+    def run(repo_dir, command, _timeout):
+        if command == "make":
+            return TestRun(True, "")
+        name = command.split(" && ")[-1].split()[0]
+        seen.append(((Path(repo_dir) / "value.txt").read_text().strip(), name))
+        if name == "whole":
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        return TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, checks, None,
+    )
+
+    assert seen == [("right", "only"), ("right", "isolated"), ("right", "whole"), ("before", "whole")]
+    assert checks == []
+    assert feedback.startswith(
+        "Your patch changes `value.txt`, and nothing shows that change is the fix: without it, `make && whole` passes."
+    )
+
+
+def test_a_command_that_ran_the_tests_only_without_the_product_change_has_to_pass_with_it(tmp_path, monkeypatch):
+    """Without the change the filtered command crashed before any result, and the whole file failed: with the change, so does it."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+    checks = []
+
+    def run(repo_dir, command, _timeout):
+        name = command.split(" && ")[-1].split()[0]
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        if name == "whole":
+            return TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else crashed
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, checks, None,
+    )
+
+    assert checks == []
+    assert feedback.startswith(
+        "Your patch changes `value.txt`. Without that change, `make && only` gave no result for the tests, so "
+        "`make && whole` ran in its place, and with the change `make && whole` does not pass"
+    )
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
 
 
 def test_a_run_that_passed_counts_for_nothing_whatever_its_output_holds(tmp_path):
