@@ -36,6 +36,11 @@ DETAIL_REVERTED_ON_SWEEP_BRANCH = "reverted on backport branch"
 # table). Such candidates are skipped before any cherry-pick is attempted.
 DETAIL_ALREADY_ON_TARGET = "already on release branch"
 
+# Detail string used when the tests a candidate changes pass on the branch
+# without the rest of its change. The branch shows no fault for it to fix, so
+# it is skipped, and reporting does not treat it as on the branch.
+DETAIL_TESTS_PASS_WITHOUT_CHANGE = "tests pass without the change"
+
 @dataclass
 class BranchSweepResult:
     target_branch: str

@@ -292,6 +292,69 @@ def validate_branch_with_optional_repair(
         remove_validation_log_path(log_path)
 
 
+def passes_without_source_change(
+    repo_dir: str,
+    base_ref: str,
+    test_commands: list[str],
+    validation_rules: list[Any],
+    *,
+    validation_profile: str = "",
+    test_path_patterns: tuple[str, ...] | list[str] | None = None,
+    run_git: RunGit = run_git_default,
+) -> bool:
+    """Whether the tests a candidate changes pass on the branch without the rest of its change.
+
+    A fix can be picked onto a branch that never had the fault. Its own tests
+    say so: every file it changes outside the tests' directories goes back to
+    ``base_ref``, and the commands those tests select run once more. A pass
+    means the branch shows no fault for the fix to remove. Files beside the
+    tests stay, since a list of tests or a generated header there decides
+    whether the changed test runs at all.
+
+    Nothing is run, and nothing concluded, when no command is selected by the
+    tests alone, because the base commands passing says nothing about one
+    test, or when the candidate adds a test file, which a branch may run only
+    once a file outside the tests names it. The worktree is put back to the
+    candidate before returning.
+    """
+    status = git_output(repo_dir, "diff", "--no-renames", "--name-status", "-z", base_ref, "HEAD").split("\0")
+    changed = dict(zip(status[1::2], status[::2]))
+    tests = tuple(
+        path for path in changed if is_test_path(path, test_path_patterns) and Path(repo_dir, path).is_file()
+    )
+    test_dirs = {Path(path).parent for path in tests}
+    source = tuple(
+        path for path in changed
+        if not is_test_path(path, test_path_patterns) and Path(path).parent not in test_dirs
+    )
+    if not tests or not source or any(changed[path] == "A" for path in tests):
+        return False
+
+    def select(paths: tuple[str, ...]) -> list[str]:
+        return select_validation_commands(
+            test_commands, validation_rules, paths,
+            validation_profile=validation_profile, repo_dir=repo_dir, base_ref=base_ref,
+        )
+
+    commands = select(tests)
+    if not set(commands) - set(select(())):
+        return False
+    logger.info(
+        "Running %d changed test file(s) without the %d other file(s) the candidate changes",
+        len(tests), len(source),
+    )
+    try:
+        added = [path for path in source if changed[path] == "A"]
+        if added:
+            run_git(repo_dir, "rm", "-q", "-f", "--", *added)
+        if len(added) < len(source):
+            run_git(repo_dir, "checkout", base_ref, "--", *(path for path in source if changed[path] != "A"))
+        ok, _output = run_test_commands(repo_dir, commands)
+    finally:
+        run_git(repo_dir, "reset", "--hard", "HEAD")
+    return ok
+
+
 def repair_validation_failure_with_claude(
     repo_dir: str,
     target_branch: str,

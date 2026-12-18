@@ -16,6 +16,7 @@ from scripts.backport.models import (
 from scripts.backport.sweep_models import (
     DETAIL_ALREADY_ON_SWEEP_BRANCH,
     DETAIL_REVERTED_ON_SWEEP_BRANCH,
+    DETAIL_TESTS_PASS_WITHOUT_CHANGE,
     BranchSweepResult,
 )
 from scripts.common.identity import SIGN_BEFORE_MERGE
@@ -113,7 +114,8 @@ def build_pr_body(
             resolved.add(r.source_pr_number)
             if (
                 r.outcome == "skipped-existing"
-                and r.detail in {DETAIL_EMPTY_ON_TARGET, DETAIL_REVERTED_ON_SWEEP_BRANCH}
+                and r.detail
+                in {DETAIL_EMPTY_ON_TARGET, DETAIL_REVERTED_ON_SWEEP_BRANCH, DETAIL_TESTS_PASS_WITHOUT_CHANGE}
                 and r.source_pr_number not in {a.source_pr_number for a in applied}
             ):
                 skipped_empty.append(r)
@@ -146,8 +148,9 @@ def build_pr_body(
                 "## Skipped",
                 "",
                 "These candidates were evaluated but contribute no change to this "
-                "branch, e.g. the fix targets code that does not exist here, or it was "
-                "reverted on this branch. No backport commit was created for them.",
+                "branch, e.g. the fix targets code that does not exist here, its own "
+                "tests pass here without it, or it was reverted on this branch. No "
+                "backport commit was created for them.",
                 "",
                 "| Source PR | Title | Reason |",
                 "|---|---|---|",

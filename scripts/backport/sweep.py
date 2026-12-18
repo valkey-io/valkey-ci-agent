@@ -24,9 +24,11 @@ from github.GithubException import GithubException
 from scripts.agent_fix.agent import fix_still_needed
 from scripts.backport import ci_sweep
 from scripts.backport.candidate_apply import apply_candidate
+from scripts.backport.eligibility_evidence import missing_prerequisites
 from scripts.backport.git_commands import head_sha
 from scripts.backport.git_commands import run_git as _run_git
 from scripts.backport.mark_done import prs_present_in_history
+from scripts.backport.missing_test_adaptation import is_test_path
 from scripts.backport.models import CandidateOutcome, ResolutionResult
 from scripts.backport.source_plan import SourceChangeError, SourceChangePlan, prepare_source_change
 from scripts.backport.sweep_git import (
@@ -46,6 +48,7 @@ from scripts.backport.sweep_models import (
     DETAIL_EMPTY_ON_TARGET,
     DETAIL_RESOLVED_BY_AI,
     DETAIL_REVERTED_ON_SWEEP_BRANCH,
+    DETAIL_TESTS_PASS_WITHOUT_CHANGE,
     BranchSweepResult,
     CandidateResult,
     PreparedBranchSweep,
@@ -58,6 +61,7 @@ from scripts.backport.sweep_reporting import (
     validation_failure_detail,
 )
 from scripts.backport.sweep_validation import (
+    passes_without_source_change,
     run_test_commands,
     validate_branch_with_optional_repair,
 )
@@ -101,6 +105,29 @@ def _reverted_on_branch(item: CandidateResult, backport_branch: str) -> Candidat
         "the next sweep after a squash merge of this one picks it again; a merge commit marks it done instead."
     )
     return item
+
+
+def _note_prerequisites(
+    item: CandidateResult,
+    repo_dir: str,
+    sha: str,
+    test_path_patterns: tuple[str, ...] | list[str] | None,
+    on_board: set[int],
+) -> None:
+    """Add to ``item``'s detail the merged upstream changes its pick leans on that the branch lacks; never fails the sweep.
+
+    For a pick that did not apply as it was merged, so that its reviewer
+    reads which change to backport first, not only that it was adapted.
+    """
+    try:
+        notes = missing_prerequisites(
+            repo_dir, sha, lambda path: is_test_path(path, test_path_patterns),
+            applied=item.outcome == "applied", on_board=on_board,
+        )
+    except Exception as exc:  # noqa: BLE001 - the pick stands without the note
+        logger.warning("Could not look for the upstream changes PR #%d leans on: %s", item.source_pr_number, exc)
+        return
+    item.detail = "; ".join(part for part in (item.detail, *notes) if part)
 
 
 def _log_existing_sweep_pr(
@@ -552,6 +579,7 @@ def _prepare_branch(
 
         logger.info("Already on %s: %s", backport_branch,
                     ", ".join(f"#{n}" for n in sorted(already_applied, key=int)) or "nothing yet")
+        on_board = {candidate.source_pr_number for candidate in candidates}
         applied_count = 0
         for index, candidate in enumerate(candidates):
             if max_applied > 0 and applied_count >= max_applied:
@@ -646,7 +674,10 @@ def _prepare_branch(
                     f"candidate #{candidate.source_pr_number} could not "
                     "restore the worktree; aborting this branch"
                 )
+            source_sha = source_plans[candidate.source_pr_number].commits[0]
             if candidate_result.outcome != "applied":
+                if candidate_result.outcome == "skipped-conflict":
+                    _note_prerequisites(candidate_result, tmpdir, source_sha, test_path_patterns, on_board)
                 logger.log(
                     logging.ERROR if candidate_result.outcome == "error" else logging.WARNING,
                     "BACKPORT NOT APPLIED: PR #%d | %s | %s%s",
@@ -678,6 +709,7 @@ def _prepare_branch(
                 candidate_result.outcome = "skipped-validation-failed"
                 candidate_result.detail = validation_failure_detail(output)
                 _run_git(tmpdir, "reset", "--hard", pre_candidate_head)
+                _note_prerequisites(candidate_result, tmpdir, source_sha, test_path_patterns, on_board)
                 logger.warning(
                     "BACKPORT REJECTED: PR #%d | %s | target=%s | "
                     "validation failed; removed candidate and continuing | %s",
@@ -727,6 +759,37 @@ def _prepare_branch(
                         )
                         if part
                     )
+
+            # A clean cherry-pick is kept as it is. One that needed adapting
+            # may fix a fault this branch never had, and its own tests say so.
+            if candidate_result.conflicting_files or candidate_result.resolved_by_ai:
+                if passes_without_source_change(
+                    tmpdir,
+                    pre_candidate_head,
+                    test_commands,
+                    validation_rules or [],
+                    validation_profile=validation_profile,
+                    test_path_patterns=test_path_patterns,
+                    run_git=_run_git,
+                ):
+                    _run_git(tmpdir, "reset", "--hard", pre_candidate_head)
+                    candidate_result.outcome = "skipped-existing"
+                    candidate_result.detail = DETAIL_TESTS_PASS_WITHOUT_CHANGE
+                    candidate_result.skip_reason = (
+                        "Its tests pass on this branch without its source change, so "
+                        "the branch does not show the fault it fixes. To take it "
+                        "anyway, cherry-pick it onto this branch by hand."
+                    )
+                    candidate_result.resolved_commit_sha = None
+                    logger.warning(
+                        "BACKPORT NOT APPLIED: PR #%d | %s | its tests pass on %s "
+                        "without its source change; removed candidate and continuing",
+                        candidate.source_pr_number,
+                        compact_log_value(candidate.source_pr_title),
+                        target_branch,
+                    )
+                    continue
+                _note_prerequisites(candidate_result, tmpdir, source_sha, test_path_patterns, on_board)
             logger.info(
                 "BACKPORT ACCEPTED: PR #%d | %s | target=%s",
                 candidate.source_pr_number,
@@ -1256,9 +1319,11 @@ _OUTCOME_WORDS = {
 
 
 def _outcome_word(item: CandidateResult) -> str:
-    """The summary's word for ``item``: a reverted change is not "already on the branch"."""
+    """The summary's word for ``item``: a change reverted or left out is not "already on the branch"."""
     if item.outcome == "skipped-existing" and item.detail == DETAIL_REVERTED_ON_SWEEP_BRANCH:
         return "reverted on the branch"
+    if item.outcome == "skipped-existing" and item.detail == DETAIL_TESTS_PASS_WITHOUT_CHANGE:
+        return "whose tests pass without it"
     return _OUTCOME_WORDS.get(item.outcome, item.outcome)
 
 

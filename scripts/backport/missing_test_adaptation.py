@@ -94,10 +94,57 @@ def build_missing_test_context(
                 tofile=f"b/{path}",
             )
         )
-        return "Changed upstream test hunk:\n" + (
-            diff or "(no textual diff)"
+        # The hunk first, then the file it is from: the tests it changes lean
+        # on fixtures and includes that the hunk alone does not show.
+        return (
+            "Changed upstream test hunk:\n" + (diff or "(no textual diff)")
+            + "\n\nThe whole upstream file after the change:\n" + source_content
         )
     return "Full upstream test content for a new missing test file:\n" + source_content
+
+
+def found_by_pattern(
+    repo_dir: str,
+    path: str,
+    *,
+    test_path_patterns: tuple[str, ...] | list[str] | None = None,
+    run_process: RunProcess = subprocess.run,
+) -> bool:
+    """Whether the branch would run a new test file at ``path`` with no list naming it.
+
+    The test files already beside it, of the same suffix, show how the branch
+    finds its tests. A build that lists them has a tracked file naming most of
+    them; one that takes them by pattern has none. A new file where tests are
+    listed would not run, and would look like a pass. With no test file
+    beside it, nothing shows the branch runs tests from there.
+    """
+    beside = {
+        existing
+        for existing in list_existing_test_paths(
+            repo_dir, limit=None, test_path_patterns=test_path_patterns, run_process=run_process,
+        )
+        if existing != path
+        and Path(existing).parent == Path(path).parent
+        and Path(existing).suffix == Path(path).suffix
+    }
+    if not beside:
+        return False
+    names = {Path(existing).stem for existing in beside}
+    result = run_process(
+        ["git", "grep", "-I", "-w", "-F", "-o", *(arg for name in sorted(names) for arg in ("-e", name)), "--"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if result.returncode not in (0, 1):
+        return False
+    named_in: dict[str, set[str]] = {}
+    for line in result.stdout.splitlines():
+        holder, _, name = line.rpartition(":")
+        if holder not in beside:
+            named_in.setdefault(holder, set()).add(name)
+    return all(2 * len(found) <= len(names) for found in named_in.values())
 
 
 def adapt_target_missing_tests_with_claude(
@@ -113,6 +160,14 @@ def adapt_target_missing_tests_with_claude(
     run_agent_func: RunAgent = run_agent,
 ) -> MissingTestAdaptationResult:
     excluded = set(excluded_test_paths) | set(missing_test_sources)
+    # A missing file the caller has not ruled out is written at its own path
+    # where the branch would run it: the next pick of that file then applies.
+    upstream_paths = {
+        path
+        for path in set(missing_test_sources) - set(excluded_test_paths)
+        if is_test_path(path, test_path_patterns)
+        and found_by_pattern(repo_dir, path, test_path_patterns=test_path_patterns, run_process=run_process)
+    }
     existing_test_paths = set(
         list_existing_test_paths(
             repo_dir,
@@ -133,6 +188,7 @@ def adapt_target_missing_tests_with_claude(
                 language=language,
                 test_path_patterns=test_path_patterns,
                 excluded_test_paths=excluded,
+                upstream_paths=upstream_paths,
                 run_process=run_process,
                 # Beside the sandbox, not in it: nothing there is part of the adaptation.
                 context_dir=Path(temp_dir, "upstream"),
@@ -211,6 +267,7 @@ def adapt_target_missing_tests_with_claude(
                 changed_paths,
                 sandbox_before=sandbox_before,
                 existing_test_paths=existing_test_paths,
+                upstream_paths=upstream_paths,
                 test_path_patterns=test_path_patterns,
             )
             if invalid_paths:
@@ -225,7 +282,7 @@ def adapt_target_missing_tests_with_claude(
             unsafe_destination_paths = [
                 path
                 for path in changed_paths
-                if safe_regular_file(Path(repo_dir), path) is None
+                if safe_regular_file(Path(repo_dir), path, missing_ok=path in upstream_paths) is None
             ]
             if unsafe_destination_paths:
                 return MissingTestAdaptationResult(
@@ -251,7 +308,7 @@ def adapt_target_missing_tests_with_claude(
             try:
                 for path in changed_paths:
                     source = safe_regular_file(sandbox_dir, path)
-                    destination = safe_regular_file(Path(repo_dir), path)
+                    destination = safe_regular_file(Path(repo_dir), path, missing_ok=path in upstream_paths)
                     if source is None or destination is None:
                         raise RuntimeError(f"unsafe test adaptation path: {path}")
                     destination.write_bytes(source.read_bytes())
@@ -309,10 +366,42 @@ def build_test_adaptation_prompt(
     language: str,
     test_path_patterns: tuple[str, ...] | list[str] | None = None,
     excluded_test_paths: Iterable[str] = (),
+    upstream_paths: Iterable[str] = (),
     run_process: RunProcess = subprocess.run,
     context_dir: Path | None = None,
 ) -> str:
     excluded = set(excluded_test_paths)
+    creatable = sorted(upstream_paths)
+    if creatable:
+        # Where the branch runs any test file it finds, the tests stay in a
+        # file of the upstream name: in another file, the next backport of
+        # the upstream file would not apply.
+        at_upstream_path = (
+            "This branch runs every test file it finds in the directory of each "
+            "path below. Put the coverage for each in a new file at its upstream "
+            "path, unless the tests the PR changes already live in another file "
+            "of this branch:\n"
+            + "\n".join(f"- {path}" for path in creatable)
+            + "\nGive the new file only the tests this PR adds or changes and what "
+            "they need from the upstream file, adapted to this branch.\n\n"
+        )
+        files_rule = (
+            "- Edit existing test files or create the path(s) listed above only. "
+            "Do not edit source, build, workflow, or metadata files.\n"
+            "- Do not create any other new file.\n"
+        )
+        recreate_rule = "" if set(creatable) >= set(missing_test_sources) else (
+            "- Do not recreate any other missing upstream file path.\n"
+        )
+    else:
+        at_upstream_path = ""
+        files_rule = (
+            "- Edit existing test files only. Do not edit source, build, workflow, "
+            "or metadata files.\n"
+            "- Prefer modifying an existing test file that matches the target "
+            "branch's conventions. Do not create new files.\n"
+        )
+        recreate_rule = "- Do not recreate the missing upstream file path.\n"
     source_sections = "\n\n".join(
         f"### Missing upstream test or harness file: {path}\n"
         f"```\n{_shown(content, index, path, context_dir)}\n```"
@@ -340,16 +429,14 @@ def build_test_adaptation_prompt(
         f"Missing upstream test and harness context:\n{source_sections}\n\n"
         f"Existing test files on the target branch include:\n"
         f"{existing_tests or '- (none found)'}\n\n"
+        f"{at_upstream_path}"
         f"CRITICAL constraints:\n"
-        f"- Edit existing test files only. Do not edit source, build, workflow, "
-        f"or metadata files.\n"
-        f"- Prefer modifying an existing test file that matches the target "
-        f"branch's conventions. Do not create new files.\n"
+        f"{files_rule}"
         f"- Preserve the source PR's test intent only. Do not add unrelated "
         f"coverage or new product behavior.\n"
         f"- Before using a helper, command, macro, fixture, or test harness, "
         f"verify it exists on this target branch.\n"
-        f"- Do not recreate the missing upstream file path.\n"
+        f"{recreate_rule}"
         f"- Do not run `git add`, `git commit`, or any network command.\n"
         f"- If equivalent branch-native coverage is not practical, make no file "
         f"changes and explain that in your final result.\n\n"
@@ -440,8 +527,12 @@ def _ignore_git_and_symlinks(directory: str, names: list[str]) -> set[str]:
     return ignored
 
 
-def safe_regular_file(root: Path, relative_path: str) -> Path | None:
-    """Return a non-symlink regular file contained by *root*, or ``None``."""
+def safe_regular_file(root: Path, relative_path: str, *, missing_ok: bool = False) -> Path | None:
+    """Return a non-symlink regular file contained by *root*, or ``None``.
+
+    With ``missing_ok``, also a path nothing is at yet, in a directory that
+    is contained the same way.
+    """
     normalized = Path(*relative_path.replace("\\", "/").split("/"))
     if normalized.is_absolute() or ".." in normalized.parts:
         return None
@@ -451,11 +542,14 @@ def safe_regular_file(root: Path, relative_path: str) -> Path | None:
         current = current / part
         if current.is_symlink():
             return None
+    missing = missing_ok and not candidate.exists()
     try:
-        resolved = candidate.resolve(strict=True)
+        resolved = (candidate.parent if missing else candidate).resolve(strict=True)
         resolved.relative_to(root.resolve(strict=True))
     except (OSError, ValueError):
         return None
+    if missing:
+        return candidate if candidate.parent.is_dir() else None
     return candidate if candidate.is_file() else None
 
 
@@ -537,12 +631,14 @@ def invalid_sandbox_test_paths(
     *,
     sandbox_before: dict[str, FileSnapshot],
     existing_test_paths: set[str],
+    upstream_paths: Iterable[str] = (),
     test_path_patterns: tuple[str, ...] | list[str] | None = None,
 ) -> list[str]:
+    """The changed paths that are neither an existing test file nor one of ``upstream_paths``, newly written."""
     invalid_paths = []
     for path in changed_paths:
         file_path = Path(sandbox_dir, path)
-        if (
+        if path not in upstream_paths and (
             path not in sandbox_before
             or path not in existing_test_paths
             or not is_test_path(path, test_path_patterns)

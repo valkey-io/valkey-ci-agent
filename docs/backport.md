@@ -118,6 +118,56 @@ checks that running it a second time gives the same result, and folds the
 output into the backport commit. If a generator changes any file it isn't
 declared to change, the backport is stopped.
 
+## When a backport does not apply as it was merged
+
+A cherry-pick that applies cleanly is built, tested and kept, and nothing
+more is asked of it. One that needed a conflict resolved, its tests adapted
+or a repair is asked two more things, because that is where a release branch
+is given a fix it did not need, or a test rewritten for it.
+
+First, does the branch have the fault? When the backport changes tests the
+branch already runs, the agent takes the rest of the change out again and
+runs those tests once more. Files beside the tests stay, such as a list of
+them or a generated header, since they decide whether the test runs at all.
+If the tests pass without the fix, the branch shows no fault for it to
+remove: the backport is left out and listed under "Skipped" with that
+reason. Nothing is remembered, so the next sweep asks again, and a
+maintainer who wants it anyway cherry-picks it onto the sweep branch by
+hand. The answer is only as good as the test. A test that mostly passes
+without the fix, or that fails only on another platform, gets a needed fix
+left out, which is one reason a clean cherry-pick is never asked. The tests
+are run only when some validation command is theirs alone: one tied to their
+paths in `repos.yml`, or one the `valkey-core` profile adds for a changed
+test. A repository with a single build command for everything has none, and
+its backports are not asked. A backport that adds a test file is not asked
+either, since the branch may not run a new file.
+
+Second, what would have let it apply? The agent reads that from history,
+without Claude, and adds it to the backport's line in the PR description:
+
+- a file the backport changes that the branch lacks, and the pull request
+  that added it upstream;
+- the names its tests use that upstream had before it and the branch has
+  nowhere, such as a test helper, and the pull request that brought each.
+  That is the change to backport first to take the tests as they are;
+- a test file it adds that upstream changed again later, when that later
+  change is not waiting on the board.
+
+A backport that could not be applied gets the first and the last of these in
+its "Needs attention" line. The sweep never picks what it names: a backport
+is known by its pull request and its card, so a maintainer adds the named one
+to the board if it belongs on the branch.
+
+A backport can also change a test file the branch does not have. Claude then
+ports the tests it changes. Where the branch runs every test file it finds
+in that directory, they go into a new file at the upstream path, with only
+those tests, so that the next backport of that file applies. The agent takes
+a directory's tests to be found by pattern when no tracked file names most
+of the test files already there. A branch that lists its tests, in a
+makefile or a generated header, would not run a new file, so there the tests
+go into an existing one, as they do when validation finds the branch cannot
+run the new file after all.
+
 ## When a backport fails its checks
 
 A repository can opt in to two kinds of help with
@@ -411,9 +461,10 @@ The sweep starts in `scripts/backport/sweep.py`, which reads the registry and
 works through each branch. For each PR, `source_plan.py` works out which
 commits to pick, `candidate_apply.py` applies them and calls Claude on
 conflicts, the `sweep_validation.py` module runs the checks along with the
-repair and test-adaptation passes, and `pr_creator.py` opens or updates the
-pull request. The remaining `sweep_*.py` modules handle git, the GitHub API
-and the PR description.
+repair and test-adaptation passes and the run without the fix, and
+`pr_creator.py` opens or updates the pull request. The remaining `sweep_*.py`
+modules handle git, the GitHub API and the PR description. What a backport
+leans on upstream is read in `eligibility_evidence.py`.
 
 The other workflows each have their own entry point: `poller.py` for the
 hourly poll, `mark_done.py` for the boards, `ci_followup.py` for the CI

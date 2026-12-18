@@ -47,6 +47,7 @@ from scripts.backport.sweep_models import (
     DETAIL_EMPTY_ON_TARGET,
     DETAIL_RESOLVED_BY_AI,
     DETAIL_REVERTED_ON_SWEEP_BRANCH,
+    DETAIL_TESTS_PASS_WITHOUT_CHANGE,
 )
 from scripts.backport.sweep_prs import upsert_pr
 from scripts.backport.sweep_reporting import (
@@ -2140,12 +2141,16 @@ def _green_only_process_branch(
     head_shas=None,
     changes_since=None,
     plan_error_for=None,
+    without_source=None,
+    prerequisites=None,
 ):
     """Run _process_branch with the common green-only mocks wired up.
 
     Tests supply how each candidate applies (apply_fn) and how the branch
     validates after each kept cherry-pick (validate_fn). Returns
-    (result, pushed, upserts, reset_count, reset_refs).
+    (result, pushed, upserts, reset_count, reset_refs). Unless a test says
+    otherwise (without_source, prerequisites), an adapted pick's tests fail
+    without it and it leans on nothing the branch lacks.
     """
     _mock_phase_boundary(monkeypatch)
     if plan_error_for:
@@ -2176,6 +2181,8 @@ def _green_only_process_branch(
     monkeypatch.setattr(backport_sweep, "run_test_commands", lambda *_a, **_k: (True, ""))
     monkeypatch.setattr(backport_sweep, "apply_candidate", apply_fn)
     monkeypatch.setattr(backport_sweep, "validate_branch_with_optional_repair", validate_fn)
+    monkeypatch.setattr(backport_sweep, "passes_without_source_change", without_source or (lambda *_a, **_k: False))
+    monkeypatch.setattr(backport_sweep, "missing_prerequisites", prerequisites or (lambda *_a, **_k: []))
     if head_shas is None:
         monkeypatch.setattr(
             backport_sweep,
@@ -2471,6 +2478,126 @@ def test_process_branch_drops_candidate_whose_repair_reverts_it(monkeypatch):
     assert attempted == [10, 11]
     assert kept.outcome == "applied"
     assert pushed and len(upserts) == 1
+
+
+def _adapted(_repo_dir, candidate, *_args, **_kwargs):
+    """A pick Claude resolved a conflict in: it did not apply as it was merged."""
+    return CandidateResult(
+        candidate.source_pr_number, candidate.source_pr_title, "applied", DETAIL_RESOLVED_BY_AI, resolved_by_ai=True,
+    )
+
+
+def test_process_branch_leaves_out_an_adapted_pick_whose_tests_pass_without_its_source_change(monkeypatch):
+    """Valkey's pull request 5864: a fix was resolved onto 8.0 although its new test passed on unpatched 8.0."""
+    asked: list[tuple[str, list[str]]] = []
+
+    def without_source(_repo_dir, base_ref, test_commands, _validation_rules, **_kwargs):
+        asked.append((base_ref, test_commands))
+        # The first pick's tests pass without it. The second's fail: the branch has that fault.
+        return len(asked) == 1
+
+    result, pushed, upserts, resets, reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(5803), _candidate(4792)],
+        apply_fn=_adapted,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, "ok"),
+        max_applied=2,
+        without_source=without_source,
+    )
+
+    left_out, kept = result.results
+    assert asked == [("pre-candidate-head", ["make"]), ("pre-candidate-head", ["make"])]
+    assert left_out.outcome == "skipped-existing"
+    assert left_out.detail == DETAIL_TESTS_PASS_WITHOUT_CHANGE
+    assert left_out.skip_reason.startswith("Its tests pass on this branch without its source change")
+    assert left_out.resolved_commit_sha is None
+    assert resets == 1 and reset_refs == ["pre-candidate-head"]
+    assert kept.outcome == "applied"
+    assert pushed and len(upserts) == 1
+    # It is listed where the sweep lists what it skipped, with the reason.
+    skipped = build_pr_body(result).split("## Skipped", 1)[1]
+    assert "| #5803 |" in skipped and "Its tests pass on this branch without its source change" in skipped
+    assert "#4792" not in skipped
+
+
+def test_process_branch_asks_a_pick_repaired_in_validation_but_never_a_clean_one(monkeypatch):
+    """A clean cherry-pick stays as cheap as it was: only a pick that needed adapting is run without its change."""
+    repaired = ResolutionResult(
+        path="tests/unit/protocol.tcl", resolved_content="adapted\n",
+        resolution_summary="validation failure repaired by Claude Code", reviewer_diff="repair diff",
+    )
+    outcomes = iter([ValidationOutcome(True, "ok"), ValidationOutcome(True, "ok", resolutions=(repaired,))])
+    asked: list[str] = []
+
+    result, _pushed, _upserts, resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(10), _candidate(11)],
+        apply_fn=_applied,
+        validate_fn=lambda *_a, **_k: next(outcomes),
+        max_applied=2,
+        without_source=lambda _repo_dir, base_ref, *_a, **_k: asked.append(base_ref) or False,
+    )
+
+    assert asked == ["pre-candidate-head"]
+    assert [item.outcome for item in result.results] == ["applied", "applied"]
+    assert resets == 0
+
+
+def test_process_branch_names_the_upstream_changes_a_pick_that_did_not_apply_leans_on(monkeypatch):
+    """Valkey's pull request 5866: three tests were rewritten by hand for want of a helper one merged change adds."""
+    note = "to take its tests as they are, backport first: #4871 (brings test_defer)"
+    looked: list[tuple[str, bool, list[int]]] = []
+
+    def prerequisites(_repo_dir, sha, is_test, *, applied, on_board):
+        assert is_test("tests/unit/type/list.tcl") and not is_test("src/server.c")
+        looked.append((sha, applied, sorted(on_board)))
+        return [note]
+
+    def apply_fn(repo_dir, candidate, *args, **kwargs):
+        if candidate.source_pr_number == 2:
+            return _adapted(repo_dir, candidate)
+        if candidate.source_pr_number == 3:
+            return CandidateResult(3, "PR 3", "skipped-conflict", "target branch lacks conflicted file(s): src/new.c")
+        return _applied(repo_dir, candidate)
+
+    # The clean pick and the adapted one pass validation; the last pick fails it.
+    outcomes = iter([ValidationOutcome(True, "ok"), ValidationOutcome(True, "ok"), ValidationOutcome(False, "boom")])
+
+    result, _pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(1), _candidate(2), _candidate(3), _candidate(4)],
+        apply_fn=apply_fn,
+        validate_fn=lambda *_a, **_k: next(outcomes),
+        max_applied=4,
+        prerequisites=prerequisites,
+    )
+
+    # Nothing is looked up for the pick that applied as it was merged.
+    assert looked == [("sha2", True, [1, 2, 3, 4]), ("sha3", False, [1, 2, 3, 4]), ("sha4", False, [1, 2, 3, 4])]
+    assert [item.detail for item in result.results] == [
+        "",
+        f"{DETAIL_RESOLVED_BY_AI}; {note}",
+        f"target branch lacks conflicted file(s): src/new.c; {note}",
+        f"boom; {note}",
+    ]
+
+
+def test_process_branch_keeps_a_pick_when_its_upstream_changes_cannot_be_looked_up(monkeypatch, caplog):
+    def prerequisites(*_args, **_kwargs):
+        raise subprocess.CalledProcessError(128, ["git", "log"])
+
+    result, pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(10)],
+        apply_fn=_adapted,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, "ok"),
+        prerequisites=prerequisites,
+    )
+
+    assert result.results[0].outcome == "applied"
+    assert result.results[0].detail == DETAIL_RESOLVED_BY_AI
+    assert pushed
+    assert any("Could not look for the upstream changes PR #10 leans on" in message for message in caplog.messages)
 
 
 def test_process_branch_does_not_publish_when_only_candidate_nets_to_nothing(monkeypatch):
@@ -4378,6 +4505,21 @@ def test_sweep_outcome_counts_reverted_changes_apart_from_those_on_the_branch():
     assert level == logging.INFO
     assert text == ("Backport sweep of 8.1: 4 candidate(s), 1 applied, 1 already on the branch, "
                     "2 reverted on the branch; PR https://example.test/pull/9")
+
+
+def test_sweep_outcome_counts_a_pick_whose_tests_pass_without_it_apart_from_those_on_the_branch():
+    result = BranchSweepResult(
+        target_branch="8.0", candidates_found=2,
+        pr_url="https://example.test/pull/9",
+        results=[
+            CandidateResult(1, "new", "applied"),
+            CandidateResult(2, "no fault here", "skipped-existing", DETAIL_TESTS_PASS_WITHOUT_CHANGE),
+        ],
+    )
+    level, text = backport_sweep.sweep_outcome(result)
+    assert level == logging.INFO
+    assert text == ("Backport sweep of 8.0: 2 candidate(s), 1 applied, 1 whose tests pass without it; "
+                    "PR https://example.test/pull/9")
 
 
 def test_the_sweep_pr_names_its_open_ci_sweep_pr_even_without_a_plan(monkeypatch, tmp_path):

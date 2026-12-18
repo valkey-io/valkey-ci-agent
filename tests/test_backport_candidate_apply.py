@@ -7,7 +7,9 @@ import os
 import shutil
 import subprocess
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,6 +17,7 @@ import pytest
 from scripts.ai.claude_code import assisted_by
 from scripts.backport import candidate_apply
 from scripts.backport.candidate_apply import apply_candidate
+from scripts.backport.missing_test_adaptation import adapt_target_missing_tests_with_claude
 from scripts.backport.models import (
     BackportCandidate,
     ResolutionResult,
@@ -668,6 +671,65 @@ def test_in_a_sweep_only_the_backport_a_session_resolved_names_a_model(tmp_path:
     assert clean == "clean change\n\nSigned-off-by: Test <test@example.com>\nBackport-Source-PR: 41"
     assert resolved == f"conflicting change\n\n{assisted_by()}\nBackport-Source-PR: 42"
     assert _git(repo, "log", "-2", "--format=%an").split() == ["Test", "Test"]
+
+
+def test_a_test_file_the_branch_lacks_is_kept_at_its_upstream_path_so_its_next_pick_applies(tmp_path: Path) -> None:
+    """Valkey's pull request 5866: a fix's event-loop tests went into the networking file on 9.1, which
+    builds every unit test file it finds, and the next backport of the event-loop file would not have applied."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _commit(repo, "src/ae.c", "int timers;\n", "base")
+    _commit(repo, "src/unit/Makefile", "SOURCES := $(wildcard *.cpp)\n", "build every unit test file")
+    _commit(repo, "src/unit/test_networking.cpp", "TEST_F(NetworkingTest, Writes) {}\n", "a unit test")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "source")
+    # Upstream, a feature the release branch does not take brings the test file, and two fixes change it.
+    _commit(repo, "src/unit/test_ae.cpp", "TEST_F(AeTest, CachesEarliest) {}\n", "Cache the earliest timer (#40)")
+    (repo / "src/ae.c").write_text("int timers = 1;\n", encoding="utf-8")
+    _git(repo, "add", "src/ae.c")
+    backwards = "TEST_F(AeTest, ClockJumpsBackwards) {}\n"
+    fix = _commit(repo, "src/unit/test_ae.cpp", "TEST_F(AeTest, CachesEarliest) {}\n" + backwards, "Fix timers (#42)")
+    later = _commit(
+        repo, "src/unit/test_ae.cpp", "TEST_F(AeTest, CachesEarliest) {}\n" + backwards + "TEST_F(AeTest, Wraps) {}\n",
+        "Fix timer wrap (#43)",
+    )
+    _git(repo, "checkout", "-q", "-b", "release", base)
+    prompts: list[str] = []
+
+    def agent(_profile, prompt, *, cwd):
+        prompts.append(prompt)
+        Path(cwd, "src/unit/test_ae.cpp").write_text(backwards, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout='{"type":"result","result":"adapted"}\n', stderr="")
+
+    def pick(number: int, sha: str):
+        return apply_candidate(
+            str(repo),
+            replace(_candidate(merge_commit_sha=None, commit_shas=[sha]), source_pr_number=number),
+            "example/repo",
+            dict(os.environ),
+            resolve_conflicts=lambda *_args, **_kwargs: pytest.fail("no conflict is left to resolve"),
+            adapt_missing_tests=partial(adapt_target_missing_tests_with_claude, run_agent_func=agent),
+            source_plan=SourceChangePlan(
+                strategy="single", commits=(sha,), merge_commit_sha=None, source_commits=(sha,),
+                aggregate_patch_id="patch",
+            ),
+        )
+
+    result = pick(42, fix)
+
+    assert result.outcome == "applied"
+    # Not dropped: the file is on the branch, with the fix's test and not the feature's.
+    assert result.detail == "ported target-missing test coverage to: src/unit/test_ae.cpp"
+    assert _git(repo, "show", "HEAD:src/unit/test_ae.cpp") == backwards.strip()
+    assert _git(repo, "show", "HEAD:src/ae.c") == "int timers = 1;"
+    # The agent was shown the whole upstream file, to write a file of its own from, not only the lines that changed.
+    assert "+TEST_F(AeTest, ClockJumpsBackwards) {}" in prompts[0]
+    assert "The whole upstream file after the change:\nTEST_F(AeTest, CachesEarliest) {}" in prompts[0]
+
+    # The next change to that file upstream is a pick of an existing file: no test is moved again.
+    assert pick(43, later).outcome == "applied"
+    assert len(prompts) == 1
+    assert _git(repo, "show", "HEAD:src/unit/test_ae.cpp") == (backwards + "TEST_F(AeTest, Wraps) {}").strip()
 
 
 def test_failed_resolution_removes_only_candidate_created_untracked_files(
