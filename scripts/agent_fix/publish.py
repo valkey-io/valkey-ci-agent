@@ -25,7 +25,7 @@ from typing import Any, Callable
 from github.GithubException import GithubException
 
 from scripts.agent_fix import upstream
-from scripts.agent_fix.comment import candidate_context, candidate_criteria, prose
+from scripts.agent_fix.comment import candidate_context, candidate_criteria, opening, prose
 from scripts.agent_fix.issue_state import (
     LINKED_PR,
     linked_rejection,
@@ -816,18 +816,11 @@ def _assisted(candidate: FixCandidate | None) -> list[str]:
     return ["", assisted_by()]
 
 
-def _opening(candidate: FixCandidate) -> list[str]:
-    """The summary's paragraphs, a description's first lines: the description is the squash commit's message."""
-    if not candidate.summary:
-        return []
-    return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
-
-
 def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
     """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against."""
     lines = []
     if candidate is not None:
-        lines += _opening(candidate)
+        lines += opening(candidate)
     lines += [f"Fixes #{request.number}", "", "## AI generated details", ""]
     if candidate is None:
         lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
@@ -855,11 +848,11 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
         return _change_body(task.request, candidate)
     failure = task.failure
     # A patch's own two paragraphs first (agent._OPENING). An upstream commit has its own message.
-    opening = _opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []
-    lines = [*opening]
+    opens = opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []
+    lines = [*opens]
     if failure.issue_number:
         lines += [f"Fixes #{failure.issue_number}", ""]
-    if opening:
+    if opens:
         lines += ["## AI generated details", ""]
     description = prose(failure.description, 2_000) if failure.description else (
         f"`{failure.job_name}` failed in a {_source_label(failure)} run."

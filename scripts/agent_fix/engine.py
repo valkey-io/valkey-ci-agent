@@ -226,8 +226,8 @@ def upstream_task(task: FixTask, sha: str) -> FixTask:
         task,
         failure=replace(task.failure, base_branch=branch, head_sha=sha, workflow_sha="", description=(
             f"{task.failure.description} It failed on release branch `{release}`, where the fix below was made. "
-            f"The working tree is the default branch, `{branch}`, which has the failing test: make the same fix "
-            f"here, written for this branch's code, or refuse and say why this branch needs none."
+            f"The working tree is the default branch, `{branch}`, which has the failing test: fix it here, "
+            f"or refuse and say why this branch needs none."
         )),
         target=FixTarget(
             kind=TargetKind.DRAFT_PR, repo_full_name=task.target.repo_full_name,
@@ -255,11 +255,11 @@ def prepare_upstream(
     A sweep's failure in a test the default branch shares is fixed there
     once, and backported. ``repo_dir`` is the default branch's own CI job's
     checkout, after that job's setup and build, or, when that job cannot
-    host a fix, a clone is made on the bot's runner. The release branch's
-    patch is applied there, and has to build and pass, looped at least
-    ``UPSTREAM_MIN_LOOPS`` times. When it does not apply, or does not pass,
-    the agent makes the same fix for the default branch's code, which is
-    checked and reviewed like any other. Either is ``release.upstream``. When
+    host a fix, a clone is made on the bot's runner. The agent writes the
+    fix there with the release branch's as evidence, not as the change to
+    make: that one was held to tests and to the release branch's helpers. It
+    is checked and reviewed like any other, looped at least
+    ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
     the agent finds the default branch needs none, ``release`` is the release
     branch's own fix, and says why in its verification; when no fix can be
     made there, ``release.upstream_refusal`` says why.
@@ -267,33 +267,11 @@ def prepare_upstream(
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
     with checkout(on_branch, repo_dir) as (repo_dir, _head):
-        deadline = time.monotonic() + PREPARE_BUDGET_S
-        run_test = test_func or run_test_command
-        review = review_func or review_candidate
         tests = locate_unit_tests(repo_dir, failed_tests(task, job_log)) or release.failing_tests
-        failed = ""
-        try:
-            run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=release.patch)
-        except subprocess.CalledProcessError:
-            logger.info("The fix does not apply to %s at %s as it is", branch, sha[:12])
-        else:
-            plan = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job)
-            checks = [f"The fix applies to `{branch}` at `{sha[:12]}`, and was run there too."]
-            if plan is None:
-                failed = f"No command here can run the failing test on `{branch}`."
-            else:
-                failed = _verify(
-                    release, repo_dir, plan, run_test, deadline, checks, min_loops=UPSTREAM_MIN_LOOPS,
-                ) or _verify_added_tests(on_branch, release, repo_dir, run_test, deadline, checks, job)
-            if not failed:
-                return replace(release, upstream=UpstreamRun(
-                    sha=sha, tests=tests, verification="\n".join(checks),
-                    patch=release.patch, changed_paths=release.changed_paths,
-                ))
-            restore(repo_dir)
         made = _made_upstream(
-            on_branch, task.failure.base_branch, repo_dir, release, tests, job_log, failed,
-            agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
+            on_branch, task.failure.base_branch, repo_dir, release, tests, job_log,
+            agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
+            deadline=time.monotonic() + PREPARE_BUDGET_S, job=job,
         )
     if made.agent_refused:
         # The default branch needs no fix: the release branch's is its own.
@@ -306,7 +284,8 @@ def prepare_upstream(
         ))
     return replace(release, upstream=UpstreamRun(
         sha=sha, tests=tests, verification=made.verification, patch=made.patch, changed_paths=made.changed_paths,
-        title=made.title or release.title, reasoning=made.reasoning,
+        title=made.title or release.title, summary=made.summary, root_cause=made.root_cause,
+        reasoning=made.reasoning, validation=made.validation,
     ))
 
 
@@ -317,7 +296,6 @@ def _made_upstream(
     candidate: FixCandidate,
     tests: tuple[FailedTest, ...],
     job_log: str,
-    failed: str,
     *,
     agent_func: AgentFunc,
     review: ReviewFunc,
@@ -325,8 +303,8 @@ def _made_upstream(
     deadline: float,
     job: JobCommands | None,
 ) -> FixCandidate:
-    """The agent's fix for ``task``, the default branch's: ``candidate``, the release branch's, made for its code."""
-    branch, sha = task.failure.base_branch, task.failure.head_sha
+    """The agent's fix for ``task``, the default branch's, shown ``candidate``, the release branch's."""
+    sha = task.failure.head_sha
     context, plan = _establish(
         task, repo_dir, tests, paths_in_log(repo_dir, job_log), runs_tests=True, job=job, job_log=job_log,
     )
@@ -338,8 +316,6 @@ def _made_upstream(
         f"Root cause: {candidate.root_cause}" if candidate.root_cause else "",
         f"The fix: {candidate.reasoning}" if candidate.reasoning else "",
         f"```diff\n{candidate.patch}\n```",
-        f"On `{branch}` as it is, it did not pass:\n\n{failed}" if failed else
-        f"It does not apply to `{branch}` as it is: this branch's code differs.",
     ) if part)
     return _fix_loop(
         task, repo_dir, sha, job_log, replace(context, release_fix=shown), plan,

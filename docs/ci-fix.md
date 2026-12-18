@@ -168,10 +168,12 @@ merged upstream commit: a patch that changes it without being one is sent
 back, and if the fix has to be there Claude declines and says what the
 default branch needs.
 
-On every branch Claude is told to look for the test or harness fix first and
-to change product source only when the failure cannot be fixed correctly
-anywhere else. Of eleven fixes people merged for failures the bot replayed,
-eight changed only tests or the harness.
+On every branch Claude is told to look for the test or harness fix first: of
+eleven fixes people merged for failures the bot replayed, eight changed only
+tests or the harness. On a backport branch it changes product source only when
+the failure cannot be fixed correctly anywhere else. On `unstable`, when the
+server itself is wrong it fixes the server and keeps the test as its coverage,
+and it fixes other tests that have the same fault in the same change.
 
 **Code checks what Claude handed back.** The bot rejects anything that doesn't
 add up: a commit Claude made itself, a fix with no root cause or reasoning, a

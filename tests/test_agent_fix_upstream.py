@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,6 +66,8 @@ def _candidate(**changes) -> FixCandidate:
         upstream=UpstreamRun(
             sha=_UNSTABLE, tests=(_TEST,), verification="It passed 40 loop(s) there.",
             patch="diff --git a/x b/x\n", changed_paths=("tests/unit/cluster/reset.tcl",),
+            summary="`Replica keeps its shard_id` reads the shard_id early.\n\nThe test waits for it.",
+            root_cause="Unstable's test reads it early too.", reasoning="Unstable has a helper for the wait.",
         ),
     )
     return replace(candidate, **changes)
@@ -115,12 +118,6 @@ def _passing(tree, command, timeout):
     return TestRun(True, _OK, report=_OK, seconds=1.0)
 
 
-def _failing(tree, command, timeout):
-    if command == "true":
-        return TestRun(True, "built")
-    return TestRun(False, _FAILED, report=_FAILED, seconds=1.0)
-
-
 @pytest.fixture
 def _adapted(monkeypatch):
     """The agent's session on unstable: what it was given, and the fix it makes."""
@@ -131,6 +128,7 @@ def _adapted(monkeypatch):
                     value=Path(repo_dir, "value.txt").read_text(encoding="utf-8"))
         return seen.get("made", FixCandidate(
             action=CandidateAction.PATCH, title="Wait for the shard_id on unstable", reasoning="Same wait.",
+            summary="What is wrong.\n\nThe fix.", root_cause="Read early.", validation="Uses unstable's helper.",
             patch="diff --git a/value.txt b/value.txt\n", changed_paths=("value.txt",),
             verification="It passed 40 loop(s) on unstable.",
         ))
@@ -139,52 +137,28 @@ def _adapted(monkeypatch):
     return seen
 
 
-def test_a_fix_that_applies_upstream_is_run_there(tmp_path, _no_isolation, _adapted) -> None:
+def test_the_fix_for_unstable_is_written_there_though_the_release_branchs_applies(
+    tmp_path, _no_isolation, _adapted,
+) -> None:
     repo, patch = _repo(tmp_path, "before\n")
-    seen = []
-
-    def run_test(tree, command, timeout):
-        seen.append((Path(tree, "value.txt").read_text(encoding="utf-8"), command))
-        return _passing(tree, command, timeout)
-
-    candidate = _prepare_upstream(repo, patch, run_test)
-
-    run = candidate.upstream
-    assert run is not None and run.tests == (_TEST,) and run.patch == patch and not run.adapted
-    assert run.sha == git(Path(repo), "rev-parse", "HEAD")
-    assert seen and all(value == "after\n" for value, _command in seen)
-    assert "passed 40 loop(s)" in run.verification
-    assert not _adapted  # no session on unstable
-
-
-def test_a_fix_that_does_not_apply_upstream_is_made_for_its_code(tmp_path, _no_isolation, _adapted) -> None:
-    repo, patch = _repo(tmp_path, "other\n")
 
     candidate = _prepare_upstream(repo, patch, _passing)
 
+    # The agent's own change and its own account of it, not the release branch's.
     run = candidate.upstream
-    assert run is not None and run.adapted and run.patch == "diff --git a/value.txt b/value.txt\n"
+    assert run is not None and run.tests == (_TEST,) and run.patch == "diff --git a/value.txt b/value.txt\n"
     assert run.title == "Wait for the shard_id on unstable" and run.verification == "It passed 40 loop(s) on unstable."
+    assert (run.summary, run.root_cause, run.reasoning, run.validation) == (
+        "What is wrong.\n\nThe fix.", "Read early.", "Same wait.", "Uses unstable's helper.",
+    )
     # The session works on unstable's tree as it is, shown the release branch's fix.
     task = _adapted["task"]
-    assert _adapted["head"] == run.sha and _adapted["value"] == "other\n"
+    assert _adapted["head"] == run.sha and _adapted["value"] == "before\n"
     assert task == engine_mod.upstream_task(_task(), run.sha)
     assert task.failure.base_branch == "unstable" and task.policy is FixPolicy.GENERAL
     assert not task.target.fix_branch and not task.target.upstream_branch
-    assert "The fix made on `8.0`" in _adapted["context"].release_fix
-    assert patch in _adapted["context"].release_fix and "does not apply to `unstable` as it is" in _adapted["context"].release_fix
+    assert "The fix made on `8.0`" in _adapted["context"].release_fix and patch in _adapted["context"].release_fix
     assert _adapted["kwargs"]["min_loops"] == engine_mod.UPSTREAM_MIN_LOOPS
-
-
-def test_a_fix_that_fails_upstream_is_made_again_for_it(tmp_path, _no_isolation, _adapted) -> None:
-    repo, patch = _repo(tmp_path, "before\n")
-
-    candidate = _prepare_upstream(repo, patch, _failing)
-
-    assert candidate.upstream is not None and candidate.upstream.adapted
-    assert "it did not pass" in _adapted["context"].release_fix and _FAILED in _adapted["context"].release_fix
-    # The session starts from unstable as it is, without the release branch's patch.
-    assert _adapted["value"] == "before\n"
 
 
 def test_no_fix_for_unstable_is_a_refusal(tmp_path, _no_isolation, _adapted) -> None:
@@ -216,7 +190,7 @@ def test_a_fix_the_agent_finds_unstable_does_not_need_is_the_release_branchs_own
     ))
 
 
-def test_on_the_bots_runner_unstable_is_cloned_at_its_tip(tmp_path, _no_isolation, monkeypatch) -> None:
+def test_on_the_bots_runner_unstable_is_cloned_at_its_tip(tmp_path, _no_isolation, _adapted, monkeypatch) -> None:
     repo, patch = _repo(tmp_path, "before\n")
     sha = git(Path(repo), "rev-parse", "HEAD")
     cloned = []
@@ -233,7 +207,7 @@ def test_on_the_bots_runner_unstable_is_cloned_at_its_tip(tmp_path, _no_isolatio
     )
 
     assert cloned == [("valkey-io/valkey", sha)]
-    assert candidate.upstream is not None and candidate.upstream.sha == sha and not candidate.upstream.adapted
+    assert candidate.upstream is not None and candidate.upstream.sha == sha
 
 
 def test_unstables_job_is_read_from_its_own_workflow_at_its_tip() -> None:
@@ -260,8 +234,12 @@ def test_too_few_loops_upstream_is_a_failed_attempt(tmp_path, _no_isolation, mon
     repo, patch = _repo(tmp_path, "before\n")
     monkeypatch.setattr(engine_mod, "_loops_that_fit", lambda *_a: 3)
 
+    plan = engine_mod.plan_for(repo, (_TEST,))
     with pytest.raises(RuntimeError, match="Only 3 loop"):
-        _prepare_upstream(repo, patch, _passing)
+        engine_mod._verify(
+            _candidate(patch=patch), repo, plan, _passing, time.monotonic() + 600, [],
+            min_loops=engine_mod.UPSTREAM_MIN_LOOPS,
+        )
 
 
 def test_only_an_open_pull_request_the_agent_was_shown_is_kept(tmp_path) -> None:
@@ -308,25 +286,32 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
     kwargs = create.call_args.kwargs
     assert kwargs["base_branch"] == "unstable" and kwargs["draft"] is False
     assert kwargs["title"] == "Wait for the shard_id to settle"
+    # The description is the squash commit's message: what the agent wrote on unstable, then the details.
     body = kwargs["body"]
-    assert "`Replica keeps its shard_id` failed in `test-ubuntu-jemalloc` on `8.0`" in body
-    assert "It passed 40 loops there." in body
+    assert body.startswith(
+        "`Replica keeps its shard_id` reads the shard_id early.\n\nThe test waits for it.\n\n"
+        "## AI generated details\n\n`Replica keeps its shard_id` failed in `test-ubuntu-jemalloc` on `8.0`"
+    )
+    assert "**Root cause:** Unstable's test reads it early too." in body and "It passed 40 loops there." in body
+    # Nothing written for the release branch: its diagnosis, its checks, or its patch when unstable's is the same.
+    assert "before gossip settles" not in body and "<code>8.0</code>" not in body
     assert body.endswith(f"{SIGN_BEFORE_MERGE}\n\n{assisted_by()}") and "sign-off" not in body
 
 
-def test_the_agents_notes_are_shown_as_the_release_branchs(monkeypatch) -> None:
-    """The agent wrote its notes on the release branch's tree, before the fix was run on unstable."""
+def test_the_notes_shown_are_the_ones_written_on_unstable(monkeypatch) -> None:
     gh, _repo = _gh()
     monkeypatch.setattr(upstream, "push_candidate", lambda *_a, **_k: "d" * 40)
     create = MagicMock(return_value=SimpleNamespace(number=9, html_url=""))
     monkeypatch.setattr(upstream, "create_pull_from_push_repo", create)
 
-    publish_mod.publish_candidate(gh, _task(), _candidate(validation="Nothing was run here."), git_env={})
+    candidate = _candidate(validation="This branch lacks the helper.")
+    made = replace(candidate.upstream, validation="Other tests in the file wait the same way.")
+
+    publish_mod.publish_candidate(gh, _task(), replace(candidate, upstream=made), git_env={})
 
     body = create.call_args.kwargs["body"]
-    assert "The agent's own notes" not in body
-    notes = body.index("<details><summary>The agent's notes on <code>8.0</code></summary>")
-    assert body.index("What the bot checked on <code>8.0</code>") < notes < body.index("Nothing was run here.")
+    assert body.index("The agent's own notes") < body.index("Other tests in the file wait the same way.")
+    assert "This branch lacks the helper." not in body
 
 
 def test_a_fix_made_for_unstables_code_is_the_one_pushed_there(monkeypatch) -> None:
@@ -349,7 +334,6 @@ def test_a_fix_made_for_unstables_code_is_the_one_pushed_there(monkeypatch) -> N
     kwargs = create.call_args.kwargs
     assert kwargs["title"] == "Wait for the shard_id in unstable's test"
     body = kwargs["body"]
-    assert "The fix made on `8.0` does not apply here as it is, so this is the same fix written for" in body
     assert "**The fix:** Unstable's test waits the same way." in body
     # The release branch's fix is shown too, for the backport.
     assert "<details><summary>The fix made on <code>8.0</code></summary>" in body and "diff --git a/x b/x" in body
