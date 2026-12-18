@@ -17,7 +17,8 @@ that job's own setup and build (``scripts/agent_fix/job.sh``):
    its whole file), and a separate read-only review must approve it.
    Otherwise the result goes back to the agent, up to ``MAX_ROUNDS`` times:
    to revise its patch, or, when the review rejects the diagnosis under it,
-   to start again from the log on a clean tree.
+   to start again from the log on a clean tree. The loops it passed are
+   then run without it, and the report says how many failed there.
 
 On a backport branch, and for a failure no command here can run, a change
 already merged upstream comes first: a port, or a patch that adapts one
@@ -90,8 +91,10 @@ from scripts.agent_fix.verification import (
     build_plan,
     default_commands,
     failure_report,
+    loop_counts,
     plan_for,
     shows_crash,
+    to_the_end,
     upstream_plan,
 )
 from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
@@ -896,6 +899,11 @@ def _fix_loop(
     last = "no attempt was made"
     # Whether the round before ended on the review rejecting its diagnosis, not its patch.
     undiagnosed = False
+    # What the failing test's loops do without the fix, run once for every
+    # round. Not for a revision, whose patch is a change to the fix and not
+    # the fix, nor for a labelled issue's change, whose test was seen to fail
+    # before it was made.
+    unfixed: dict[str, TestRun] | None = {} if task.revision is None and task.request is None else None
     for attempt in range(1, MAX_ROUNDS + 1):
         remaining = int(deadline - time.monotonic())
         # Running out of time, or an agent crash, says nothing about the
@@ -973,7 +981,9 @@ def _fix_loop(
         try:
             failed = ""
             if run_test is not None and round_plan is not None:
-                failed = _verify(reviewed, repo_dir, round_plan, run_test, deadline, checks, min_loops=min_loops)
+                failed = _verify(
+                    reviewed, repo_dir, round_plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed,
+                )
                 if not failed:
                     failed = _verify_added_tests(task, reviewed, repo_dir, run_test, deadline, checks, job)
                 if not failed and also is not None:
@@ -1402,19 +1412,25 @@ def _verify(
     checks: list[str],
     *,
     min_loops: int = 1,
+    unfixed: dict[str, TestRun] | None = None,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
     The build or an earlier run could leave ignored files the patch does not
     show (a prebuilt server binary that keeps ``make`` from rebuilding), so
     those go first: the build and tests run from source. The plan's notes
-    (a stand-in for the job, a run_solo file) go with what ran.
+    (a stand-in for the job, a run_solo file) go with what ran. With
+    ``unfixed``, the loops the candidate passed are also run without it
+    (:func:`_without_fix`).
     """
     checks.extend(plan.notes)
     _remove_ignored(repo_dir)
     if any(path.startswith("deps/") for path in changed_lines(candidate.patch)):
         _rebuild_dependencies(repo_dir)
-    return _verify_with_plan(plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops))
+    return _verify_with_plan(
+        plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
+        patch=candidate.patch, unfixed=unfixed,
+    )
 
 
 def _rebuild_dependencies(repo_dir: str) -> None:
@@ -1436,6 +1452,8 @@ def _verify_with_plan(
     checks: list[str],
     *,
     min_loops: int = 1,
+    patch: str = "",
+    unfixed: dict[str, TestRun] | None = None,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -1445,7 +1463,8 @@ def _verify_with_plan(
     (integration/replication.tcl, cluster/slave-selection.tcl), so a plan
     whose first run does not pass is followed by its fallbacks, the test's own
     block and then its whole file. The plan that passed once is then looped,
-    as many times as fit, and has to pass every loop.
+    as many times as fit, and has to pass every loop. With ``unfixed``, those
+    loops are then run without ``patch``, the change in the tree.
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
@@ -1472,7 +1491,71 @@ def _verify_with_plan(
     checks.append(f"With the fix, `{current.quoted(loops)}` passed {loops} loop(s).")
     if loops < current.loops:
         checks.append(f"One loop takes {first.seconds:.0f}s, so {loops} loop(s) ran, not {current.loops}.")
+    if unfixed is not None:
+        checks.append(_without_fix(patch, repo_dir, current, loops, first.seconds, run_test, deadline, unfixed))
     return ""
+
+
+def _without_fix(
+    patch: str,
+    repo_dir: str,
+    plan: VerifyPlan,
+    passed: int,
+    seconds: float,
+    run_test: TestFunc,
+    deadline: float,
+    unfixed: dict[str, TestRun],
+) -> str:
+    """What the ``passed`` loops of ``plan`` do with ``patch`` taken out of the tree, as a line of the report.
+
+    A test that fails once in hundreds of runs passes its loops without any
+    fix, so passing them does not show that the fix is why. The same command
+    runs once more without the patch, to the end of its loops and not to the
+    first that fails, so that each failing loop is counted. As many loops as
+    the fix passed, when one took ``seconds``, or as many as fit in the time
+    a looped run may take: never the review's, which comes after it. No
+    result sends the fix back, since a flaky test rarely fails on demand: the
+    line says what was seen. ``unfixed`` keeps each run for the later rounds,
+    where the code without the fix is the same.
+    """
+    limit = deadline - _REVIEW_RESERVE_S
+    available = min(_LOOP_BUDGET_S, limit - time.monotonic())
+    if available < max(seconds, 60.0):
+        return "No time was left to run the same loops without the fix."
+    loops = min(passed, _loops_that_fit(plan, seconds, limit))
+    command = to_the_end(plan, repo_dir).command(loops)
+    if command not in unfixed:
+        try:
+            run_git(repo_dir, "apply", "-R", "--check", "--whitespace=nowarn", "-", input=patch)
+        except subprocess.CalledProcessError:
+            # The build or the tests changed the files the fix is in, which the caller sends back.
+            return "The tree no longer holds the fix as it was made, so the loops were not run without it."
+        in_deps = any(path.startswith("deps/") for path in changed_lines(patch))
+        with _taken_out(repo_dir, patch):
+            if in_deps:
+                _rebuild_dependencies(repo_dir)
+            unfixed[command] = run_test(repo_dir, command, int(available))
+        if in_deps:
+            # Whatever builds next has the fix again, and must not link the library built without it.
+            _rebuild_dependencies(repo_dir)
+    result = unfixed[command]
+    if result.timed_out:
+        return f"Without the fix, the same {loops} loop(s) did not finish in the time for them, so nothing was compared."
+    counts = [(test, *loop_counts(result.report, test, loops)) for test in plan.tests if not test.whole_file]
+    if any(failed for _test, failed, _ran in counts):
+        return "Without the fix, " + " and ".join(
+            f"{f'`{test.name}`' if len(counts) > 1 else 'the test'} failed {failed} of {ran} loop(s)"
+            for test, failed, ran in counts if ran
+        ) + f"; with it, 0 of {passed}."
+    if result.passed and plan.ran(result):
+        return (
+            f"Without the fix, the same {loops} loop(s) did not fail either, so passing them does not show "
+            "that the fix works."
+        )
+    if plan.failed(result):
+        # A valgrind or sanitizer report, or an exception that ended the run, is no one loop's.
+        return f"Without the fix, the same {loops} loop(s) did not pass; with it, they did."
+    return "Without the fix, the same command could not run the failing test, so nothing was compared."
 
 
 def _run(run_test: TestFunc, repo_dir: str, command: str, deadline: float) -> TestRun:
@@ -1546,6 +1629,16 @@ def restore(repo_dir: str) -> None:
             run_git(repo_dir, *args)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             logger.warning("Could not run git %s to reset the tree", " ".join(args))
+
+
+@contextmanager
+def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
+    """The working tree without ``patch``, which is put back on the way out."""
+    run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
+    try:
+        yield
+    finally:
+        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
 
 
 def _remove_ignored(repo_dir: str) -> None:

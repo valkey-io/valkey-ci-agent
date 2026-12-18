@@ -205,9 +205,33 @@ in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
 when one loop is slow. The test has to run and pass every loop. A whole-file
 run is not looped.
 
-The bot does not first reproduce the failure: the failed job is the evidence
-that it fails, and a flaky test rarely fails on demand. A passing loop shows
-that the test passes with the fix, not that it failed without it.
+A test that fails once in hundreds of runs passes 40 loops with no fix at
+all, so the loops the fix passed are then run without it. The fix is taken
+out of the code, and the same command builds and runs once more, this time to
+the end of its loops and not only to the first that fails, so that each
+failing loop is counted. Then the fix is put back. The report gives both
+figures: "Without the fix, the test failed 3 of 40 loops; with it, 0 of 40."
+A valgrind or sanitizer report belongs to no one loop, so there the report
+says only that the loops did not pass without the fix.
+
+When no loop fails without the fix either, the report says so, and that
+passing them does not show that the fix works. That never holds a fix back.
+The failed job is still the evidence that the test fails, and a flaky test
+rarely fails on demand. It tells the reviewer how much the loops prove.
+
+The run without the fix takes the loop count the fix passed: 40, or 4 under
+valgrind, or the fewer that fit when one loop is slow, as under a sanitizer.
+It may take the same 45 minutes, but never the last 15 minutes of the fix's
+time budget, which are kept for the review. When that leaves time for fewer
+loops, fewer run, and the report gives the number that ran. When it leaves
+no time for one loop, or the run does not finish, the report says that and
+gives no figure. The run is made once for a fix, and a later round that
+passes the same loops uses its result. A fix whose check is the job's build
+has no loops to compare. A
+[revision](#review-comments-on-the-bots-own-fixes) is not compared either,
+because its patch is a change to the fix and not the fix, nor is a
+[labelled issue](labelled-issues.md)'s change, whose test the bot sees fail
+before it makes the change.
 
 Finally a second Claude session, which can read the code but not change it,
 reviews the fix with the same conventions and the test results in front of

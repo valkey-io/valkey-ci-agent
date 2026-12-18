@@ -62,6 +62,7 @@ from scripts.agent_fix.engine import (
     _refusal,
     _retried,
     _run,
+    _taken_out,
     _verify_with_plan,
     added_tests,
     branch_point,
@@ -808,16 +809,6 @@ def _fails_as_it_was(
         f"With {named} as it was when the test failed, the test does not pass, so what you changed there is what "
         f"makes it pass. The change to the product has to.\n\n{failed}"
     )
-
-
-@contextmanager
-def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
-    """The working tree without ``patch``, which is put back on the way out."""
-    run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
-    try:
-        yield
-    finally:
-        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
 
 
 _MAKE_RE = re.compile(r"^(\s*make)(?=\s|$)", re.MULTILINE)
