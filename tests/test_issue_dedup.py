@@ -351,6 +351,134 @@ def test_idempotency_key_different_value_still_updates():
     assert f"<!-- {NAMESPACE}:last-key:run-42 -->" not in edited
 
 
+# --- Findings the caller calls the same ---
+
+
+def _editable(issue: MagicMock) -> MagicMock:
+    """Make ``issue`` keep what an edit writes, as a reload from GitHub would show it."""
+    def _edit(body: str, title: str) -> None:
+        issue.body, issue.title = body, title
+
+    issue.edit.side_effect = _edit
+    return issue
+
+
+def _disk_full(body: str) -> bool:
+    return "disk full" in body
+
+
+def test_same_as_adds_the_finding_to_the_open_issue_and_leaves_it_that_issues():
+    """A finding the caller calls the same as an open issue's is added to that
+    issue. The issue keeps its title and is not stamped with the finding's
+    marker: it stays the issue of the finding it was opened for."""
+    existing = _mock_issue(
+        5, body=f"<!-- {NAMESPACE}:fpA -->\n<!-- {NAMESPACE}:occurrences:1 -->\ndisk full", title="A",
+    )
+    mock_gh, mock_repo = _mock_gh(open_issues=[existing])
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    action, url = publisher.upsert(
+        "o/r", fingerprint="fpB", render=_render_static(title="B"), same_as=_disk_full,
+    )
+
+    assert (action, url) == ("updated", "https://x/issues/5")
+    mock_repo.create_issue.assert_not_called()
+    edited = existing.edit.call_args.kwargs
+    assert edited["title"] == "A"
+    assert f"<!-- {NAMESPACE}:fpB -->" not in edited["body"]
+    assert f"<!-- {NAMESPACE}:occurrences:2 -->" in edited["body"]
+    existing.create_comment.assert_called_once()
+
+
+def test_same_as_is_not_asked_when_the_marker_has_an_open_issue():
+    other = _mock_issue(5, body=f"<!-- {NAMESPACE}:fpA -->\ndisk full", title="A")
+    own = _mock_issue(7, body=f"<!-- {NAMESPACE}:fpB -->\nsomething else", title="B")
+    mock_gh, _ = _mock_gh(open_issues=[other, own])
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    action, url = publisher.upsert("o/r", fingerprint="fpB", render=_render_static(title="B"), same_as=_disk_full)
+
+    assert (action, url) == ("updated", "https://x/issues/7")
+    other.edit.assert_not_called()
+
+
+def test_same_as_picks_the_oldest_open_issue_it_accepts():
+    newer = _mock_issue(9, body="disk full", title="newer")
+    older = _mock_issue(5, body="disk full", title="older")
+    mock_gh, _ = _mock_gh(open_issues=[newer, older])
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    _, url = publisher.upsert("o/r", fingerprint="fpB", render=_render_static(), same_as=_disk_full)
+
+    assert url == "https://x/issues/5"
+    newer.edit.assert_not_called()
+
+
+def test_same_as_that_accepts_no_open_issue_creates_one():
+    unrelated = _mock_issue(5, body=f"<!-- {NAMESPACE}:fpA -->\nout of memory", title="A")
+    mock_gh, mock_repo = _mock_gh(open_issues=[unrelated])
+    mock_repo.create_issue.return_value = _mock_issue(6)
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    action, _ = publisher.upsert("o/r", fingerprint="fpB", render=_render_static(), same_as=_disk_full)
+
+    assert action == "created"
+    unrelated.edit.assert_not_called()
+
+
+@pytest.mark.parametrize("order", [("fpA", "fpB", "fpC"), ("fpB", "fpA", "fpC")])
+def test_every_finding_of_one_event_reaches_the_issue_it_is_the_same_as(order):
+    """One source event can hold the issue's own finding and others that are
+    the same as it. The key the first of them records must not stop the
+    rest of the batch, in whichever order they come, and must still stop a
+    second run over the same event."""
+    existing = _editable(_mock_issue(
+        5, body=f"<!-- {NAMESPACE}:fpA -->\n<!-- {NAMESPACE}:occurrences:1 -->\ndisk full", title="A",
+    ))
+    mock_gh, mock_repo = _mock_gh(open_issues=[existing])
+
+    def _batch() -> list[str]:
+        publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+        return [
+            publisher.upsert(
+                "o/r", fingerprint=fingerprint, render=_render_static(), idempotency_key="run-42", same_as=_disk_full,
+            )[0]
+            for fingerprint in order
+        ]
+
+    assert _batch() == ["updated", "updated", "updated"]
+    assert existing.create_comment.call_count == 3
+    assert f"<!-- {NAMESPACE}:occurrences:4 -->" in existing.body
+
+    assert _batch() == ["skipped-duplicate", "skipped-duplicate", "skipped-duplicate"]
+    assert existing.create_comment.call_count == 3
+    mock_repo.create_issue.assert_not_called()
+
+
+def test_a_finding_the_same_as_one_created_in_the_batch_is_added_to_it():
+    known_issues: list = []
+    mock_gh, mock_repo = _mock_gh(open_issues=known_issues)
+
+    def _create_issue(title, body):
+        issue = _editable(_mock_issue(1, body=body, title=title))
+        known_issues.append(issue)
+        return issue
+
+    mock_repo.create_issue.side_effect = _create_issue
+
+    publisher = IssueDedupPublisher(mock_gh, marker_namespace=NAMESPACE)
+    first, _ = publisher.upsert(
+        "o/r", fingerprint="fpA", render=_render_static(body="disk full"), idempotency_key="run-42", same_as=_disk_full,
+    )
+    second, _ = publisher.upsert(
+        "o/r", fingerprint="fpB", render=_render_static(body="disk full"), idempotency_key="run-42", same_as=_disk_full,
+    )
+
+    assert (first, second) == ("created", "updated")
+    mock_repo.create_issue.assert_called_once()
+    known_issues[0].create_comment.assert_called_once()
+
+
 # --- Recently-closed issue suppression ---
 
 

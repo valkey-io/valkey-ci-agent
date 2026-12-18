@@ -86,6 +86,9 @@ def process_failures(
             render=renderer.render,
             idempotency_key=idempotency_key,
             body_transform=renderer.merge_environments,
+            # A test without an issue of its own joins the open issue of
+            # another test of its file that failed with the same error.
+            same_as=renderer.same_cause,
             # The title is unchanged by the switch to hashed fingerprints, so
             # an exact title match adopts issues from the old raw-fingerprint
             # scheme and re-stamps them instead of creating duplicates.

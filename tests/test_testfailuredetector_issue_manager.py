@@ -29,6 +29,7 @@ try:
         process_failures,
     )
     from scripts.test_failure_detector.parse_failures import JobReference, UniqueFailure
+    from tests.test_issue_dedup import _mock_gh, _mock_issue
 
     _SKIP_REASON = None
 except ImportError as _exc:
@@ -365,6 +366,167 @@ class TestRecurrenceNoteOnTheOpenFix:
         result = process_failures(SimpleNamespace(get_repo=down), "o/r", [_make_failure()], run_id=1)
 
         assert result == {"created": 0, "updated": 1, "skipped": 0, "skipped_closed": 0, "errors": 0}
+
+
+# Two errors of valkey's tests/integration/logging.tcl. Issues 4227, 4289, 4358
+# and 4435 were four of its tests failing with the first, a symbolizer that
+# timed out, and were closed by hand as one; issue 4436 was the second, a
+# signal mask misread on 32-bit, which a different change fixed.
+_LOGGING = "tests/integration/logging.tcl"
+_SYMBOLIZER = (
+    "Expected '0' to be between to '1' and '999' (context: type proc line 29 cmd "
+    "{assert_range [count_log_message 0 \"#. 0x\"] 1 999} proc ::check_log_backtrace_for_debug level 2)"
+)
+_SIGNAL_MASK = (
+    "Expected '0' to be equal to '5' (context: type proc line 25 cmd "
+    "{assert_equal [count_log_message 0 \"bio_\"] 5} proc ::check_log_backtrace_for_debug level 2)"
+)
+
+
+def _filed(number: int, failure: UniqueFailure) -> MagicMock:
+    """The open issue the detector filed for ``failure``, which keeps what an edit writes."""
+    marker = f"<!-- {MARKER_NAMESPACE}:{fingerprint_for(failure)} -->"
+    issue = _mock_issue(number, body=_build_body(failure, marker, occurrences=1), title=title_for(failure))
+
+    def edit(body: str, title: str) -> None:
+        issue.body, issue.title = body, title
+
+    issue.edit.side_effect = edit
+    return issue
+
+
+def _detect(open_issues: list, failures: list[UniqueFailure], *, run_id: int = 1) -> tuple[list, dict[str, int]]:
+    """Process ``failures`` of one run against ``open_issues``: the issues created, and the counts."""
+    gh, repo = _mock_gh(open_issues=open_issues)
+    created: list = []
+
+    def create_issue(title: str, body: str, labels: list[str]) -> MagicMock:
+        issue = _mock_issue(100 + len(open_issues), body=body, title=title)
+        issue.edit.side_effect = lambda body, title: setattr(issue, "body", body)
+        created.append(issue)
+        open_issues.append(issue)
+        return issue
+
+    repo.create_issue.side_effect = create_issue
+    with patch("scripts.test_failure_detector.manage_issues.note_recurrence"):
+        result = process_failures(gh, "o/r", failures, run_id=run_id)
+    return created, result
+
+
+class TestOneIssueForOneCause:
+    """One fault fails several tests of a file: they are one issue, not one each."""
+
+    def test_another_test_failing_with_an_open_issues_error_is_added_to_that_issue(self) -> None:
+        first = _make_failure("Stacktraces generated on SIGALRM", _LOGGING, _SYMBOLIZER)
+        issue = _filed(4289, first)
+        second = _make_failure(
+            "Crash report generated on DEBUG SEGFAULT", _LOGGING, _SYMBOLIZER,
+            jobs=[("test-alpine-32bit", "integration", "https://example.com/job/2")],
+        )
+
+        created, result = _detect([issue], [second])
+
+        assert created == [] and result["updated"] == 1 and result["created"] == 0
+        # It stays the issue of the test it was opened for, and says which test failed this time.
+        assert issue.title == title_for(first)
+        assert fingerprint_for(second) not in issue.body
+        assert "`test-ubuntu-latest`, `test-alpine-32bit`" in issue.body
+        comment = issue.create_comment.call_args.kwargs["body"]
+        assert comment.startswith(f"`Crash report generated on DEBUG SEGFAULT` in `{_LOGGING}` failed with the same error on ")
+        assert "[CI link](https://example.com/job/2)" in comment
+
+    def test_errors_that_differ_only_in_what_varies_between_runs_are_one_cause(self) -> None:
+        # Not runtest's output: any test framework's error is compared the same way.
+        issue = _filed(7, _make_failure(
+            "test_export_trace", "tests/test_trace.py",
+            "TimeoutError: symbolizer (pid 4312) gave no answer in 500 ms, buffer at 0x7f3a2c001000, "
+            "session 9f8e7d6c5b4a39281706",
+        ))
+        again = _make_failure(
+            "test_export_profile", "tests/test_trace.py",
+            "TimeoutError: symbolizer (pid 911) gave no answer in 502 ms, buffer at 0x7f11aa000000, "
+            "session 0a1b2c3d4e5f60718293",
+        )
+
+        created, result = _detect([issue], [again])
+
+        assert created == [] and result["updated"] == 1
+        assert "New error stack trace" not in issue.create_comment.call_args.kwargs["body"]
+
+    def test_a_fault_the_open_issue_was_not_opened_for_gets_its_own_issue(self) -> None:
+        """The run of 2026-08-15: the test of an issue opened for the symbolizer
+        failed with the signal-mask error, and so did a test with no issue.
+        The first is noted on its own issue, as before; the second is a new
+        fault and is filed, not folded into an issue about something else."""
+        own = _make_failure("Stacktraces generated on SIGALRM", _LOGGING, _SYMBOLIZER)
+        issue = _filed(4289, own)
+        own_again = _make_failure("Stacktraces generated on SIGALRM", _LOGGING, _SIGNAL_MASK)
+        other = _make_failure("Crash report generated on SIGABRT", _LOGGING, _SIGNAL_MASK)
+
+        created, result = _detect([issue], [own_again, other])
+
+        assert result["updated"] == 1 and result["created"] == 1
+        assert [new.title for new in created] == [title_for(other)]
+        assert issue.create_comment.call_count == 1
+        assert "**New error stack trace**" in issue.create_comment.call_args.kwargs["body"]
+
+    def test_two_tests_failing_for_different_reasons_are_two_issues(self) -> None:
+        created, result = _detect([], [
+            _make_failure("Crash report generated on SIGABRT", _LOGGING, _SIGNAL_MASK),
+            _make_failure("Generate stacktrace on assertion", _LOGGING, _SYMBOLIZER),
+        ])
+
+        assert result["created"] == 2 and len(created) == 2
+
+    def test_the_same_error_in_another_test_file_gets_its_own_issue(self) -> None:
+        # valkey's issues 3979 and 5553: a helper's message, in two files, five months apart.
+        issue = _filed(3979, _make_failure(
+            "Connect multiple replicas at the same time", "tests/integration/replication.tcl",
+            "replica offset didn't match in time",
+        ))
+        elsewhere = _make_failure(
+            "Replica aborts streaming when the primary link breaks mid-stream",
+            "tests/integration/dual-channel-replication.tcl", "replica offset didn't match in time",
+        )
+
+        created, result = _detect([issue], [elsewhere])
+
+        assert result["created"] == 1 and result["updated"] == 0
+        issue.create_comment.assert_not_called()
+
+    @pytest.mark.parametrize("first_error, second_error", [
+        # What a job log gives when it has no error text: the line that names the test.
+        (
+            "[err]: PSYNC2: Set #1 to replicate from #4 in tests/integration/psync2.tcl",
+            "[err]: PSYNC2: Set #3 to replicate from #0 in tests/integration/psync2.tcl",
+        ),
+        ("", ""),
+    ])
+    def test_an_error_that_says_nothing_of_the_cause_joins_no_issue(self, first_error, second_error) -> None:
+        file = "tests/integration/psync2.tcl"
+        issue = _filed(7, _make_failure("PSYNC2: Set #1 to replicate from #4", file, first_error))
+        other = _make_failure("PSYNC2: Set #3 to replicate from #0", file, second_error)
+
+        created, result = _detect([issue], [other])
+
+        assert result["created"] == 1 and result["updated"] == 0
+
+    def test_two_new_tests_with_one_cause_open_one_issue_and_a_second_look_at_the_run_adds_nothing(self) -> None:
+        # valkey's issues 4435 and 4436, filed two seconds apart from one run.
+        first = _make_failure("Server is able to generate a stack trace on selected systems", _LOGGING, _SIGNAL_MASK)
+        second = _make_failure("Crash report generated on SIGABRT", _LOGGING, _SIGNAL_MASK)
+        open_issues: list = []
+
+        created, result = _detect(open_issues, [first, second], run_id=31852700671)
+
+        assert result["created"] == 1 and result["updated"] == 1
+        assert [new.title for new in created] == [title_for(first)]
+        assert "`Crash report generated on SIGABRT`" in created[0].create_comment.call_args.kwargs["body"]
+
+        created_again, result = _detect(open_issues, [first, second], run_id=31852700671)
+
+        assert created_again == [] and result["skipped"] == 2 and result["updated"] == 0
+        assert created[0].create_comment.call_count == 1
 
 
 class TestRecurrenceCommentNewlyFailing:

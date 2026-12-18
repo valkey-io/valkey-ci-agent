@@ -10,6 +10,11 @@ environments (CI jobs) into the issue body; because the dedup publisher's
 ``render`` callback can't see the previously published body, that merge is done
 via the publisher's ``body_transform`` hook (see
 :meth:`_FailureRenderer.merge_environments`).
+
+One fault can fail several tests of a file, each with the same error. A
+failure whose test has no open issue is therefore added to the open issue
+that was opened for the same error in the same file, when there is one (see
+:meth:`_FailureRenderer.same_cause`).
 """
 
 from __future__ import annotations
@@ -48,6 +53,18 @@ def fingerprint_for(failure: UniqueFailure) -> str:
     )
 
 
+def cause_for(test_file: str, error: str) -> str:
+    """Key for what went wrong in ``test_file``, whichever of its tests hit it.
+
+    It is the error text as :func:`scripts.common.incidents.compute_fingerprint`
+    normalizes it, so what differs from run to run (addresses, ids, counts,
+    line numbers) does not make two errors out of one. The file is part of
+    the key: a helper's message such as "replica offset didn't match in
+    time" is printed for unrelated faults in different files.
+    """
+    return compute_fingerprint(namespace=(MARKER_NAMESPACE, "cause", test_file), shapes=(error,))
+
+
 def title_for(failure: UniqueFailure) -> str:
     """Issue title for a failure.
 
@@ -59,8 +76,9 @@ def title_for(failure: UniqueFailure) -> str:
 
 
 def renderer_for(failure: UniqueFailure) -> _FailureRenderer:
-    """Return a renderer supplying the ``render`` and ``body_transform`` hooks
-    that :class:`IssueDedupPublisher.upsert` expects for one failure.
+    """Return a renderer supplying the ``render``, ``body_transform`` and
+    ``same_as`` hooks that :class:`IssueDedupPublisher.upsert` expects for
+    one failure.
 
     The two hooks are coupled so the recurrence comment can name the *newly*
     failing environments. ``upsert`` runs ``body_transform`` (which diffs the
@@ -87,6 +105,9 @@ class _FailureRenderer:
         # on the update path. ``None`` when the trace is unchanged or absent, so
         # :meth:`render` only calls it out when there is something new to show.
         self._new_error: str | None = None
+        # Whether the issue being updated is another test's, opened for the
+        # same cause, set by ``same_cause``. The comment then names this test.
+        self._same_cause = False
 
     def render(self, marker: str, occurrences: int) -> IssueContent:
         """The ``render`` callback: title/body/comment/labels for the issue."""
@@ -97,9 +118,34 @@ class _FailureRenderer:
                 self._failure,
                 newly_failing=self._newly_failing,
                 new_error=self._new_error,
+                same_cause=self._same_cause,
             ),
             labels=(LABEL_NAME,),
         )
+
+    def same_cause(self, existing_body: str) -> bool:
+        """The ``same_as`` callback: whether the issue with this body was
+        opened for the fault this failure shows.
+
+        It was when it is an issue for a test of the same file whose recorded
+        error is this failure's (see :func:`cause_for`). The recorded error is
+        the one the issue was opened for: an error its test showed later is
+        in a comment, and is not what the issue is about.
+
+        An error that only names the failed test, which is all a job log gives
+        for some failures, says nothing of the cause, and neither does a
+        missing one: such a failure is the same as no other test's.
+        """
+        error = self._failure.error.strip()
+        if not error or self._failure.display_name in error:
+            return False
+        if f"- Test file: `{self._failure.test_file}`" not in existing_body:
+            return False
+        recorded = _extract_error_from_body(existing_body)
+        if cause_for(self._failure.test_file, recorded) != cause_for(self._failure.test_file, error):
+            return False
+        self._same_cause = True
+        return True
 
     def merge_environments(self, existing_body: str) -> str:
         """The ``body_transform`` callback: fold this failure's environments
@@ -113,7 +159,8 @@ class _FailureRenderer:
         original trace is left intact — the body is the first-seen record, the
         comment timeline carries each subsequent change.
         """
-        self._new_error = self._detect_new_error(existing_body)
+        # A failure added to another test's issue for its error has no new one.
+        self._new_error = None if self._same_cause else self._detect_new_error(existing_body)
         existing_envs = _extract_environments_from_body(existing_body)
         self._newly_failing = [
             j.job for j in self._failure.jobs if j.job not in existing_envs
@@ -194,8 +241,12 @@ def _build_comment(
     *,
     newly_failing: list[str],
     new_error: str | None = None,
+    same_cause: bool = False,
 ) -> str:
     """Build a comment for an existing issue that failed again.
+
+    With ``same_cause``, the issue is another test's and this failure was
+    added to it for its error: the comment names the test that failed.
 
     When ``newly_failing`` names environments not recorded on the issue before,
     the comment calls them out so a triager can spot a regression spreading to
@@ -209,7 +260,10 @@ def _build_comment(
     ci_links = "\n".join(
         f"- `{j.job}`: [CI link]({j.url})" for j in failure.jobs
     )
-    lines = [f"Test failed again on {today}."]
+    if same_cause:
+        lines = [f"`{failure.test_name}` in `{failure.test_file}` failed with the same error on {today}."]
+    else:
+        lines = [f"Test failed again on {today}."]
     if newly_failing:
         new_envs = ", ".join(f"`{e}`" for e in newly_failing)
         lines.append(f"\n**Newly failing in:** {new_envs}")

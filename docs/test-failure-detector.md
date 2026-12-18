@@ -54,11 +54,20 @@ because it would no longer know which jobs to ignore.
 
 Each issue carries a hidden marker built from the test's name and file, and
 the detector matches on that marker rather than the title. For every failure,
-one of four things happens:
+one of five things happens:
 
 - If there is no issue yet, the detector opens one titled
   `[TEST-FAILURE] <test> in <file>`, labelled `test-failure`, with the error,
   links to the failing jobs, and the environments it failed in.
+- If the test has no issue, but another test of the same file has an open
+  one that was opened for the same error, the failure is added to that issue
+  instead: a comment naming the test and its jobs, the new environments, and
+  the count. One fault often fails several tests of a file, such as a tool
+  they all call timing out, and that is one problem. Two errors are the same
+  when they differ only in what changes from run to run: addresses, ids and
+  numbers. The issue keeps the title of the test it was opened for. A
+  different error, the same error in another file, and an error that only
+  names the failed test each still get their own issue.
 - If an issue is already open, the detector adds any new environments and a
   comment noting that it failed again, and bumps the count. When the bot has
   an open pull request that says it fixes the issue, that pull request gets
