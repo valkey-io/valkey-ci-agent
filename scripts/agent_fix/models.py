@@ -398,6 +398,10 @@ class FixCandidate:
     # report names. The bot closes nothing: a maintainer decides.
     withdrawn: bool = False
     instead: str = ""
+    # A refusal that follows a review rejecting the diagnosis: the agent
+    # looked again and made no fix. That is not a finding that the branch
+    # needs none.
+    undiagnosed: bool = False
     # For a labelled issue. Whether it asks for new behaviour, not a bug fix,
     # and the acceptance criteria the agent read from it; on a refusal, the
     # questions it could not answer without guessing.

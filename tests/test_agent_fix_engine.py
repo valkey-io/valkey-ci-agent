@@ -664,7 +664,7 @@ def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_re
 
     candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
 
-    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and candidate.undiagnosed
     assert candidate.summary == "#4092 already fixes it here."
     assert f"Earlier round: A reviewer rejected the diagnosis: {_UNNEEDED}" in candidate.verification
 

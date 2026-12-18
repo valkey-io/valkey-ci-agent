@@ -191,6 +191,24 @@ def test_a_fix_the_agent_finds_unstable_does_not_need_is_the_release_branchs_own
     ))
 
 
+def test_a_refusal_after_a_rejected_diagnosis_does_not_send_the_release_branchs_fix_ahead(
+    tmp_path, _no_isolation, _adapted,
+) -> None:
+    """The agent found no cause on unstable, which is not finding that unstable needs no fix."""
+    repo, patch = _repo(tmp_path, "other\n")
+    _adapted["made"] = FixCandidate(
+        action=CandidateAction.REFUSE, summary="The log does not establish the cause.", agent_refused=True,
+        undiagnosed=True,
+    )
+
+    candidate = _prepare_upstream(repo, patch, _passing)
+
+    assert candidate.upstream is None and candidate.verification == "With the fix, `make && ./runtest` passed 40 loop(s)."
+    assert candidate.upstream_refusal == (
+        "`unstable` has the failing test, but no fix for it could be made there. The log does not establish the cause."
+    )
+
+
 def test_on_the_bots_runner_unstable_is_cloned_at_its_tip(tmp_path, _no_isolation, _adapted, monkeypatch) -> None:
     repo, patch = _repo(tmp_path, "before\n")
     sha = git(Path(repo), "rev-parse", "HEAD")

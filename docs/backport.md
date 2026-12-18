@@ -220,7 +220,9 @@ committer signs its commit before it merges. The sweep PR is told to backport it
 it merges, and the job is left alone until then. When the agent finds that
 unstable needs no fix, because its code differs, the fix is the release
 branch's own and goes to the CI-sweep PR, which says why. When no fix for
-unstable can be made, nothing is published, and the sweep PR says why.
+unstable can be made, or the bot's own review rejected the diagnosis and the
+agent then made none, nothing is published, and the sweep PR says why: no
+cause found on unstable is not a finding that unstable needs no fix.
 
 There is one such PR per failing test, whichever release branches fail it: a
 test that fails again finds its open PR instead of getting a second one. There

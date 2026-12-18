@@ -274,7 +274,8 @@ def prepare_upstream(
     ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
     the agent finds the default branch needs none, ``release`` is the release
     branch's own fix, and says why in its verification; when no fix can be
-    made there, ``release.upstream_refusal`` says why.
+    made there, or its review rejected the diagnosis and the agent then made
+    none, ``release.upstream_refusal`` says why and nothing is published.
     """
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
@@ -285,8 +286,9 @@ def prepare_upstream(
             agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
             deadline=time.monotonic() + PREPARE_BUDGET_S, job=job,
         )
-    if made.agent_refused:
-        # The default branch needs no fix: the release branch's is its own.
+    if made.agent_refused and not made.undiagnosed:
+        # The default branch needs no fix: the release branch's is its own. A
+        # refusal after a rejected diagnosis found no cause, which is not that.
         return replace(release, verification="\n".join(filter(None, (
             release.verification, f"On `{branch}`, which has the failing test, the agent made no fix: {made.summary}",
         ))))
@@ -974,7 +976,7 @@ def _fix_loop(
             continue
         if candidate.action is CandidateAction.REFUSE:
             # What the review found is why the agent looked again, and part of what it then concluded.
-            return replace(candidate, verification="\n".join(
+            return replace(candidate, undiagnosed=undiagnosed, verification="\n".join(
                 [*established, *([f"Earlier round: {last}"] if undiagnosed else [])],
             ))
 
