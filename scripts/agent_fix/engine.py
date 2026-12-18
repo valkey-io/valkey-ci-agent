@@ -930,6 +930,9 @@ def _fix_loop(
     last = "no attempt was made"
     # Whether the round before ended on the review rejecting its diagnosis, not its patch.
     undiagnosed = False
+    # What the review said when it last rejected a diagnosis, in any round: a
+    # refusal after that found no cause that held up, whatever came between.
+    rejected = ""
     # What the failing test's loops do without the fix, run once for every
     # round. Not for a revision, whose patch is a change to the fix and not
     # the fix, nor for a labelled issue's change, whose test was seen to fail
@@ -976,8 +979,8 @@ def _fix_loop(
             continue
         if candidate.action is CandidateAction.REFUSE:
             # What the review found is why the agent looked again, and part of what it then concluded.
-            return replace(candidate, undiagnosed=undiagnosed, verification="\n".join(
-                [*established, *([f"Earlier round: {last}"] if undiagnosed else [])],
+            return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
+                [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
             ))
 
         checks = list(established)
@@ -1049,6 +1052,8 @@ def _fix_loop(
                 restore(repo_dir)
         if failed:
             last, undiagnosed = failed, restart
+            if restart:
+                rejected = failed
             if restart:
                 told, tree = _rejected_diagnosis(candidate), _RESET_TREE
             else:
@@ -1947,6 +1952,8 @@ _FIXED_SLEEP = (
 # The cause and the summary are published as what the log and the code show. A
 # guess in the author's own voice is not that, and its place is the notes.
 _GUESS_RE = re.compile(r"\bI (?:estimate|assume|guess|think|believe|suspect)\b|\b(?:probably|presumably)\b", re.IGNORECASE)
+# What the author quotes, from a log or the code, is not the author's own voice.
+_QUOTED_RE = re.compile(r"`[^`]*`|\"[^\"]*\"|(?<![A-Za-z])'[^']*'(?![A-Za-z])")
 _GUESSED = (
     "Your {field} says `{words}`. It is published as what the log and the code show: keep it to that, and put "
     "what you infer in `validation`, out of the summary and out of the comments in the code."
@@ -1956,7 +1963,7 @@ _GUESSED = (
 def _guessed(candidate: FixCandidate) -> str:
     """Where ``candidate`` states a guess as its cause or its summary, for its author; "" when it does not."""
     for field in ("root_cause", "summary"):
-        guess = _GUESS_RE.search(getattr(candidate, field))
+        guess = _GUESS_RE.search(_QUOTED_RE.sub("", getattr(candidate, field)))
         if guess:
             return _GUESSED.format(field=field.replace("_", " "), words=guess.group(0))
     return ""
@@ -1965,13 +1972,17 @@ def _guessed(candidate: FixCandidate) -> str:
 def _test_lint(patch: str) -> str:
     """What ``patch`` adds to the Tcl tests that is sent back to its author; "" when nothing.
 
-    A line the patch only moves, one it also removes, is not new.
+    A line the patch only moves, one it also removes, is not new. A file the
+    patch adds may open with a comment on what it covers: only its sleeps are
+    looked at.
     """
     removed = changed_text(patch, "-")
-    comment = 0
+    comment, new_file = 0, False
     for path, line in (*_hunk_lines(patch), ("", "")):
+        if line.startswith("@@"):
+            new_file = line.startswith("@@ -0,0 ")
         added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
-        if added.startswith("#") and added not in removed:
+        if added.startswith("#") and added not in removed and not new_file:
             comment, commented = comment + 1, path
             continue
         if comment > _MAX_COMMENT_LINES:

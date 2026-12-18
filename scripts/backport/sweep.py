@@ -764,15 +764,24 @@ def _prepare_branch(
             # may fix a fault this branch never had. Its own tests can hint at
             # that and cannot prove it, so the pick stays and its line says so.
             if candidate_result.conflicting_files or candidate_result.resolved_by_ai:
-                if passes_without_source_change(
-                    tmpdir,
-                    pre_candidate_head,
-                    test_commands,
-                    validation_rules or [],
-                    validation_profile=validation_profile,
-                    test_path_patterns=test_path_patterns,
-                    run_git=_run_git,
-                ):
+                try:
+                    hinted = passes_without_source_change(
+                        tmpdir,
+                        pre_candidate_head,
+                        test_commands,
+                        validation_rules or [],
+                        validation_profile=validation_profile,
+                        test_path_patterns=test_path_patterns,
+                        run_git=_run_git,
+                    )
+                except Exception as exc:  # noqa: BLE001 - the pick stands without the note
+                    logger.warning(
+                        "Could not run PR #%d's tests without its source change: %s", candidate.source_pr_number, exc,
+                    )
+                    # The run may have stopped with the source put back: the candidate is what the sweep carries on.
+                    _run_git(tmpdir, "reset", "--hard", "HEAD")
+                    hinted = False
+                if hinted:
                     candidate_result.detail = "; ".join(
                         part for part in (candidate_result.detail, DETAIL_TESTS_PASS_WITHOUT_CHANGE) if part
                     )

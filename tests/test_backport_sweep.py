@@ -2487,6 +2487,24 @@ def _adapted(_repo_dir, candidate, *_args, **_kwargs):
     )
 
 
+def test_process_branch_keeps_a_pick_when_its_tests_could_not_be_run_without_its_source_change(monkeypatch):
+    """The run is a hint for the reviewer: one that cannot be made costs the note, never the sweep."""
+
+    def without_source(*_args, **_kwargs):
+        raise RuntimeError("the build ran out of disk")
+
+    result, pushed, _upserts, _resets, _reset_refs = _green_only_process_branch(
+        monkeypatch,
+        candidates=[_candidate(5803)],
+        apply_fn=_adapted,
+        validate_fn=lambda *_a, **_k: ValidationOutcome(True, "ok"),
+        without_source=without_source,
+    )
+
+    (kept,) = result.results
+    assert kept.outcome == "applied" and kept.detail == DETAIL_RESOLVED_BY_AI and pushed
+
+
 def test_process_branch_keeps_an_adapted_pick_whose_tests_pass_without_its_source_change_and_says_so(monkeypatch):
     """Valkey's pull request 5864: a fix was resolved onto 8.0 although its new test passed on unpatched 8.0.
 

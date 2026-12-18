@@ -12,7 +12,7 @@ from github.GithubException import GithubException
 from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix import publish as publish_mod
 from scripts.agent_fix import upstream
-from scripts.agent_fix.agent import _candidate_from_payload
+from scripts.agent_fix.agent import WRONG_DIAGNOSIS, _candidate_from_payload
 from scripts.agent_fix.comment import render_result
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -209,6 +209,32 @@ def test_a_refusal_after_a_rejected_diagnosis_does_not_send_the_release_branchs_
     )
 
 
+def test_a_refusal_rounds_after_a_rejected_diagnosis_still_sends_nothing_ahead(tmp_path, _no_isolation) -> None:
+    """Whatever came between, the agent never found a cause that held up, and that is not unstable needing no fix."""
+    repo, patch = _repo(tmp_path, "before\n")
+    rounds = iter(["patch", "guess", "refuse"])
+
+    def agent(task, repo_dir, job_log, *, feedback="", timeout=0, context=None):
+        step = next(rounds)
+        if step == "refuse":
+            return FixCandidate(action=CandidateAction.REFUSE, summary="The log establishes no cause.")
+        with Path(repo_dir, _TEST.file).open("a", encoding="utf-8") as test:
+            test.write("wait_for_condition 50 100 {1} else {fail x}\n")
+        cause = "The replica has probably not gossiped yet." if step == "guess" else "It reads early."
+        return FixCandidate(
+            action=CandidateAction.PATCH, failing_check="t", title="Wait", summary="s", root_cause=cause,
+            reasoning="wait", changed_paths=(_TEST.file,),
+        )
+
+    candidate = engine_mod.prepare_upstream(
+        _task(), _FAILED, _candidate(upstream=None, patch=patch), agent,
+        lambda *_a, **_k: (False, "unstable already waits", WRONG_DIAGNOSIS), _passing,
+        sha=git(Path(repo), "rev-parse", "HEAD"), repo_dir=repo,
+    )
+
+    assert candidate.upstream is None and candidate.upstream_refusal.endswith("The log establishes no cause.")
+
+
 def test_on_the_bots_runner_unstable_is_cloned_at_its_tip(tmp_path, _no_isolation, _adapted, monkeypatch) -> None:
     repo, patch = _repo(tmp_path, "before\n")
     sha = git(Path(repo), "rev-parse", "HEAD")
@@ -292,6 +318,9 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
     for fine in ("    after 100 {set done 1}", "    wait_for_condition 50 100 {[s loading] eq 0} else {fail x}",
                  "    # no fixed after 100 here"):
         assert engine_mod._test_lint(_tcl_patch(fine)) == ""
+    # A test file the patch adds may open with a comment on what the file covers.
+    new_file = "--- /dev/null\n+++ b/tests/unit/new.tcl\n@@ -0,0 +1,6 @@\n" + "".join(f"+# line {n}\n" for n in range(5)) + "+test {a} {}\n"
+    assert engine_mod._test_lint(new_file) == ""
     # Only the Tcl tests are checked: a C comment follows the server's own style.
     c_file = "--- a/src/server.c\n+++ b/src/server.c\n@@ -1 +1,6 @@\n" + "".join(f"+ * line {n}\n" for n in range(5))
     assert engine_mod._test_lint(c_file) == ""
@@ -310,6 +339,9 @@ def test_a_guess_is_not_published_as_the_cause_or_the_summary() -> None:
         summary="The test ends before the server exits.", validation="I think the leak checker hangs on the signal.",
     )
     assert engine_mod._guessed(shown) == ""
+    # What the log itself says is quoted, and a quotation is not the author guessing.
+    quoted = FixCandidate(action=CandidateAction.PATCH, root_cause="The server logged 'probably a slow disk' and exited.")
+    assert engine_mod._guessed(quoted) == ""
 
 
 def test_the_check_is_for_a_patch_written_here_and_not_for_a_revision(tmp_path) -> None:
