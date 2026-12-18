@@ -1389,6 +1389,7 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
     assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
     assert "Wait on what a client can see through the server's own commands first" in guide
     assert "replace the approach with one that cannot race" in guide
+    assert "A wait with no deadline hangs the suite" in guide and "a helper beside the helpers it resembles" in guide
 
 
 def test_the_guide_ends_with_the_repositorys_own_guidelines_from_its_default_branch(tmp_path, monkeypatch):

@@ -279,6 +279,21 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
     assert engine_mod._test_lint(c_file) == ""
 
 
+def test_a_guess_is_not_published_as_the_cause_or_the_summary() -> None:
+    cause = "The replica buffered 1904 commands, and I estimate the RDB at about 476 KB, which fits four reads a slot."
+    sent_back = engine_mod._guessed(FixCandidate(action=CandidateAction.PATCH, root_cause=cause))
+    assert sent_back.startswith("Your root cause says `I estimate`.") and "put what you infer in `validation`" in sent_back
+    assert engine_mod._guessed(FixCandidate(action=CandidateAction.PATCH, summary="The test probably races.")).startswith(
+        "Your summary says `probably`.",
+    )
+    # What the log shows is said plainly, and the notes are where an inference belongs.
+    shown = FixCandidate(
+        action=CandidateAction.PATCH, root_cause="The primary dropped the link at 06.045 and the replica logged it at 07.948.",
+        summary="The test ends before the server exits.", validation="I think the leak checker hangs on the signal.",
+    )
+    assert engine_mod._guessed(shown) == ""
+
+
 def test_the_check_is_for_a_patch_written_here_and_not_for_a_revision(tmp_path) -> None:
     repo, _patch = _repo(tmp_path, "before\n")
     head = git(Path(repo), "rev-parse", "HEAD")

@@ -89,9 +89,11 @@ How to weigh it:
 
 Answer each point with one of:
 - "already done": the current code or instructions already do it.
-- "needs code": a property that must always hold, data the bot did not have, a retry or state bug.
+- "needs code": a property that must always hold, data the bot did not have, a retry or state bug; and anything code
+  can check in what the bot hands back (its patch, its description, its report). Say what the check is.
 - "needs decision": a matter of project policy, or committers disagree.
-- "propose": judgment the instructions should guide. Give the line you would add, and the file.
+- "propose": judgment the instructions should guide, which no check in code can make. Give the line you would add,
+  and the file.
 - "keep": one case, a preference, or something that does not transfer.
 - "not enough evidence": too little, or contradictory, to act on.
 A point that needs code, a decision or a line rests on feedback from two unrelated items, or on a committer

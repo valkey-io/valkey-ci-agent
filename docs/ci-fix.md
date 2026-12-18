@@ -181,8 +181,11 @@ port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
 A patch Claude wrote is also sent back when it adds a comment longer than
 three lines to a Tcl test, or a fixed `after N` sleep: what reviewers sent
-back most often is checked in code, not left to Claude's instructions. A
-revision is not checked this way, since a reviewer's own words decide it.
+back most often is checked in code, not left to Claude's instructions. So is
+a guess in Claude's own voice ("I estimate", "probably") in the root cause or
+the summary, which are published as what the log and the code show: what it
+infers goes in its notes. A revision is not checked this way, since a
+reviewer's own words decide it.
 
 ## How the fix is tested
 

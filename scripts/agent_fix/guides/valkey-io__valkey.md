@@ -29,9 +29,10 @@ What follows first is the bot's own policy, not a summary of those files.
   how long something takes), replace the approach with one that cannot race.
   Do not tune it: a larger buffer, a longer sleep or one more retry makes the
   race rarer, not gone.
-- Give every wait a failure message that prints the state it was waiting
-  for, in `wait_for_condition`'s `else` clause, so the next failure explains
-  itself.
+- Give every wait a deadline, and a failure message that prints the state it
+  was waiting for, in `wait_for_condition`'s `else` clause, so the next
+  failure explains itself. A wait with no deadline hangs the suite where it
+  should fail the test.
 - Check a result by reading the data back. That the server did not crash is
   not a check.
 - Use an existing helper before writing a new one.
@@ -52,6 +53,9 @@ the commit message, never in the code. No narration of the fix, no history
   that failed, or writing out a wait that `tests/support/` has a helper for:
   on the default branch fix every test that has the same fault, and put a
   wait or check that more than one test needs in a helper there.
+- Put shared code where its kind already lives: a helper beside the helpers
+  it resembles. Several of a kind with no such place go in a file of their
+  own, not in the middle of another.
 - Do not reorder or rename tests; other tests in a file may depend on state
   that earlier ones leave behind.
 - A tag that skips a test is not a fix for a race. Skipping is right only

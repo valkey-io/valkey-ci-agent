@@ -1033,7 +1033,9 @@ Be skeptical: approve only a
 change that fixes the root cause the log shows. Reject one that weakens or
 skips a test, hides a product defect, or changes more than the failure needs;
 the same fix in other tests that have the same fault is not more, nor is a
-new approach for a test whose own approach is what races.
+new approach for a test whose own approach is what races. Reject a patch
+whose comments or summary state as fact what its author's notes say is not
+established.
 Reject a longer timeout, more retries or a looser threshold unless the patch's
 author shows why the old value was wrong; and any change whose purpose is to
 let a test run alone or under a particular test selection. Reject a change

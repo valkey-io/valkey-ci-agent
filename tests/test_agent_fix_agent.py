@@ -484,6 +484,7 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     # Written fixes are also held to the test-quality rules in the bot's guide.
     assert "for a state that cannot happen" in seen["prompt"]
     assert "comments that narrate the fix" in seen["prompt"] and "a comment\nlonger than three lines" in seen["prompt"]
+    assert "state as fact what its author's notes say is not\nestablished" in seen["prompt"]
     assert "a skip tag instead of a fix, is a rejection" in seen["prompt"]
 
 

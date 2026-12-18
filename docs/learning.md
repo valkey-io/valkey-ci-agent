@@ -91,9 +91,9 @@ It groups the feedback into points, and gives each one answer:
 | Answer | When |
 |---|---|
 | already done | The current code or instructions already do it |
-| needs code | A property that must always hold, data the bot did not have, a retry or state bug |
+| needs code | A property that must always hold, data the bot did not have, a retry or state bug, or anything code can check in what the bot hands back |
 | needs decision | Project policy, or committers asked for opposite things |
-| propose | Judgment the instructions should guide: the line, and the file it goes in |
+| propose | Judgment the instructions should guide and no check can make: the line, and the file it goes in |
 | keep | One case, a preference, or something that does not transfer |
 | not enough evidence | Too little, or contradictory, to act on |
 

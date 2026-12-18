@@ -1869,7 +1869,7 @@ def _checked_candidate(
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
     # A reviewer's own words decide a revision, and a merged commit is not written here.
-    sent_back = "" if adapts or task.revision is not None else _test_lint(patch)
+    sent_back = "" if adapts or task.revision is not None else _test_lint(patch) or _guessed(candidate)
     if sent_back:
         raise _Rejected(sent_back)
     patch_limit = capabilities.patch_limit
@@ -1902,6 +1902,24 @@ _FIXED_SLEEP = (
     "Your patch adds a fixed sleep to `{path}` (`{line}`). A sleep makes a race rarer, not gone: wait for the "
     "state the test depends on with a `wait_for_*` helper, or hold the moving part still."
 )
+
+
+# The cause and the summary are published as what the log and the code show. A
+# guess in the author's own voice is not that, and its place is the notes.
+_GUESS_RE = re.compile(r"\bI (?:estimate|assume|guess|think|believe|suspect)\b|\b(?:probably|presumably)\b", re.IGNORECASE)
+_GUESSED = (
+    "Your {field} says `{words}`. It is published as what the log and the code show: keep it to that, and put "
+    "what you infer in `validation`, out of the summary and out of the comments in the code."
+)
+
+
+def _guessed(candidate: FixCandidate) -> str:
+    """Where ``candidate`` states a guess as its cause or its summary, for its author; "" when it does not."""
+    for field in ("root_cause", "summary"):
+        guess = _GUESS_RE.search(getattr(candidate, field))
+        if guess:
+            return _GUESSED.format(field=field.replace("_", " "), words=guess.group(0))
+    return ""
 
 
 def _test_lint(patch: str) -> str:
