@@ -52,8 +52,11 @@ _POLICY = {
     ),
     FixPolicy.GENERAL: (
         "Fix the root cause with the smallest coherent source, test or build "
-        f"change; never a workflow change. {_PREFER_TESTS} Do not hide a product "
-        "defect or weaken a test."
+        "change; never a workflow change. Most failures are a fault in a test or "
+        "the test harness, so look there first; but when the server itself is "
+        "wrong, fix the server and keep the test as its coverage. When other "
+        "tests have the same fault, fix them in the same change. Do not hide a "
+        "product defect or weaken a test."
     ),
 }
 
@@ -473,9 +476,10 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
         sections.append(
             "### The fix made on the release branch\n"
             f"{release} holds the fix made for this failure on the release branch where it happened, with "
-            "its diagnosis. Make the same fix here: the same change where this branch's code is the same, "
-            "written for this branch's code where it differs, and nothing else. Say in `validation` how it "
-            "differs from the release branch's fix, and why. This branch may name the failing test "
+            "its diagnosis. It is evidence, not the change to make: a release branch takes only test "
+            "changes, and may lack helpers this branch has. Write the fix this branch's maintainers would, "
+            "and say in `validation` how it differs from the release branch's, and why. This branch may "
+            "name the failing test "
             "differently, as when a test was split into variants: then list this branch's tests that are the "
             "failing one in `failing_tests`, each with its exact name as this branch's file builds it, and "
             "code runs those instead."
@@ -995,8 +999,8 @@ def _default_summary(action: CandidateAction) -> str:
 _REVIEW_RULES = """\
 Reject a handler
 for a state that cannot happen, an exact assertion on state the server is
-still changing, a new helper where an existing one does the job, and
-comments that narrate the fix or its history."""
+still changing, a new helper where an existing one does the job, a comment
+longer than three lines, and comments that narrate the fix or its history."""
 
 # A fix written here is judged on its merits. A port is not: its commit is
 # merged on the default branch, whose maintainers reviewed it, and a reviewer
@@ -1005,7 +1009,9 @@ comments that narrate the fix or its history."""
 _REVIEW_A_PATCH = """\
 Be skeptical: approve only a
 change that fixes the root cause the log shows. Reject one that weakens or
-skips a test, hides a product defect, or changes more than the failure needs.
+skips a test, hides a product defect, or changes more than the failure needs;
+the same fix in other tests that have the same fault is not more, nor is a
+new approach for a test whose own approach is what races.
 Reject a longer timeout, more retries or a looser threshold unless the patch's
 author shows why the old value was wrong; and any change whose purpose is to
 let a test run alone or under a particular test selection. Reject a change

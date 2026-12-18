@@ -230,8 +230,8 @@ def upstream_task(task: FixTask, sha: str) -> FixTask:
         task,
         failure=replace(task.failure, base_branch=branch, head_sha=sha, workflow_sha="", description=(
             f"{task.failure.description} It failed on release branch `{release}`, where the fix below was made. "
-            f"The working tree is the default branch, `{branch}`, which has the failing test: make the same fix "
-            f"here, written for this branch's code, or refuse and say why this branch needs none."
+            f"The working tree is the default branch, `{branch}`, which has the failing test: fix it here, "
+            f"or refuse and say why this branch needs none."
         )),
         target=FixTarget(
             kind=TargetKind.DRAFT_PR, repo_full_name=task.target.repo_full_name,
@@ -259,11 +259,11 @@ def prepare_upstream(
     A sweep's failure in a test the default branch shares is fixed there
     once, and backported. ``repo_dir`` is the default branch's own CI job's
     checkout, after that job's setup and build, or, when that job cannot
-    host a fix, a clone is made on the bot's runner. The release branch's
-    patch is applied there, and has to build and pass, looped at least
-    ``UPSTREAM_MIN_LOOPS`` times. When it does not apply, or does not pass,
-    the agent makes the same fix for the default branch's code, which is
-    checked and reviewed like any other. Either is ``release.upstream``. When
+    host a fix, a clone is made on the bot's runner. The agent writes the
+    fix there with the release branch's as evidence, not as the change to
+    make: that one was held to tests and to the release branch's helpers. It
+    is checked and reviewed like any other, looped at least
+    ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
     the agent finds the default branch needs none, ``release`` is the release
     branch's own fix, and says why in its verification; when no fix can be
     made there, ``release.upstream_refusal`` says why.
@@ -271,33 +271,11 @@ def prepare_upstream(
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
     with checkout(on_branch, repo_dir) as (repo_dir, _head):
-        deadline = time.monotonic() + PREPARE_BUDGET_S
-        run_test = test_func or run_test_command
-        review = review_func or review_candidate
         tests = locate_unit_tests(repo_dir, failed_tests(task, job_log)) or release.failing_tests
-        failed = ""
-        try:
-            run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=release.patch)
-        except subprocess.CalledProcessError:
-            logger.info("The fix does not apply to %s at %s as it is", branch, sha[:12])
-        else:
-            plan = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job)
-            checks = [f"The fix applies to `{branch}` at `{sha[:12]}`, and was run there too."]
-            if plan is None:
-                failed = f"No command here can run the failing test on `{branch}`."
-            else:
-                failed = _verify(
-                    release, repo_dir, plan, run_test, deadline, checks, min_loops=UPSTREAM_MIN_LOOPS, unfixed={},
-                ) or _verify_added_tests(on_branch, release, repo_dir, run_test, deadline, checks, job)
-            if not failed:
-                return replace(release, upstream=UpstreamRun(
-                    sha=sha, tests=tests, verification="\n".join(checks),
-                    patch=release.patch, changed_paths=release.changed_paths,
-                ))
-            restore(repo_dir)
         made = _made_upstream(
-            on_branch, task.failure.base_branch, repo_dir, release, tests, job_log, failed,
-            agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
+            on_branch, task.failure.base_branch, repo_dir, release, tests, job_log,
+            agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
+            deadline=time.monotonic() + PREPARE_BUDGET_S, job=job,
         )
     if made.agent_refused:
         # The default branch needs no fix: the release branch's is its own.
@@ -310,7 +288,8 @@ def prepare_upstream(
         ))
     return replace(release, upstream=UpstreamRun(
         sha=sha, tests=tests, verification=made.verification, patch=made.patch, changed_paths=made.changed_paths,
-        title=made.title or release.title, reasoning=made.reasoning,
+        title=made.title or release.title, summary=made.summary, root_cause=made.root_cause,
+        reasoning=made.reasoning, validation=made.validation,
     ))
 
 
@@ -321,7 +300,6 @@ def _made_upstream(
     candidate: FixCandidate,
     tests: tuple[FailedTest, ...],
     job_log: str,
-    failed: str,
     *,
     agent_func: AgentFunc,
     review: ReviewFunc,
@@ -329,8 +307,8 @@ def _made_upstream(
     deadline: float,
     job: JobCommands | None,
 ) -> FixCandidate:
-    """The agent's fix for ``task``, the default branch's: ``candidate``, the release branch's, made for its code."""
-    branch, sha = task.failure.base_branch, task.failure.head_sha
+    """The agent's fix for ``task``, the default branch's, shown ``candidate``, the release branch's."""
+    sha = task.failure.head_sha
     context, plan = _establish(
         task, repo_dir, tests, paths_in_log(repo_dir, job_log), runs_tests=True, job=job, job_log=job_log,
     )
@@ -342,8 +320,6 @@ def _made_upstream(
         f"Root cause: {candidate.root_cause}" if candidate.root_cause else "",
         f"The fix: {candidate.reasoning}" if candidate.reasoning else "",
         f"```diff\n{candidate.patch}\n```",
-        f"On `{branch}` as it is, it did not pass:\n\n{failed}" if failed else
-        f"It does not apply to `{branch}` as it is: this branch's code differs.",
     ) if part)
     return _fix_loop(
         task, repo_dir, sha, job_log, replace(context, release_fix=shown), plan,
@@ -408,29 +384,30 @@ def revise(
         tests, what = locate_unit_tests(repo_dir, task.failure.failed_tests), "fixes"
     plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB)
     if plan is None:
-        return _refusal(
-            "The pull request changes no test the bot can run, so a revision could not be checked. "
-            "No change was made."
-        )
-    _ignore_generated_copies(repo_dir)
-    loops = plan.loops
-    logger.info("Verification plan: %s", plan.command(loops))
-    context = FixContext(
-        revision_diff=_capped_diff(diff, base),
-        revision_threads=review_threads_json(revision),
-        verification=" ".join([
+        # A change that was not run is never pushed, but a reviewer is still answered.
+        checked = _UNCHECKED_REVISION
+    else:
+        _ignore_generated_copies(repo_dir)
+        loops = plan.loops
+        logger.info("Verification plan: %s", plan.command(loops))
+        checked = " ".join([
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the tests this "
             f"pull request {what} must run and pass, once and then looped (up to {loops} loop(s), fewer "
             "when one loop is slow).",
             *plan.notes,
-        ]),
-        verified_by_code=True,
+        ])
+    context = FixContext(
+        revision_diff=_capped_diff(diff, base),
+        revision_threads=review_threads_json(revision),
+        verification=checked,
+        verified_by_code=plan is not None,
         guide=full_guide(task, repo_dir),
     )
     candidate = _fix_loop(
         task, repo_dir, original_head, "", context, plan,
         agent_func=agent_func, review=review_func or review_candidate,
-        run_test=run_test, deadline=deadline, job=_REVISION_JOB, reject=reject, also=also,
+        run_test=run_test if plan else None, deadline=deadline, job=_REVISION_JOB,
+        reject=reject if plan else _no_change, also=also if plan else None,
     )
     # Only a thread the agent was shown is answered, and only a patch addresses one.
     shown = {thread.node_id for thread in revision.threads}
@@ -438,6 +415,19 @@ def revise(
     return replace(candidate, replies=tuple(
         replace(reply, addressed=reply.addressed and patched) for reply in candidate.replies if reply.node_id in shown
     ))
+
+
+# For a pull request with no test code can run: a harness file's change, which no one test covers.
+_UNCHECKED_REVISION = (
+    "No command here can run a test this pull request changes, so no change to it can be checked and none is "
+    "pushed: choose `refuse`. Answer every thread all the same: a question with its answer, and a request "
+    "with the change you would make, saying that a maintainer has to make it."
+)
+
+
+def _no_change(candidate: FixCandidate, *_: object) -> str:
+    """A patch to a pull request nothing here can check goes back to the agent."""
+    return _UNCHECKED_REVISION if candidate.action is CandidateAction.PATCH else ""
 
 
 # The most of the pull request's own diff the agent is given, as every other field has its cap.
@@ -456,7 +446,11 @@ def _capped_diff(diff: str, base_sha: str) -> str:
 
 
 def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
-    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them."""
+    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them.
+
+    A change none of a file's named tests holds, in a test whose name is built
+    at run time or in the file's own setup, is run with the whole file.
+    """
     changed = changed_lines(patch)
     tests: list[FailedTest] = []
     for path in changed:
@@ -466,12 +460,15 @@ def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
             source = Path(repo_dir, path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
+        named = len(tests)
         for text in source:
             match = _ADDED_TEST_RE.match(f"+{text}")
             if match:
                 test = FailedTest(match.group(1) or match.group(2), path)
                 if _changes_test(repo_dir, changed, test):
                     tests.append(test)
+        if len(tests) == named:
+            tests.append(FailedTest("", path))
     return tuple(dict.fromkeys(tests))[:_MAX_TESTS]
 
 
@@ -1676,6 +1673,10 @@ def _checked_candidate(
     product = tuple(path for path in changed_paths if not is_test_path(path))
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
+    # A reviewer's own words decide a revision, and a merged commit is not written here.
+    sent_back = "" if adapts or task.revision is not None else _test_lint(patch)
+    if sent_back:
+        raise _Rejected(sent_back)
     patch_limit = capabilities.patch_limit
     if len(patch) > patch_limit:
         raise _Rejected(
@@ -1690,6 +1691,42 @@ def _checked_candidate(
         # Only a checked claim is kept, and reported.
         adapts=adapts,
     )
+
+
+# What reviewers sent back most often, checked here and not left to the agent's
+# instructions: of the bot's 25 open pull requests, 14 added a comment longer
+# than this to a Tcl test, and 2 a fixed sleep.
+_MAX_COMMENT_LINES = 3
+_LONG_COMMENT = (
+    "Your patch adds a comment of {lines} lines to `{path}`. Say why in at most three lines, or leave it "
+    "out: the diagnosis and the reasoning go in `root_cause` and `reasoning`, which become the commit message."
+)
+# ``after 100`` or ``after $delay`` on its own: with a script after it, it is a timer.
+_SLEEP_RE = re.compile(r"(?:^|[;{\[]\s*)after\s+(?:\d+|\$\{?\w+\}?)\s*(?:$|[;}\]])")
+_FIXED_SLEEP = (
+    "Your patch adds a fixed sleep to `{path}` (`{line}`). A sleep makes a race rarer, not gone: wait for the "
+    "state the test depends on with a `wait_for_*` helper, or hold the moving part still."
+)
+
+
+def _test_lint(patch: str) -> str:
+    """What ``patch`` adds to the Tcl tests that is sent back to its author; "" when nothing.
+
+    A line the patch only moves, one it also removes, is not new.
+    """
+    removed = changed_text(patch, "-")
+    comment = 0
+    for path, line in (*_hunk_lines(patch), ("", "")):
+        added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
+        if added.startswith("#") and added not in removed:
+            comment, commented = comment + 1, path
+            continue
+        if comment > _MAX_COMMENT_LINES:
+            return _LONG_COMMENT.format(lines=comment, path=commented)
+        comment = 0
+        if added and added not in removed and _SLEEP_RE.search(added):
+            return _FIXED_SLEEP.format(path=path, line=added)
+    return ""
 
 
 # How much of an adapting patch must be its upstream commit's change: of the

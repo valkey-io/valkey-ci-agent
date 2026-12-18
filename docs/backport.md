@@ -160,9 +160,10 @@ failing test or close its detector issue. Otherwise the agent writes a fix on
 the sweep PR's latest commit. When unstable has the failing test, the fix is
 made there too, in a second fix job: unstable's own CI job of the same name,
 with its setup and build, or the bot's runner when that job cannot host a fix
-(one that builds inside `docker run`). The fix is the same patch when it
-applies and passes, or else the agent's own version of it for unstable's code,
-which is checked and reviewed like any other fix. It has to pass at least 10
+(one that builds inside `docker run`). The agent writes that fix for unstable's
+code, with the release branch's as evidence and not as the change to make: the
+release branch's was held to tests and to its own helpers. It is checked and
+reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
 and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
 committer signs its commit before it merges. The sweep PR is told to backport it once

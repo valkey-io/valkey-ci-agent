@@ -279,6 +279,13 @@ def _context(result: FixResult, *, include_reasoning: bool = True) -> list[str]:
     return lines
 
 
+def opening(candidate: FixCandidate) -> list[str]:
+    """The summary's paragraphs, a description's first lines: the description is the squash commit's message."""
+    if not candidate.summary:
+        return []
+    return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
+
+
 def candidate_context(
     candidate: FixCandidate, *, include_reasoning: bool, include_failing_check: bool = False,
 ) -> list[str]:

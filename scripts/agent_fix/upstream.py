@@ -3,7 +3,7 @@
 A backport sweep's failure that no upstream change fixes, in a test the
 default branch shares, is fixed there: after the release branch's fix, a
 second fix job, the default branch's own CI job (or the bot's runner, when
-it cannot host a fix), makes the same fix for it
+it cannot host a fix), writes the fix for it
 (``engine.prepare_upstream``), and :func:`publish` opens it as a pull request
 into the default branch. The sweep PR is told to backport it
 once it merges. There is one such pull request a failing test, whichever
@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from github.GithubException import GithubException
 
-from scripts.agent_fix.comment import candidate_context, check_items, prose
+from scripts.agent_fix.comment import candidate_context, opening, prose
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
     FailedTest,
@@ -258,15 +258,14 @@ def _open_detector_issues(repo: Any) -> list[tuple[Any, Any]]:
 
 
 def on_upstream(candidate: FixCandidate) -> FixCandidate:
-    """``candidate`` as it is on the default branch: its patch there, and what was checked there."""
+    """``candidate`` as it is on the default branch: the fix the agent wrote there, and what it said of it."""
     run = candidate.upstream
     if run is None:
         raise ValueError("the fix was not made for the default branch")
     return replace(
         candidate, patch=run.patch, changed_paths=run.changed_paths, title=run.title or candidate.title,
-        reasoning=run.reasoning or candidate.reasoning, verification=run.verification,
-        # The agent's notes are on the release branch's tree (an adaptation's session's are not kept).
-        validation="",
+        summary=run.summary, root_cause=run.root_cause, reasoning=run.reasoning,
+        verification=run.verification, validation=run.validation,
     )
 
 
@@ -275,27 +274,20 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
     assert run is not None
     release = failure.base_branch
     tests = " and ".join(f"`{test.name}`" if test.name else f"`{test.file}`" for test in run.tests)
-    how = (
-        f"The fix made on `{release}` does not apply here as it is, so this is the same fix written for this "
-        "branch's code" if run.adapted else "The fix made there applies here as it is"
-    )
+    made = on_upstream(candidate)
     lines = [
+        *opening(made),
+        "## AI generated details",
+        "",
         f"{tests} failed in `{prose(failure.job_name, 300)}` on `{release}` ([run]({failure.run_url})). "
-        f"No change on `{branch}` fixes it. {how}: it is made here first, and backported to `{release}` once "
+        f"No change on `{branch}` fixes it, so the fix is made here first, and backported to `{release}` once "
         "it merges.",
         "",
-        *candidate_context(on_upstream(candidate), include_reasoning=True),
+        *candidate_context(made, include_reasoning=True),
     ]
-    if run.adapted:
+    if run.patch != candidate.patch:
         lines += [f"<details><summary>The fix made on <code>{release}</code></summary>", "",
                   "```diff", candidate.patch.rstrip("\n"), "```", "", "</details>", ""]
-    lines += [
-        f"<details><summary>What the bot checked on <code>{release}</code></summary>", "",
-        *check_items(candidate.verification), "", "</details>", "",
-    ]
-    if candidate.validation:
-        lines += [f"<details><summary>The agent's notes on <code>{release}</code></summary>", "",
-                  prose(candidate.validation, 2_000), "", "</details>", ""]
     lines += [
         "---",
         "",

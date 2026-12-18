@@ -1111,6 +1111,17 @@ def test_a_backport_branch_takes_a_fix_of_its_own_where_none_is_upstream(tmp_pat
     assert "the default branch does not have it" in candidate.verification
 
 
+def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_much_a_comment_says():
+    guide = " ".join(engine_mod.guide_for("valkey-io/valkey", failed_job=True).split())
+
+    assert "fix the server and leave the test as its coverage" in guide
+    assert "no correct test could pass without it" not in guide
+    assert "a comment says why in one to three lines" in guide
+    assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
+    assert "Wait on what a client can see through the server's own commands first" in guide
+    assert "replace the approach with one that cannot race" in guide
+
+
 def test_the_guide_ends_with_the_repositorys_own_guidelines_from_its_default_branch(tmp_path, monkeypatch):
     """Naming their paths was not enough: 2% of sessions opened tests/README.md, 95% read the guide handed to them.
 
@@ -2395,10 +2406,20 @@ def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):
     patch = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -7,3 +7,3 @@\n test {{child is killed}} {{\n-    after\n+    wait\n }}\n"
 
     assert engine_mod.changed_tests(str(tmp_path), patch) == (FailedTest("child is killed", _REVISED_TEST),)
-    # A change outside every test, or to a file that is not a Tcl test, names none.
+    # A change outside every named test is run with its whole file; a file that is not a Tcl test names none.
     outside = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -1 +1 @@\n-proc helper {{}} {{ }}\n+proc helper {{}} {{}}\n"
-    assert engine_mod.changed_tests(str(tmp_path), outside) == ()
+    assert engine_mod.changed_tests(str(tmp_path), outside) == (FailedTest("", _REVISED_TEST),)
     assert engine_mod.changed_tests(str(tmp_path), "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n-a\n+b\n") == ()
+
+
+def test_a_changed_test_whose_name_is_built_at_run_time_is_run_with_its_whole_file(tmp_path):
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / _REVISED_TEST).write_text(
+        'foreach mode {no lz4} {\n    test "child is killed (mode $mode)" {\n        wait\n    }\n}\n', encoding="utf-8",
+    )
+    patch = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -3 +3 @@\n-        after\n+        wait\n"
+
+    assert engine_mod.changed_tests(str(tmp_path), patch) == (FailedTest("", _REVISED_TEST),)
 
 
 def test_the_pull_requests_diff_the_agent_is_given_has_a_cap_like_every_other_field(tmp_path, monkeypatch):
@@ -2488,19 +2509,32 @@ def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs
     monkeypatch.setattr(engine_mod, "plan_for", lambda _repo, tests, **_kwargs: planned.append(tests))
     task = _reviewed_pr_task(git(source, "rev-parse", "HEAD"), base)
 
-    engine_mod.prepare_revision(task, agent_func=lambda *a, **k: pytest.fail("no session starts"))
+    engine_mod.prepare_revision(task, agent_func=_revising_agent({}, action=CandidateAction.REFUSE))
 
     assert planned == [(FailedTest("ValueTest.is_right", "src/unit/test_value.cpp"),)]
 
 
-def test_a_pull_request_that_changes_no_test_the_bot_can_run_is_not_revised(tmp_path, monkeypatch):
+def test_a_pull_request_that_changes_no_test_the_bot_can_run_is_answered_and_not_changed(tmp_path, monkeypatch):
     task = _reviewed_pr(tmp_path, monkeypatch)
     monkeypatch.setattr(engine_mod, "plan_for", lambda *a, **k: None)
+    seen: dict = {}
 
-    candidate = engine_mod.prepare_revision(task, agent_func=lambda *a, **k: pytest.fail("no session starts"))
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
 
-    assert candidate.action is CandidateAction.REFUSE and not candidate.agent_refused
-    assert "changes no test the bot can run" in candidate.summary
+    # The agent is told no change can be checked, and its answer to the thread is kept.
+    assert "no change to it can be checked and none is pushed: choose `refuse`" in seen["context"].verification
+    assert not seen["context"].verified_by_code
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert [(reply.node_id, reply.addressed, reply.reply) for reply in candidate.replies] == [
+        ("T1", False, "Added the reason."),
+    ]
+    # A patch all the same is sent back, never pushed unrun.
+    patch = FixCandidate(action=CandidateAction.PATCH)
+    assert engine_mod._no_change(patch, "", (), "") == engine_mod._UNCHECKED_REVISION
+    assert engine_mod._no_change(candidate, "", (), "") == ""
 
 
 def test_a_fix_that_changes_only_the_server_is_revised_with_the_tests_it_was_made_for(tmp_path, monkeypatch):

@@ -168,15 +168,21 @@ merged upstream commit: a patch that changes it without being one is sent
 back, and if the fix has to be there Claude declines and says what the
 default branch needs.
 
-On every branch Claude is told to look for the test or harness fix first and
-to change product source only when the failure cannot be fixed correctly
-anywhere else. Of eleven fixes people merged for failures the bot replayed,
-eight changed only tests or the harness.
+On every branch Claude is told to look for the test or harness fix first: of
+eleven fixes people merged for failures the bot replayed, eight changed only
+tests or the harness. On a backport branch it changes product source only when
+the failure cannot be fixed correctly anywhere else. On `unstable`, when the
+server itself is wrong it fixes the server and keeps the test as its coverage,
+and it fixes other tests that have the same fault in the same change.
 
 **Code checks what Claude handed back.** The bot rejects anything that doesn't
 add up: a commit Claude made itself, a fix with no root cause or reasoning, a
 port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
+A patch Claude wrote is also sent back when it adds a comment longer than
+three lines to a Tcl test, or a fixed `after N` sleep: what reviewers sent
+back most often is checked in code, not left to Claude's instructions. A
+revision is not checked this way, since a reviewer's own words decide it.
 
 ## How the fix is tested
 
@@ -335,9 +341,11 @@ There are a few limits:
   revision now, and what you added is answered in the bot's comment.
 - The revision runs on the bot's own runner with plain `make` and `runtest`,
   not in a recreated CI job, and only the Tcl tests whose own blocks the PR
-  changes, and the C unit tests it adds, are run. A PR with none, such as one
-  that only touches product source, is not revised: the bot never pushes a
-  change it could not run, and says so in each thread.
+  changes, and the C unit tests it adds, are run. A changed test whose name is
+  built at run time is run with its whole file. A PR with none, such as one
+  that only touches the test harness, is not changed: the bot never pushes a
+  change it could not run. Claude still answers each thread, and says what it
+  would change.
 - One revision takes up at most 20 threads, oldest first; what was added to
   an `address` command takes one of those places. The threads left over are
   taken up by the next run.

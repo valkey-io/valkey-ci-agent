@@ -313,6 +313,27 @@ def test_a_patch_that_opens_a_pull_request_is_summarized_in_two_paragraphs(tmp_p
     assert "two short paragraphs" not in seen["prompt"] and '"summary": "short result for a maintainer"' in seen["prompt"]
 
 
+def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, monkeypatch) -> None:
+    seen = {}
+    monkeypatch.setattr(agent_mod, "run_agent", lambda _profile, prompt, **_k: seen.update(prompt=prompt) or _result(
+        {"action": "patch", "summary": "fixed", "changed_paths": ["a.c"]}))
+
+    agent_mod.run_fix_agent(
+        replace(_task(kind=TargetKind.DRAFT_PR), policy=FixPolicy.GENERAL), str(tmp_path), "log",
+        context=FixContext(release_fix="The fix made on `9.2`"),
+    )
+
+    prompt = " ".join(seen["prompt"].split())
+    assert "It is evidence, not the change to make" in prompt and "Make the same fix here" not in prompt
+    assert "when the server itself is wrong, fix the server and keep the test as its coverage" in prompt
+    assert "When other tests have the same fault, fix them in the same change." in prompt
+    assert "Prefer a fix in the test" not in prompt
+
+    # A release branch still takes the test fix.
+    agent_mod.run_fix_agent(replace(_task(), policy=FixPolicy.BACKPORT), str(tmp_path), "log")
+    assert "Prefer a fix in the test or the test harness." in " ".join(seen["prompt"].split())
+
+
 def test_the_agent_titles_its_patch(tmp_path, monkeypatch) -> None:
     seen = {}
     monkeypatch.setattr(agent_mod, "run_agent", lambda _profile, prompt, **_k: seen.update(prompt=prompt) or _result(
@@ -462,7 +483,7 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     assert "a looser threshold unless" in seen["prompt"] and "do not judge its design again" not in seen["prompt"]
     # Written fixes are also held to the test-quality rules in the bot's guide.
     assert "for a state that cannot happen" in seen["prompt"]
-    assert "comments that narrate the fix" in seen["prompt"]
+    assert "comments that narrate the fix" in seen["prompt"] and "a comment\nlonger than three lines" in seen["prompt"]
     assert "a skip tag instead of a fix, is a rejection" in seen["prompt"]
 
 

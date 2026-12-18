@@ -243,17 +243,15 @@ class UpstreamRun:
     tests: tuple[FailedTest, ...]
     # What code established there, for the pull request.
     verification: str
-    # The change on the default branch: the release branch's own patch when
-    # it applies there and passes, else the agent's adaptation of it.
+    # The change on the default branch, and what the agent wrote of it there:
+    # its commit subject, the pull request's opening, its diagnosis and notes.
     patch: str = ""
     changed_paths: tuple[str, ...] = ()
-    # Set for an adaptation: its commit subject, and why it is the change.
     title: str = ""
+    summary: str = ""
+    root_cause: str = ""
     reasoning: str = ""
-
-    @property
-    def adapted(self) -> bool:
-        return bool(self.title or self.reasoning)
+    validation: str = ""
 
 
 # One revision answers at most this many review threads; the rest wait for the next.
@@ -422,7 +420,7 @@ class FixContext:
     # (``FixTask.open_fixes``), with their diffs.
     open_fixes: str = ""
     # On the default branch: the fix made for the release branch that
-    # failed, to make the same fix here (``engine.prepare_upstream``).
+    # failed, as evidence for the fix here (``engine.prepare_upstream``).
     release_fix: str = ""
     # For a revision: the pull request's whole change, which the working
     # commit already holds, and the review threads to address, as JSON
