@@ -343,6 +343,16 @@ def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, mon
     assert "put its hash in `unaffected_since`: the release branch then needs that commit" in prompt
     found = agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "x", "unaffected_since": " 301B6CDE1C2D "})
     assert found.unaffected_since == "301b6cde1c2d"
+    # The hash as an agent may write it, and a word that says there is none: neither is a commit code cannot find.
+    full = "301b6cde1c2d737827ce61817633efd5752ae172"
+    for written, named in (
+        (f"`{full}`", full), ("301b6cde1c2d Fix CLUSTER BUMPEPOCH getting stuck (#4092)", "301b6cde1c2d"),
+        ("none", ""), ("N/A", ""), ("the commit above", ""),
+    ):
+        found = agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "x", "unaffected_since": written})
+        assert found.unaffected_since == named, written
+    # Nor is such a word what shows the branch unaffected.
+    assert agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "None."}).unaffected == ""
 
     # A release branch still takes the test fix, and is asked for no such finding.
     agent_mod.run_fix_agent(replace(_task(), policy=FixPolicy.BACKPORT), str(tmp_path), "log")
@@ -641,6 +651,9 @@ def test_a_test_whose_fix_ends_a_use_that_works_and_nobody_decided_is_a_question
     # A plain bug fix: the only behaviour that changes is the bug.
     {},
     {"ends": "", "decided": ""},
+    # A word that only says the field is empty is not a use.
+    {"ends": "None", "decided": ""},
+    {"ends": "N/A.", "decided": "none"},
     # A use the fix ends, which the repository's own documentation already says must not work.
     {"ends": "SET with a negative EX is accepted today.", "decided": "docs/commands/set.md: the expiry is positive."},
     # One a committer decided on the issue.
@@ -653,6 +666,16 @@ def test_a_fix_that_ends_only_the_bug_or_what_a_committer_decided_gets_its_test(
 
     assert candidate.action is CandidateAction.PATCH and not candidate.questions
     assert candidate.failing_tests == (FailedTest("a redirect to another user's client is refused", "tests/unit/tracking.tcl"),)
+
+
+def test_a_word_that_says_nothing_decided_it_is_not_a_decision(tmp_path, monkeypatch) -> None:
+    ends = "A redirect to another user's client is accepted today."
+    _capture(monkeypatch, {**_WROTE_A_TEST, "ends": ends, "decided": "None."})
+
+    candidate = agent_mod.write_failing_test(_issue_task(), str(tmp_path))
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert candidate.questions == (f"Does this have to keep working? {ends}",)
 
 
 def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> None:
@@ -993,6 +1016,9 @@ def test_a_revision_may_give_the_pull_request_up(tmp_path, monkeypatch) -> None:
     assert "A reviewer's doubt or question is not that" in prompt and "check it against the code" in prompt
     # A patch still does not take the fix apart.
     assert "A patch does not undo the\nfix" in prompt
+    # "None" names nothing to do in its place, and goes back to the agent as no answer does (engine._NOTHING_INSTEAD).
+    _capture(monkeypatch, {"action": "withdraw", "summary": "Not needed.", "instead": "None"})
+    assert agent_mod.write_revision(_revision_task(), str(tmp_path)).instead == ""
 
 
 def test_only_an_agent_that_chose_to_give_the_pull_request_up_did(tmp_path, monkeypatch) -> None:

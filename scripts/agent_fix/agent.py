@@ -776,7 +776,7 @@ def write_revision(
         # The title is the whole pull request's, and its commit's subject: with none given, the one it has stands.
         candidate, title=candidate.title or task.revision.title, failing_check=_REVISION_CHECK,
         opening=_paragraphs(payload.get("opening"), 2_000) if patched else "",
-        withdrawn=withdrawn, instead=_text(payload.get("instead"), 500) if withdrawn else "",
+        withdrawn=withdrawn, instead=_given(payload.get("instead"), 500) if withdrawn else "",
     )
 
 
@@ -931,8 +931,8 @@ def write_failing_test(
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
     candidate = _candidate_from_payload(payload)
-    ends = _text(payload.get("ends"), 500)
-    if candidate.action is CandidateAction.PATCH and ends and not _text(payload.get("decided"), 500):
+    ends = _given(payload.get("ends"), 500)
+    if candidate.action is CandidateAction.PATCH and ends and not _given(payload.get("decided"), 500):
         # By the session's own account its test would fix in place what no committer decided: the test is not run.
         return replace(
             candidate, action=CandidateAction.REFUSE, summary=_UNDECIDED, questions=(_KEEP_WORKING.format(ends=ends),),
@@ -1004,8 +1004,8 @@ def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
         validation=_text(payload.get("validation"), 2_000),
         title=_text(payload.get("title"), 120),
         open_fix=_number(payload.get("open_fix")),
-        unaffected=_text(payload.get("unaffected"), 1_000),
-        unaffected_since=_text(payload.get("unaffected_since"), 40).lower(),
+        unaffected=_given(payload.get("unaffected"), 1_000),
+        unaffected_since=_hash(payload.get("unaffected_since")),
         replies=_replies(payload.get("replies")),
         feature=_text(payload.get("kind"), 32).lower() == "feature",
         criteria=_sentences(payload.get("criteria")),
@@ -1097,6 +1097,24 @@ def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     return compact_text(value, limit)
+
+
+# What an agent writes in a field it was told to leave empty.
+_NO_ANSWER_RE = re.compile(r"(?:none|nothing|n/?a|no|null|nil|empty|-+)\.?", re.IGNORECASE)
+# A commit's hash as an agent writes it: bare, in backticks, or with its subject after it.
+_HASH_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def _given(value: Any, limit: int) -> str:
+    """``value`` as text, for a field code acts on when it is not empty: "" for a word that only says it is."""
+    text = _text(value, limit)
+    return "" if _NO_ANSWER_RE.fullmatch(text) else text
+
+
+def _hash(value: Any) -> str:
+    """The commit hash ``value`` names, in lower case, or "" when it names none."""
+    found = _HASH_RE.search(_text(value, 200).lower())
+    return found.group(0) if found else ""
 
 
 def _with_opening(candidate: FixCandidate, payload: dict[str, Any]) -> FixCandidate:
