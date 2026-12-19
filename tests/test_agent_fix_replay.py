@@ -139,14 +139,77 @@ def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path
 
         return agent
 
+    def and_in_the_others(edit: str):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            made = waits_in("a")(task, repo_dir, job_log)
+            path = Path(repo_dir, _TEST)
+            text = path.read_text(encoding="utf-8")
+            for name in "bcd":
+                text = text.replace(f"test {{{name}}} {{\n", f"test {{{name}}} {{\n    {edit}\n")
+            path.write_text(text, encoding="utf-8")
+            return made
+
+        return agent
+
     one = replay_mod.replay(case, "the log", waits_in("a"))
+    git(repo, "checkout", "--", _TEST)
+    commented = replay_mod.replay(case, "the log", and_in_the_others("# The server exits here."))
+    git(repo, "checkout", "--", _TEST)
+    other_code = replay_mod.replay(case, "the log", and_in_the_others("set pid [srv 0 pid]"))
     git(repo, "checkout", "--", _TEST)
     every = replay_mod.replay(case, "the log", waits_in(*"abcd"))
 
     assert one.result == "not met"
-    assert one.short == tuple(f"It does not change the test `{name}` in `{_TEST}`." for name in "bcd")
+    assert one.short == tuple(f"It does not change the code of the test `{name}` in `{_TEST}`." for name in "bcd")
+    # A comment in the others is not the fix in them, nor is other code there.
+    assert commented.short == one.short
+    assert other_code.short == tuple(
+        f"The test `{name}` in `{_TEST}` does not hold `wait_for_process_exit`." for name in "bcd"
+    )
     # However many tests the patch changes: a plan runs three, and a case may name more.
     assert every.result == "met" and not every.short
+
+
+def test_a_case_may_name_what_no_file_the_patch_changes_may_still_hold(tmp_path, _clone) -> None:
+    """valkey 6071: the review approved taking out three timeout overrides. A comment above them all was met."""
+    repo = tmp_path / "repo"
+    override = "start_cluster 3 0 {overrides {cluster-node-timeout 1000}} {\n}\n"
+    Path(repo, _TEST).write_text(override * 3, encoding="utf-8")
+    git(repo, "commit", "-qam", "three overrides")
+    case = _case(expect=Expect(touches=(_TEST,), drops=("cluster-node-timeout 1000",)))
+
+    def edits(old: str, new: str, count: int):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            path = Path(repo_dir, _TEST)
+            path.write_text(path.read_text(encoding="utf-8").replace(old, new, count), encoding="utf-8")
+            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,))
+
+        return agent
+
+    commented = replay_mod.replay(case, "the log", edits("start_cluster", "# Slow under valgrind.\nstart_cluster", 1))
+    git(repo, "checkout", "--", _TEST)
+    one = replay_mod.replay(case, "the log", edits(" {overrides {cluster-node-timeout 1000}}", "", 1))
+    git(repo, "checkout", "--", _TEST)
+    every = replay_mod.replay(case, "the log", edits(" {overrides {cluster-node-timeout 1000}}", "", 3))
+
+    assert commented.short == one.short == (f"`{_TEST}` still holds `cluster-node-timeout 1000`.",)
+    assert every.result == "met"
+
+
+def test_a_refusal_may_have_to_give_the_commit_the_review_named_as_why() -> None:
+    """valkey 5806: a refusal that never named #4092's commit was met as a refusal."""
+    expect = Expect(action="refuse", unaffected_since="301b6cde1c2d737827ce61817633efd5752ae172")
+
+    def refusal(since: str) -> engine_mod.RoundOutcome:
+        return engine_mod.RoundOutcome(FixCandidate(
+            action=CandidateAction.REFUSE, unaffected="Unstable bumps the epoch on a tie.", unaffected_since=since,
+        ))
+
+    short = ("It does not give `301b6cde1c2d` as why the default branch does not fail.",)
+    assert replay_mod.judge(expect, refusal("")) == short
+    assert replay_mod.judge(expect, refusal("301b6c")) == short
+    assert replay_mod.judge(expect, refusal("152c53f53a91")) == short
+    assert replay_mod.judge(expect, refusal("301b6cde1c2d")) == ()
 
 
 def test_a_case_without_its_log_is_expired_and_a_session_that_dies_fails_only_its_case(_clone) -> None:

@@ -1716,15 +1716,19 @@ def _changes_test(repo_dir: str, changed: dict[str, set[int]], test: FailedTest)
         source = Path(repo_dir, test.file).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return True
-    starts = [number for number, text in enumerate(source, 1) if _TEST_START_RE.match(text)]
-    named = [number for number in starts if _starts_test(source[number - 1], test.name)]
-    if not named:
+    blocks = named_blocks(source, test.name)
+    if not blocks:
         return True
-    for start in named:
-        end = _block_end(source, start, next((later for later in starts if later > start), len(source) + 1))
-        if any(start <= line <= end for line in lines):
-            return True
-    return False
+    return any(start <= line <= end for start, end in blocks for line in lines)
+
+
+def named_blocks(source: list[str], name: str) -> list[tuple[int, int]]:
+    """The first and last lines, counted from 1, of each block in ``source`` of the test ``name``."""
+    starts = [number for number, text in enumerate(source, 1) if _TEST_START_RE.match(text)]
+    return [
+        (start, _block_end(source, start, next((later for later in starts if later > start), len(source) + 1)))
+        for start in starts if _starts_test(source[start - 1], name)
+    ]
 
 
 _BRACE_RE = re.compile(r"\\.|[{}]")

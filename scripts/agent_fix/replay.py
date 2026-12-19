@@ -28,6 +28,7 @@ from github import Auth, Github
 
 from scripts.agent_fix.agent import run_fix_agent
 from scripts.agent_fix.engine import (
+    _MIN_HASH_CHARS,
     AgentFunc,
     RoundOutcome,
     _establish,
@@ -37,6 +38,7 @@ from scripts.agent_fix.engine import (
     checkout,
     failed_tests,
     locate_unit_tests,
+    named_blocks,
     upstream_task,
 )
 from scripts.agent_fix.models import FailedTest, Failure, FixPolicy, FixTarget, FixTask, TargetKind
@@ -65,8 +67,13 @@ class Expect:
     # Text the lines it adds have to hold, and text they may not.
     adds: tuple[str, ...] = ()
     lacks: tuple[str, ...] = ()
-    # Tests whose own blocks it has to change: a helper's name anywhere in it does not say where it went.
+    # Tests whose own blocks it has to change, in their code and not a comment, each to hold what ``adds``
+    # names: a helper's name anywhere in it does not say where it went.
     changes_tests: tuple[FailedTest, ...] = ()
+    # Text none of the files it changes may hold once it is applied: every copy of what is to go.
+    drops: tuple[str, ...] = ()
+    # For a refusal: the commit it has to give as why the default branch does not fail.
+    unaffected_since: str = ""
 
 
 @dataclass(frozen=True)
@@ -130,10 +137,11 @@ def task_for(case: Case) -> FixTask:
     return upstream_task(release, case.sha)
 
 
-def judge(expect: Expect, outcome: RoundOutcome, changed: tuple[FailedTest, ...] = ()) -> tuple[str, ...]:
+def judge(expect: Expect, outcome: RoundOutcome, repo_dir: str = "") -> tuple[str, ...]:
     """Where what the agent handed back falls short of ``expect``; empty when it meets it.
 
-    ``changed`` are the tests whose blocks the patch changes, as the patched checkout names them.
+    ``repo_dir`` is the checkout with the patch on, which says which test each changed line is in and what the
+    changed files hold.
     """
     candidate = outcome.candidate
     if outcome.feedback:
@@ -141,14 +149,52 @@ def judge(expect: Expect, outcome: RoundOutcome, changed: tuple[FailedTest, ...]
     if candidate.action.value != expect.action:
         return (f"It chose `{candidate.action.value}`, not `{expect.action}`.",)
     paths, added = candidate.changed_paths, "\n".join(changed_text(candidate.patch, "+"))
+    code = changed_tests(repo_dir, _code_only(outcome.applied), limit=None) if repo_dir and outcome.applied else ()
+    named = candidate.unaffected_since
     return (
         *(f"It does not change `{prefix}`." for prefix in expect.touches if not any(p.startswith(prefix) for p in paths)),
         *(f"It changes `{path}`." for prefix in expect.leaves for path in paths if path.startswith(prefix)),
         *(f"It does not add `{text}`." for text in expect.adds if text not in added),
         *(f"It adds `{text}`." for text in expect.lacks if text in added),
-        *(f"It does not change the test `{test.name}` in `{test.file}`." for test in expect.changes_tests
-          if test not in changed),
+        *(f"It does not change the code of the test `{test.name}` in `{test.file}`." for test in expect.changes_tests
+          if test not in code),
+        *(f"The test `{test.name}` in `{test.file}` does not hold `{text}`." for test in expect.changes_tests
+          if test in code for text in expect.adds if text not in _block(repo_dir, test)),
+        *(f"`{path}` still holds `{text}`." for path in paths for text in expect.drops if text in _read(repo_dir, path)),
+        *((f"It does not give `{expect.unaffected_since[:12]}` as why the default branch does not fail.",)
+          if expect.unaffected_since and not (len(named) >= _MIN_HASH_CHARS and expect.unaffected_since.startswith(named))
+          else ()),
     )
+
+
+def _code_only(patch: str) -> str:
+    """``patch`` with its blank and comment lines left as they were: a test given only a comment is not changed."""
+    lines = []
+    for line in patch.splitlines():
+        text = line[1:].strip()
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---")) and (
+            not text or text.startswith(("#", "//", "/*", "*"))
+        ):
+            # An added one stays as a line of the patched file; a removed one was never one.
+            if line.startswith("+"):
+                lines.append(f" {line[1:]}")
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _read(repo_dir: str, path: str) -> str:
+    """``path`` as the patched checkout has it; "" when it has none."""
+    try:
+        return Path(repo_dir, path).read_text(encoding="utf-8", errors="replace") if repo_dir else ""
+    except OSError:
+        return ""
+
+
+def _block(repo_dir: str, test: FailedTest) -> str:
+    """``test``'s own blocks as the patched checkout has them."""
+    source = _read(repo_dir, test.file).splitlines()
+    return "\n".join("\n".join(source[start - 1:end]) for start, end in named_blocks(source, test.name))
 
 
 def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> Replayed:
@@ -171,11 +217,10 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
                 attempt=1, timeout=_SESSION_S, agent_func=agent_func,
             )
             # While the patched files are still there to say which test each changed line is in.
-            changed = changed_tests(repo_dir, outcome.applied, limit=None) if outcome.applied else ()
+            short = judge(case.expect, outcome, repo_dir)
     except Exception as exc:  # noqa: BLE001 - a clone or a session that fails says nothing of the case
         logger.exception("Case %s did not finish", case.name)
         return Replayed(case.name, "failed", (str(exc),), open=case.open)
-    short = judge(case.expect, outcome, changed)
     candidate = outcome.candidate
     return Replayed(
         case.name, "not met" if short else "met", short, candidate.title, candidate.changed_paths,
