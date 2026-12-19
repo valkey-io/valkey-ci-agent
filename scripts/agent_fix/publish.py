@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import replace
-from typing import Any, Callable, Iterable
+from dataclasses import fields, is_dataclass, replace
+from typing import Any, Callable, Iterable, Iterator
 
 from github.GithubException import GithubException
 
@@ -86,25 +86,33 @@ class TargetRevalidationFailed(Exception):
 def leaked_secret(candidate: FixCandidate) -> str:
     """What looks like a credential in what ``candidate`` would publish, or "".
 
-    The lines a patch adds, and every text an agent wrote, the reviewer's
-    in the checks too; a patch's context lines are the repository's own.
-    The fix made for the default branch, which a pull request into it
-    publishes in place of the release branch's, and why none could be, too.
+    Every text it holds, and what it holds of the fix made for the default
+    branch: what an agent wrote, its answers to review threads, the
+    reviewer's words in the checks. Read from the candidate as a whole, so
+    that a field added later is read too. Of a patch, only the lines it
+    adds: its context lines are the repository's own.
     """
-    run = candidate.upstream
-    upstream = (
-        (run.title, run.summary, run.root_cause, run.reasoning, run.validation, run.verification) if run else ()
-    )
-    added = "\n".join(
-        line for patch in (candidate.patch, candidate.test_patch, run.patch if run else "")
-        for line in patch.splitlines() if line.startswith("+")
-    )
-    text = "\n".join((
-        added, candidate.summary, candidate.title, candidate.opening, candidate.root_cause, candidate.reasoning,
-        candidate.validation, candidate.verification, candidate.instead, *candidate.criteria, *candidate.questions,
-        candidate.upstream_refusal, *upstream,
-    ))
-    return secret_in(text)
+    return secret_in("\n".join(_texts(candidate)))
+
+
+# The fields that hold a patch, of a candidate and of the fix made for the default branch.
+_PATCHES = frozenset({"patch", "test_patch"})
+
+
+def _texts(value: Any) -> Iterator[str]:
+    """Every string in ``value``, a candidate or any part of one; of a patch, the lines it adds."""
+    if isinstance(value, str):
+        yield value
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            part = getattr(value, field.name)
+            if field.name in _PATCHES and isinstance(part, str):
+                yield from (line for line in part.splitlines() if line.startswith("+"))
+            else:
+                yield from _texts(part)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _texts(item)
 
 
 def secret_in(text: str) -> str:

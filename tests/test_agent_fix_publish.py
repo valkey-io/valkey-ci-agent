@@ -22,6 +22,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     Revision,
     TargetKind,
+    ThreadReply,
     UpstreamRun,
 )
 from scripts.agent_fix.publish import publish_candidate
@@ -995,6 +996,9 @@ _KEY = "AKIAABCDEFGHIJKLMNOP"
 @pytest.mark.parametrize("fields", [
     {"test_patch": f"+++ b/tests/unit/x.tcl\n+set key {_KEY}\n"}, {"summary": _KEY}, {"title": _KEY},
     {"reasoning": _KEY}, {"validation": _KEY}, {"criteria": (_KEY,)}, {"questions": (_KEY,)}, {"instead": _KEY},
+    {"unaffected": _KEY}, {"failing_check": _KEY},
+    # The answers to review threads, and to a review's summary, are posted as they are.
+    {"replies": (ThreadReply("review-1", False, f"the key is {_KEY}"),)},
     # The reviewer's own words are among the checks.
     {"verification": f"Review: it holds for {_KEY}."},
 ])
