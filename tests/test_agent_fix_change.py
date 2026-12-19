@@ -1139,6 +1139,60 @@ def test_a_crash_reports_drop_is_its_crash(tmp_path, monkeypatch):
     assert candidate.action is CandidateAction.PATCH and "with the server crashing" in candidate.verification
 
 
+def _needs_its_files_setup(monkeypatch):
+    """Plans for a test that fails alone for want of what earlier tests in its file set up, whatever the change.
+
+    Run in its whole file it passes once value.txt says right; a file run in full, as the checks of the files a
+    change touches run it, is that too. Returns the test runner.
+    """
+    test = FailedTest(_TEST_NAME, _TEST_FILE)
+    whole = VerifyPlan(build="true", test="whole", tests=(test,), single_run=True, attributed=True)
+    isolated = VerifyPlan(build="true", test="isolated", tests=(test,), attributed=True, fallback=whole)
+    first = VerifyPlan(build="true", test="only", tests=(test,), fallback=isolated)
+
+    def plan_for(_repo, tests, **_kwargs):
+        return VerifyPlan(build="true", test="file", tests=tests) if all(not t.name for t in tests) else first
+
+    monkeypatch.setattr(engine_mod, "plan_for", plan_for)
+    monkeypatch.setattr(change_mod, "plan_for", plan_for)
+    value = _value_test()
+
+    def run(repo_dir, command, timeout):
+        if command.split(" && ")[-1].split()[0] in ("only", "isolated"):
+            return TestRun(False, f"[err]: {_TEST_NAME} in {_TEST_FILE}", f"[err]: {_TEST_NAME} in {_TEST_FILE}")
+        return value(repo_dir, command, timeout)
+
+    return run
+
+
+def test_a_change_has_to_pass_the_command_its_test_was_seen_failing_by(tmp_path, monkeypatch):
+    """Alone the test fails whatever the change: the whole file passing with it shows nothing, as the test was
+    never seen failing there."""
+    run = _needs_its_files_setup(monkeypatch)
+    author = _value_agent("right", "right", "right")
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=author, test=run,
+    )
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert author.feedback[1].startswith("With your change, the failing test still fails within 1 loop(s): `true && only`")
+
+
+def test_a_review_rounds_tests_have_to_pass_by_the_command_they_fail_by_without_the_change(tmp_path, monkeypatch):
+    """Without the product change the test fails alone, as it does with it: only its whole file passes with it."""
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    run = _needs_its_files_setup(monkeypatch)
+    author = _value_agent("right, loudly", "right, loudly", "right, loudly")
+
+    candidate = change_mod.prepare_review(task, agent_func=author, review_func=_approves, test_func=run)
+
+    assert candidate.action is not CandidateAction.PATCH
+    assert "the pull request's tests failed every run of `true && only`, and with it that command does not pass" in (
+        author.feedback[1]
+    )
+
+
 def test_the_agent_is_told_how_a_fallback_ran_its_test(tmp_path, monkeypatch):
     """Fork issue 661: with --only the file failed before the test, the test ran in its own block and passed, and
     the agent read a command it did not write. The fallback's own note says what ran."""
@@ -1724,7 +1778,7 @@ def test_a_checkout_that_cannot_tell_the_pull_requests_change_from_the_branch_is
     with pytest.raises(RuntimeError, match="no default branch to take the pull request's change from"):
         change_mod._fails_without(
             str(source), VerifyPlan(build="true", test="true"), lambda *_a: TestRun(True, ""),
-            time.monotonic() + 60, [],
+            time.monotonic() + 60, [], run_with=lambda *_a: TestRun(True, ""),
         )
 
 

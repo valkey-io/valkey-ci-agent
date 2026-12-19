@@ -274,7 +274,7 @@ def prepare_review(
             return change_rejection(repo_dir, changed_paths, patch)
 
         def checks(candidate: FixCandidate, found: list[str]) -> str:
-            return _fails_without(repo_dir, plan, stopping_at_crash, deadline, found) or _change_checks(
+            return _fails_without(repo_dir, plan, stopping_at_crash, deadline, found, run_with=run_test) or _change_checks(
                 candidate, repo_dir, tests, test_files, found,
                 run_test=run_test, deadline=deadline, job=None, sanitized=sanitized,
             )
@@ -352,7 +352,9 @@ def _make_change(
     _ignore_generated_copies(repo_dir)
     head = git_output(repo_dir, "rev-parse", "HEAD").strip()
     sanitized = _with_sanitizer(job)
-    plan = evidence.plan
+    # The command the test was seen failing by, and no later one: its whole file, say, can pass where
+    # the test alone failed only for want of what the tests it skips set up.
+    plan = replace(evidence.plan, fallback=None)
     criteria = "".join(f"- {criterion}\n" for criterion in evidence.written.criteria)
     context = FixContext(
         guide=guide,
@@ -683,14 +685,15 @@ def _asserts_on_the_log(patch: str) -> bool:
 
 
 def _fails_without(
-    repo_dir: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, checks: list[str],
+    repo_dir: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, checks: list[str], *, run_with: TestFunc,
 ) -> str:
     """Whether the pull request's tests still fail once its product change is taken out; feedback when not.
 
     A review may ask for the test to change, and a test is evidence only
     while it fails without the change it comes with. The product change, from
     the default branch to the working tree, is taken out for the runs and put
-    back after them.
+    back after them. ``run_test`` runs the code without it, ``run_with`` the
+    code with it, where the command the tests failed by has to pass too.
     """
     base = branch_point(repo_dir)
     paths = tuple(
@@ -714,6 +717,15 @@ def _fails_without(
             "Without the product change, " + ", ".join(f"`{test.name}`" for test in passing)
             + f" did not fail in every run of `{plan.quoted(1)}`. A test has to fail every run without the "
             "change it comes with."
+        )
+    # By the same command: another, the test alone where only its file passes, can fail without the
+    # change for want of what the tests it skips set up.
+    with_change = _run(run_with, repo_dir, plan.command(1), deadline)
+    if not (with_change.passed and plan.ran(with_change)):
+        return (
+            f"Without the product change the pull request's tests failed every run of `{plan.quoted(1)}`, and with "
+            "it that command does not pass either, so it shows nothing about the change. A test has to fail without "
+            f"the change and pass with it by the same command.\n\nIts output with the change:\n{with_change.output}"
         )
     checks.append(f"Without the product change, `{plan.quoted(1)}` failed {EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs.")
     return ""
