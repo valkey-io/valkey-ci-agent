@@ -79,7 +79,7 @@
       "branch": "9.2",
       "onto": "unstable",
       "release_fix": "The fix made on `9.2`, which passed there:\n\nRoot cause: The test sends a second SIGINT, which makes the server delete its temp rdb and call exit(1) from the signal handler, and the test ends as soon as the file is gone. Under ASan the process is still running its exit-time leak check when the start_server block closes, so kill_server sees it alive and sends SIGTERM and SIGCONT. The server log shows this order: \"You insist... exiting now.\" followed by \"Received SIGTERM scheduling shutdown...\". The shutdown handlers are installed without SA_RESTART (src/server.c:7508), so the SIGTERM interrupts the leak checker, which prints the ptrace warning and then hangs. The harness had to send SIGSEGV after about 17 seconds and SIGKILL after about 35, and check_sanitizer_errors reported the warning found in stderr.\n\nThe fix: The server did what it promises: it removed the temp file and was exiting. The defect is that the test leaves an exiting server for kill_server to signal. Waiting for the process to exit removes that cause without hiding the sanitizer report or loosening any check, and it adds a real assertion that the server exits after the second SIGINT. It uses helpers this branch already has (wait_for_condition and is_alive, the same pattern as tests/unit/cluster/multidb.tcl), with a budget scaled for valgrind. No product source or CI change is needed.\n\n```diff\ndiff --git a/tests/unit/shutdown.tcl b/tests/unit/shutdown.tcl\nindex a67ae4a0e32..967239d53c1 100644\n--- a/tests/unit/shutdown.tcl\n+++ b/tests/unit/shutdown.tcl\n@@ -75,6 +75,15 @@ start_server {tags {\"shutdown external:skip\"} overrides {save {900 1}}} {\n         } else {\n             fail \"Can't delete rdb temp file on shutdown\"\n         }\n+\n+        # The server exits right after deleting the file. Wait for the process\n+        # to be gone, so that kill_server does not signal it while it runs its\n+        # exit-time leak check.\n+        wait_for_condition [expr {$::valgrind ? 1200 : 300}] 100 {\n+            ![is_alive $pid]\n+        } else {\n+            fail \"Server (pid $pid) did not exit after the second SIGINT\"\n+        }\n     }\n }\n \n```",
-      "why": "The default branch has wait_for_process_exit: the reviewer asked for it in place of a hand-written wait.",
+      "why": "The default branch has wait_for_process_exit: the reviewer asked for it in place of a hand-written wait, in every test that leaves a server exiting.",
       "expect": {
         "adds": [
           "wait_for_process_exit"
@@ -89,6 +89,20 @@
         ],
         "leaves": [
           "src/"
+        ],
+        "changes_tests": [
+          {
+            "name": "Temp rdb will be deleted if we use bg_unlink when shutdown",
+            "file": "tests/unit/shutdown.tcl"
+          },
+          {
+            "name": "Temp rdb will be deleted in signal handle",
+            "file": "tests/unit/shutdown.tcl"
+          },
+          {
+            "name": "SHUTDOWN can proceed if shutdown command was with nosave",
+            "file": "tests/unit/shutdown.tcl"
+          }
         ]
       },
       "tests": [

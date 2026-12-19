@@ -1574,6 +1574,9 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
     assert "no correct test could pass without it" not in guide
     assert "a comment says why in one to three lines" in guide
     assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
+    # valkey 6067: three fixes put the wait in other files and missed the two tests beside the failing one.
+    assert "Find those tests from the failing one, starting in its own file" in guide
+    assert "one that expects otherwise, such as a server that must stay up, does not" in guide
     assert "Wait on what a client can see through the server's own commands first" in guide
     assert "replace the approach with one that cannot race" in guide
     assert "A wait with no deadline hangs the suite" in guide and "a helper beside the helpers it resembles" in guide

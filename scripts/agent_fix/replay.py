@@ -32,6 +32,7 @@ from scripts.agent_fix.engine import (
     RoundOutcome,
     _establish,
     agent_round,
+    changed_tests,
     changed_text,
     checkout,
     failed_tests,
@@ -64,6 +65,8 @@ class Expect:
     # Text the lines it adds have to hold, and text they may not.
     adds: tuple[str, ...] = ()
     lacks: tuple[str, ...] = ()
+    # Tests whose own blocks it has to change: a helper's name anywhere in it does not say where it went.
+    changes_tests: tuple[FailedTest, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,8 +130,11 @@ def task_for(case: Case) -> FixTask:
     return upstream_task(release, case.sha)
 
 
-def judge(expect: Expect, outcome: RoundOutcome) -> tuple[str, ...]:
-    """Where what the agent handed back falls short of ``expect``; empty when it meets it."""
+def judge(expect: Expect, outcome: RoundOutcome, changed: tuple[FailedTest, ...] = ()) -> tuple[str, ...]:
+    """Where what the agent handed back falls short of ``expect``; empty when it meets it.
+
+    ``changed`` are the tests whose blocks the patch changes, as the patched checkout names them.
+    """
     candidate = outcome.candidate
     if outcome.feedback:
         return (f"Code sent it back: {outcome.feedback.splitlines()[0]}",)
@@ -140,6 +146,8 @@ def judge(expect: Expect, outcome: RoundOutcome) -> tuple[str, ...]:
         *(f"It changes `{path}`." for prefix in expect.leaves for path in paths if path.startswith(prefix)),
         *(f"It does not add `{text}`." for text in expect.adds if text not in added),
         *(f"It adds `{text}`." for text in expect.lacks if text in added),
+        *(f"It does not change the test `{test.name}` in `{test.file}`." for test in expect.changes_tests
+          if test not in changed),
     )
 
 
@@ -158,10 +166,12 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
                 task, repo_dir, head, job_log, replace(context, release_fix=case.release_fix), "",
                 attempt=1, timeout=_SESSION_S, agent_func=agent_func,
             )
+            # While the patched files are still there to say which test each changed line is in.
+            changed = changed_tests(repo_dir, outcome.applied) if outcome.applied else ()
     except Exception as exc:  # noqa: BLE001 - a clone or a session that fails says nothing of the case
         logger.exception("Case %s did not finish", case.name)
         return Replayed(case.name, "failed", (str(exc),), open=case.open)
-    short = judge(case.expect, outcome)
+    short = judge(case.expect, outcome, changed)
     candidate = outcome.candidate
     return Replayed(
         case.name, "not met" if short else "met", short, candidate.title, candidate.changed_paths,

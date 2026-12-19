@@ -121,6 +121,32 @@ def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None
     assert result.result == "not met" and result.short[0].startswith("Code sent it back: Your patch adds a comment of 4")
 
 
+def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path, _clone) -> None:
+    """valkey 6067: three patches put the helper in the failing test alone, and a check on its name met them."""
+    repo = tmp_path / "repo"
+    Path(repo, _TEST).write_text("test {a} {\n}\n\ntest {b} {\n}\n", encoding="utf-8")
+    git(repo, "commit", "-qam", "two tests")
+    case = _case(expect=Expect(adds=("wait_for_process_exit",), changes_tests=(FailedTest("a", _TEST), FailedTest("b", _TEST))))
+
+    def waits_in(*names: str):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            path = Path(repo_dir, _TEST)
+            text = path.read_text(encoding="utf-8")
+            for name in names:
+                text = text.replace(f"test {{{name}}} {{\n", f"test {{{name}}} {{\n    wait_for_process_exit $pid\n")
+            path.write_text(text, encoding="utf-8")
+            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,))
+
+        return agent
+
+    one = replay_mod.replay(case, "the log", waits_in("a"))
+    git(repo, "checkout", "--", _TEST)
+    both = replay_mod.replay(case, "the log", waits_in("a", "b"))
+
+    assert one.result == "not met" and one.short == (f"It does not change the test `b` in `{_TEST}`.",)
+    assert both.result == "met" and not both.short
+
+
 def test_a_case_without_its_log_is_expired_and_a_session_that_dies_fails_only_its_case(_clone) -> None:
     assert replay_mod.replay(_case(open=True), "", lambda *_a, **_k: pytest.fail("no session starts")) == Replayed(
         "6067", "expired", open=True,
