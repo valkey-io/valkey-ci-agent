@@ -413,6 +413,15 @@ def _suggest_backport(gh: Any, task: FixTask, candidate: FixCandidate) -> FixRes
         number = _upstream_pr(gh, task.failure.repo_full_name, commit)
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         return _failed(task, candidate, f"The pull request of upstream commit {commit[:12]} could not be found: {exc}")
+    if candidate.backport_commit:
+        # Read on the default branch as why it does not fail, and not run: said as that (``comment.read_not_run``).
+        if not number:
+            return _refused(task, candidate, candidate.upstream_refusal)
+        summary = (
+            f"#{number} is why {task.target.upstream_branch} does not have the failure, by the agent's reading of "
+            f"its code; it is suggested for backport to {task.failure.base_branch}."
+        )
+        return FixResult(kind=ResultKind.SUGGESTED, summary=summary, task=task, candidate=candidate, pr_number=number)
     if not number:
         return _refused(task, candidate, f"Upstream commit {commit[:12]} fixes it, but no merged pull request has it.")
     return FixResult(

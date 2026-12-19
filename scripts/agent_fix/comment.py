@@ -42,6 +42,12 @@ def render_result(result: FixResult) -> str:
             return f"Pushed a fix for {job} to #{result.pr_number}: {result.commit_sha}."
         if result.kind is ResultKind.REFUSED:
             return f"No fix for {job}. {sentence(result.summary)}"
+        if result.kind is ResultKind.SUGGESTED and result.pr_number and read_not_run(result):
+            return (
+                f"`{upstream}` does not have the failure of {job} since #{result.pr_number}, which `{base}` lacks. "
+                f"That is the agent's reading of `{upstream}`'s code: nothing was run to show it. If it holds, "
+                f"backport #{result.pr_number} to `{base}` in place of a fix here."
+            )
         if result.kind is ResultKind.SUGGESTED and result.pr_number:
             return f"#{result.pr_number} fixes {job}. Backport it to `{failure.base_branch}`."
         if result.kind is ResultKind.SUGGESTED and result.candidate is not None:
@@ -80,6 +86,16 @@ def render_result(result: FixResult) -> str:
         return "\n".join(body).rstrip()
 
     return f"The fix attempt for {job} stopped with an error: {sentence(result.summary)}"
+
+
+def read_not_run(result: FixResult) -> bool:
+    """Whether the pull request ``result`` names to backport is one the agent read as the fix and nothing ran.
+
+    A port, or a patch that adapts one, was applied to the release branch
+    and run there. The commit a release branch's fix is held for
+    (``FixCandidate.backport_commit``) was only read, on the default branch.
+    """
+    return result.candidate is not None and bool(result.candidate.backport_commit)
 
 
 def render_revision(result: FixResult, count: int) -> str:

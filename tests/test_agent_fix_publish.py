@@ -927,6 +927,13 @@ def test_a_release_fix_held_for_a_default_branch_commit_names_that_commits_pull_
 
     assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4092
     repo.get_commit.assert_called_once_with("b" * 40)
+    # Read, not run: the summary does not say it fixes anything.
+    assert "by the agent's reading of its code" in result.summary and "fixes" not in result.summary
+
+    # With no merged pull request to name, the hold is the refusal it was.
+    repo.get_commit.return_value.get_pulls.return_value = []
+    result = publish_candidate(gh, _sweep_task(), held, git_env={})
+    assert result.kind is ResultKind.REFUSED and result.summary == held.upstream_refusal
 
 
 def test_a_sweep_fix_not_run_here_that_adapts_an_upstream_fix_is_that_fix_to_backport(
