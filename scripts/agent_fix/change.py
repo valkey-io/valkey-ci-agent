@@ -49,6 +49,7 @@ from scripts.agent_fix.engine import (
     _TEST_OUTPUT_CHARS,
     _TREE_CHANGED,
     EVIDENCE_RUNS,
+    NO_TEST_LEFT,
     PREPARE_BUDGET_S,
     AgentFunc,
     ReviewFunc,
@@ -76,6 +77,7 @@ from scripts.agent_fix.engine import (
     is_test_path,
     locate_unit_tests,
     prepare_fix,
+    pull_request_change,
     restore,
     revise,
     run_test_command,
@@ -258,24 +260,32 @@ def prepare_review(
     with checkout(task, repo_dir) as (repo_dir, head), _ending_at_a_crash():
         deadline = time.monotonic() + PREPARE_BUDGET_S
         run_test, stopping_at_crash = _runners(task, test_func)
-        added = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", f"{revision.base_sha}...HEAD")
-        tests = locate_unit_tests(repo_dir, added_tests(added))
+        start = git_output(repo_dir, "merge-base", revision.base_sha, "HEAD").strip()
+        tests = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start)))
         plan = plan_for(repo_dir, tests, scheduled=False) if tests else None
         if plan is None:
             return _refusal(
                 "This pull request adds no test that code can run, so a change to it could not be checked. "
                 "No change was made."
             )
-        # The pull request's test files are run in full too, as the test a labelled issue's change was made from is.
-        test_files = tuple(dict.fromkeys(test.file for test in tests))
         sanitized = _with_sanitizer(None)
 
         def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
             return change_rejection(repo_dir, changed_paths, patch)
 
         def checks(candidate: FixCandidate, found: list[str]) -> str:
-            return _fails_without(repo_dir, plan, stopping_at_crash, deadline, found, run_with=run_test) or _change_checks(
-                candidate, repo_dir, tests, test_files, found,
+            # A review may rename, replace or take out a test: the round is held to the ones the pull request
+            # adds with its patch on.
+            now = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start)))
+            round_plan = plan if now == tests else plan_for(repo_dir, now, scheduled=False) if now else None
+            if round_plan is None:
+                return NO_TEST_LEFT
+            # The pull request's test files are run in full too, as the test a labelled issue's change was made from is.
+            test_files = tuple(dict.fromkeys(test.file for test in now))
+            return _fails_without(
+                repo_dir, round_plan, stopping_at_crash, deadline, found, run_with=run_test,
+            ) or _change_checks(
+                candidate, repo_dir, now, test_files, found,
                 run_test=run_test, deadline=deadline, job=None, sanitized=sanitized,
             )
 

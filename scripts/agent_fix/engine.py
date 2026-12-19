@@ -387,6 +387,10 @@ def revise(
     When the review shows that the pull request is not needed, or that its
     approach is wrong, the agent gives it up (``FixCandidate.withdrawn``):
     nothing is changed, and the report says what should happen in its place.
+
+    A review may ask for a test to be renamed, replaced or taken out. Each
+    round is checked by the tests the pull request has with that round's
+    patch on, not the ones it had before.
     """
     revision = task.revision
     if revision is None:
@@ -394,9 +398,16 @@ def revise(
     # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
     base = branch_point(repo_dir)
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
-    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, diff), *added_tests(diff)))))
+    tests = _pull_request_tests(repo_dir, base)
     plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
+    replan: Callable[[], VerifyPlan | None] | None = None
+    if plan is not None:
+        def replan() -> VerifyPlan | None:
+            now = _pull_request_tests(repo_dir, base)
+            if now == tests:
+                return plan
+            return plan_for(repo_dir, now[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB) if now else None
     if plan is None:
         # A fix that changes only the server, or the test harness, has no test of its own that can be run: the
         # tests it was made for stand in, a detector issue's or the one its branch is named for.
@@ -429,7 +440,7 @@ def revise(
         task, repo_dir, original_head, "", context, plan,
         agent_func=agent_func, review=review_func or review_candidate,
         run_test=run_test if plan else None, deadline=deadline, job=_REVISION_JOB,
-        reject=reject if plan else _no_change, also=also if plan else None,
+        reject=reject if plan else _no_change, also=also if plan else None, replan=replan,
     )
     # Only a thread the agent was shown is answered, and only a patch addresses one.
     shown = {thread.node_id for thread in revision.threads}
@@ -445,6 +456,31 @@ _UNCHECKED_REVISION = (
     "pushed: choose `refuse`, or `withdraw` when the pull request should not merge. Answer every thread all the "
     "same: a question with its answer, and a request with the change you would make, saying that a maintainer "
     "has to make it."
+)
+
+
+def pull_request_change(repo_dir: str, base: str) -> str:
+    """The pull request's whole change from ``base`` as the tree holds it, a revision's patch on it included."""
+    paths = (
+        *git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base, "HEAD"),
+        *worktree_changed_paths(repo_dir, strict=True),
+    )
+    try:
+        return build_approved_patch(repo_dir, tuple(dict.fromkeys(paths)), strict=True, base=base)
+    except EmptyPatch:
+        return ""
+
+
+def _pull_request_tests(repo_dir: str, base: str) -> tuple[FailedTest, ...]:
+    """The tests the pull request changes or adds, as the tree holds them."""
+    change = pull_request_change(repo_dir, base)
+    return locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, change), *added_tests(change)))))
+
+
+# For a revision whose patch leaves its pull request no test that can be run.
+NO_TEST_LEFT = (
+    "With your patch the pull request has no test that code can run, so it could not be checked. A revision keeps "
+    "a test of what the pull request fixes. When a committer's answer leaves no fix to make, choose `withdraw`."
 )
 
 
@@ -914,13 +950,15 @@ def _fix_loop(
     min_loops: int = 1,
     reject: RejectFunc | None = None,
     also: Callable[[FixCandidate, list[str]], str] | None = None,
+    replan: Callable[[], VerifyPlan | None] | None = None,
 ) -> FixCandidate:
     """The rounds of one fix: the agent, then the checks and the review, until a candidate passes them all.
 
     A caller with rules of its own for the candidate passes them in:
     ``reject`` for what it may not be, before anything runs, and ``also``
     for what it has to pass besides its test. Each returns feedback for the
-    agent, or "".
+    agent, or "". ``replan``, for a revision, is the plan for the tree with
+    the round's patch on, or None when it leaves no test to run.
 
     A candidate that fails goes back to the agent with its edits still in the
     tree, to be revised. One whose diagnosis the review rejects does not: no
@@ -988,6 +1026,17 @@ def _fix_loop(
 
         checks = list(established)
         round_plan = plan
+        if replan is not None:
+            round_plan = replan()
+            if round_plan is not None and round_plan is not plan:
+                # Not the plan code made before the agent ran: the patch renamed, replaced or took out a test.
+                checks = [check for check in checks if check != context.verification]
+                checks.append(
+                    "The patch changes the pull request's tests, so code ran the ones it has now: "
+                    + ", ".join(f"`{test.name}` in `{test.file}`" if test.name else f"`{test.file}`"
+                                for test in round_plan.tests)
+                    + "."
+                )
         named = _named_plan(task, repo_dir, candidate, context, job) if run_test is not None else None
         if named is not None:
             round_plan, named_tests = named
@@ -1017,7 +1066,9 @@ def _fix_loop(
         restart = False
         try:
             failed = ""
-            if run_test is not None and round_plan is not None:
+            if replan is not None and round_plan is None:
+                failed = NO_TEST_LEFT
+            elif run_test is not None and round_plan is not None:
                 failed = _verify(
                     reviewed, repo_dir, round_plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed,
                 )

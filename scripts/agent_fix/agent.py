@@ -391,6 +391,12 @@ When it holds, no patch answers it and keeping the fix is not the answer:
 choose `withdraw`. A reviewer's doubt or question is not that: answer it, with
 what the code shows.
 
+A committer may answer that something the fix ends has to keep working. That
+is their decision, not a claim to check: keeping the change and arguing for
+it is no answer. Make the narrowest fix that keeps it working, and change or
+take out the tests that assert its ending; code checks the tests the pull
+request has with your patch on. When no such fix is left, choose `withdraw`.
+
 Title and description:
 The project squash-merges with the pull request's title and the paragraphs
 that open its description as the commit message, and both were written for

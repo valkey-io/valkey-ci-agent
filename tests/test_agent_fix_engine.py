@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import time
@@ -2946,6 +2947,64 @@ def test_a_revision_is_made_on_the_pull_requests_head_and_run_with_the_tests_it_
     assert "Without the fix" not in candidate.verification
     # Only a thread the agent was shown is answered.
     assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", True)]
+
+
+def test_a_revision_that_renames_its_test_is_run_by_the_name_the_pull_request_has_now(tmp_path, monkeypatch):
+    """A reviewer asked for a test to be renamed: every round was run by the old name, and failed as not run."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    renamed = "child is killed once its handler is set"
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
+        path = Path(repo_dir) / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace('"child is killed"', f'"{renamed}"'), encoding="utf-8")
+        return FixCandidate(
+            action=CandidateAction.PATCH, title="Wait for the child", reasoning="renames the test",
+            changed_paths=(_REVISED_TEST,), replies=(ThreadReply("T1", True, "Renamed it."),),
+        )
+
+    agent.feedback = []
+
+    def run(repo_dir, _command, _timeout):
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _REVISED_TEST).read_text(encoding="utf-8"))
+        report = "\n".join(f"[ok]: {name} (3 ms)" for name in names)
+        return TestRun(passed=True, output=report, report=report)
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=run)
+
+    assert candidate.action is CandidateAction.PATCH and agent.feedback == [""]
+    assert planned[0] == (FailedTest("child is killed", _REVISED_TEST),)
+    assert planned[-1] == (FailedTest(renamed, _REVISED_TEST),)
+    assert f"so code ran the ones it has now: `{renamed}` in `{_REVISED_TEST}`." in candidate.verification
+    assert "the tests this pull request changes must run and pass" not in candidate.verification
+
+
+def test_a_revision_that_leaves_its_pull_request_no_test_goes_back_to_the_agent(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    agent = _withdrawing_agent("Close it: the committer wants the redirect kept.")
+    removing = _revising_agent({})
+
+    def first_removes_then_withdraws(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if not feedback:
+            agent.feedback.append(feedback)
+            made = removing(task, repo_dir, job_log, **kwargs)
+            Path(repo_dir, _REVISED_TEST).unlink()
+            return made
+        return agent(task, repo_dir, job_log, feedback=feedback, **kwargs)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=first_removes_then_withdraws, test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.withdrawn
+    assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
 
 
 def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypatch):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -1734,6 +1735,60 @@ def test_every_test_of_the_pull_request_has_to_fail_without_its_product_change(t
 
     assert candidate.action is CandidateAction.PATCH and "skip" not in candidate.patch
     assert author.feedback[1].startswith(f"Without the product change, `{other}` did not fail in every run of `true && true`.")
+
+
+def test_a_review_round_may_take_out_a_test_of_what_a_committer_wants_kept(tmp_path, monkeypatch):
+    """valkey 6026: a committer answered that a use the fix ended has to keep working. The round that took out
+    the test asserting its ending was still run by that test, and every round failed as not having run it."""
+    other = "a redirect to another user is refused"
+    source, base = _source_repo(tmp_path)
+    git(source, "branch", "upstream", base)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n}}\ntest "{other}" {{\n}}\n', encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request")
+    head = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    task = _review_task(head, base)
+    author = _value_agent("right, and the redirect kept")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        (Path(repo_dir) / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n}}\n', encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=(_TEST_FILE, "value.txt"))
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _TEST_FILE).read_text(encoding="utf-8"))
+        report = "\n".join(f"[ok]: {name} (1 ms)" if right else f"[err]: {name} in {_TEST_FILE}" for name in names)
+        return TestRun(right, report, report)
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=test)
+
+    assert candidate.action is CandidateAction.PATCH and author.feedback == [""]
+    assert f'-test "{other}" {{' in candidate.patch
+    assert "Without the product change, `true && true` failed 3 of 3 runs." in candidate.verification
+
+
+def test_a_review_round_that_takes_out_every_test_the_pull_request_adds_goes_back(tmp_path, monkeypatch):
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    author = _value_agent("right, loudly", "right, loudly")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if feedback:
+            git(Path(repo_dir), "checkout", "--", _TEST_FILE)
+        else:
+            (Path(repo_dir) / _TEST_FILE).write_text("# no test\n", encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=("value.txt",) if feedback else (_TEST_FILE, "value.txt"))
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=_value_test())
+
+    assert candidate.action is CandidateAction.PATCH and "no test" not in candidate.patch
+    assert author.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
 
 
 def test_a_review_round_runs_the_pull_requests_test_files_in_full(tmp_path, monkeypatch):
