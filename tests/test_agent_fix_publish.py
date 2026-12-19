@@ -911,6 +911,24 @@ def test_an_upstream_fix_for_a_sweep_is_to_be_backported_not_cherry_picked(monke
     assert result.kind is ResultKind.REFUSED and "no merged pull request" in result.summary
 
 
+def test_a_release_fix_held_for_a_default_branch_commit_names_that_commits_pull_request_to_backport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """valkey 5806: unstable has the fix in #4092. Held as a plain refusal, the next failing head took the job up again."""
+    gh, repo, _sweep = _ci_sweep_gh()
+    repo.get_commit.return_value.get_pulls.return_value = [SimpleNamespace(number=4092, merged_at="2026-07-09")]
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("pushed"))
+    held = replace(
+        _candidate(), upstream_refusal="`unstable` does not have the failure since `301b6cde1c2d` ...",
+        backport_commit="b" * 40,
+    )
+
+    result = publish_candidate(gh, _sweep_task(), held, git_env={})
+
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4092
+    repo.get_commit.assert_called_once_with("b" * 40)
+
+
 def test_a_sweep_fix_not_run_here_that_adapts_an_upstream_fix_is_that_fix_to_backport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

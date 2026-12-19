@@ -395,6 +395,10 @@ class FixCandidate:
     # Why no fix for the default branch, whose failing test it shares, could
     # be made. Never written by the agent.
     upstream_refusal: str = ""
+    # The default branch's commit the release branch needs in place of its
+    # own fix, the pull request of which is to be backported. Never written
+    # by the agent.
+    backport_commit: str = ""
     # For a revision: the agent's answer to each review thread it was shown.
     replies: tuple[ThreadReply, ...] = ()
     # For a revision the agent gave up (its ``withdraw``): the review showed

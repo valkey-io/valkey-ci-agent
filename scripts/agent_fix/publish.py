@@ -165,9 +165,9 @@ def publish_candidate(
             task=task, candidate=candidate,
         )
 
-    if target.fix_branch and (candidate.action is CandidateAction.PORT or candidate.adapts):
+    if target.fix_branch and (candidate.action is CandidateAction.PORT or candidate.adapts or candidate.backport_commit):
         # A sweep backports an upstream fix by its pull request, adapted or
-        # not: the pull request is the fix to name.
+        # not, or held for: the pull request is the fix to name.
         return _suggest_backport(gh, task, candidate)
     if target.fix_branch and (candidate.upstream is not None or candidate.upstream_refusal):
         # The fix is the default branch's too: it is made there, and backported.
@@ -408,7 +408,7 @@ def _suggest_backport(gh: Any, task: FixTask, candidate: FixCandidate) -> FixRes
     number: a cherry-pick of the commit here would be one it does not know,
     and could backport again.
     """
-    commit = (candidate.port_commit or candidate.adapts).strip()
+    commit = (candidate.backport_commit or candidate.port_commit or candidate.adapts).strip()
     try:
         number = _upstream_pr(gh, task.failure.repo_full_name, commit)
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures

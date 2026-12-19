@@ -280,9 +280,10 @@ def prepare_upstream(
     fix, and says why in its verification, unless the agent names as the
     reason a commit here that changed a function the release branch's
     diagnosis names (:func:`function_changes`): then the release branch
-    needs that commit, and the fix is held for it. Any other refusal holds
-    the fix too: ``release.upstream_refusal`` says why and nothing is
-    published.
+    needs that commit (``release.backport_commit``), and its pull request
+    is the fix to backport. A commit the agent names that is not one of
+    those holds the fix, as any other refusal does:
+    ``release.upstream_refusal`` says why and nothing is published.
     """
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
@@ -298,16 +299,20 @@ def prepare_upstream(
             agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
             deadline=deadline, job=job, changes=changes,
         )
-    backport = (
-        _named_change(made.unaffected_since, changes)
-        if made.agent_refused and made.unaffected and not made.undiagnosed else None
-    )
-    if backport is not None:
-        return replace(release, upstream_refusal=(
+    needs_none = made.agent_refused and made.unaffected and not made.undiagnosed
+    if needs_none and made.unaffected_since:
+        backport = _named_change(made.unaffected_since, changes)
+        if backport is None:
+            # A commit code cannot find is no reason it can check, nor one to name for a backport: a person decides.
+            return replace(release, upstream_refusal=(
+                f"The agent gave `{made.unaffected_since}` as why `{branch}` does not have the failure, but that is "
+                f"not one of the changes found to the functions the diagnosis names, so this fix waits. {made.unaffected}"
+            ))
+        return replace(release, backport_commit=backport.sha, upstream_refusal=(
             f"`{branch}` does not have the failure since `{backport.sha[:12]}` {backport.subject}, which "
             f"`{task.failure.base_branch}` lacks: backport it in place of this fix. {made.unaffected}"
         ))
-    if made.agent_refused and made.unaffected and not made.undiagnosed:
+    if needs_none:
         # The agent showed that the default branch needs no fix: the release
         # branch's is its own. Not knowing, or a diagnosis the review turned
         # down, is not that.

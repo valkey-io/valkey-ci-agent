@@ -223,6 +223,16 @@ def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_br
         "`unstable` does not have the failure since `301b6cde1c2d` Fix CLUSTER BUMPEPOCH getting stuck when a dead "
         f"node holds a high configEpoch (#4092), which `8.0` lacks: backport it in place of this fix. {because}"
     )
+    # The sweep is to wait for its pull request's backport, not to take the same job up again.
+    assert candidate.backport_commit == change.sha
+
+    # One digit off: the agent still says 8.0 needs a backport, so 8.0's own fix does not go ahead either.
+    _adapted["made"] = replace(_adapted["made"], unaffected_since="301b6cde1c2e")
+    mistyped = _prepare_upstream(repo, patch, _passing)
+    assert mistyped.backport_commit == "" and mistyped.upstream_refusal == (
+        "The agent gave `301b6cde1c2e` as why `unstable` does not have the failure, but that is not one of the "
+        f"changes found to the functions the diagnosis names, so this fix waits. {because}"
+    )
 
     # A commit the finding mentions in passing is not the one it gives as why: the release branch's fix goes on.
     _adapted["made"] = replace(
