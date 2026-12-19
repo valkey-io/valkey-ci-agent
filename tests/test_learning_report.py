@@ -141,6 +141,8 @@ def test_the_report_counts_how_the_bots_pull_requests_ended_for_each_workflow_an
         _opened(5, "2026-12-03T10:00:00Z", "merged", ("review", "CHANGES_REQUESTED")),
         _opened(6, "2026-12-07T00:00:00Z", "open", ("review comment", "")),
         _opened(7, "2026-11-24T10:00:00Z", "closed"),
+        # Merged, with the review threads not read: whether a committer asked for changes is not known.
+        _opened(13, "2026-11-25T10:00:00Z", "merged", unread="review threads: 502 Bad Gateway"),
         # Not counted: one opened before the window, an issue, and someone else's pull request the bot wrote on.
         _opened(8, "2026-09-10T23:59:59Z", "merged", ("review comment", "")),
         _opened(9, "2026-12-01T10:00:00Z", "completed", is_pull_request=False),
@@ -153,28 +155,29 @@ def test_the_report_counts_how_the_bots_pull_requests_ended_for_each_workflow_an
 
     text = report.render_report(collection, reflection, week="2026-12-07")
 
-    header = ("| Week of | Opened | Merged as submitted | Merged after changes | Closed unmerged | Still open | "
-              "Review comments |\n|---|---:|---:|---:|---:|---:|---:|\n")
+    header = ("| Week of | Opened | Merged as submitted | Merged after changes | Merged, not all read | Closed unmerged | "
+              "Still open | Review comments |\n|---|---:|---:|---:|---:|---:|---:|---:|\n")
     assert (
         f"### CI fixes\n\n{header}"
-        "| 2026-12-07 | 1 | 0 | 0 | 0 | 1 | 1 |\n"
-        "| 2026-11-30 | 5 | 2 | 3 | 0 | 0 | 2 |\n"
-        "| 2026-11-23 | 1 | 0 | 0 | 1 | 0 | 0 |\n"
-        "| Total | 7 | 2 | 3 | 1 | 1 | 3 |\n"
+        "| 2026-12-07 | 1 | 0 | 0 | 0 | 0 | 1 | 1 |\n"
+        "| 2026-11-30 | 5 | 2 | 3 | 0 | 0 | 0 | 2 |\n"
+        "| 2026-11-23 | 2 | 0 | 0 | 1 | 1 | 0 | 0 |\n"
+        "| Total | 8 | 2 | 3 | 1 | 1 | 1 | 3 |\n"
     ) in text
-    assert (f"### Software factory\n\n{header}| 2026-11-30 | 1 | 0 | 0 | 0 | 1 | 0 |\n"
-            "| Total | 1 | 0 | 0 | 0 | 1 | 0 |\n") in text
+    assert (f"### Software factory\n\n{header}| 2026-11-30 | 1 | 0 | 0 | 0 | 0 | 1 | 0 |\n"
+            "| Total | 1 | 0 | 0 | 0 | 0 | 1 | 0 |\n") in text
     # A workflow with no pull request the bot opened in the window has no table.
     assert "### Release notes" not in text
     # One sentence says what is counted, and the tables come before the points.
     assert ("\n\n## How the bot's pull requests ended\n\nThe pull requests the bot opened since 2026-09-11 and the "
             "review comments committers left on them, by the week each was opened in, a week named by its Monday: "
             "merged as submitted means merged with no commit, review comment or request for changes from a "
-            "committer, and a pull request still open may yet merge.\n\n### Software factory\n") in text
+            "committer, merged, not all read means one of those may be in what could not be read (under Not read), "
+            "and a pull request still open may yet merge.\n\n### Software factory\n") in text
     assert text.index("\n## How the bot's pull requests ended\n") < text.index("\n## CI fixes\n")
 
     # With none to count, the section is left out.
-    none = Collection(**{**collection.__dict__, "items": collection.items[7:10]})
+    none = Collection(**{**collection.__dict__, "items": collection.items[8:11]})
     reflection = Reflection(since=collection.since, collected_at=collection.collected_at, points=())
     assert "pull requests ended" not in report.render_report(none, reflection, week="2026-12-07")
 
