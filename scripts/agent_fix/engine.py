@@ -75,10 +75,13 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import target_capabilities
 from scripts.agent_fix.prior_fixes import (
+    FunctionChange,
     failing_test_history,
     find_prior_fixes,
+    function_changes,
     paths_in_log,
     pending_fixes,
+    render_function_changes,
     render_prior_fixes,
     sibling_branch_changes,
     summarize_prior_fixes,
@@ -274,18 +277,32 @@ def prepare_upstream(
     ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
     the agent shows from the default branch's code that it needs none
     (``FixCandidate.unaffected``), ``release`` is the release branch's own
-    fix, and says why in its verification. Any other refusal holds the fix:
-    ``release.upstream_refusal`` says why and nothing is published.
+    fix, and says why in its verification, unless the agent names as the
+    reason a commit here that changed a function the release branch's
+    diagnosis names (:func:`function_changes`): then the release branch
+    needs that commit, and the fix is held for it. Any other refusal holds
+    the fix too: ``release.upstream_refusal`` says why and nothing is
+    published.
     """
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
     with checkout(on_branch, repo_dir) as (repo_dir, _head):
         tests = locate_unit_tests(repo_dir, failed_tests(task, job_log)) or release.failing_tests
+        changes = function_changes(
+            repo_dir, (task.failure.head_sha, f"origin/{task.failure.base_branch}"),
+            "\n".join((release.root_cause, release.reasoning)),
+        )
         made = _made_upstream(
             on_branch, task.failure.base_branch, repo_dir, release, tests, job_log,
             agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
-            deadline=time.monotonic() + PREPARE_BUDGET_S, job=job,
+            deadline=time.monotonic() + PREPARE_BUDGET_S, job=job, changes=changes,
         )
+    backport = _named_change(made.unaffected, changes) if made.agent_refused and not made.undiagnosed else None
+    if backport is not None:
+        return replace(release, upstream_refusal=(
+            f"`{branch}` does not have the failure since `{backport.sha[:12]}` {backport.subject}, which "
+            f"`{task.failure.base_branch}` lacks: backport it in place of this fix. {made.unaffected}"
+        ))
     if made.agent_refused and made.unaffected and not made.undiagnosed:
         # The agent showed that the default branch needs no fix: the release
         # branch's is its own. Not knowing, or a diagnosis the review turned
@@ -319,8 +336,9 @@ def _made_upstream(
     run_test: TestFunc,
     deadline: float,
     job: JobCommands | None,
+    changes: tuple[FunctionChange, ...] = (),
 ) -> FixCandidate:
-    """The agent's fix for ``task``, the default branch's, shown ``candidate``, the release branch's."""
+    """The agent's fix for ``task``, the default branch's, shown ``candidate``, the release branch's, and ``changes``."""
     sha = task.failure.head_sha
     context, plan = _establish(
         task, repo_dir, tests, paths_in_log(repo_dir, job_log), runs_tests=True, job=job, job_log=job_log,
@@ -335,10 +353,28 @@ def _made_upstream(
         f"```diff\n{candidate.patch}\n```",
     ) if part)
     return _fix_loop(
-        task, repo_dir, sha, job_log, replace(context, release_fix=shown), plan,
+        task, repo_dir, sha, job_log,
+        replace(context, release_fix=shown, function_changes=render_function_changes(changes)), plan,
         agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
         min_loops=UPSTREAM_MIN_LOOPS,
     )
+
+
+# A commit's hash as text names it, seven characters or more.
+_HASH_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+_PR_NUMBER_RE = re.compile(r"\(#(\d+)\)\s*$")
+
+
+def _named_change(text: str, changes: tuple[FunctionChange, ...]) -> FunctionChange | None:
+    """The first of ``changes`` that ``text`` names, by its hash or by the pull request number its subject ends with."""
+    hashes = _HASH_RE.findall(text.lower())
+    for change in changes:
+        number = _PR_NUMBER_RE.search(change.subject)
+        if any(change.sha.startswith(found) for found in hashes) or (
+            number and re.search(rf"#{number.group(1)}\b", text)
+        ):
+            return change
+    return None
 
 
 # A revision is made on the bot's own runner: no failed job names its commands.

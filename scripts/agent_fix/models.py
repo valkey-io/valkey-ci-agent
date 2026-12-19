@@ -455,6 +455,10 @@ class FixContext:
     # On the default branch: the fix made for the release branch that
     # failed, as evidence for the fix here (``engine.prepare_upstream``).
     release_fix: str = ""
+    # With it: the commits here that the release branch lacks and that change a
+    # function its diagnosis names, or one that function calls, each with its
+    # change to the function (``prior_fixes.function_changes``).
+    function_changes: str = ""
     # For a revision: the pull request's whole change, which the working
     # commit already holds, and the review threads to address, as JSON
     # (``engine.prepare_revision``).

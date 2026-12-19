@@ -7,7 +7,9 @@ from scripts.agent_fix.models import FailedTest
 from scripts.agent_fix.prior_fixes import (
     failing_test_history,
     find_prior_fixes,
+    function_changes,
     pending_fixes,
+    render_function_changes,
     render_prior_fixes,
     sibling_branch_changes,
     summarize_prior_fixes,
@@ -390,3 +392,55 @@ def test_a_ci_sweep_branch_behind_its_sweep_shows_only_its_fixes(tmp_path):
         str(clone), (TEST_FILE,), own_branch="agent/backport/ci-sweep/9.0", base_branch="9.0",
         compared_with="agent/backport/sweep", skip=("agent/backport/ci-sweep/9.1",),
     ) == ""
+
+
+_CLUSTER = "src/cluster.c"
+_CLUSTER_C = """\
+uint64_t clusterGetMaxEpoch(void);
+
+uint64_t clusterGetMaxEpoch(void) {
+    return max;
+}
+
+int clusterBumpConfigEpochWithoutConsensus(void) {
+    uint64_t maxEpoch = clusterGetMaxEpoch();
+    if (myself != maxEpoch) bump();
+    return 0;
+}
+
+void clusterCron(void) {
+    tick();
+}
+"""
+
+
+def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_in_its_history(tmp_path):
+    """valkey 5806: 8.0's diagnosis named clusterBumpConfigEpochWithoutConsensus, and unstable's fix was in the
+    clusterGetMaxEpoch it calls, in a commit whose message names no test: no search by the test found it."""
+    upstream, clone, _ = _clone_like_the_engine(tmp_path)
+    for branch in ("9.0", "unstable"):
+        git(upstream, "checkout", "-q", branch)
+        commit(upstream, _CLUSTER, _CLUSTER_C, "Add the cluster code")
+    fix = commit(
+        upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other;"),
+        "Fix CLUSTER BUMPEPOCH getting stuck when a dead node holds a high configEpoch (#4092)",
+    )
+    commit(upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other;").replace("tick();", "tock();"),
+           "Tick the cron less often (#4100)")
+    _refresh(clone, "origin/unstable")
+    diagnosis = "clusterBumpConfigEpochWithoutConsensus skips the bump when the node's own epoch is the greatest."
+
+    changes = function_changes(str(clone), ("0" * 40, "origin/9.0"), diagnosis)
+
+    # The function the diagnosis names is unchanged; the one it calls is not. The cron's change is no lead.
+    assert [(change.sha, change.functions) for change in changes] == [(fix, ("clusterGetMaxEpoch",))]
+    assert "+    return max_other;" in changes[0].diff and "tock" not in changes[0].diff
+    rendered = render_function_changes(changes)
+    assert f"- `{fix}`" in rendered and "(#4092): changes `clusterGetMaxEpoch`" in rendered
+    # A release branch that has the fix under another hash lacks nothing, and neither does a diagnosis naming none.
+    git(upstream, "checkout", "-q", "9.0")
+    git(upstream, "cherry-pick", "-x", fix)
+    _refresh(clone, "origin/unstable")
+    assert function_changes(str(clone), ("origin/9.0",), diagnosis) == ()
+    assert function_changes(str(clone), ("origin/9.0",), "The epoch is not bumped.") == ()
+    assert function_changes(str(tmp_path), ("origin/9.0",), diagnosis) == ()

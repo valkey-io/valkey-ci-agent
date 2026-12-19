@@ -40,7 +40,7 @@ from scripts.agent_fix.engine import (
     upstream_task,
 )
 from scripts.agent_fix.models import FailedTest, Failure, FixPolicy, FixTarget, FixTask, TargetKind
-from scripts.agent_fix.prior_fixes import paths_in_log
+from scripts.agent_fix.prior_fixes import function_changes, paths_in_log, render_function_changes
 from scripts.agent_fix.state import load, save
 from scripts.common.logging_utils import configure_logging
 from scripts.common.valkey_ci import Source
@@ -162,8 +162,11 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
             context, _plan = _establish(
                 task, repo_dir, tests, paths_in_log(repo_dir, job_log), runs_tests=True, job_log=job_log,
             )
+            # What a fix job finds in the history of the functions the release branch's diagnosis names.
+            changes = function_changes(repo_dir, (f"origin/{case.branch}",), case.release_fix) if case.onto else ()
             outcome = agent_round(
-                task, repo_dir, head, job_log, replace(context, release_fix=case.release_fix), "",
+                task, repo_dir, head, job_log,
+                replace(context, release_fix=case.release_fix, function_changes=render_function_changes(changes)), "",
                 attempt=1, timeout=_SESSION_S, agent_func=agent_func,
             )
             # While the patched files are still there to say which test each changed line is in.

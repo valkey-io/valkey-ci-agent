@@ -324,6 +324,145 @@ def unported_changes(repo_dir: str, paths: tuple[str, ...]) -> str:
     return "\n\n".join(sections) + "\n" if sections else ""
 
 
+# How many C functions are looked up for one diagnosis, the ones it names and
+# then the ones those call, and how many of the commits that change them are shown.
+_MAX_FUNCTIONS = 12
+_FUNCTION_COMMITS = 5
+# A name in a diagnosis that may be a C function's: a capital or an underscore
+# after its first letter, as in ``clusterGetMaxEpoch`` or ``sds_free``, and not
+# an English word.
+_FUNCTION_NAME_RE = re.compile(r"\b[A-Za-z_][a-z0-9_]*[A-Z_][A-Za-z0-9_]*\b")
+# A function's definition as Valkey writes one, on one line from column 0; a
+# prototype is the same line ending in ``;``.
+_DEFINITION_RE = re.compile(r"^[A-Za-z_][\w \t*]*[ \t*]([A-Za-z_]\w*)\(")
+_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+
+
+@dataclass(frozen=True)
+class FunctionChange:
+    """A commit that changes the functions it names, with its change to each."""
+
+    sha: str
+    subject: str
+    date: str
+    functions: tuple[str, ...]
+    diff: str
+
+
+def function_changes(repo_dir: str, release_refs: tuple[str, ...], text: str) -> tuple[FunctionChange, ...]:
+    """The commits here, and not on the release branch, that change a C function ``text`` names or one it calls.
+
+    For a release branch's failure that this branch does not have. Its fix
+    here is often in the product, by a commit whose message names no test, so
+    the search above cannot find it. The release branch's diagnosis names
+    the function that behaves differently, and the change may be in one it
+    calls. Only a function whose body differs between the two branches is
+    followed through history, and a commit the release branch already has
+    under another hash is left out. Newest first. The release branch is the
+    first of ``release_refs`` the checkout has: the commit that failed, say,
+    then the branch.
+    """
+    try:
+        release_ref = next((ref for ref in release_refs if ref and _resolves(repo_dir, ref)), "")
+        if not text or not release_ref:
+            return ()
+        released: dict[str, dict[str, tuple[int, int, str]]] = {}
+        found: dict[str, tuple[list[str], list[str]]] = {}
+        for name, path, start, end, body in _functions_named(repo_dir, text):
+            if path not in released:
+                released[path] = _function_bodies(_at(repo_dir, release_ref, path))
+            if name in released[path] and released[path][name][2] == body:
+                continue
+            history = git_output(
+                repo_dir, "log", "--no-ext-diff", "--format=%x00%H", f"-L{start},{end}:{path}", f"{release_ref}..HEAD",
+            )
+            for chunk in history.split("\x00")[1:]:
+                sha, _, diff = chunk.partition("\n")
+                names, diffs = found.setdefault(sha.strip(), ([], []))
+                names.append(name)
+                diffs.append(diff.strip("\n"))
+        changes = []
+        for sha, (names, diffs) in found.items():
+            subject, date = _subject_and_date(repo_dir, sha)
+            if not _ported_as(repo_dir, sha, subject, release_ref):
+                changes.append(FunctionChange(sha, subject, date, tuple(names), "\n".join(diffs)))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        logger.info("Could not look up the history of the functions the diagnosis names: %s", exc)
+        return ()
+    return tuple(sorted(changes, key=lambda change: change.date, reverse=True)[:_FUNCTION_COMMITS])
+
+
+def _resolves(repo_dir: str, ref: str) -> bool:
+    try:
+        git_output(repo_dir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def _at(repo_dir: str, ref: str, path: str) -> str:
+    """``path`` as ``ref`` has it, or "" when it has none."""
+    try:
+        return git_output(repo_dir, "show", f"{ref}:{path}")
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def _functions_named(repo_dir: str, text: str) -> list[tuple[str, str, int, int, str]]:
+    """``(name, file, first line, last line, body)`` of each C function under ``src/`` that ``text`` names, in its
+    order, then of each function those call in their own file, up to ``_MAX_FUNCTIONS``."""
+    names = list(dict.fromkeys(_FUNCTION_NAME_RE.findall(text)))
+    if not names:
+        return []
+    pattern = r"^[A-Za-z_][[:alnum:]_[:space:]*]*[[:space:]*](" + "|".join(names) + r")\("
+    files = dict.fromkeys(
+        line.split(":", 1)[0]
+        for line in git_output(repo_dir, "grep", "-n", "-E", "-e", pattern, "--", "src").splitlines()
+        if line.split(":", 1)[0].endswith(".c") and not line.rstrip().endswith(";")
+    )
+    bodies = {path: _function_bodies(Path(repo_dir, path).read_text(encoding="utf-8", errors="replace")) for path in files}
+    chosen = sorted(
+        ((name, path) for path, defined in bodies.items() for name in defined if name in names),
+        key=lambda item: names.index(item[0]),
+    )
+    for name, path in list(chosen):
+        for callee in dict.fromkeys(_CALL_RE.findall(bodies[path][name][2])):
+            if callee in bodies[path] and (callee, path) not in chosen:
+                chosen.append((callee, path))
+    return [(name, path, *bodies[path][name]) for name, path in chosen[:_MAX_FUNCTIONS]]
+
+
+def _function_bodies(source: str) -> dict[str, tuple[int, int, str]]:
+    """Each function ``source`` defines: its name, and its first and last lines, counted from 1, and its text.
+
+    A definition ends at the first ``}`` in column 0; the first one of a name counts.
+    """
+    lines = source.splitlines()
+    found: dict[str, tuple[int, int, str]] = {}
+    for index, line in enumerate(lines):
+        match = _DEFINITION_RE.match(line)
+        if not match or line.rstrip().endswith(";") or match.group(1) in found:
+            continue
+        end = next((at for at in range(index + 1, len(lines)) if lines[at].startswith("}")), None)
+        if end is not None:
+            found[match.group(1)] = (index + 1, end + 1, "\n".join(lines[index:end + 1]))
+    return found
+
+
+def render_function_changes(changes: tuple[FunctionChange, ...]) -> str:
+    """Markdown for the agent: each commit, and its change to each function."""
+    if not changes:
+        return ""
+    lines = [
+        f"- `{change.sha}` {change.date} {change.subject}: changes {', '.join(f'`{name}`' for name in change.functions)}"
+        for change in changes
+    ]
+    for change in changes:
+        diff = change.diff if len(change.diff) <= _DIFF_CHARS else change.diff[:_DIFF_CHARS] + "\n[... diff truncated ...]"
+        lines += ["", f"## `{change.sha[:12]}` {change.subject}", "", "```diff", diff, "```"]
+    return "\n".join(lines) + "\n"
+
+
 # How many of the default branch's newest commits are indexed.
 _INDEXED_COMMITS = 5_000
 

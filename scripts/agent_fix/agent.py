@@ -562,6 +562,16 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
             "`unaffected` what in this branch's code shows it: only that sends the release branch's fix on alone. "
             "A refusal that leaves open whether this branch has the fault holds the fix for a person."
         )
+    if context.function_changes:
+        functions = context_dir / "function-changes.md"
+        functions.write_text(context.function_changes, encoding="utf-8")
+        sections.append(
+            "### Changes to the functions the diagnosis names\n"
+            f"{functions} lists the commits on this branch that the release branch lacks and that change a "
+            "function the release branch's diagnosis names, or one that function calls, each with its change to "
+            "the function. When one of them is why this branch does not have the fault, say so in `unaffected` "
+            "and name it by its hash: the release branch then needs that commit, not its own fix."
+        )
     if context.open_fixes:
         open_fixes = context_dir / "open-pull-requests.md"
         open_fixes.write_text(context.open_fixes, encoding="utf-8")
