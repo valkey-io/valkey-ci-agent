@@ -42,6 +42,12 @@ def render_result(result: FixResult) -> str:
             return f"Pushed a fix for {job} to #{result.pr_number}: {result.commit_sha}."
         if result.kind is ResultKind.REFUSED:
             return f"No fix for {job}. {sentence(result.summary)}"
+        if result.kind is ResultKind.SUGGESTED and result.pr_number and read_not_run(result):
+            return (
+                f"`{upstream}` does not have the failure of {job} since #{result.pr_number}, which `{base}` lacks. "
+                f"That is the agent's reading of `{upstream}`'s code: nothing was run to show it. If it holds, "
+                f"backport #{result.pr_number} to `{base}` in place of a fix here."
+            )
         if result.kind is ResultKind.SUGGESTED and result.pr_number:
             return f"#{result.pr_number} fixes {job}. Backport it to `{failure.base_branch}`."
         if result.kind is ResultKind.SUGGESTED and result.candidate is not None:
@@ -82,6 +88,16 @@ def render_result(result: FixResult) -> str:
     return f"The fix attempt for {job} stopped with an error: {sentence(result.summary)}"
 
 
+def read_not_run(result: FixResult) -> bool:
+    """Whether the pull request ``result`` names to backport is one the agent read as the fix and nothing ran.
+
+    A port, or a patch that adapts one, was applied to the release branch
+    and run there. The commit a release branch's fix is held for
+    (``FixCandidate.backport_commit``) was only read, on the default branch.
+    """
+    return result.candidate is not None and bool(result.candidate.backport_commit)
+
+
 def render_revision(result: FixResult, count: int) -> str:
     """The pull request's report of one attempt to address ``count`` review comments.
 
@@ -93,6 +109,8 @@ def render_revision(result: FixResult, count: int) -> str:
     if result.kind is ResultKind.PUSHED:
         answered = " Each thread has its answer." if count else ""
         body = [f"Pushed {result.commit_sha} to this branch for {comments}.{answered}", ""]
+        if result.described:
+            body += [result.described, ""]
         checks = check_items(candidate.verification) if candidate is not None else []
         if checks:
             body += ["**What the bot checked**", "", *checks, ""]
@@ -101,6 +119,16 @@ def render_revision(result: FixResult, count: int) -> str:
     if result.kind is ResultKind.FAILED:
         # Why stays in the bot's own workflow run, like every failed attempt's.
         return f"The attempt to address {comments} stopped with an error."
+    if candidate is not None and candidate.withdrawn:
+        # The agent gave the pull request up. Closing it is a maintainer's to do: the bot says what it would do.
+        return "\n".join([
+            f"No change was made for {comments}: the bot now recommends closing this pull request without merging "
+            f"it. {sentence(result.summary)}",
+            "",
+            f"**Instead:** {sentence(candidate.instead)}",
+            "",
+            _footer("The bot does not close a pull request: a maintainer decides."),
+        ])
     return f"No change was made for {comments}. {sentence(result.summary)}"
 
 
@@ -277,6 +305,17 @@ def _context(result: FixResult, *, include_reasoning: bool = True) -> list[str]:
             lines += [f"- and {hidden} more"]
         lines += [""]
     return lines
+
+
+# The heading a description's opening ends at: below it is what the bot generated for a reviewer.
+DETAILS = "## AI generated details"
+
+
+def opening(candidate: FixCandidate) -> list[str]:
+    """The summary's paragraphs, a description's first lines: the description is the squash commit's message."""
+    if not candidate.summary:
+        return []
+    return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
 
 
 def candidate_context(

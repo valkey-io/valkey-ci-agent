@@ -17,6 +17,7 @@ from scripts.agent_fix.verification import (
     crash_named,
     failure_report,
     frames_named_in,
+    loop_counts,
     plan_for,
     ran_tests,
     shows_failure_of,
@@ -226,6 +227,29 @@ def test_only_the_planned_tests_failing_counts():
     assert shows_failure_of(failure_report(f"[TIMEOUT]: pid:4242 in {TEST.file}"), whole_file)
     assert shows_failure_of("*** [err]: Valgrind error in tests/unit/type/incr.tcl", (TEST,))
     assert not shows_failure_of(failure_report("make: *** [Makefile:6: all] Error 2"), (TEST,))
+
+
+def test_the_loops_a_test_failed_are_counted_once_each():
+    """A run to the end prints one line for each loop that passed, and one or two for each that failed."""
+    passed, failed = f"[ok]: {TEST.name} (12 ms)\n", f"[err]: {TEST.name} in {TEST.file}\n"
+
+    assert loop_counts(failure_report(passed * 37 + failed * 3), TEST, 40) == (3, 40)
+    assert loop_counts(failure_report(passed * 40), TEST, 40) == (0, 40)
+    # runtest lists every failure again when it ends.
+    listed = "!!! WARNING The following tests failed:\n\n" + f"*** {failed}\n" * 3
+    assert loop_counts(failure_report(passed * 37 + failed * 3 + listed), TEST, 40) == (3, 40)
+    # Another test failing in the same file is not this one failing.
+    other = "[err]: Some other test in tests/unit/type/incr.tcl\n"
+    assert loop_counts(failure_report(passed * 40 + other), TEST, 40) == (0, 40)
+    # runtest's watchdog ends the whole run: the loops after it did not run.
+    hung = f"[TIMEOUT]: {TEST.name} in {TEST.file}\n"
+    assert loop_counts(failure_report(passed * 5 + hung), TEST, 40) == (1, 6)
+    # gtest-parallel prints a failed run's own line, then one of its own.
+    unit_passed = "[1/40] Crc64Test.TestCrc64 (1 ms)\n"
+    unit_failed = "[  FAILED  ] Crc64Test.TestCrc64 (0 ms)\n[3/40] Crc64Test.TestCrc64 returned with exit code 1 (2 ms)\n"
+    assert loop_counts(failure_report(unit_passed * 38 + unit_failed * 2), UNIT_TEST, 40) == (2, 40)
+    # A test its file runs more than once a loop has no count of loops.
+    assert loop_counts(failure_report(passed * 79 + failed), TEST, 40) == (0, 79)
 
 
 def test_runtest_reports_a_hang_well_inside_the_verification_reserve(checkout):

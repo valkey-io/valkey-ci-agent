@@ -23,8 +23,9 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Callable, Collection, Iterable, Sequence
 
+from scripts.backport.utils import pr_numbers_from_commit_subjects
 from scripts.common.proc import PROCESS_BASICS, filter_env, git_output, run_git
 
 # Docs paths. A PR touching only these is never suggested for backport.
@@ -208,6 +209,151 @@ def _present(repo_dir: str, rev: str, needles: Sequence[str]) -> set[str]:
             return set()  # git grep exits 1 when nothing matches
         raise
     return set(out.splitlines()) & set(needles)
+
+
+# snake_case and camelCase names: what a test calls, not the prose around it.
+_NAME_RE = re.compile(r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+|[a-z]+[A-Z]\w+|[A-Z][a-z0-9]+[A-Z]\w*)\b")
+# Bounds on what one pick's detail is given to carry.
+_MAX_PREREQUISITES = 3
+_MAX_NAMES_SHOWN = 4
+# Files searched for the commit that brought a name.
+_MAX_NAME_FILES = 50
+
+
+def missing_prerequisites(
+    repo_dir: str,
+    sha: str,
+    is_test: Callable[[str], bool],
+    *,
+    applied: bool,
+    on_board: Collection[int] = (),
+) -> list[str]:
+    """The merged upstream changes the pick of *sha* leans on that ``HEAD`` lacks, one sentence each.
+
+    Read from history, without a model, for a pick that did not apply as it
+    was merged. Each is a change that, backported first, lets the pick or its
+    tests be taken as they are instead of being adapted:
+
+    * a file the pick modifies that the branch lacks, with the commit that
+      added it;
+    * with *applied*, the names the pick's tests use that upstream had before
+      the pick and the branch has nowhere even with the pick on it, with the
+      commit that brought each: a helper the adapted tests had to do without.
+      Without the pick on the branch, every name its own tests bring would
+      count;
+    * a test file the pick adds that upstream changed again later, unless
+      that change is *on_board* and so about to be picked, or the branch's
+      copy of the file is already upstream's as of that change or a later one.
+    """
+    parent = f"{sha}^"
+    notes: list[str] = []
+
+    modified = git_output(
+        repo_dir, "diff", "--name-only", "--no-renames", "--diff-filter=M", parent, sha, "--",
+    ).splitlines()
+    added_by: dict[str, list[str]] = {}
+    if modified:
+        on_branch = set(git_output(repo_dir, "ls-tree", "-r", "--name-only", "HEAD", "--", *modified).splitlines())
+        for path in modified:
+            if path in on_branch:
+                continue
+            commit = git_output(repo_dir, "log", "-1", "--diff-filter=A", "--format=%H %s", parent, "--", path).strip()
+            if commit:
+                added_by.setdefault(commit, []).append(path)
+    for commit, paths in list(added_by.items())[:_MAX_PREREQUISITES]:
+        notes.append(f"upstream added {', '.join(paths)} in {_change(commit)}, which this branch does not have")
+
+    tests = [path for path in changed_paths(repo_dir, parent, sha) if is_test(path)]
+    if applied and tests:
+        diff = git_output(repo_dir, "diff", "--no-ext-diff", "--unified=0", parent, sha, "--", *tests)
+        names = _ordered_unique(
+            name
+            for line in diff.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+            for name in _NAME_RE.findall(line)
+        )
+        here = _holders(repo_dir, "HEAD", names)
+        before = _holders(repo_dir, parent, [name for name in names if name not in here])
+        fork = git_output(repo_dir, "merge-base", "HEAD", sha).strip()
+        brought_by: dict[str, list[str]] = {}
+        for name in [name for name in names if name in before][:_MAX_IDENTIFIERS]:
+            commits = git_output(
+                repo_dir, "log", "--reverse", "--format=%H %s", f"-S{name}", f"{fork}..{parent}",
+                "--", *before[name][:_MAX_NAME_FILES],
+            ).splitlines()
+            if commits:
+                brought_by.setdefault(commits[0], []).append(name)
+        most_names_first = sorted(brought_by.items(), key=lambda item: -len(item[1]))[:_MAX_PREREQUISITES]
+        if most_names_first:
+            notes.append(
+                "to take its tests as they are, backport first: " + ", ".join(
+                    f"{_change(commit)} (brings {', '.join(brought[:_MAX_NAMES_SHOWN])})"
+                    for commit, brought in most_names_first
+                )
+            )
+
+    added = git_output(
+        repo_dir, "diff", "--name-only", "--no-renames", "--diff-filter=A", parent, sha, "--",
+    ).splitlines()
+    waiting = {f"#{number}" for number in on_board}
+    for path in added:
+        if not is_test(path):
+            continue
+        commits = git_output(
+            repo_dir, "log", "--reverse", "--format=%H %s", f"{sha}..origin/HEAD", "--", path,
+        ).splitlines()
+        # The file as upstream had it after each change. The branch has a change when its copy is
+        # that one or a later one, by whatever route it came, and not once a revert took it out.
+        after = [_blob(repo_dir, f"{commit.split(' ', 1)[0]}:{path}") for commit in commits]
+        branch_copy = _blob(repo_dir, f"HEAD:{path}")
+        later = [
+            change for index, change in enumerate(map(_change, commits))
+            if change not in waiting and branch_copy not in after[index:]
+        ]
+        if later:
+            notes.append(
+                f"upstream changed {path} again in {', '.join(later[:_MAX_PREREQUISITES])}, "
+                "which this branch does not have"
+            )
+    return notes
+
+
+def _blob(repo_dir: str, spec: str) -> str:
+    """The object *spec*, a ``<rev>:<path>``, names; "" where the path is not in that tree."""
+    try:
+        return git_output(repo_dir, "rev-parse", "--verify", "--quiet", spec).strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def _holders(repo_dir: str, rev: str, names: Sequence[str]) -> dict[str, list[str]]:
+    """The files of *rev*'s tree that hold each of *names* as a whole word, from one ``git grep``.
+
+    The names are one pattern, which git matches in a tenth of the time it
+    takes over a pattern each. They are ``_NAME_RE`` matches, so word
+    characters only, and need no escaping.
+    """
+    if not names:
+        return {}
+    try:
+        out = git_output(repo_dir, "grep", "-I", "-w", "-E", "-o", "-e", f"({'|'.join(names)})", rev, "--")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1:
+            return {}  # git grep exits 1 when nothing matches
+        raise
+    held: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        path, _, name = line[len(rev) + 1:].rpartition(":")
+        if path not in held.setdefault(name, []):
+            held[name].append(path)
+    return held
+
+
+def _change(commit: str) -> str:
+    """How a report names the ``<sha> <subject>`` of a merged change: its pull request, or its short SHA."""
+    sha, _, subject = commit.partition(" ")
+    numbers = pr_numbers_from_commit_subjects([subject])
+    return f"#{min(numbers)}" if numbers else sha[:12]
 
 
 def _ordered_unique(items: Iterable[str]) -> list[str]:

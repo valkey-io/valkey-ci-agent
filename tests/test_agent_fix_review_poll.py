@@ -52,9 +52,10 @@ def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="
     monkeypatch.setattr(review_poll.upstream, "bot_pulls", pulls or _pulls(*numbers))
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: not_revisable)
+    # Asked with the pull request, whose reviews' summaries wait like its threads (``review.unanswered_summaries``).
     monkeypatch.setattr(
         review_poll.review, "unanswered_threads",
-        lambda _gql, _repo, number, _authorized: threads[number] if isinstance(threads, dict) else threads,
+        lambda _gql, _repo, pr, _authorized: threads[pr.number] if isinstance(threads, dict) else threads,
     )
     agent = MagicMock()
     if listed is None:
@@ -65,7 +66,9 @@ def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="
         )
     started: list[tuple[str, int]] = []
     target = MagicMock()
-    target.get_repo.return_value = SimpleNamespace(default_branch="unstable", get_pull=lambda number: number)
+    target.get_repo.return_value = SimpleNamespace(
+        default_branch="unstable", get_pull=lambda number: SimpleNamespace(number=number),
+    )
     count = review_poll.poll_once(
         target, MagicMock(), agent, target_repo=_REPO, agent_repo="valkey-io/valkey-ci-agent",
         dispatch=lambda repo, number: started.append((repo, number)),
@@ -189,8 +192,8 @@ def test_a_newer_comment_on_the_same_day_moves_the_window_past_the_runs_that_sta
 
 
 def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypatch) -> None:
-    def unanswered(_gql, _repo, number, _authorized):
-        if number == 5437:
+    def unanswered(_gql, _repo, pr, _authorized):
+        if pr.number == 5437:
             raise RuntimeError("GitHub is unavailable")
         return (_thread(),)
 
@@ -200,9 +203,13 @@ def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypat
     monkeypatch.setattr(review_poll.review, "unanswered_threads", unanswered)
     monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: ([], 0.0))
     started: list[int] = []
+    target = MagicMock()
+    target.get_repo.return_value = SimpleNamespace(
+        default_branch="unstable", get_pull=lambda number: SimpleNamespace(number=number),
+    )
 
     review_poll.poll_once(
-        MagicMock(), MagicMock(), MagicMock(), target_repo=_REPO, agent_repo="valkey-io/valkey-ci-agent",
+        target, MagicMock(), MagicMock(), target_repo=_REPO, agent_repo="valkey-io/valkey-ci-agent",
         dispatch=lambda _repo, number: started.append(number),
     )
 

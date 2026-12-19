@@ -2,8 +2,8 @@
 
 Run from the comment poller (:mod:`scripts.agent_fix.comment_poll`), on its
 schedule. For each open pull request the bot opened into the default branch,
-a thread that is unanswered (:mod:`scripts.agent_fix.review`) dispatches
-``agent-fix-review.yml``, which does the work. The poller is only the trigger.
+a thread or a review's summary that is unanswered (:mod:`scripts.agent_fix.review`)
+dispatches ``agent-fix-review.yml``, which does the work. The poller is only the trigger.
 
 There is no state of its own. A revision in flight is a queued or running
 run of that workflow for the pull request, found by its title. A run that
@@ -84,7 +84,7 @@ def poll_once(
             pr = retry_github_call(lambda: repo.get_pull(number), retries=3, description=f"get PR #{number}")
             if review.not_revisable(pr, repo):
                 continue
-            threads = review.unanswered_threads(gql, target_repo, number, authorized)
+            threads = review.unanswered_threads(gql, target_repo, pr, authorized)
             if threads:
                 asking.append((number, threads))
         except Exception as exc:  # noqa: BLE001 - one pull request must not stop the others

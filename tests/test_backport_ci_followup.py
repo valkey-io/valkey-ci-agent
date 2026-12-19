@@ -918,11 +918,11 @@ def test_a_sweep_fix_is_a_line_on_the_sweep_pr_and_explained_on_the_ci_sweep_pr(
 
 
 
-def _suggest(monkeypatch, sweep, job: str, job_id: int):
+def _suggest(monkeypatch, sweep, job: str, job_id: int, candidate: FixCandidate | None = None):
     gh = MagicMock()
     gh.get_repo.return_value.get_pull.return_value = sweep
     plan = _plan(monkeypatch, _target(sweep, job=FailedJob(job, id=job_id)))
-    candidate = FixCandidate(action=CandidateAction.PORT, port_commit="c" * 40)
+    candidate = candidate or FixCandidate(action=CandidateAction.PORT, port_commit="c" * 40)
     ci_followup.report_result(gh, plan, FixResult(
         kind=ResultKind.SUGGESTED, summary="s", task=plan.task, candidate=candidate, pr_number=4726,
     ))
@@ -948,6 +948,29 @@ def test_an_upstream_fix_is_suggested_once_however_many_failures_it_fixes(monkey
     (edited,) = edits
     assert edited.startswith(comment.body) and "It also fixes `test-alpine`." in edited
     assert edited.count("reason=backport") == 2
+
+
+def test_a_backport_the_agent_only_read_as_the_fix_is_suggested_as_a_reading(monkeypatch) -> None:
+    """A port was applied and run on the release branch. The commit a release branch's fix is held for was read
+    on the default branch, and the sweep was told it fixes the job all the same."""
+    comments: list = []
+    sweep = _pr(comments=comments)
+    sweep.create_issue_comment = lambda body: comments.append(SimpleNamespace(
+        user=SimpleNamespace(login="valkeyrie-ops[bot]"), body=body,
+    ))
+    held = FixCandidate(action=CandidateAction.PATCH, backport_commit="b" * 40)
+
+    _suggest(monkeypatch, sweep, "test-ubuntu-tls", 27, held)
+    (comment,) = comments
+    assert "since #4726, which `9.0` lacks. That is the agent's reading" in comment.body
+    assert "nothing was run to show it" in comment.body and "#4726 fixes" not in comment.body
+    # The sweep still waits for it, and does not take the job up again.
+    assert " outcome=suggested reason=backport -->" in comment.body
+
+    edits = []
+    comment.edit = lambda body: edits.append(body)
+    _suggest(monkeypatch, sweep, "test-alpine", 28, held)
+    assert "By the same reading, `test-alpine` does not fail there either." in edits[0]
 
 
 def test_a_failure_whose_upstream_fix_was_suggested_waits_for_the_backport(monkeypatch) -> None:

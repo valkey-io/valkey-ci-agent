@@ -168,15 +168,24 @@ merged upstream commit: a patch that changes it without being one is sent
 back, and if the fix has to be there Claude declines and says what the
 default branch needs.
 
-On every branch Claude is told to look for the test or harness fix first and
-to change product source only when the failure cannot be fixed correctly
-anywhere else. Of eleven fixes people merged for failures the bot replayed,
-eight changed only tests or the harness.
+On every branch Claude is told to look for the test or harness fix first: of
+eleven fixes people merged for failures the bot replayed, eight changed only
+tests or the harness. On a backport branch it changes product source only when
+the failure cannot be fixed correctly anywhere else. On `unstable`, when the
+server itself is wrong it fixes the server and keeps the test as its coverage,
+and it fixes other tests that have the same fault in the same change.
 
 **Code checks what Claude handed back.** The bot rejects anything that doesn't
 add up: a commit Claude made itself, a fix with no root cause or reasoning, a
 port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
+A patch Claude wrote is also sent back when it adds a comment longer than
+three lines to a Tcl test, or a fixed `after N` sleep: what reviewers sent
+back most often is checked in code, not left to Claude's instructions. So is
+a guess in Claude's own voice ("I estimate", "probably") in the root cause or
+the summary, which are published as what the log and the code show: what it
+infers goes in its notes. A revision is not checked this way, since a
+reviewer's own words decide it.
 
 ## How the fix is tested
 
@@ -199,9 +208,53 @@ in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
 when one loop is slow. The test has to run and pass every loop. A whole-file
 run is not looped.
 
-The bot does not first reproduce the failure: the failed job is the evidence
-that it fails, and a flaky test rarely fails on demand. A passing loop shows
-that the test passes with the fix, not that it failed without it.
+A test that fails once in hundreds of runs passes 40 loops with no fix at
+all, so the loops the fix passed are then run without it. The fix is taken
+out of the code, and the same command builds and runs once more, this time to
+the end of its loops and not only to the first that fails, so that each
+failing loop is counted. Then the fix is put back. The report gives both
+figures: "Without the fix, the test failed 3 of 40 loops; with it, 0 of 40."
+A valgrind or sanitizer report belongs to no one loop, so there the report
+says only that the loops did not pass without the fix.
+
+When no loop fails without the fix either, the report says so, and that
+passing them does not show that the fix works. That never holds a fix back.
+The failed job is still the evidence that the test fails, and a flaky test
+rarely fails on demand. It tells the reviewer how much the loops prove.
+
+The run without the fix takes the loop count the fix passed: 40, or 4 under
+valgrind, or the fewer that fit when one loop is slow, as under a sanitizer.
+It may take the same 45 minutes, but never the last 15 minutes of the fix's
+time budget, which are kept for the review. When that leaves time for fewer
+loops, fewer run, and the report gives the number that ran. When it leaves
+no time for one loop, or the run does not finish, the report says that and
+gives no figure. The run is made once for a fix, and a later round that
+passes the same loops uses its result. A fix whose check is the job's build
+has no loops to compare. A
+[revision](#review-comments-on-the-bots-own-fixes) is not compared either,
+because its patch is a change to the fix and not the fix, nor is a
+[labelled issue](labelled-issues.md)'s change, whose test the bot sees fail
+before it makes the change.
+
+A fix that changes product source has one more check, because looping a
+flaky test cannot show that a change to the server is the fix. The tests the
+patch adds or changes, and the failing test, are run once with the whole
+patch, where they have to pass, and then three times with only its product
+change taken out. One of them has to fail all three of those runs, on its own
+assertion. A run counts only when the command failed and its output puts the
+failure on that test. A run that passed counts for nothing, whatever its output
+holds, and a run that crashes before any test gives a result does not count,
+since without the change the code may simply not start: the next command is
+tried, as for one that cannot reach the test. A failing test that
+fails every run without the change is that test already. When none does, the patch goes back to Claude, which is told to
+add a test that reaches the defect on purpose, since the failing test only
+meets it by chance, or to fix the test if the fault is there. The report says
+which test it was, the failing test or one the patch adds or changes, for
+example "A test the patch adds, `<test>`, fails without the change to
+`src/cluster_legacy.c` (3 of 3 runs) and passes with it." Claude is told this
+rule before it starts. It is not asked of a port or an adaptation of a merged
+upstream commit, which was reviewed where it merged, of a revision, of a
+labelled issue's change, or of a fix whose check is the job's build.
 
 Finally a second Claude session, which can read the code but not change it,
 reviews the fix with the same conventions and the test results in front of
@@ -219,7 +272,21 @@ tests change any tracked file while the fix is being tested, the fix that was
 tested is no longer the fix in the tree, so that also goes back for another
 round.
 
-A fix that doesn't pass within three rounds is declined. A Claude session
+A reviewer that rejects a fix also says what it rejects: the patch, or the
+diagnosis under it. A fault in the patch goes back as above, and Claude
+revises the patch, which is still in its working copy. A wrong diagnosis is
+different. The log shows another cause, a change that is already merged fixes
+the failure without this patch, or the cause Claude named was never
+established. No revision of that patch is the fix, so the bot resets the
+working copy, and the next round reads the log again, told what the review
+found. That round may end without a patch. "An existing change already fixes
+this" and "the log does not establish the cause" are results: the bot reports
+them as what Claude found, with what the review said, and not as a fix that
+failed.
+
+A fix that doesn't pass within three rounds is declined. When the last round
+ended on a rejected diagnosis, the report says that the cause was not
+established, not that no fix passed. A Claude session
 that ends on a model API error judged nothing, so it is run once more, on a
 clean tree. If the bot runs out
 of time or crashes, that isn't treated as declining: the CI follow-up and
@@ -277,15 +344,26 @@ runs while `AGENT_FIX_DISPATCH` is `true`.
 ## Review comments on the bot's own fixes
 
 When the bot opens a pull request into `unstable` to fix something, review it
-the way you would review any other: leave inline comments on the change. You
-don't need a command. Every half hour, together with the check for fix
-requests, the bot looks at its open fix PRs into `unstable` for review
-threads that wait for an answer, and starts a revision for a PR that has one.
+the way you would review any other: leave inline comments on the change, and
+say in the review's summary what is not about one line. You don't need a
+command. Every half hour, together with the check for fix requests, the bot
+looks at its open fix PRs into `unstable` for review threads and review
+summaries that wait for an answer, and starts a revision for a PR that has
+one.
 
 A thread waits for an answer while it is unresolved and its last comment is
-from a member of `valkey-io/contributors`. When the bot picks the threads up
-it says so on the PR ("Addressing 2 review comments."), and that comment
-becomes the result when it is done.
+from a member of `valkey-io/contributors`. A member's review summary waits
+until the bot's comment on the PR has answered it, whatever commit the
+review was of: one you submit while a revision is being made is taken up by
+the next. For a summary left on an earlier commit Claude is shown the
+commits pushed since, and when one of them already did what it asks, the
+answer names it and nothing changes. An approval's summary asks for
+nothing, and neither does a dismissed review's. Approving takes back what
+your earlier summaries asked for and the bot has not answered; a later
+summary does not, and both are answered. A summary that is also the text of
+one of the review's inline comments is that thread's request, not a second
+one. When the bot picks the comments up it says so on the PR ("Addressing 2
+review comments."), and that comment becomes the result when it is done.
 
 The revision is made like any other fix. Claude gets the PR's description,
 its whole change and the threads, and works on the PR's head, which already
@@ -296,8 +374,32 @@ is, and a second Claude session checks that every change is one a thread
 asked for and that the fix still holds. Then the bot pushes it as a new
 commit.
 
+The PR's title and the paragraphs that open its description become the
+squash commit's message, and they were written for the first version. So
+Claude also says what the whole PR does once it is revised, and writes the
+opening paragraphs again when they no longer hold. After the push the bot
+puts both on the PR, and leaves everything below the opening as it was. It
+never overwrites what someone else wrote: GitHub records who renamed a PR
+and who edited its description, and the bot rewrites the title only while
+nobody else has renamed the PR, and the opening only while nobody else has
+edited the description. Otherwise, or when it cannot read that record, it
+changes nothing and its comment says that the title or the description may
+be out of date.
+
+A review can also show that the PR should not merge at all: a change already
+on `unstable` fixes the failure, or the diagnosis behind the fix is wrong.
+Claude checks that against the code, and when it holds it gives the PR up
+instead of patching it or keeping it. Nothing is pushed. The thread gets its
+answer, and the bot's comment on the PR says why and what should happen
+instead, such as which merged change to backport to which release branch.
+The bot does not close the PR. It recommends, and a maintainer closes it, or
+replies in the thread to disagree. A question or a doubt is not enough for
+this: it gets an answer.
+
 The bot replies in every thread it picked up, with what changed and the
-commit, or with why nothing did. A question gets an answer and no change.
+commit, or with why nothing did. A review's summary has no thread, so it is
+answered in the bot's comment on the PR. A question gets an answer and no
+change.
 When no revision could be made at all, for example because none passed its
 tests and review, each thread points to the bot's comment on the PR, which
 says why. The bot does not resolve threads: whoever asked decides whether the
@@ -305,18 +407,29 @@ reply settles it. To ask again, reply in the thread.
 
 There are a few limits:
 
-- Only inline review threads are read. A review's summary, a plain PR comment
-  and a suggested PR description are not. To say something that is not about
-  one line, comment `@valkeyrie-ops address` followed by it: that starts a
-  revision now, and what you added is answered in the bot's comment.
+- Review threads and review summaries are read. A plain PR comment and a
+  suggested PR description are not, nor is the summary of an approval. To say
+  something another way, comment `@valkeyrie-ops address` followed by it:
+  that starts a revision now, and what you added is answered in the bot's
+  comment.
+- The title and the description are rewritten only with a revision that is
+  pushed. A comment that asks for a new description and no change to the
+  code gets an answer, and the description stays.
 - The revision runs on the bot's own runner with plain `make` and `runtest`,
   not in a recreated CI job, and only the Tcl tests whose own blocks the PR
-  changes, and the C unit tests it adds, are run. A PR with none, such as one
-  that only touches product source, is not revised: the bot never pushes a
-  change it could not run, and says so in each thread.
-- One revision takes up at most 20 threads, oldest first; what was added to
-  an `address` command takes one of those places. The threads left over are
-  taken up by the next run.
+  changes, and the C unit tests it adds, are run. A changed test whose name is
+  built at run time is run with its whole file. A PR that changes none the
+  bot can run, because its fix is in the server or in the test harness, is
+  checked with the test it was made for: a detector issue's test, or the
+  test a fix made on `unstable` for a release branch was written for. That
+  one the bot finds from the PR's branch, whose name is a digest of the
+  test, by matching it against the tests in the checkout. It finds none
+  when the test was renamed since or its name is built at run time, and
+  then the PR is not changed: the bot never pushes a change it could not
+  run. Claude still answers each thread, and says what it would change.
+- One revision takes up at most 20 threads, oldest first; a review's summary,
+  and what was added to an `address` command, each take one of those places.
+  The threads left over are taken up by the next run.
 - Every comment of a thread is shown to Claude, but only a member's is a
   request: anyone can open a thread or reply in one, and a member's "+1"
   under a stranger's comment does not make that comment the request. A
@@ -432,6 +545,30 @@ any:
 gh workflow run agent-fix-ci-issue-dispatch.yml --repo valkey-io/valkey-ci-agent --field dry_run=true
 ```
 
+To try a change to the prompts, the guide or the checks on a patch before it
+merges, replay past failures with it. Each case in
+`scripts/agent_fix/replay_cases.json` is a failure whose fix a committer
+reviewed, with what the review asked for: a change to the server, an existing
+helper, no change at all. One Claude session a case writes the fix on a clone
+at the case's commit, as a fix job's first attempt does, and code holds what
+it hands back to the case. Nothing is built, run or published.
+
+```bash
+TARGET_TOKEN="$(gh auth token)" python -m scripts.agent_fix.replay logs --logs /tmp/replay-logs
+python -m scripts.agent_fix.replay run --logs /tmp/replay-logs --out /tmp/replay.json --case 6003
+```
+
+It is run by hand for now: a workflow for it needs the fix job's isolated
+account, which it does not set up. A case marked open is one no instructions
+have met yet. One session says little about a change that helps only some of
+the time, so a case that turns is a reason to look. GitHub keeps a job's log
+for 90 days, after which its case expires and wants replacing.
+
+The checks themselves are held to past reviews in the tests: the patches in
+`tests/fixtures/agent_fix/reviewed/` are the bot's own as it opened them, and
+each check has to keep sending back the ones its reviewer sent back, and keep
+passing the ones that were approved as they were.
+
 ## Configuration
 
 The bot uses the shared secrets described in [setup.md](setup.md). Its
@@ -485,5 +622,6 @@ labelled issue's change in the same loop, from a test written first. The
 engine calls `prior_fixes.py` to
 search the history, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
 sessions that fix and review. `publish.py` and `push.py` check the destination again and publish.
-`comment.py` writes the bot's reply. `policy.py` lists what each kind of
+`comment.py` writes the bot's reply. `replay.py` tries a change on past
+failures. `policy.py` lists what each kind of
 target allows, and `models.py` has the shared data types.

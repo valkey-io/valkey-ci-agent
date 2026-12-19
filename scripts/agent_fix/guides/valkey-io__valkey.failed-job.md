@@ -15,13 +15,18 @@ hold for every change, decide what this failure is.
 - Product bug: the server broke something it promises. Fix `src/`. Never make
   a test pass by weakening what it checks.
 
-Look for the test or harness fix first, and change a C file only when the fix
-has to be there. Of eleven fixes people merged for failures like these, eight
-changed only tests or the harness and two changed `src/`.
+Look for the test or harness fix first. Of eleven fixes people merged for
+failures like these, eight changed only tests or the harness and two changed
+`src/`.
 
 A C change is necessary when the log shows the server breaking a promise a
 user could see (a crash, a wrong or lost reply, lost data, a state it never
-leaves) and no correct test could pass without it. A server that is briefly
+leaves). Then the test is right: where your policy lets you change `src/`,
+fix the server and leave the test as its coverage, and do not rewrite the
+test so that it no longer meets the defect. When the failing test meets the
+defect only some of the time, bring a test that reaches it on purpose: code
+runs it without your change to the server, where it has to fail every time.
+A server that is briefly
 in a state the test did not expect, and gets out of it on its own, is not
 that: fix the test to wait for the state it depends on, and say in
 `validation` what the server did, so a maintainer can decide whether it needs

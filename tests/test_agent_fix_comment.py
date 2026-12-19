@@ -285,6 +285,16 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     assert render_result(result(ResultKind.REFUSED, "It is fixed in #61")) == f"No fix for {job}. It is fixed in #61."
     suggested = FixResult(kind=ResultKind.SUGGESTED, summary="", task=task, pr_number=4726)
     assert render_result(suggested) == f"#4726 fixes {job}. Backport it to `unstable`."
+    # One the agent read as why the default branch does not fail, where nothing ran, is said as that.
+    read = FixResult(
+        kind=ResultKind.SUGGESTED, summary="", task=replace(task, target=replace(task.target, upstream_branch="main")),
+        pr_number=4092, candidate=replace(_candidate(), backport_commit="b" * 40),
+    )
+    assert render_result(read) == (
+        f"`main` does not have the failure of {job} since #4092, which `unstable` lacks. That is the agent's "
+        "reading of `main`'s code: nothing was run to show it. If it holds, backport #4092 to `unstable` in place "
+        "of a fix here."
+    )
     # A fix not run here: a line, with the patch folded away.
     unrun = FixResult(kind=ResultKind.SUGGESTED, summary="", task=task, candidate=replace(_candidate(), not_run=True))
     assert render_result(unrun) == (

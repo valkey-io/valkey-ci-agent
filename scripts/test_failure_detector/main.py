@@ -337,6 +337,9 @@ def run(
         unique_failures,
         run_id=run_id,
         job_failures=job_failures,
+        # A new issue names what the branch has gained since this commit that may fix it.
+        tested_sha=str(getattr(source_run, "head_sha", "") or ""),
+        branch=str(getattr(source_run, "head_branch", "") or ""),
     )
     emit_job_summary(_build_job_summary(
         run_id, repo_full_name, len(unique_failures), result, damaged, len(job_failures), unread, unexplained,

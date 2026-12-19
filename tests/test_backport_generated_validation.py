@@ -12,10 +12,11 @@ from scripts.ai.claude_code import assisted_by
 from scripts.backport import sweep_validation
 from scripts.backport.missing_test_adaptation import MissingTestAdaptationResult
 from scripts.backport.models import BackportCandidate, ResolutionResult
-from scripts.backport.registry import GeneratedFileRule
+from scripts.backport.registry import GeneratedFileRule, ValidationRule
 from scripts.backport.sweep_validation import (
     ValidationOutcome,
     adapt_added_tests_for_target,
+    passes_without_source_change,
     prepare_generated_files,
     repair_validation_failure_with_claude,
     validate_branch_with_optional_repair,
@@ -1117,3 +1118,255 @@ def test_validation_repair_rejects_edit_to_preexisting_untracked_artifact(
     )
     assert _git(tmp_path, "rev-parse", "HEAD") == candidate_head
     assert test_path.read_text(encoding="utf-8") == "test deflake {\n        \n}\n"
+
+
+# The branch's test runner in these. It runs the Tcl tests a list names, one beside them or the
+# build's, and every C++ unit test file, and prints each result as Valkey's runners do. A test passes
+# when the source gives every reply it expects.
+_CHECK_REPLIES = """\
+import pathlib, re, sys
+open("ran.log", "a").write("ran\\n")
+replies = pathlib.Path("src/replies.txt").read_text().split()
+enabled = [
+    name
+    for listing in ("tests/unit/enabled.list", "build/tests.list")
+    if pathlib.Path(listing).is_file()
+    for name in pathlib.Path(listing).read_text().split()
+]
+files = [pathlib.Path("tests/unit", name) for name in enabled] + sorted(pathlib.Path("src/unit").glob("*.cpp"))
+for file in files:
+    for line in file.read_text().splitlines():
+        if started := re.match(r"test \\{(.+)\\} \\{|TEST_F\\((\\w+), (\\w+)\\) \\{", line):
+            tcl, name = started[1], started[1] or f"{started[2]}.{started[3]}"
+            passed = True
+        elif line.startswith("expect "):
+            passed = passed and line.split()[1] in replies
+        elif line == "}":
+            if not passed:
+                print(f"[err]: {name} in {file}" if tcl else f"[  FAILED  ] {name} (1 ms)")
+                sys.exit(1)
+            print(f"[ok]: {name} (1 ms)" if tcl else f"[       OK ] {name} (1 ms)")
+"""
+_RUN_A_CHANGED_TEST = [
+    ValidationRule(paths=("tests/*.tcl", "src/unit/test_*.cpp"), commands=("python3 check.py",)),
+]
+_ANSWERS_PING = "test {PING is answered} {\nexpect pong\n}\n"
+
+
+def _picked_fix(repo: Path, *, replies: str, fix: dict[str, str], branch: dict[str, str] | None = None) -> str:
+    """A release branch whose source gives ``replies``, and ``fix`` picked onto it; returns the commit before the pick.
+
+    ``branch`` replaces or adds files of the release branch.
+    """
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    files = {
+        "check.py": _CHECK_REPLIES,
+        ".gitignore": "ran.log\n",
+        "build/tests.list": "",
+        "src/replies.txt": replies,
+        "src/old_name.c": "int unrelated;\n",
+        "tests/unit/enabled.list": "replies.tcl\n",
+        "tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\n",
+        "tests/unit/ping.tcl": "test {OK is answered to a ping} {\nexpect ok\n}\n",
+        **(branch or {}),
+    }
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "release branch")
+    base = _git(repo, "rev-parse", "HEAD")
+    for path, text in fix.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "Fix PING (#42)")
+    return base
+
+
+def test_a_fix_whose_new_test_runs_and_passes_on_the_branch_without_it_is_seen(tmp_path: Path) -> None:
+    """Valkey's pull request 5864: a fix resolved onto 8.0 brought a test that passed on unpatched 8.0."""
+    base = _picked_fix(
+        tmp_path,
+        # The branch already answers PING, so it never had the fault.
+        replies="ok\npong\n",
+        fix={
+            "src/replies.txt": "ok\npong\n# PING is answered\n",
+            "tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\n" + _ANSWERS_PING,
+        },
+    )
+    # The fix also moves a source file, which goes back under its old name.
+    _git(tmp_path, "mv", "src/old_name.c", "src/new_name.c")
+    _git(tmp_path, "commit", "-q", "--amend", "--no-edit")
+    picked = _git(tmp_path, "rev-parse", "HEAD")
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is True
+
+    # One run on the source without the fix, one with it to count each test's results, and the pick is whole again.
+    assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\nran\n"
+    assert _git(tmp_path, "rev-parse", "HEAD") == picked
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert (tmp_path / "src/replies.txt").read_text(encoding="utf-8").endswith("# PING is answered\n")
+    assert (tmp_path / "src/new_name.c").is_file() and not (tmp_path / "src/old_name.c").exists()
+
+
+def test_a_new_unit_test_file_that_runs_and_passes_without_the_fix_is_seen_too(tmp_path: Path) -> None:
+    """Another runner's result lines, and a test file the fix adds, which this build takes by pattern."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\npong\n",
+        fix={
+            "src/replies.txt": "ok\npong\n# PING is answered\n",
+            "src/unit/test_ping.cpp": "TEST_F(PingTest, IsAnswered) {\nexpect pong\n}\n",
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is True
+
+
+def test_a_fix_whose_test_fails_on_the_branch_without_it_shows_nothing(tmp_path: Path) -> None:
+    """The usual backport: the branch has the fault, and the fix's own test shows it."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\n",
+        fix={
+            "src/replies.txt": "ok\npong\n",
+            "tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\n" + _ANSWERS_PING,
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    assert (tmp_path / "ran.log").is_file()
+    assert _git(tmp_path, "status", "--porcelain") == ""
+    assert (tmp_path / "src/replies.txt").read_text(encoding="utf-8") == "ok\npong\n"
+
+
+def test_commands_that_pass_without_running_the_new_test_show_nothing(tmp_path: Path) -> None:
+    """The fix enables its test in the build's list, outside the tests' directory. That file goes back
+    with the source, the test is not run, and the commands pass: the branch has the fault all the same."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\n",
+        fix={
+            "src/replies.txt": "ok\npong\n",
+            "build/tests.list": "ping.tcl\n",
+            "tests/unit/ping.tcl": _ANSWERS_PING,
+        },
+    )
+    # With the test enabled it passes with the fix, and fails on the old source.
+    ran = subprocess.run(["python3", "check.py"], cwd=tmp_path, capture_output=True, text=True)
+    assert ran.returncode == 0 and "[ok]: PING is answered (1 ms)" in ran.stdout
+    _git(tmp_path, "checkout", base, "--", "src/replies.txt")
+    ran = subprocess.run(["python3", "check.py"], cwd=tmp_path, capture_output=True, text=True)
+    assert ran.returncode == 1 and "[err]: PING is answered in tests/unit/ping.tcl" in ran.stdout
+    _git(tmp_path, "reset", "-q", "--hard", "HEAD")
+    (tmp_path / "ran.log").unlink()
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    # The commands did run, and passed: only the result lines say the test was not among them.
+    assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\n"
+
+
+def test_a_result_line_that_is_another_tests_of_the_same_name_shows_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The list that enables the fix's test goes back with the source, and a test of the same name in another file
+    passes: its ``[ok]`` line names no file. With its name built at run time no reading of the files finds it, and
+    only the count of them with the whole change tells it apart."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\n",
+        branch={"tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\ntest {PING is answered} {\nexpect ok\n}\n"},
+        fix={
+            "src/replies.txt": "ok\npong\n",
+            "build/tests.list": "ping.tcl\n",
+            "tests/unit/ping.tcl": _ANSWERS_PING,
+        },
+    )
+    monkeypatch.setattr(sweep_validation, "checkout_tests", lambda _repo: iter(()))
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    # Without the fix the namesake passed once; with it, it and the fix's test both did.
+    assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\nran\n"
+    assert _git(tmp_path, "status", "--porcelain") == ""
+
+
+def test_a_test_of_the_same_name_the_change_stops_running_shows_nothing(tmp_path: Path) -> None:
+    """Without the fix its list runs the namesake and not the fix's test, and with it the other way round: one
+    ``[ok]`` line in each run, for two tests, of which the fix's fails on the branch."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\n",
+        branch={
+            "tests/unit/enabled.list": "",
+            "build/tests.list": "replies.tcl\n",
+            "tests/unit/replies.tcl": "test {PING is answered} {\nexpect ok\n}\n",
+        },
+        fix={
+            "src/replies.txt": "ok\npong\n",
+            "build/tests.list": "ping.tcl\n",
+            "tests/unit/ping.tcl": _ANSWERS_PING,
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    assert not (tmp_path / "ran.log").exists()
+
+
+def test_a_list_of_tests_beside_them_stays_when_the_source_change_is_taken_out(tmp_path: Path) -> None:
+    """With the line that enables it kept, the fix's test runs without the fix, and fails."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\npong\n",
+        fix={
+            "src/replies.txt": "ok\npong\n# PING is answered\n",
+            "tests/unit/enabled.list": "replies.tcl\nping.tcl\n",
+            "tests/unit/ping.tcl": _ANSWERS_PING,
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is True
+
+
+def test_nothing_is_run_when_no_command_is_the_tests_own(tmp_path: Path) -> None:
+    """A repository with one build command for everything: its passing says nothing about one test."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\npong\n",
+        fix={
+            "src/replies.txt": "ok\npong\n# PING is answered\n",
+            "tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\n" + _ANSWERS_PING,
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["python3 check.py"], []) is False
+
+    assert not (tmp_path / "ran.log").exists()
+
+
+@pytest.mark.parametrize(
+    "fix",
+    [
+        # A new expectation in a test the branch has: no result line would tell this run from any other.
+        {"src/replies.txt": "ok\npong\n# PING is answered\n", "tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\nexpect pong\n}\n"},
+        # A test in a form no result line names.
+        {"src/replies.txt": "ok\npong\n# PING is answered\n", "tests/unit/replies.tcl": "def test_ping():\n    pass\n"},
+        # No test to ask.
+        {"src/replies.txt": "ok\npong\n# PING is answered\n"},
+        # No source change to take out.
+        {"tests/unit/replies.tcl": "test {OK is answered} {\nexpect ok\n}\n" + _ANSWERS_PING},
+    ],
+    ids=["changes a test it does not add", "adds a test no result line names", "brings no test", "changes only tests"],
+)
+def test_nothing_is_run_for_a_pick_whose_tests_could_not_be_seen_to_run(tmp_path: Path, fix: dict[str, str]) -> None:
+    base = _picked_fix(tmp_path, replies="ok\npong\n", fix=fix)
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    assert not (tmp_path / "ran.log").exists()
