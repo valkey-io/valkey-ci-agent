@@ -2988,6 +2988,76 @@ def test_a_revision_that_renames_its_test_is_run_by_the_name_the_pull_request_ha
     assert "the tests this pull request changes must run and pass" not in candidate.verification
 
 
+def _planned_revision(tmp_path, monkeypatch, edit):
+    """The tests each plan of a revision ran, for a pull request that changes the last of four tests and a round
+    that ``edit`` makes in the tree."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment, ThreadReply
+
+    source, base = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    tests = "".join(f'test "{name}" {{\n    after 100\n}}\n\n' for name in ("a", "b", "c", "d"))
+    (source / _REVISED_TEST).write_text(tests, encoding="utf-8")
+    git(source, "add", "tests")
+    git(source, "commit", "-m", "add the tests")
+    git(source, "branch", "upstream")
+    (source / _REVISED_TEST).write_text(tests.replace('"d" {\n    after 100', '"d" {\n    wait_for_child'), encoding="utf-8")
+    git(source, "commit", "-am", "Wait for the child")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(node_id="T1", comment_id=11, path=_REVISED_TEST, line=14, diff_hunk="",
+                          comments=(ThreadComment("alice", "Fix the others the same way."),))
+    task = replace(_task(git(source, "rev-parse", "HEAD")),
+                   revision=Revision(title="Wait", body="", base_sha=base, threads=(thread,)))
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
+        changed = edit(Path(repo_dir))
+        return FixCandidate(action=CandidateAction.PATCH, title="Wait", reasoning="r", changed_paths=changed,
+                            replies=(ThreadReply("T1", True, "Done."),))
+
+    agent.feedback = []
+
+    def run(repo_dir, _command, _timeout):
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _REVISED_TEST).read_text(encoding="utf-8"))
+        report = "\n".join(f"[ok]: {name} (3 ms)" for name in names)
+        return TestRun(passed=True, output=report, report=report)
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=run)
+    return candidate, agent.feedback, planned
+
+
+def test_a_round_that_changes_other_tests_still_runs_the_one_its_pull_request_changes(tmp_path, monkeypatch):
+    """Three tests are all a plan runs: a round fixing the same fault in three others put the pull request's own out."""
+    def same_fault_in_the_others(repo: Path) -> tuple[str, ...]:
+        path = repo / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace("after 100", "wait_for_child"), encoding="utf-8")
+        return (_REVISED_TEST,)
+
+    candidate, feedback, planned = _planned_revision(tmp_path, monkeypatch, same_fault_in_the_others)
+
+    assert candidate.action is CandidateAction.PATCH and feedback == [""]
+    assert planned[0] == (FailedTest("d", _REVISED_TEST),)
+    assert planned[1][0] == FailedTest("d", _REVISED_TEST) and len(planned[1]) == 3
+
+
+def test_a_round_that_moves_the_fix_out_of_the_test_is_still_run_by_it(tmp_path, monkeypatch):
+    """A reviewer asked for the change to the test to go, and the harness to be fixed instead."""
+    def into_the_harness(repo: Path) -> tuple[str, ...]:
+        git(repo, "checkout", "upstream", "--", _REVISED_TEST)
+        (repo / "tests" / "support").mkdir(parents=True, exist_ok=True)
+        (repo / "tests" / "support" / "util.tcl").write_text("proc wait_for_child {} {}\n", encoding="utf-8")
+        return (_REVISED_TEST, "tests/support/util.tcl")
+
+    candidate, feedback, planned = _planned_revision(tmp_path, monkeypatch, into_the_harness)
+
+    assert candidate.action is CandidateAction.PATCH and feedback == [""]
+    # The harness file is run whole besides, as the change to it is a change to a file of tests.
+    assert planned[0] == (FailedTest("d", _REVISED_TEST),) and planned[1][0] == FailedTest("d", _REVISED_TEST)
+
+
 def test_a_revision_that_leaves_its_pull_request_no_test_goes_back_to_the_agent(tmp_path, monkeypatch):
     task = _reviewed_pr(tmp_path, monkeypatch)
     monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))

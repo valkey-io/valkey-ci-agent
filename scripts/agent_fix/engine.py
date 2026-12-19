@@ -434,16 +434,16 @@ def revise(
     # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
     base = branch_point(repo_dir)
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
-    tests = _pull_request_tests(repo_dir, base)
-    plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB) if tests else None
+    tests = _pull_request_tests(repo_dir, base)[:_MAX_TESTS]
+    plan = plan_for(repo_dir, tests, scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
     replan: Callable[[], VerifyPlan | None] | None = None
     if plan is not None:
         def replan() -> VerifyPlan | None:
-            now = _pull_request_tests(repo_dir, base)
+            now = round_tests(repo_dir, tests, _pull_request_tests(repo_dir, base))
             if now == tests:
                 return plan
-            return plan_for(repo_dir, now[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB) if now else None
+            return plan_for(repo_dir, now, scheduled=False, job=_REVISION_JOB) if now else None
     if plan is None:
         # A fix that changes only the server, or the test harness, has no test of its own that can be run: the
         # tests it was made for stand in, a detector issue's or the one its branch is named for.
@@ -508,9 +508,36 @@ def pull_request_change(repo_dir: str, base: str) -> str:
 
 
 def _pull_request_tests(repo_dir: str, base: str) -> tuple[FailedTest, ...]:
-    """The tests the pull request changes or adds, as the tree holds them."""
+    """Every test the pull request changes or adds, as the tree holds them."""
     change = pull_request_change(repo_dir, base)
-    return locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, change), *added_tests(change)))))
+    return locate_unit_tests(repo_dir, tuple(dict.fromkeys((
+        *changed_tests(repo_dir, change, limit=None), *added_tests(change, limit=None),
+    ))))
+
+
+def round_tests(repo_dir: str, before: tuple[FailedTest, ...], now: tuple[FailedTest, ...]) -> tuple[FailedTest, ...]:
+    """The tests a revision's round is checked by: ``before``, the ones it was checked by, while the tree has them, then ``now``.
+
+    A round that also changes other tests, or takes its own change to a test
+    back, still runs the tests the pull request was checked by. Only one the
+    round renamed or took out is left, and then the ones it has now count.
+    """
+    return tuple(dict.fromkeys((*(test for test in before if _in_tree(repo_dir, test)), *now)))[:_MAX_TESTS]
+
+
+def _in_tree(repo_dir: str, test: FailedTest) -> bool:
+    """Whether the working tree still has ``test``: its file, and a test of that exact name in it."""
+    path = Path(repo_dir, test.file)
+    if not _inside_checkout(repo_dir, path) or not path.is_file():
+        return False
+    if not test.name:
+        return True
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if test.is_unit_test and "." in test.name:
+        suite, _, case = test.name.partition(".")
+        return re.search(rf"\bTEST(?:_F)?\(\s*{re.escape(suite)}\s*,\s*{re.escape(case)}\s*\)", text) is not None
+    name = re.escape(test.name)
+    return re.search(rf'\btest\s+(?:"{name}"|\{{{name}\}})', text) is not None
 
 
 # For a revision whose patch leaves its pull request no test that can be run.
@@ -540,7 +567,7 @@ def _capped_diff(diff: str, base_sha: str) -> str:
     )
 
 
-def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
+def changed_tests(repo_dir: str, patch: str, *, limit: int | None = _MAX_TESTS) -> tuple[FailedTest, ...]:
     """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them.
 
     A change none of a file's named tests holds, in a test whose name is built
@@ -564,7 +591,7 @@ def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
                     tests.append(test)
         if len(tests) == named:
             tests.append(FailedTest("", path))
-    return tuple(dict.fromkeys(tests))[:_MAX_TESTS]
+    return tuple(dict.fromkeys(tests))[:limit]
 
 
 def checkout_tests(repo_dir: str) -> Iterator[FailedTest]:

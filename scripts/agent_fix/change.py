@@ -80,6 +80,7 @@ from scripts.agent_fix.engine import (
     pull_request_change,
     restore,
     revise,
+    round_tests,
     run_test_command,
     tree_patch,
 )
@@ -276,7 +277,9 @@ def prepare_review(
         def checks(candidate: FixCandidate, found: list[str]) -> str:
             # A review may rename, replace or take out a test: the round is held to the ones the pull request
             # adds with its patch on.
-            now = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start)))
+            now = round_tests(
+                repo_dir, tests, locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start), limit=None)),
+            )
             round_plan = plan if now == tests else plan_for(repo_dir, now, scheduled=False) if now else None
             if round_plan is None:
                 return NO_TEST_LEFT
