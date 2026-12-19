@@ -240,7 +240,8 @@ def _ported_as(repo_dir: str, sha: str, subject: str, head: str) -> str:
 
     A ``cherry-pick -x`` trailer names the commit. Otherwise an identical
     subject counts only when it carries a PR number: a generic subject such
-    as "Fix flaky test" is not evidence of anything.
+    as "Fix flaky test" is not evidence of anything. A commit ``head``
+    reverted carries nothing.
     """
     searches = [("--fixed-strings", f"--grep=cherry picked from commit {sha}")]
     if _PR_SUBJECT_RE.search(subject):
@@ -249,7 +250,13 @@ def _ported_as(repo_dir: str, sha: str, subject: str, head: str) -> str:
         output = git_output(repo_dir, "log", "--format=%H%x00%s", "--max-count=20", *args, head)
         for line in output.splitlines():
             commit, _, found_subject = line.partition("\x00")
-            if args[1].startswith("--grep=cherry") or found_subject == subject:
+            if not (args[1].startswith("--grep=cherry") or found_subject == subject):
+                continue
+            reverted = git_output(
+                repo_dir, "log", "--format=%H", "--max-count=1", "--fixed-strings",
+                f"--grep=This reverts commit {commit}", head,
+            )
+            if not reverted.strip():
                 return commit
     return ""
 

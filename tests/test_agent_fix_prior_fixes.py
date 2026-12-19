@@ -100,6 +100,13 @@ def test_a_fix_already_cherry_picked_to_the_release_branch_is_not_a_port(tmp_pat
     assert [(f.sha, f.on_target, f.ported_as) for f in fixes] == [(fix, True, ported)]
     assert "already ported" in summarize_prior_fixes(fixes)
 
+    # A port the release branch reverted carries nothing.
+    git(upstream, "checkout", "-q", "9.0")
+    git(upstream, "revert", "--no-edit", ported)
+    git(upstream, "checkout", "-q", "unstable")
+    _refresh(clone, "origin/9.0")
+    assert [f.ported_as for f in find_prior_fixes(str(clone), (TEST,))] == [""]
+
 
 def test_a_fix_that_landed_after_the_failing_run_is_reported_as_already_there(tmp_path):
     upstream, clone, fork_point = _clone_like_the_engine(tmp_path)
@@ -420,9 +427,10 @@ def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_
     """valkey 5806: 8.0's diagnosis named clusterBumpConfigEpochWithoutConsensus, and unstable's fix was in the
     clusterGetMaxEpoch it calls, in a commit whose message names no test: no search by the test found it."""
     upstream, clone, _ = _clone_like_the_engine(tmp_path)
-    for branch in ("9.0", "unstable"):
-        git(upstream, "checkout", "-q", branch)
-        commit(upstream, _CLUSTER, _CLUSTER_C, "Add the cluster code")
+    # From before the release branch was cut: one commit, not one on each branch, whose hashes match only when
+    # both are made within the same second.
+    commit(upstream, _CLUSTER, _CLUSTER_C, "Add the cluster code")
+    git(upstream, "branch", "-f", "9.0")
     fix = commit(
         upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other;"),
         "Fix CLUSTER BUMPEPOCH getting stuck when a dead node holds a high configEpoch (#4092)",
@@ -451,3 +459,8 @@ def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_
     assert function_changes(str(tmp_path), ("origin/9.0",), diagnosis) == ()
     # A search out of time stops with what it has.
     assert function_changes(str(clone), ("origin/9.0",), diagnosis, seconds=0) == ()
+    # One that took the fix and reverted it has the faulty function again, and lacks the fix.
+    git(upstream, "checkout", "-q", "9.0")
+    git(upstream, "revert", "--no-edit", "HEAD")
+    _refresh(clone, "origin/unstable")
+    assert [change.sha for change in function_changes(str(clone), ("origin/9.0",), diagnosis)] == [fix]
