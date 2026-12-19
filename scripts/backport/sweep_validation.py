@@ -13,7 +13,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Callable, Iterable, Union
 
-from scripts.agent_fix.engine import added_tests
+from scripts.agent_fix.engine import added_tests, checkout_tests
 from scripts.agent_fix.models import FailedTest
 from scripts.agent_fix.verification import ran_tests
 from scripts.ai.claude_code import assisted_by
@@ -321,11 +321,13 @@ def passes_without_source_change(
     fix engine reads them (``added_tests``, ``ran_tests``). Where they name
     no test the candidate adds, or no command is selected by the tests
     alone, nothing is run and the answer is no. A runtest ``[ok]`` line
-    names no file, so a test of the same name elsewhere, however its name is
-    built, can stand in for one the run did not reach. So the same commands
-    then run once with the whole change, and each test the candidate adds
-    has to pass as many times in both runs. A yes is one run's: a test that
-    fails only some of the time passes this way too.
+    names no file, so a test of the same name elsewhere can stand in for one
+    the run did not reach: where another file has a test by that name the
+    answer is no, as the change may decide which of them run. One whose name
+    is built at run time is not found that way, so the same commands then
+    run once with the whole change, and each test the candidate adds has to
+    pass as many times in both runs. A yes is one run's: a test that fails
+    only some of the time passes this way too.
 
     The worktree is put back to the candidate before returning.
     """
@@ -345,6 +347,12 @@ def passes_without_source_change(
         git_output(repo_dir, "diff", "--no-ext-diff", "--no-renames", base_ref, "HEAD", "--", *tests), limit=None,
     )
     if not added:
+        return False
+    # Either of two tests by one name could be the one an ``[ok]`` line is for, whichever of them the change runs.
+    # Each test by its path: a unit test comes by its file's bare name as well, as a log names it.
+    named = {(test.name, test.file) for test in checkout_tests(repo_dir) if test.name and "/" in test.file}
+    if any(name == test.name and file != test.file for test in added for name, file in named):
+        logger.info("Another file has a test named as one the candidate adds, so no result line can show which ran")
         return False
 
     def select(paths: tuple[str, ...]) -> list[str]:
