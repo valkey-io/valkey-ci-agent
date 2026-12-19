@@ -519,9 +519,16 @@ def round_tests(repo_dir: str, before: tuple[FailedTest, ...], now: tuple[Failed
 
     A round that also changes other tests, or takes its own change to a test
     back, still runs the tests the pull request was checked by. Only one the
-    round renamed or took out is left, and then the ones it has now count.
+    round renamed or took out is left, and then the ones it has now count:
+    a named one, as the file a test was taken out of, run whole, has nothing
+    in it that showed the failure. None is left when there is none.
     """
-    return tuple(dict.fromkeys((*(test for test in before if _in_tree(repo_dir, test)), *now)))[:_MAX_TESTS]
+    kept = tuple(test for test in before if _in_tree(repo_dir, test))
+    if any(not test.whole_file for test in before if test not in kept) and all(
+        test.whole_file for test in (*kept, *now)
+    ):
+        return ()
+    return tuple(dict.fromkeys((*kept, *now)))[:_MAX_TESTS]
 
 
 def _in_tree(repo_dir: str, test: FailedTest) -> bool:

@@ -3080,6 +3080,31 @@ def test_a_revision_that_leaves_its_pull_request_no_test_goes_back_to_the_agent(
     assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
 
 
+def test_a_revision_that_takes_out_the_test_that_failed_is_not_checked_by_the_rest_of_its_file(tmp_path, monkeypatch):
+    """With `child is killed` taken out, its file run whole passed by `server starts` alone."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    agent = _withdrawing_agent("Close it: the test was all it fixed.")
+    revising = _revising_agent({})
+
+    def first_takes_the_test_out_then_withdraws(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if not feedback:
+            agent.feedback.append(feedback)
+            made = revising(task, repo_dir, job_log, **kwargs)
+            path = Path(repo_dir, _REVISED_TEST)
+            path.write_text(path.read_text(encoding="utf-8").split('test "child is killed"')[0], encoding="utf-8")
+            return made
+        return agent(task, repo_dir, job_log, feedback=feedback, **kwargs)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=first_takes_the_test_out_then_withdraws,
+        test_func=lambda *_args: TestRun(passed=True, output="[ok]: server starts (3 ms)", report="[ok]: server starts (3 ms)"),
+    )
+
+    assert candidate.withdrawn
+    assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
 def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypatch):
     task = _reviewed_pr(tmp_path, monkeypatch)
 

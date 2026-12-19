@@ -60,6 +60,7 @@ from scripts.agent_fix.engine import (
     _fix_loop,
     _hunk_lines,
     _ignore_generated_copies,
+    _in_tree,
     _log_failed_output,
     _passing,
     _refusal,
@@ -251,8 +252,9 @@ def prepare_review(
     its commands run off the network, the limits on a change hold for the
     revision, the test files it touches pass in full and its tests pass
     under AddressSanitizer. And because a review may change a test, the tests
-    the pull request adds have to fail again with the product change taken
-    out (:func:`_fails_without`).
+    the pull request was checked by have to fail again with the product change
+    taken out (:func:`_fails_without`): a test a round adds of a use that has
+    to keep working passes either way.
     """
     _request(task)  # a labelled issue's pull request, or an error
     revision = task.revision
@@ -283,10 +285,15 @@ def prepare_review(
             round_plan = plan if now == tests else plan_for(repo_dir, now, scheduled=False) if now else None
             if round_plan is None:
                 return NO_TEST_LEFT
+            # Each test it was checked by still fails without the product change. One a round adds, of a use a
+            # committer wants kept, passes either way; where a round replaced them all, one of its tests has to.
+            kept = tuple(test for test in tests if _in_tree(repo_dir, test))
+            failing = plan if kept == tests else plan_for(repo_dir, kept, scheduled=False) if kept else None
             # The pull request's test files are run in full too, as the test a labelled issue's change was made from is.
             test_files = tuple(dict.fromkeys(test.file for test in now))
             return _fails_without(
-                repo_dir, round_plan, stopping_at_crash, deadline, found, run_with=run_test,
+                repo_dir, failing or round_plan, stopping_at_crash, deadline, found, run_with=run_test,
+                every=failing is not None,
             ) or _change_checks(
                 candidate, repo_dir, now, test_files, found,
                 run_test=run_test, deadline=deadline, job=None, sanitized=sanitized,
@@ -699,6 +706,7 @@ def _asserts_on_the_log(patch: str) -> bool:
 
 def _fails_without(
     repo_dir: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, checks: list[str], *, run_with: TestFunc,
+    every: bool = True,
 ) -> str:
     """Whether the pull request's tests still fail once its product change is taken out; feedback when not.
 
@@ -707,6 +715,7 @@ def _fails_without(
     the default branch to the working tree, is taken out for the runs and put
     back after them. ``run_test`` runs the code without it, ``run_with`` the
     code with it, where the command the tests failed by has to pass too.
+    Each of ``plan``'s tests has to fail, or with ``every`` false one of them.
     """
     base = branch_point(repo_dir)
     paths = tuple(
@@ -725,7 +734,7 @@ def _fails_without(
             f"`{plan.quoted(1)}`. A test has to fail every run without the change it comes with."
         )
     passing = _passing(plan, runs)
-    if passing:
+    if passing and (every or len(passing) == len(plan.tests)):
         return (
             "Without the product change, " + ", ".join(f"`{test.name}`" for test in passing)
             + f" did not fail in every run of `{plan.quoted(1)}`. A test has to fail every run without the "
