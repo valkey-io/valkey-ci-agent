@@ -617,6 +617,10 @@ def test_a_test_whose_fix_ends_a_use_that_works_and_nobody_decided_is_a_question
     assert "Then, before you write the test, say what else the fix would end" in seen["prompt"]
     assert "a fix the issue proposes is one candidate, not a\ndecision" in seen["prompt"]
     assert '"ends": ' in seen["prompt"] and '"decided": ' in seen["prompt"]
+    # valkey 6027: two sessions asked whether the input the issue reports, a command name no client sends,
+    # had to keep working. A use is what a client has a reason to do, and one the narrowest fix still ends.
+    assert "Nor is input that does nothing but what the issue reports" in seen["prompt"]
+    assert "find the narrowest fix that ends what the issue\nreports: a use is one only that fix still ends" in seen["prompt"]
     assert candidate.action is CandidateAction.REFUSE
     assert candidate.summary == "The fix would end a use that works today, and nothing a committer wrote decides that it ends."
     assert candidate.questions == (f"Does this have to keep working? {ends}",)
@@ -654,7 +658,7 @@ def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> N
     assert "A committer labelled the issue, and so asked for what it reports as wrong" in labelled
     assert "the label is the bot's own" not in labelled
     assert "Here the label is the bot's own: it published the issue from a report made\nin private" in promoted
-    assert "What the issue reports as wrong is\na use to name like any other." in promoted
+    assert "What the issue reports as wrong is\na use to name like any other, when a client has a reason to do it." in promoted
     assert "A committer labelled the issue" not in promoted
 
 

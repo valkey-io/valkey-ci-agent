@@ -247,13 +247,19 @@ First decide what the issue asks for.
 Then, before you write the test, say what else the fix would end: a use that
 works today and would fail, or reply differently, once your test passes. What
 the code does against its own documentation or tests is the bug, and is not
-such a use. Anything else that works today somebody may rely on, and ending
-it is a committer's decision: a fix the issue proposes is one candidate, not a
-decision. {vouched} Name the use in `ends`, and in `decided` where a committer
-decided that it ends: a committer's comment on the issue, or the document or
-the test in the repository that already says it must not work. When nothing
-decides it, do not write the test: choose `refuse`, and put in `questions` the
-one question a committer has to answer, whether that use has to keep working.
+such a use. Nor is input that does nothing but what the issue reports, such as
+bytes no client sends but to cause it: a use is what a client has a reason to
+do. Anything else that works today somebody may rely on, and ending it is a
+committer's decision: a fix the issue proposes is one candidate, not a
+decision. So first look for what was meant (the code's comments, the
+documentation, the tests), and find the narrowest fix that ends what the issue
+reports: a use is one only that fix still ends. {vouched} Name the use in
+`ends`, with the reason a client has to do it, and in `decided` where a
+committer decided that it ends: a committer's comment on the issue, or the
+document or the test in the repository that already says it must not work.
+When nothing decides it, do not write the test: choose `refuse`, and put in
+`questions` the one question a committer has to answer, whether that use has
+to keep working.
 {crash}{decision}
 The test:
 
@@ -288,7 +294,7 @@ Finish with only this JSON object:
   "root_cause": "what the issue reports, and where in the code it comes from as far as you can tell",
   "criteria": ["for a feature: each acceptance criterion, one sentence, with where the issue or a committer says it"],
   "questions": ["on a refusal for missing information: each question a committer has to answer"],
-  "ends": "the use that works today and the fix would end, in one sentence; empty when it ends none",
+  "ends": "the use that works today and the narrowest fix would end, and the reason a client has to do it, in one sentence; empty when it ends none",
   "decided": "where a committer decided that it ends: their comment, or the document or test that says so; empty when nothing does",
   "failing_tests": [{{"file": "the file of a test you wrote", "name": "its exact name"}}],
   "changed_paths": ["path/of/a/test/file/you/edited"],
@@ -310,7 +316,7 @@ to be fixed, or for the feature it asks for: that much is decided, and is not
 a use to name."""
 _PROMOTED = """Here the label is the bot's own: it published the issue from a report made
 in private, and no committer has read it. What the issue reports as wrong is
-a use to name like any other."""
+a use to name like any other, when a client has a reason to do it."""
 # What a session's test is turned down with when it named a use its fix ends and nothing that decided it.
 _UNDECIDED = "The fix would end a use that works today, and nothing a committer wrote decides that it ends."
 _KEEP_WORKING = "Does this have to keep working? {ends}"
