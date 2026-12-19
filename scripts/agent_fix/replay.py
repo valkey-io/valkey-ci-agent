@@ -170,7 +170,7 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
                 attempt=1, timeout=_SESSION_S, agent_func=agent_func,
             )
             # While the patched files are still there to say which test each changed line is in.
-            changed = changed_tests(repo_dir, outcome.applied) if outcome.applied else ()
+            changed = changed_tests(repo_dir, outcome.applied, limit=None) if outcome.applied else ()
     except Exception as exc:  # noqa: BLE001 - a clone or a session that fails says nothing of the case
         logger.exception("Case %s did not finish", case.name)
         return Replayed(case.name, "failed", (str(exc),), open=case.open)

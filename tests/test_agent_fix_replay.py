@@ -124,9 +124,9 @@ def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None
 def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path, _clone) -> None:
     """valkey 6067: three patches put the helper in the failing test alone, and a check on its name met them."""
     repo = tmp_path / "repo"
-    Path(repo, _TEST).write_text("test {a} {\n}\n\ntest {b} {\n}\n", encoding="utf-8")
-    git(repo, "commit", "-qam", "two tests")
-    case = _case(expect=Expect(adds=("wait_for_process_exit",), changes_tests=(FailedTest("a", _TEST), FailedTest("b", _TEST))))
+    Path(repo, _TEST).write_text("".join(f"test {{{name}}} {{\n}}\n\n" for name in "abcd"), encoding="utf-8")
+    git(repo, "commit", "-qam", "four tests")
+    case = _case(expect=Expect(adds=("wait_for_process_exit",), changes_tests=tuple(FailedTest(name, _TEST) for name in "abcd")))
 
     def waits_in(*names: str):
         def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
@@ -141,10 +141,12 @@ def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path
 
     one = replay_mod.replay(case, "the log", waits_in("a"))
     git(repo, "checkout", "--", _TEST)
-    both = replay_mod.replay(case, "the log", waits_in("a", "b"))
+    every = replay_mod.replay(case, "the log", waits_in(*"abcd"))
 
-    assert one.result == "not met" and one.short == (f"It does not change the test `b` in `{_TEST}`.",)
-    assert both.result == "met" and not both.short
+    assert one.result == "not met"
+    assert one.short == tuple(f"It does not change the test `{name}` in `{_TEST}`." for name in "bcd")
+    # However many tests the patch changes: a plan runs three, and a case may name more.
+    assert every.result == "met" and not every.short
 
 
 def test_a_case_without_its_log_is_expired_and_a_session_that_dies_fails_only_its_case(_clone) -> None:
