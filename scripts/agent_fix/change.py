@@ -264,7 +264,8 @@ def prepare_review(
         deadline = time.monotonic() + PREPARE_BUDGET_S
         run_test, stopping_at_crash = _runners(task, test_func)
         start = git_output(repo_dir, "merge-base", revision.base_sha, "HEAD").strip()
-        tests = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start)))
+        own = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start), limit=None))
+        tests = own[:_MAX_TESTS]
         plan = plan_for(repo_dir, tests, scheduled=False) if tests else None
         if plan is None:
             return _refusal(
@@ -280,7 +281,7 @@ def prepare_review(
             # A review may rename, replace or take out a test: the round is held to the ones the pull request
             # adds with its patch on.
             now = round_tests(
-                repo_dir, tests, locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start), limit=None)),
+                repo_dir, own, locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start), limit=None)),
             )
             round_plan = plan if now == tests else plan_for(repo_dir, now, scheduled=False) if now else None
             if round_plan is None:

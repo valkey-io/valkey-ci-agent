@@ -438,13 +438,14 @@ def revise(
     # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
     base = branch_point(repo_dir)
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
-    tests = _pull_request_tests(repo_dir, base)[:_MAX_TESTS]
+    own = _pull_request_tests(repo_dir, base)
+    tests = own[:_MAX_TESTS]
     plan = plan_for(repo_dir, tests, scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
     replan: Callable[[], VerifyPlan | None] | None = None
     if plan is not None:
         def replan() -> VerifyPlan | None:
-            now = round_tests(repo_dir, tests, _pull_request_tests(repo_dir, base))
+            now = round_tests(repo_dir, own, _pull_request_tests(repo_dir, base))
             if now == tests:
                 return plan
             return plan_for(repo_dir, now, scheduled=False, job=_REVISION_JOB) if now else None
@@ -520,20 +521,34 @@ def _pull_request_tests(repo_dir: str, base: str) -> tuple[FailedTest, ...]:
 
 
 def round_tests(repo_dir: str, before: tuple[FailedTest, ...], now: tuple[FailedTest, ...]) -> tuple[FailedTest, ...]:
-    """The tests a revision's round is checked by: ``before``, the ones it was checked by, while the tree has them, then ``now``.
+    """The tests a revision's round is checked by: ``before``, the pull request's own, while the tree has them, then ``now``.
 
     A round that also changes other tests, or takes its own change to a test
-    back, still runs the tests the pull request was checked by. Only one the
-    round renamed or took out is left, and then the ones it has now count:
-    a named one, as the file a test was taken out of, run whole, has nothing
-    in it that showed the failure. None is left when there is none.
+    back, still runs the tests the pull request had. Only one the round
+    renamed or took out is left, and then a test the round wrote or changed
+    takes its place: not the test after it, which a deletion marks as changed
+    too, nor its file run whole, neither of which showed the failure. None
+    is left when there is no such test.
     """
     kept = tuple(test for test in before if _in_tree(repo_dir, test))
-    if any(not test.whole_file for test in before if test not in kept) and all(
-        test.whole_file for test in (*kept, *now)
-    ):
-        return ()
+    if any(not test.whole_file for test in before if test not in kept):
+        now = tuple(test for test in now if test in kept or test.whole_file or _changed_since_head(repo_dir, test))
+        if all(test.whole_file for test in (*kept, *now)):
+            return ()
     return tuple(dict.fromkeys((*kept, *now)))[:_MAX_TESTS]
+
+
+def _changed_since_head(repo_dir: str, test: FailedTest) -> bool:
+    """Whether the working tree's own block of ``test`` is not the one the checked-out commit has, if it has one."""
+    def blocks(source: list[str]) -> list[str]:
+        return ["\n".join(source[start - 1:end]) for start, end in named_blocks(source, test.name)]
+
+    try:
+        committed = git_output(repo_dir, "show", f"HEAD:{test.file}")
+    except subprocess.CalledProcessError:
+        return True
+    tree = Path(repo_dir, test.file).read_text(encoding="utf-8", errors="replace")
+    return blocks(tree.splitlines()) != blocks(committed.splitlines())
 
 
 def _in_tree(repo_dir: str, test: FailedTest) -> bool:

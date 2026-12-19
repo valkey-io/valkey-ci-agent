@@ -3105,6 +3105,60 @@ def test_a_revision_that_takes_out_the_test_that_failed_is_not_checked_by_the_re
     assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
 
 
+def test_a_revision_that_takes_out_the_test_that_failed_is_not_checked_by_the_test_after_it(tmp_path, monkeypatch):
+    """A deletion marks the line now in its place, the next test's first, as changed: with `d` taken out of the
+    middle of its file, the test after it stood in for it and passed."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment, ThreadReply
+
+    source, base = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    tests = "".join(f'test "{name}" {{\n    after 100\n}}\n\n' for name in ("c", "d", "e"))
+    (source / _REVISED_TEST).write_text(tests, encoding="utf-8")
+    git(source, "add", "tests")
+    git(source, "commit", "-m", "add the tests")
+    git(source, "branch", "upstream")
+    (source / _REVISED_TEST).write_text(tests.replace('"d" {\n    after 100', '"d" {\n    wait_for_child'), encoding="utf-8")
+    git(source, "commit", "-am", "Wait for the child")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(node_id="T1", comment_id=11, path=_REVISED_TEST, line=6, diff_hunk="",
+                          comments=(ThreadComment("alice", "Is this test needed?"),))
+    task = replace(_task(git(source, "rev-parse", "HEAD")),
+                   revision=Revision(title="Wait", body="", base_sha=base, threads=(thread,)))
+    agent = _withdrawing_agent("Close it: the test was all it fixed.")
+
+    def first_takes_the_test_out_then_withdraws(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if feedback:
+            return agent(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        agent.feedback.append(feedback)
+        path = Path(repo_dir, _REVISED_TEST)
+        path.write_text(path.read_text(encoding="utf-8").replace('test "d" {\n    wait_for_child\n}\n\n', ""), encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, title="Wait", reasoning="r", changed_paths=(_REVISED_TEST,),
+                            replies=(ThreadReply("T1", True, "Removed."),))
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=first_takes_the_test_out_then_withdraws, test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.withdrawn
+    assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_revision_that_folds_its_test_into_the_one_after_it_is_checked_by_that_one(tmp_path, monkeypatch):
+    """A reviewer asked for the test to go into the one after it: that one the round changed, and it stands in."""
+    def folds_d_into_the_last(repo: Path) -> tuple[str, ...]:
+        path = repo / _REVISED_TEST
+        text = path.read_text(encoding="utf-8")
+        assert 'test "c" {' in text and 'test "d" {\n    wait_for_child\n}\n\n' in text
+        text = text.replace('test "c" {\n    after 100', 'test "c" {\n    wait_for_child')
+        path.write_text(text.replace('test "d" {\n    wait_for_child\n}\n\n', ""), encoding="utf-8")
+        return (_REVISED_TEST,)
+
+    candidate, feedback, planned = _planned_revision(tmp_path, monkeypatch, folds_d_into_the_last)
+
+    assert candidate.action is CandidateAction.PATCH and feedback == [""]
+    assert planned[-1] == (FailedTest("c", _REVISED_TEST),)
+
+
 def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypatch):
     task = _reviewed_pr(tmp_path, monkeypatch)
 
