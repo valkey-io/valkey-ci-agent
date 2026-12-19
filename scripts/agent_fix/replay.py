@@ -163,7 +163,8 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
                 task, repo_dir, tests, paths_in_log(repo_dir, job_log), runs_tests=True, job_log=job_log,
             )
             # What a fix job finds in the history of the functions the release branch's diagnosis names.
-            changes = function_changes(repo_dir, (f"origin/{case.branch}",), case.release_fix) if case.onto else ()
+            diagnosis = case.release_fix.split("```diff", 1)[0]
+            changes = function_changes(repo_dir, (f"origin/{case.branch}",), diagnosis) if case.onto else ()
             outcome = agent_round(
                 task, repo_dir, head, job_log,
                 replace(context, release_fix=case.release_fix, function_changes=render_function_changes(changes)), "",

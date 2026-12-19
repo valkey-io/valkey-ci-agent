@@ -193,9 +193,8 @@ def test_a_fix_the_agent_finds_unstable_does_not_need_is_the_release_branchs_own
     ))
 
 
-@pytest.mark.parametrize("named", ["301b6cde1c2d", "unstable's #4092"])
 def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_branchs_fix_for_it(
-    tmp_path, _no_isolation, _adapted, monkeypatch, named,
+    tmp_path, _no_isolation, _adapted, monkeypatch,
 ) -> None:
     """valkey 5806: 8.0's diagnosis named a function whose fix unstable already had, in a commit naming no test.
     The bot found unstable unaffected and published 8.0's own test change; the reviewer asked for the backport."""
@@ -209,9 +208,10 @@ def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_br
     )
     asked: list = []
     monkeypatch.setattr(engine_mod, "function_changes", lambda *args: asked.append(args[1:]) or (change,))
+    because = "Since #4092 clusterGetMaxEpoch leaves out the node itself, so a takeover always bumps."
     _adapted["made"] = FixCandidate(
         action=CandidateAction.REFUSE, summary="No fix is needed here.", agent_refused=True,
-        unaffected=f"Since {named} clusterGetMaxEpoch leaves out the node itself, so a takeover always bumps.",
+        unaffected=because, unaffected_since="301b6cde1c2d",
     )
 
     candidate = _prepare_upstream(repo, patch, _passing, root_cause="The epoch is not bumped.", reasoning="Bump it.")
@@ -221,9 +221,15 @@ def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_br
     assert "+    return max_other;" in _adapted["context"].function_changes
     assert candidate.upstream is None and candidate.upstream_refusal == (
         "`unstable` does not have the failure since `301b6cde1c2d` Fix CLUSTER BUMPEPOCH getting stuck when a dead "
-        "node holds a high configEpoch (#4092), which `8.0` lacks: backport it in place of this fix. "
-        f"Since {named} clusterGetMaxEpoch leaves out the node itself, so a takeover always bumps."
+        f"node holds a high configEpoch (#4092), which `8.0` lacks: backport it in place of this fix. {because}"
     )
+
+    # A commit the finding mentions in passing is not the one it gives as why: the release branch's fix goes on.
+    _adapted["made"] = replace(
+        _adapted["made"], unaffected="Unstable bumps on a tie; 301b6cde1c2d in the list is about something else.",
+        unaffected_since="",
+    )
+    assert _prepare_upstream(repo, patch, _passing).upstream_refusal == ""
 
 
 def test_a_refusal_that_does_not_say_unstable_is_unaffected_holds_the_fix(tmp_path, _no_isolation, _adapted) -> None:

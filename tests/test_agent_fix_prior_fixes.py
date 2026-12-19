@@ -397,13 +397,15 @@ def test_a_ci_sweep_branch_behind_its_sweep_shows_only_its_fixes(tmp_path):
 _CLUSTER = "src/cluster.c"
 _CLUSTER_C = """\
 uint64_t clusterGetMaxEpoch(void);
+int clusterBumpConfigEpochWithoutConsensus(int reason,
+                                           int force);
 
 uint64_t clusterGetMaxEpoch(void) {
     return max;
 }
 
 int clusterBumpConfigEpochWithoutConsensus(void) {
-    uint64_t maxEpoch = clusterGetMaxEpoch();
+    uint64_t maxEpoch = clusterGetMaxEpoch(); /* clusterCron() resolves the rest. */
     if (myself != maxEpoch) bump();
     return 0;
 }
@@ -427,12 +429,15 @@ def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_
     )
     commit(upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other;").replace("tick();", "tock();"),
            "Tick the cron less often (#4100)")
+    commit(upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other; ").replace("tick();", "tock();"),
+           "Fix typos in comments (#4101)")
     _refresh(clone, "origin/unstable")
     diagnosis = "clusterBumpConfigEpochWithoutConsensus skips the bump when the node's own epoch is the greatest."
 
     changes = function_changes(str(clone), ("0" * 40, "origin/9.0"), diagnosis)
 
-    # The function the diagnosis names is unchanged; the one it calls is not. The cron's change is no lead.
+    # The function the diagnosis names is unchanged, though a prototype over two lines precedes it; the one it
+    # calls is not. Neither the cron, named only in a comment, nor a commit that only fixes typos is a lead.
     assert [(change.sha, change.functions) for change in changes] == [(fix, ("clusterGetMaxEpoch",))]
     assert "+    return max_other;" in changes[0].diff and "tock" not in changes[0].diff
     rendered = render_function_changes(changes)
@@ -444,3 +449,5 @@ def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_
     assert function_changes(str(clone), ("origin/9.0",), diagnosis) == ()
     assert function_changes(str(clone), ("origin/9.0",), "The epoch is not bumped.") == ()
     assert function_changes(str(tmp_path), ("origin/9.0",), diagnosis) == ()
+    # A search out of time stops with what it has.
+    assert function_changes(str(clone), ("origin/9.0",), diagnosis, seconds=0) == ()

@@ -407,6 +407,10 @@ class FixCandidate:
     # branch's code shows it does not have the fault. Only this sends the
     # release branch's fix alone (``engine.prepare_upstream``).
     unaffected: str = ""
+    # With it: the hash of the commit, of those code found changing the
+    # functions the release branch's diagnosis names, that is why
+    # (``FixContext.function_changes``).
+    unaffected_since: str = ""
     # A refusal that follows a review rejecting the diagnosis: the agent
     # looked again and made no fix. That is not a finding that the branch
     # needs none.

@@ -161,6 +161,8 @@ Finish with only this JSON object:
 # that lets the release branch's fix go alone (engine.prepare_upstream).
 _UNAFFECTED_FIELD = """
   "unaffected": "for a refusal only: what in this branch's code shows it does not have the fault, with the file and function; empty when you could not establish that","""
+_UNAFFECTED_SINCE_FIELD = """
+  "unaffected_since": "with `unaffected`: the hash of the commit in function-changes.md that is why, when one is; otherwise empty","""
 
 
 _UNTRUSTED_ISSUE = """\
@@ -570,7 +572,7 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
             f"{functions} lists the commits on this branch that the release branch lacks and that change a "
             "function the release branch's diagnosis names, or one that function calls, each with its change to "
             "the function. When one of them is why this branch does not have the fault, say so in `unaffected` "
-            "and name it by its hash: the release branch then needs that commit, not its own fix."
+            "and put its hash in `unaffected_since`: the release branch then needs that commit, not its own fix."
         )
     if context.open_fixes:
         open_fixes = context_dir / "open-pull-requests.md"
@@ -708,7 +710,8 @@ def run_fix_agent(
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
             opening=f"\n{_OPENING}" if opens_pr else "",
             summary=_OPENING_FIELD if opens_pr else "short result for a maintainer",
-            unaffected=_UNAFFECTED_FIELD if context.release_fix else "",
+            unaffected=(_UNAFFECTED_FIELD + (_UNAFFECTED_SINCE_FIELD if context.function_changes else ""))
+            if context.release_fix else "",
         )
         payload = _session_result(profile, prompt, repo_dir, log_dir, timeout)
         candidate = _candidate_from_payload(payload)
@@ -1002,6 +1005,7 @@ def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
         title=_text(payload.get("title"), 120),
         open_fix=_number(payload.get("open_fix")),
         unaffected=_text(payload.get("unaffected"), 1_000),
+        unaffected_since=_text(payload.get("unaffected_since"), 40).lower(),
         replies=_replies(payload.get("replies")),
         feature=_text(payload.get("kind"), 32).lower() == "feature",
         criteria=_sentences(payload.get("criteria")),

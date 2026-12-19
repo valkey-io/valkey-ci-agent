@@ -332,6 +332,17 @@ def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, mon
     assert '"unaffected": "for a refusal only:' in prompt and "say in `unaffected` what in this branch's code" in prompt
     found = agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "  Unstable has no such\nwindow. "})
     assert found.unaffected == "Unstable has no such window."
+    # The commit that is why is asked for in a field of its own, only when code found commits to choose from.
+    assert '"unaffected_since"' not in prompt
+    agent_mod.run_fix_agent(
+        replace(_task(kind=TargetKind.DRAFT_PR), policy=FixPolicy.GENERAL), str(tmp_path), "log",
+        context=FixContext(release_fix="The fix made on `9.2`", function_changes="- `301b6cde1c2d` Fix it (#4092)"),
+    )
+    prompt = " ".join(seen["prompt"].split())
+    assert '"unaffected_since": "with `unaffected`: the hash of the commit in function-changes.md' in prompt
+    assert "put its hash in `unaffected_since`: the release branch then needs that commit" in prompt
+    found = agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "x", "unaffected_since": " 301B6CDE1C2D "})
+    assert found.unaffected_since == "301b6cde1c2d"
 
     # A release branch still takes the test fix, and is asked for no such finding.
     agent_mod.run_fix_agent(replace(_task(), policy=FixPolicy.BACKPORT), str(tmp_path), "log")

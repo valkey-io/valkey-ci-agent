@@ -287,6 +287,7 @@ def prepare_upstream(
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
     with checkout(on_branch, repo_dir) as (repo_dir, _head):
+        deadline = time.monotonic() + PREPARE_BUDGET_S
         tests = locate_unit_tests(repo_dir, failed_tests(task, job_log)) or release.failing_tests
         changes = function_changes(
             repo_dir, (task.failure.head_sha, f"origin/{task.failure.base_branch}"),
@@ -295,9 +296,12 @@ def prepare_upstream(
         made = _made_upstream(
             on_branch, task.failure.base_branch, repo_dir, release, tests, job_log,
             agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
-            deadline=time.monotonic() + PREPARE_BUDGET_S, job=job, changes=changes,
+            deadline=deadline, job=job, changes=changes,
         )
-    backport = _named_change(made.unaffected, changes) if made.agent_refused and not made.undiagnosed else None
+    backport = (
+        _named_change(made.unaffected_since, changes)
+        if made.agent_refused and made.unaffected and not made.undiagnosed else None
+    )
     if backport is not None:
         return replace(release, upstream_refusal=(
             f"`{branch}` does not have the failure since `{backport.sha[:12]}` {backport.subject}, which "
@@ -360,21 +364,16 @@ def _made_upstream(
     )
 
 
-# A commit's hash as text names it, seven characters or more.
-_HASH_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
-_PR_NUMBER_RE = re.compile(r"\(#(\d+)\)\s*$")
+# The shortest hash that names one of the commits.
+_MIN_HASH_CHARS = 7
 
 
-def _named_change(text: str, changes: tuple[FunctionChange, ...]) -> FunctionChange | None:
-    """The first of ``changes`` that ``text`` names, by its hash or by the pull request number its subject ends with."""
-    hashes = _HASH_RE.findall(text.lower())
-    for change in changes:
-        number = _PR_NUMBER_RE.search(change.subject)
-        if any(change.sha.startswith(found) for found in hashes) or (
-            number and re.search(rf"#{number.group(1)}\b", text)
-        ):
-            return change
-    return None
+def _named_change(named: str, changes: tuple[FunctionChange, ...]) -> FunctionChange | None:
+    """The one of ``changes`` whose hash ``named`` is, or starts, or None."""
+    named = named.strip().lower()
+    if len(named) < _MIN_HASH_CHARS:
+        return None
+    return next((change for change in changes if change.sha.startswith(named)), None)
 
 
 # A revision is made on the bot's own runner: no failed job names its commands.
