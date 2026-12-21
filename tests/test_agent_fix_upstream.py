@@ -193,6 +193,120 @@ def test_a_fix_the_agent_finds_unstable_does_not_need_is_the_release_branchs_own
     ))
 
 
+def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_branchs_fix_for_it(
+    tmp_path, _no_isolation, _adapted, monkeypatch,
+) -> None:
+    """valkey 5806: 8.0's diagnosis named a function whose fix unstable already had, in a commit naming no test.
+    The bot found unstable unaffected and published 8.0's own test change; the reviewer asked for the backport."""
+    from scripts.agent_fix.prior_fixes import FunctionChange
+
+    repo, patch = _repo(tmp_path, "other\n")
+    change = FunctionChange(
+        sha="301b6cde1c2d737827ce61817633efd5752ae172", date="2026-07-09",
+        subject="Fix CLUSTER BUMPEPOCH getting stuck when a dead node holds a high configEpoch (#4092)",
+        functions=("clusterGetMaxEpoch",), diff="-    return max;\n+    return max_other;",
+    )
+    asked: list = []
+    monkeypatch.setattr(engine_mod, "function_changes", lambda *args, **how: asked.append((*args[1:], how)) or (change,))
+    because = "Since #4092 clusterGetMaxEpoch leaves out the node itself, so a takeover always bumps."
+    _adapted["made"] = FixCandidate(
+        action=CandidateAction.REFUSE, summary="No fix is needed here.", agent_refused=True,
+        unaffected=because, unaffected_since="301b6cde1c2d",
+    )
+
+    candidate = _prepare_upstream(repo, patch, _passing, root_cause="The epoch is not bumped.", reasoning="Bump it.")
+
+    refs = (_task().failure.head_sha, "origin/8.0")
+    # By the diagnosis, then by the functions the session was asked for, of which this one gave none.
+    assert asked == [(refs, "The epoch is not bumped.\nBump it.", {}), (refs, "", {"listed": True})]
+    assert "changes `clusterGetMaxEpoch`" in _adapted["context"].function_changes
+    assert "+    return max_other;" in _adapted["context"].function_changes
+    assert candidate.upstream is None and candidate.upstream_refusal == (
+        "`unstable` does not have the failure since `301b6cde1c2d` Fix CLUSTER BUMPEPOCH getting stuck when a dead "
+        f"node holds a high configEpoch (#4092), which `8.0` lacks: backport it in place of this fix. {because}"
+    )
+    # The sweep is to wait for its pull request's backport, not to take the same job up again.
+    assert candidate.backport_commit == change.sha
+
+    # A diagnosis of the test alone names no function: the ones the session was asked for are searched by too,
+    # as a list of names, and what they find comes after what the diagnosis found, each commit once.
+    asked.clear()
+    other = replace(change, sha="b" * 40, subject="Tick less often (#4100)")
+    found = iter([(change,), (other, change)])
+    monkeypatch.setattr(engine_mod, "function_changes", lambda *args, **how: asked.append((*args[1:], how)) or next(found))
+    _prepare_upstream(repo, patch, _passing, root_cause="The replicas hold the highest epochs.", reasoning="",
+                      server_functions="clusterBumpConfigEpochWithoutConsensus")
+    assert asked == [
+        (refs, "The replicas hold the highest epochs.", {}),
+        (refs, "clusterBumpConfigEpochWithoutConsensus", {"listed": True}),
+    ]
+    shown = _adapted["context"].function_changes
+    assert shown.index(change.sha) < shown.index(other.sha) and shown.count(change.sha) == 1
+    monkeypatch.setattr(engine_mod, "function_changes", lambda *_args, **_how: (change,))
+
+    # One digit off: the agent still says 8.0 needs a backport, so 8.0's own fix does not go ahead either.
+    _adapted["made"] = replace(_adapted["made"], unaffected_since="301b6cde1c2e")
+    mistyped = _prepare_upstream(repo, patch, _passing)
+    assert mistyped.backport_commit == "" and mistyped.upstream_refusal == (
+        "The agent gave `301b6cde1c2e` as why `unstable` does not have the failure, but that is not one of the "
+        f"changes found to the functions the diagnosis names, so this fix waits. {because}"
+    )
+
+    # Named by its pull request, with no hash: no commit code can find either.
+    _adapted["made"] = replace(_adapted["made"], unaffected_since="#4092")
+    assert _prepare_upstream(repo, patch, _passing).upstream_refusal.startswith(
+        "The agent gave `#4092` as why `unstable` does not have the failure, but that is not one of the changes found"
+    )
+
+    # A commit the finding mentions in passing is not the one it gives as why: the release branch's fix goes on.
+    _adapted["made"] = replace(
+        _adapted["made"], unaffected="Unstable bumps on a tie; 301b6cde1c2d in the list is about something else.",
+        unaffected_since="",
+    )
+    assert _prepare_upstream(repo, patch, _passing).upstream_refusal == ""
+
+
+def test_a_fix_the_release_branch_cannot_take_is_made_on_unstable(tmp_path, monkeypatch, _no_isolation, _adapted) -> None:
+    """valkey 6003: the fix was a server change, which 9.2 takes only from a merged commit. Its refusal ended the
+    run, and nothing was tried on unstable, where the change can be made."""
+    repo, _patch = _repo(tmp_path, "before\n")
+    needs = "clusterProcessPacket in src/cluster_legacy.c has to drop the packet of a node it forgot."
+    refused = dict(action=CandidateAction.REFUSE, agent_refused=True, summary="The fix is in the server.",
+                   needs_upstream=needs, changed_paths=(), verification="")
+
+    candidate = _prepare_upstream(repo, "", _passing, **refused)
+
+    # Unstable's fix is the only one: a patch to publish there, with none for the release branch beside it.
+    assert candidate.action is CandidateAction.PATCH and not candidate.agent_refused and candidate.patch == ""
+    assert candidate.upstream is not None and candidate.upstream.patch == "diff --git a/value.txt b/value.txt\n"
+    shown = _adapted["context"].release_fix
+    assert shown.startswith("No fix was made on `8.0`: it has to change product source")
+    assert f"What it needs here: {needs}" in shown and "```diff" not in shown
+
+    # Where unstable gets no fix either, the refusal stands, with what unstable's session found.
+    _adapted["made"] = FixCandidate(action=CandidateAction.REFUSE, summary="The log shows no cause.", agent_refused=True)
+    still = _prepare_upstream(repo, "", _passing, **refused)
+    assert still.action is CandidateAction.REFUSE and still.upstream is None and still.upstream_refusal == ""
+    assert still.summary == "The fix is in the server. No fix was made on `unstable` either: The log shows no cause."
+    unrun = replace(_adapted["made"], action=CandidateAction.PATCH, not_run=True, summary="What is wrong.\n\nThe fix.")
+    _adapted["made"] = unrun
+    assert _prepare_upstream(repo, "", _passing, **refused).summary.endswith(
+        "No fix was made on `unstable` either: the one written could not be run there."
+    )
+    _adapted["made"] = replace(unrun, action=CandidateAction.REFUSE, not_run=False, summary="The log shows no cause.")
+
+    # And where unstable has it from a merged commit, that commit is the one to backport.
+    from scripts.agent_fix.prior_fixes import FunctionChange
+
+    change = FunctionChange(sha="301b6cde1c2d737827ce61817633efd5752ae172", date="2026-07-09", subject="Drop it (#4092)",
+                            functions=("clusterProcessPacket",), diff="+    return;")
+    monkeypatch.setattr(engine_mod, "function_changes", lambda *_args, **_how: (change,))
+    _adapted["made"] = replace(_adapted["made"], unaffected="It is dropped since #4092.", unaffected_since=change.sha[:12])
+    named = _prepare_upstream(repo, "", _passing, **refused)
+    assert named.action is CandidateAction.REFUSE and named.backport_commit == change.sha
+    assert named.upstream_refusal.endswith("which `8.0` lacks: backport it. It is dropped since #4092.")
+
+
 def test_a_refusal_that_does_not_say_unstable_is_unaffected_holds_the_fix(tmp_path, _no_isolation, _adapted) -> None:
     """Not knowing whether unstable has the fault is not knowing that it does not: nothing goes ahead."""
     repo, patch = _repo(tmp_path, "other\n")
@@ -314,6 +428,13 @@ def test_only_an_open_pull_request_the_agent_was_shown_is_kept(tmp_path) -> None
     assert engine_mod._checked_candidate(task, repo, head, refusal).open_fix == 2283
     assert engine_mod._checked_candidate(task, repo, head, refusal).agent_refused
     assert engine_mod._checked_candidate(task, repo, head, replace(refusal, open_fix=9)).open_fix == 0
+    # Nor is what a refusal says the default branch needs kept where the author was not asked for it.
+    needing = replace(refusal, needs_upstream="Drop the packet in the server.")
+    assert engine_mod._checked_candidate(task, repo, head, needing, upstream_first=True).needs_upstream
+    assert not engine_mod._checked_candidate(task, repo, head, needing).needs_upstream
+    assert not engine_mod._checked_candidate(
+        replace(task, policy=FixPolicy.GENERAL), repo, head, needing, upstream_first=True,
+    ).needs_upstream
 
 
 def _tcl_patch(*added: str, removed: tuple[str, ...] = ()) -> str:
@@ -369,8 +490,17 @@ def test_the_check_is_for_a_patch_written_here_and_not_for_a_revision(tmp_path) 
         test.write("# one\n# two\n# three\n# four\n")
     patch = FixCandidate(action=CandidateAction.PATCH, root_cause="r", reasoning="w")
 
-    with pytest.raises(engine_mod._Rejected, match="adds a comment of 4 lines"):
+    with pytest.raises(engine_mod._Rejected, match="adds a comment of 4 lines") as sent_back:
         engine_mod._checked_candidate(_task(), repo, head, patch)
+    # How it is written, which costs the fix no round; a sleep is what it does, and costs one.
+    assert sent_back.type is engine_mod._Reworded
+    Path(repo, _TEST.file).write_text("test {Replica keeps its shard_id} {\n    after 100\n}\n", encoding="utf-8")
+    with pytest.raises(engine_mod._Rejected, match="adds a fixed sleep") as sent_back:
+        engine_mod._checked_candidate(_task(), repo, head, patch)
+    assert sent_back.type is engine_mod._Rejected
+    git(Path(repo), "checkout", "--", _TEST.file)
+    with Path(repo, _TEST.file).open("a", encoding="utf-8") as test:
+        test.write("# one\n# two\n# three\n# four\n")
     # A committer asked for it: their words decide a revision.
     revision = replace(_task(), revision=Revision(title="", body="", base_sha=head, threads=()))
     assert engine_mod._checked_candidate(revision, repo, head, patch).action is CandidateAction.PATCH
@@ -419,6 +549,18 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
     # Nothing written for the release branch: its diagnosis, its checks, or its patch when unstable's is the same.
     assert "before gossip settles" not in body and "<code>8.0</code>" not in body
     assert body.endswith(f"{SIGN_BEFORE_MERGE}\n\n{assisted_by()}") and "sign-off" not in body
+
+
+def test_a_fix_made_only_on_unstable_shows_no_release_branch_patch(monkeypatch) -> None:
+    gh, _repo = _gh()
+    monkeypatch.setattr(upstream, "push_candidate", lambda *_a, **_k: "d" * 40)
+    create = MagicMock(return_value=SimpleNamespace(number=9, html_url=""))
+    monkeypatch.setattr(upstream, "create_pull_from_push_repo", create)
+
+    result = publish_mod.publish_candidate(gh, _task(), _candidate(patch=""), git_env={})
+
+    assert result.kind is ResultKind.OPENED and result.open_upstream
+    assert "<code>8.0</code>" not in create.call_args.kwargs["body"]
 
 
 def test_the_notes_shown_are_the_ones_written_on_unstable(monkeypatch) -> None:
@@ -632,6 +774,34 @@ def _open_pulls(*pulls, authors=None):
 
 def _patch(*files: tuple[str, str]) -> str:
     return "".join(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}" for path, hunks in files)
+
+
+def test_a_change_is_placed_in_the_function_its_lines_are_in_not_the_one_git_names_above_the_hunk() -> None:
+    """Fork trial, three pull requests: a change to ``xreadGetKeys`` was described as in ``georadiusGetKeys``,
+    the function before it, because the hunk's context starts above ``xreadGetKeys``'s own first line."""
+    hunk = "\n".join([
+        "@@ -2890,9 +2890,10 @@ int georadiusGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {",
+        "     return num;",
+        " }",
+        " ",
+        " int xreadGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {",
+        "-    int i, num = 0;",
+        "+    int i, num = 0, group = 0;",
+        "     keyReference *keys;",
+        "",
+    ])
+
+    assert upstream.changed_places(_patch(("src/db.c", hunk))) == {("src/db.c", "xreadGetKeys")}
+    # A prototype is not where a function starts, and a hunk inside one function is still that function's.
+    declared = hunk.replace("getKeysResult *result) {\n-", "getKeysResult *result);\n-")
+    assert upstream.changed_places(_patch(("src/db.c", declared))) == {("src/db.c", "georadiusGetKeys")}
+    assert upstream.changed_places(_patch(("src/cluster.c", _MIGRATE))) == {("src/cluster.c", "migrateCommand")}
+    # A comment or a blank line added above a function is not a change to the one before it, and changes no place.
+    commented = hunk.replace(" int xreadGetKeys(", "+/* Keys of every stream named. */\n+\n int xreadGetKeys(")
+    assert upstream.changed_places(_patch(("src/db.c", commented))) == {("src/db.c", "xreadGetKeys")}
+    # Only C reads this way: prose with a parenthesis in a document starts no function.
+    words = "@@ -1,3 +1,4 @@ Keys\n The keys of a command (see below) are read by\n+its key specs.\n"
+    assert upstream.changed_places(_patch(("docs/keys.md", words))) == {("docs/keys.md", "Keys")}
 
 
 def test_an_open_pull_request_that_changes_the_same_function_is_found_whoever_wrote_it() -> None:

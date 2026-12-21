@@ -36,6 +36,7 @@ from scripts.agent_fix.models import (
     TargetKind,
 )
 from scripts.agent_fix.policy import FIX_BRANCH_PREFIX
+from scripts.agent_fix.prior_fixes import _CALL_RE, _DEFINITION_RE
 from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push_candidate
 from scripts.ai.claude_code import assisted_by
 from scripts.backport.pr_creator import create_pull_from_push_repo
@@ -182,26 +183,42 @@ _MAX_SHARING_A_FILE = 20
 _MAX_PLACES = 3
 # What git writes after a hunk's line numbers: the line it found above the hunk, a function's first in C.
 _HUNK_RE = re.compile(r"@@ [^@]* @@ ?(.*)")
-_FUNCTION_RE = re.compile(r"([A-Za-z_]\w*)\s*\(")
+_C_SOURCE = (".c", ".h", ".cc", ".cpp", ".hpp")
+# A statement that reads like a function's first line when it starts in column 0.
+_NOT_A_FUNCTION = frozenset({"if", "for", "while", "switch", "return", "sizeof"})
 
 
 def changed_places(patch: str) -> set[tuple[str, str]]:
     """Where ``patch`` changes product source: each file, with the function git names above a hunk of it.
 
     The function is "" where git names nothing above a hunk, as in a file of
-    data: the place is then the file's own lines. Test files are left out:
-    two changes that each add a test to one file do not change the same
-    behaviour.
+    data: the place is then the file's own lines. Git names the function
+    that starts above the hunk's first line, context included, so a hunk
+    whose context reaches back past a function's own first line is named
+    for the one before it: a function that starts inside the hunk, before a
+    changed line, is that line's. Test files are left out: two changes that
+    each add a test to one file do not change the same behaviour.
     """
     # Imported here: the engine imports this module, for the test a fix branch was made for.
     from scripts.agent_fix.engine import _hunk_lines, is_test_path
 
     places = set()
+    place = ""
     for path, line in _hunk_lines(patch):
+        if is_test_path(path):
+            continue
         heading = _HUNK_RE.match(line)
-        if heading is not None and not is_test_path(path):
-            function = _FUNCTION_RE.search(heading.group(1))
-            places.add((path, function.group(1) if function else heading.group(1).strip()))
+        if heading is not None:
+            function = _CALL_RE.search(heading.group(1))
+            place = function.group(1) if function else heading.group(1).strip()
+            continue
+        text = line[1:]
+        starts = _DEFINITION_RE.match(text) if path.endswith(_C_SOURCE) and ";" not in text else None
+        if starts is not None and starts.group(1) not in _NOT_A_FUNCTION:
+            place = starts.group(1)
+        # A blank line or a comment changes no behaviour, and one above a function is not in the one before it.
+        if line.startswith(("+", "-")) and text.strip() and not text.strip().startswith(("//", "/*", "*")):
+            places.add((path, place))
     return places
 
 
@@ -467,7 +484,7 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
         "",
         *candidate_context(made, include_reasoning=True),
     ]
-    if run.patch != candidate.patch:
+    if candidate.patch and run.patch != candidate.patch:
         lines += [f"<details><summary>The fix made on <code>{release}</code></summary>", "",
                   "```diff", candidate.patch.rstrip("\n"), "```", "", "</details>", ""]
     lines += [

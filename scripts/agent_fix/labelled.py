@@ -167,7 +167,7 @@ def is_crash_report(title: str) -> bool:
     return bool(_CRASH_TITLE_RE.match(title))
 
 
-def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
+def unlinked_candidate(candidate: FixCandidate, unlink: Callable[[str], str] = unlinked) -> FixCandidate:
     """``candidate`` with no ``#12`` in what the agent wrote that would link issue 12.
 
     For an issue the bot published from a private report
@@ -176,17 +176,27 @@ def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
     repeats them in what the bot then writes on the pull request, on the
     issue and in the commit message. ``verification`` too: code assembles
     it, but from the reviewer session's words among the checks. Not the
-    patch: a diff links nothing.
+    patch: a diff links nothing. ``unlink`` is what takes the links out, for
+    a caller with its own rule for which numbers link
+    (:func:`scripts.common.text_utils.counts_unlinked`); the fix made for the
+    default branch is written by the same agent, and is read the same way.
     """
+    made = candidate.upstream
     return replace(
         candidate,
-        title=unlinked(candidate.title), summary=unlinked(candidate.summary), opening=unlinked(candidate.opening),
-        root_cause=unlinked(candidate.root_cause), reasoning=unlinked(candidate.reasoning),
-        validation=unlinked(candidate.validation), verification=unlinked(candidate.verification),
-        criteria=tuple(unlinked(item) for item in candidate.criteria),
-        questions=tuple(unlinked(item) for item in candidate.questions),
-        replies=tuple(replace(reply, reply=unlinked(reply.reply)) for reply in candidate.replies),
-        instead=unlinked(candidate.instead),
+        title=unlink(candidate.title), summary=unlink(candidate.summary), opening=unlink(candidate.opening),
+        root_cause=unlink(candidate.root_cause), reasoning=unlink(candidate.reasoning),
+        validation=unlink(candidate.validation), verification=unlink(candidate.verification),
+        criteria=tuple(unlink(item) for item in candidate.criteria),
+        questions=tuple(unlink(item) for item in candidate.questions),
+        replies=tuple(replace(reply, reply=unlink(reply.reply)) for reply in candidate.replies),
+        instead=unlink(candidate.instead), unaffected=unlink(candidate.unaffected),
+        failing_check=unlink(candidate.failing_check),
+        needs_upstream=unlink(candidate.needs_upstream), upstream_refusal=unlink(candidate.upstream_refusal),
+        upstream=made and replace(
+            made, title=unlink(made.title), summary=unlink(made.summary), root_cause=unlink(made.root_cause),
+            reasoning=unlink(made.reasoning), validation=unlink(made.validation), verification=unlink(made.verification),
+        ),
     )
 
 

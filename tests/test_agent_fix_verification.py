@@ -598,6 +598,9 @@ def test_the_lines_of_a_crash_report_pasted_in_part_are_left_out_too():
     )
 
     assert without_crash_lines(pasted) == "The trim reads past the entry.\nSo the cursor is stale."
+    # A sanitizer's frame whose number was kept from linking an issue is still a frame.
+    frames = "The trim reads past the entry.\n    #\u200b0 0x55d0c1 in streamTrim t_stream.c:712\nSo the cursor is stale."
+    assert without_crash_lines(frames) == "The trim reads past the entry.\nSo the cursor is stale."
 
 
 

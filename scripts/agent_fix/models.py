@@ -395,6 +395,10 @@ class FixCandidate:
     # Why no fix for the default branch, whose failing test it shares, could
     # be made. Never written by the agent.
     upstream_refusal: str = ""
+    # The default branch's commit the release branch needs in place of its
+    # own fix, the pull request of which is to be backported. Never written
+    # by the agent.
+    backport_commit: str = ""
     # For a revision: the agent's answer to each review thread it was shown.
     replies: tuple[ThreadReply, ...] = ()
     # For a revision the agent gave up (its ``withdraw``): the review showed
@@ -407,6 +411,19 @@ class FixCandidate:
     # branch's code shows it does not have the fault. Only this sends the
     # release branch's fix alone (``engine.prepare_upstream``).
     unaffected: str = ""
+    # With it: the hash of the commit, of those code found changing the
+    # functions the release branch's diagnosis names, that is why
+    # (``FixContext.function_changes``).
+    unaffected_since: str = ""
+    # For a refusal on a release branch: the product source change the fix
+    # needs, which that branch takes only from a commit merged upstream. The
+    # fix is then tried on the default branch (``run.plan_upstream``).
+    needs_upstream: str = ""
+    # From a release branch's session: the C functions the failing behaviour
+    # goes through, whatever its fix changes. A fix in a test names none in
+    # its diagnosis, and the default branch's fix is often a change to one
+    # (``engine.prepare_upstream``).
+    server_functions: str = ""
     # A refusal that follows a review rejecting the diagnosis: the agent
     # looked again and made no fix. That is not a finding that the branch
     # needs none.
@@ -455,6 +472,10 @@ class FixContext:
     # On the default branch: the fix made for the release branch that
     # failed, as evidence for the fix here (``engine.prepare_upstream``).
     release_fix: str = ""
+    # With it: the commits here that the release branch lacks and that change a
+    # function its diagnosis names, or one that function calls, each with its
+    # change to the function (``prior_fixes.function_changes``).
+    function_changes: str = ""
     # For a revision: the pull request's whole change, which the working
     # commit already holds, and the review threads to address, as JSON
     # (``engine.prepare_revision``).

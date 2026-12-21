@@ -53,6 +53,12 @@ the commit message, never in the code. No narration of the fix, no history
   that failed, or writing out a wait that `tests/support/` has a helper for:
   on the default branch fix every test that has the same fault, and put a
   wait or check that more than one test needs in a helper there.
+- Find those tests from the failing one, starting in its own file: what it
+  expects of the server (to exit, to stay up, to reply) and what cleans up
+  after it (the test itself, or the harness when its block ends). A test that
+  expects the same and is cleaned up the same way has the same fault; one
+  that expects otherwise, such as a server that must stay up, does not. Look
+  in other files only after that.
 - Put shared code where its kind already lives: a helper beside the helpers
   it resembles. Several of a kind with no such place go in a file of their
   own, not in the middle of another.

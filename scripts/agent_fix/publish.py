@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import replace
-from typing import Any, Callable, Iterable
+from dataclasses import fields, is_dataclass, replace
+from typing import Any, Callable, Iterable, Iterator
 
 from github.GithubException import GithubException
 
@@ -86,25 +86,33 @@ class TargetRevalidationFailed(Exception):
 def leaked_secret(candidate: FixCandidate) -> str:
     """What looks like a credential in what ``candidate`` would publish, or "".
 
-    The lines a patch adds, and every text an agent wrote, the reviewer's
-    in the checks too; a patch's context lines are the repository's own.
-    The fix made for the default branch, which a pull request into it
-    publishes in place of the release branch's, and why none could be, too.
+    Every text it holds, and what it holds of the fix made for the default
+    branch: what an agent wrote, its answers to review threads, the
+    reviewer's words in the checks. Read from the candidate as a whole, so
+    that a field added later is read too. Of a patch, only the lines it
+    adds: its context lines are the repository's own.
     """
-    run = candidate.upstream
-    upstream = (
-        (run.title, run.summary, run.root_cause, run.reasoning, run.validation, run.verification) if run else ()
-    )
-    added = "\n".join(
-        line for patch in (candidate.patch, candidate.test_patch, run.patch if run else "")
-        for line in patch.splitlines() if line.startswith("+")
-    )
-    text = "\n".join((
-        added, candidate.summary, candidate.title, candidate.opening, candidate.root_cause, candidate.reasoning,
-        candidate.validation, candidate.verification, candidate.instead, *candidate.criteria, *candidate.questions,
-        candidate.upstream_refusal, *upstream,
-    ))
-    return secret_in(text)
+    return secret_in("\n".join(_texts(candidate)))
+
+
+# The fields that hold a patch, of a candidate and of the fix made for the default branch.
+_PATCHES = frozenset({"patch", "test_patch"})
+
+
+def _texts(value: Any) -> Iterator[str]:
+    """Every string in ``value``, a candidate or any part of one; of a patch, the lines it adds."""
+    if isinstance(value, str):
+        yield value
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            part = getattr(value, field.name)
+            if field.name in _PATCHES and isinstance(part, str):
+                yield from (line for line in part.splitlines() if line.startswith("+"))
+            else:
+                yield from _texts(part)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _texts(item)
 
 
 def secret_in(text: str) -> str:
@@ -136,9 +144,14 @@ def publish_candidate(
     if candidate.action is CandidateAction.REFUSE:
         if task.target.fix_branch and candidate.open_fix:
             return upstream.open_fix_result(task, candidate)
+        if task.target.fix_branch and candidate.backport_commit:
+            # No fix could be made here, and the default branch has one merged: that one is named.
+            return _suggest_backport(gh, task, candidate)
+        # What the fix needs where it can be made is part of why there is none here.
+        needs = f"It needs a change to the product source: {candidate.needs_upstream}" if candidate.needs_upstream else ""
         return FixResult(
             kind=ResultKind.REFUSED,
-            summary=candidate.summary or candidate.reasoning or "No safe fix was found.",
+            summary=" ".join(filter(None, (candidate.summary or candidate.reasoning or "No safe fix was found.", needs))),
             task=task,
             candidate=candidate,
         )
@@ -157,9 +170,9 @@ def publish_candidate(
             task=task, candidate=candidate,
         )
 
-    if target.fix_branch and (candidate.action is CandidateAction.PORT or candidate.adapts):
+    if target.fix_branch and (candidate.action is CandidateAction.PORT or candidate.adapts or candidate.backport_commit):
         # A sweep backports an upstream fix by its pull request, adapted or
-        # not: the pull request is the fix to name.
+        # not, or held for: the pull request is the fix to name.
         return _suggest_backport(gh, task, candidate)
     if target.fix_branch and (candidate.upstream is not None or candidate.upstream_refusal):
         # The fix is the default branch's too: it is made there, and backported.
@@ -400,11 +413,20 @@ def _suggest_backport(gh: Any, task: FixTask, candidate: FixCandidate) -> FixRes
     number: a cherry-pick of the commit here would be one it does not know,
     and could backport again.
     """
-    commit = (candidate.port_commit or candidate.adapts).strip()
+    commit = (candidate.backport_commit or candidate.port_commit or candidate.adapts).strip()
     try:
         number = _upstream_pr(gh, task.failure.repo_full_name, commit)
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         return _failed(task, candidate, f"The pull request of upstream commit {commit[:12]} could not be found: {exc}")
+    if candidate.backport_commit:
+        # Read on the default branch as why it does not fail, and not run: said as that (``comment.read_not_run``).
+        if not number:
+            return _refused(task, candidate, candidate.upstream_refusal)
+        summary = (
+            f"#{number} is why {task.target.upstream_branch} does not have the failure, by the agent's reading of "
+            f"its code; it is suggested for backport to {task.failure.base_branch}."
+        )
+        return FixResult(kind=ResultKind.SUGGESTED, summary=summary, task=task, candidate=candidate, pr_number=number)
     if not number:
         return _refused(task, candidate, f"Upstream commit {commit[:12]} fixes it, but no merged pull request has it.")
     return FixResult(

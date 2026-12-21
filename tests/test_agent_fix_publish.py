@@ -22,6 +22,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     Revision,
     TargetKind,
+    ThreadReply,
     UpstreamRun,
 )
 from scripts.agent_fix.publish import publish_candidate
@@ -910,6 +911,55 @@ def test_an_upstream_fix_for_a_sweep_is_to_be_backported_not_cherry_picked(monke
     assert result.kind is ResultKind.REFUSED and "no merged pull request" in result.summary
 
 
+def test_a_release_fix_held_for_a_default_branch_commit_names_that_commits_pull_request_to_backport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """valkey 5806: unstable has the fix in #4092. Held as a plain refusal, the next failing head took the job up again."""
+    gh, repo, _sweep = _ci_sweep_gh()
+    repo.get_commit.return_value.get_pulls.return_value = [SimpleNamespace(number=4092, merged_at="2026-07-09")]
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("pushed"))
+    held = replace(
+        _candidate(), upstream_refusal="`unstable` does not have the failure since `301b6cde1c2d` ...",
+        backport_commit="b" * 40,
+    )
+
+    result = publish_candidate(gh, _sweep_task(), held, git_env={})
+
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4092
+    repo.get_commit.assert_called_once_with("b" * 40)
+    # Read, not run: the summary does not say it fixes anything.
+    assert "by the agent's reading of its code" in result.summary and "fixes" not in result.summary
+
+    # With no merged pull request to name, the hold is the refusal it was.
+    repo.get_commit.return_value.get_pulls.return_value = []
+    result = publish_candidate(gh, _sweep_task(), held, git_env={})
+    assert result.kind is ResultKind.REFUSED and result.summary == held.upstream_refusal
+
+
+def test_a_refusal_for_which_unstable_has_a_merged_fix_names_its_pull_request_to_backport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The release branch could take no fix of its own, and unstable's session named the commit that is why it
+    does not fail: a plain refusal said nothing of it."""
+    gh, repo, _sweep = _ci_sweep_gh()
+    repo.get_commit.return_value.get_pulls.return_value = [SimpleNamespace(number=4092, merged_at="2026-07-09")]
+    refused = FixCandidate(
+        action=CandidateAction.REFUSE, summary="The fix is in the server.", agent_refused=True,
+        upstream_refusal="`unstable` does not have the failure since `301b6cde1c2d` ...", backport_commit="b" * 40,
+    )
+
+    result = publish_candidate(gh, _sweep_task(), refused, git_env={})
+
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4092
+    # Not on a pull request that is not a sweep's: there a refusal is a refusal.
+    assert publish_candidate(gh, _task(TargetKind.UPDATE_PR), refused, git_env={}).kind is ResultKind.REFUSED
+    # And one that names no merged commit says what the fix needs where it can be made.
+    needing = replace(refused, backport_commit="", needs_upstream="`clusterProcessPacket` has to drop the packet.")
+    assert publish_candidate(gh, _sweep_task(), needing, git_env={}).summary == (
+        "The fix is in the server. It needs a change to the product source: `clusterProcessPacket` has to drop the packet."
+    )
+
+
 def test_a_sweep_fix_not_run_here_that_adapts_an_upstream_fix_is_that_fix_to_backport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -995,6 +1045,9 @@ _KEY = "AKIAABCDEFGHIJKLMNOP"
 @pytest.mark.parametrize("fields", [
     {"test_patch": f"+++ b/tests/unit/x.tcl\n+set key {_KEY}\n"}, {"summary": _KEY}, {"title": _KEY},
     {"reasoning": _KEY}, {"validation": _KEY}, {"criteria": (_KEY,)}, {"questions": (_KEY,)}, {"instead": _KEY},
+    {"unaffected": _KEY}, {"failing_check": _KEY},
+    # The answers to review threads, and to a review's summary, are posted as they are.
+    {"replies": (ThreadReply("review-1", False, f"the key is {_KEY}"),)},
     # The reviewer's own words are among the checks.
     {"verification": f"Review: it holds for {_KEY}."},
 ])

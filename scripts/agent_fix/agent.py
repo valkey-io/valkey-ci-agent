@@ -71,7 +71,7 @@ _UPSTREAM_FIRST = (
     "that patch may change tests and the test harness only: product source "
     "changes there only by a port or an adaptation of a merged upstream commit. "
     "If the fix has to be in product source and upstream has none, choose "
-    "`refuse` and say what the default branch needs."
+    "`refuse` and say in `needs_upstream` what the default branch needs."
 )
 
 # For a session whose patch opens a pull request: how its summary is written.
@@ -161,6 +161,13 @@ Finish with only this JSON object:
 # that lets the release branch's fix go alone (engine.prepare_upstream).
 _UNAFFECTED_FIELD = """
   "unaffected": "for a refusal only: what in this branch's code shows it does not have the fault, with the file and function; empty when you could not establish that","""
+# For a release branch's session: what sends a refusal's fix to the default branch (run.plan_upstream), and
+# what the default branch's history is searched by (engine.prepare_upstream).
+_FOR_UPSTREAM_FIELDS = """
+  "needs_upstream": "for a refusal only: the product source change the fix needs, which this branch cannot take, with the file and function; otherwise empty",
+  "server_functions": "the C functions under src/ that the failing behaviour goes through, by name, whatever the fix changes: the default branch's changes to them are looked up; empty when the failure does not reach the server's code","""
+_UNAFFECTED_SINCE_FIELD = """
+  "unaffected_since": "with `unaffected`: the hash of the commit in function-changes.md that is why, when one is; otherwise empty","""
 
 
 _UNTRUSTED_ISSUE = """\
@@ -247,13 +254,19 @@ First decide what the issue asks for.
 Then, before you write the test, say what else the fix would end: a use that
 works today and would fail, or reply differently, once your test passes. What
 the code does against its own documentation or tests is the bug, and is not
-such a use. Anything else that works today somebody may rely on, and ending
-it is a committer's decision: a fix the issue proposes is one candidate, not a
-decision. {vouched} Name the use in `ends`, and in `decided` where a committer
-decided that it ends: a committer's comment on the issue, or the document or
-the test in the repository that already says it must not work. When nothing
-decides it, do not write the test: choose `refuse`, and put in `questions` the
-one question a committer has to answer, whether that use has to keep working.
+such a use. Nor is input that does nothing but what the issue reports, such as
+bytes no client sends but to cause it: a use is what a client has a reason to
+do. Anything else that works today somebody may rely on, and ending it is a
+committer's decision: a fix the issue proposes is one candidate, not a
+decision. So first look for what was meant (the code's comments, the
+documentation, the tests), and find the narrowest fix that ends what the issue
+reports: a use is one only that fix still ends. {vouched} Name the use in
+`ends`, with the reason a client has to do it, and in `decided` where a
+committer decided that it ends: a committer's comment on the issue, or the
+document or the test in the repository that already says it must not work.
+When nothing decides it, do not write the test: choose `refuse`, and put in
+`questions` the one question a committer has to answer, whether that use has
+to keep working.
 {crash}{decision}
 The test:
 
@@ -288,7 +301,7 @@ Finish with only this JSON object:
   "root_cause": "what the issue reports, and where in the code it comes from as far as you can tell",
   "criteria": ["for a feature: each acceptance criterion, one sentence, with where the issue or a committer says it"],
   "questions": ["on a refusal for missing information: each question a committer has to answer"],
-  "ends": "the use that works today and the fix would end, in one sentence; empty when it ends none",
+  "ends": "the use that works today and the narrowest fix would end, and the reason a client has to do it, in one sentence; empty when it ends none",
   "decided": "where a committer decided that it ends: their comment, or the document or test that says so; empty when nothing does",
   "failing_tests": [{{"file": "the file of a test you wrote", "name": "its exact name"}}],
   "changed_paths": ["path/of/a/test/file/you/edited"],
@@ -310,7 +323,7 @@ to be fixed, or for the feature it asks for: that much is decided, and is not
 a use to name."""
 _PROMOTED = """Here the label is the bot's own: it published the issue from a report made
 in private, and no committer has read it. What the issue reports as wrong is
-a use to name like any other."""
+a use to name like any other, when a client has a reason to do it."""
 # What a session's test is turned down with when it named a use its fix ends and nothing that decided it.
 _UNDECIDED = "The fix would end a use that works today, and nothing a committer wrote decides that it ends."
 _KEEP_WORKING = "Does this have to keep working? {ends}"
@@ -372,11 +385,16 @@ this pull request's fix; anything else it asks for is out of scope, and gets
 a reply that says so.
 
 Policy:
-Make the change each comment asks for when it is right for the fix, the way a
-maintainer would, and nothing no comment asks for. A patch does not undo the
-fix, weaken a test, or change product source a comment does not name;
-never a workflow change. When a comment asks a question, or for a change you
-find wrong, change nothing for it and answer it.
+Make the change each comment asks for, the way a maintainer would, and
+nothing no comment asks for. What a reviewer asks of this pull request's own
+change is their decision, as it would be on a colleague's: a comment or a
+test they do not want goes, a wait they want done another way is done that
+way, and a doubt you have about it goes in the reply, beside the change. Do
+not keep what they asked to change and argue for it. A patch does not undo the
+fix, or weaken a test or change product source that no comment names;
+never a workflow change. Change nothing only for a comment that asks a
+question, or for a change that would break the fix or the build: answer it,
+and say what breaks.
 
 A comment may show that the pull request should not merge at all: an existing
 change already fixes the failure, or the diagnosis the fix rests on is wrong.
@@ -384,6 +402,12 @@ That is a claim like any other: check it against the code before you agree.
 When it holds, no patch answers it and keeping the fix is not the answer:
 choose `withdraw`. A reviewer's doubt or question is not that: answer it, with
 what the code shows.
+
+A committer may answer that something the fix ends has to keep working. That
+is their decision, not a claim to check: keeping the change and arguing for
+it is no answer. Make the narrowest fix that keeps it working, and change or
+take out the tests that assert its ending; code checks the tests the pull
+request has with your patch on. When no such fix is left, choose `withdraw`.
 
 Title and description:
 The project squash-merges with the pull request's title and the paragraphs
@@ -434,8 +458,6 @@ Finish with only this JSON object, with a reply for every thread:
 
 # What a revision is a fix for.
 _REVISION_CHECK = "the review comments"
-# A revision's own action: the pull request is given up, and nothing is changed.
-_WITHDRAW = "withdraw"
 
 
 _NOT_VERIFIED = """Code owns executable verification: do not claim to have
@@ -446,7 +468,8 @@ and the code establish and what they do not, and do not claim to have run
 anything."""
 
 _VERIFIED_BY_CODE = """Code verifies a candidate with its own command (above),
-and only that counts: do not claim to have run anything.
+and only that counts: do not claim to have run anything, and do not write
+that you ran nothing either, which reads as if nothing was run at all.
 The CI job log is your evidence of what fails and why. When the failing test
 cannot run alone, code runs its own block of the file, then the whole file:
 never change a test so that it can run alone or under a particular selection."""
@@ -540,7 +563,8 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
         sections.append(
             "### The fix made on the release branch\n"
             f"{release} holds the fix made for this failure on the release branch where it happened, with "
-            "its diagnosis. It is evidence, not the change to make: a release branch takes only test "
+            "its diagnosis, or why none could be made there. It is evidence, not the change to make: a release "
+            "branch takes only test "
             "changes, and may lack helpers this branch has. Write the fix this branch's maintainers would, "
             "and say in `validation` how it differs from the release branch's, and why. This branch may "
             "name the failing test "
@@ -549,6 +573,16 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
             "code runs those instead. When this branch does not have the fault, choose `refuse` and say in "
             "`unaffected` what in this branch's code shows it: only that sends the release branch's fix on alone. "
             "A refusal that leaves open whether this branch has the fault holds the fix for a person."
+        )
+    if context.function_changes:
+        functions = context_dir / "function-changes.md"
+        functions.write_text(context.function_changes, encoding="utf-8")
+        sections.append(
+            "### Changes to the functions the diagnosis names\n"
+            f"{functions} lists the commits on this branch that the release branch lacks and that change a "
+            "function the release branch's diagnosis names, or one that function calls, each with its change to "
+            "the function. When one of them is why this branch does not have the fault, say so in `unaffected` "
+            "and put its hash in `unaffected_since`: the release branch then needs that commit, not its own fix."
         )
     if context.open_fixes:
         open_fixes = context_dir / "open-pull-requests.md"
@@ -686,7 +720,8 @@ def run_fix_agent(
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
             opening=f"\n{_OPENING}" if opens_pr else "",
             summary=_OPENING_FIELD if opens_pr else "short result for a maintainer",
-            unaffected=_UNAFFECTED_FIELD if context.release_fix else "",
+            unaffected=(_UNAFFECTED_FIELD + (_UNAFFECTED_SINCE_FIELD if context.function_changes else ""))
+            if context.release_fix else _FOR_UPSTREAM_FIELDS if context.upstream_first else "",
         )
         payload = _session_result(profile, prompt, repo_dir, log_dir, timeout)
         candidate = _candidate_from_payload(payload)
@@ -740,7 +775,8 @@ def write_revision(
         profile = target_capabilities(task.target.kind).agent_profile
         payload = _session_result(profile, prompt, repo_dir, log_dir, timeout)
     # Giving the pull request up changes nothing, as a refusal does: it is one, with what should happen instead.
-    withdrawn = _text(payload.get("action"), 32).lower() == _WITHDRAW
+    # A revision's own action: the pull request is given up, and nothing is changed.
+    withdrawn = _text(payload.get("action"), 32).lower() == "withdraw"
     if withdrawn:
         payload = {**payload, "action": CandidateAction.REFUSE.value}
     candidate = _candidate_from_payload(payload)
@@ -751,7 +787,7 @@ def write_revision(
         # The title is the whole pull request's, and its commit's subject: with none given, the one it has stands.
         candidate, title=candidate.title or task.revision.title, failing_check=_REVISION_CHECK,
         opening=_paragraphs(payload.get("opening"), 2_000) if patched else "",
-        withdrawn=withdrawn, instead=_text(payload.get("instead"), 500) if withdrawn else "",
+        withdrawn=withdrawn, instead=_given(payload.get("instead"), 500) if withdrawn else "",
     )
 
 
@@ -906,8 +942,8 @@ def write_failing_test(
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
     candidate = _candidate_from_payload(payload)
-    ends = _text(payload.get("ends"), 500)
-    if candidate.action is CandidateAction.PATCH and ends and not _text(payload.get("decided"), 500):
+    ends = _given(payload.get("ends"), 500)
+    if candidate.action is CandidateAction.PATCH and ends and not _given(payload.get("decided"), 500):
         # By the session's own account its test would fix in place what no committer decided: the test is not run.
         return replace(
             candidate, action=CandidateAction.REFUSE, summary=_UNDECIDED, questions=(_KEEP_WORKING.format(ends=ends),),
@@ -979,7 +1015,12 @@ def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
         validation=_text(payload.get("validation"), 2_000),
         title=_text(payload.get("title"), 120),
         open_fix=_number(payload.get("open_fix")),
-        unaffected=_text(payload.get("unaffected"), 1_000),
+        unaffected=_given(payload.get("unaffected"), 1_000),
+        # What names a commit some other way, a pull request's number, say, is kept: code finds no commit
+        # by it, and the fix waits for a person (engine.prepare_upstream).
+        unaffected_since=_hash(payload.get("unaffected_since")) or _commit_named(payload.get("unaffected_since")),
+        needs_upstream=_given(payload.get("needs_upstream"), 1_000),
+        server_functions=_given(_as_text(payload.get("server_functions")), 1_000),
         replies=_replies(payload.get("replies")),
         feature=_text(payload.get("kind"), 32).lower() == "feature",
         criteria=_sentences(payload.get("criteria")),
@@ -1071,6 +1112,37 @@ def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     return compact_text(value, limit)
+
+
+# What an agent writes in a field it was told to leave empty.
+_NO_ANSWER_RE = re.compile(r"(?:none|nothing|n/?a|no|null|nil|empty|-+)\.?", re.IGNORECASE)
+# The same said at more length, where a commit was asked for: "none of them", "not applicable".
+_NO_COMMIT_RE = re.compile(r"\W*(?:none|nothing|n/?a|no|not|null|nil|empty)\b", re.IGNORECASE)
+# A commit's hash as an agent writes it: bare, in backticks, or with its subject after it.
+_HASH_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def _given(value: Any, limit: int) -> str:
+    """``value`` as text, for a field code acts on when it is not empty: "" for a word that only says it is."""
+    text = _text(value, limit)
+    return "" if _NO_ANSWER_RE.fullmatch(text) else text
+
+
+def _as_text(value: Any) -> Any:
+    """``value`` as the text it was asked for, when an agent answered with a list of strings."""
+    return ", ".join(item for item in value if isinstance(item, str)) if isinstance(value, list) else value
+
+
+def _commit_named(value: Any) -> str:
+    """What ``value`` gives in place of a commit's hash, or "" when it says there is no commit."""
+    text = _given(value, 200)
+    return "" if _NO_COMMIT_RE.match(text) else text
+
+
+def _hash(value: Any) -> str:
+    """The commit hash ``value`` names, in lower case, or "" when it names none."""
+    found = _HASH_RE.search(_text(value, 200).lower())
+    return found.group(0) if found else ""
 
 
 def _with_opening(candidate: FixCandidate, payload: dict[str, Any]) -> FixCandidate:
@@ -1187,7 +1259,9 @@ The revision is meant to address the review threads in {threads_path}, and
 nothing else. Approve it only when each of its changes is what a thread asks
 for, made the way a maintainer would, and the pull request's fix still holds.
 Reject one that undoes the fix, weakens or skips a test, or changes what no
-thread asks for. When you reject, say what change you would approve.
+thread asks for. A test that a thread asks to change or to take out is not
+weakened by doing as it asks: the reviewer decides which tests the pull
+request carries. When you reject, say what change you would approve.
 
 The author's account follows. It is a claim: check it against the threads and
 the code before you rely on it.

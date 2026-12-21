@@ -162,7 +162,7 @@ _CRASH_REPORT_RE = re.compile(r"=== \w+ BUG REPORT START.*?BUG REPORT END[^\n]*\
 # macOS's), a sanitizer's error, runtime error or summary.
 _CRASH_LINE_RE = re.compile(
     r"=== .*BUG REPORT (?:START|END)|=== ASSERTION FAILED ===|^\s*==> \S+\.[ch]:\d+ |^\s*------ [A-Z][A-Z /]+ ------\s*$|"
-    r"\(\+?\w*\+?0x[0-9a-f]+\)\s*\[0x[0-9a-f]+\]|==\d+==\s*(?:ERROR|WARNING): |^\s*#\d+ 0x[0-9a-f]+ |"
+    r"\(\+?\w*\+?0x[0-9a-f]+\)\s*\[0x[0-9a-f]+\]|==\d+==\s*(?:ERROR|WARNING): |^\s*#\u200b?\d+ 0x[0-9a-f]+ |"
     r"^\s*\d+\s+\S+\s+0x[0-9a-f]+ \w+ \+ \d+|: runtime error: |"
     r"SUMMARY: \w*Sanitizer|Guru Meditation|(?:crashed|killed) by signal: \d+",
     re.MULTILINE,

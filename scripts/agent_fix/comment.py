@@ -41,7 +41,14 @@ def render_result(result: FixResult) -> str:
         if result.kind is ResultKind.PUSHED:
             return f"Pushed a fix for {job} to #{result.pr_number}: {result.commit_sha}."
         if result.kind is ResultKind.REFUSED:
-            return f"No fix for {job}. {sentence(result.summary)}"
+            # Rounds that ended with no fix: what they found, and what the last one was told, folded.
+            return "\n".join(refusal_lines(f"No fix for {job}.", result.summary, _found(result.candidate))).rstrip()
+        if result.kind is ResultKind.SUGGESTED and result.pr_number and read_not_run(result):
+            return (
+                f"`{upstream}` does not have the failure of {job} since #{result.pr_number}, which `{base}` lacks. "
+                f"That is the agent's reading of `{upstream}`'s code: nothing was run to show it. If it holds, "
+                f"backport #{result.pr_number} to `{base}` in place of a fix here."
+            )
         if result.kind is ResultKind.SUGGESTED and result.pr_number:
             return f"#{result.pr_number} fixes {job}. Backport it to `{failure.base_branch}`."
         if result.kind is ResultKind.SUGGESTED and result.candidate is not None:
@@ -75,11 +82,21 @@ def render_result(result: FixResult) -> str:
         return "\n".join(body)
 
     if result.kind is ResultKind.REFUSED:
-        body = refusal_lines(f"No fix for {job}.", result.summary)
+        body = refusal_lines(f"No fix for {job}.", result.summary, _found(result.candidate))
         body += _context(result, include_reasoning=False)
         return "\n".join(body).rstrip()
 
     return f"The fix attempt for {job} stopped with an error: {sentence(result.summary)}"
+
+
+def read_not_run(result: FixResult) -> bool:
+    """Whether the pull request ``result`` names to backport is one the agent read as the fix and nothing ran.
+
+    A port, or a patch that adapts one, was applied to the release branch
+    and run there. The commit a release branch's fix is held for
+    (``FixCandidate.backport_commit``) was only read, on the default branch.
+    """
+    return result.candidate is not None and bool(result.candidate.backport_commit)
 
 
 def render_revision(result: FixResult, count: int) -> str:
@@ -193,7 +210,7 @@ def render_change(result: FixResult) -> str:
     if candidate is None or candidate.action is not CandidateAction.REFUSE:
         # A change was prepared and not published: the summary says why.
         return sentence(result.summary)
-    body = refusal_lines(f"No change was {'pushed' if request.pr_number else 'prepared'}.", result.summary)
+    body = refusal_lines(f"No change was {'pushed' if request.pr_number else 'prepared'}.", result.summary, _found(candidate))
     if candidate.questions:
         body += ["A committer has to answer these first:", "", *(f"- {prose(q, 500)}" for q in candidate.questions), ""]
     body += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=False)
@@ -215,7 +232,17 @@ _LAST = " Last: "
 _OUTPUT = "\n\nIts output:\n"
 
 
-def refusal_lines(opening: str, summary: str) -> list[str]:
+def _found(candidate: FixCandidate | None) -> str:
+    """The cause the last patch of rounds that ended with no fix was written for (``engine._fix_loop``)."""
+    return candidate.root_cause if candidate is not None and _gave_up(candidate) else ""
+
+
+def _gave_up(candidate: FixCandidate) -> bool:
+    """Whether ``candidate`` is the engine's refusal after its rounds, and not an agent's own."""
+    return candidate.action is CandidateAction.REFUSE and _LAST in candidate.summary
+
+
+def refusal_lines(opening: str, summary: str, found: str = "") -> list[str]:
     """Why there is no change: short, up top, and what the last round was told folded below it.
 
     Fork trial issues 643 and 572 got the reviewer's whole text and the
@@ -223,7 +250,9 @@ def refusal_lines(opening: str, summary: str) -> list[str]:
     ``_LAST``) and the last round's first sentence stay in view; the rest of
     that round's feedback and the end of its output go in a collapsed
     block, capped, with the run whose ``agent-fix-result`` artifact holds
-    every word of it.
+    every word of it. ``found`` is the cause the last patch was written
+    for: no check or review took the patch, so it is given as that and not
+    as the root cause.
     """
     reason, _, last = summary.partition(_LAST)
     lines = [f"{opening} {sentence(reason)}", ""]
@@ -231,6 +260,8 @@ def refusal_lines(opening: str, summary: str) -> list[str]:
     paragraphs = [part for part in told.split("\n\n") if part.strip()]
     if not paragraphs:
         return lines
+    if found:
+        lines += [f"**What the last attempt found:** {sentence(prose(found, 1_000))}", ""]
     first = re.split(r"(?<=[.!?])\s|:\s", paragraphs[0].strip(), maxsplit=1)[0]
     lines += [f"**Last round:** {sentence(prose(first, 300))}", ""]
     folded = [prose(part, _MAX_TOLD_CHARS) for part in paragraphs]
@@ -302,6 +333,10 @@ def opening(candidate: FixCandidate) -> list[str]:
     return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
 
 
+# A check of the bot's that ran a command, which it names in backticks: "`...` passed 40 loop(s)", "`...` failed 3 of 3 runs".
+_RAN_RE = re.compile(r"` (?:passed|failed)\b")
+
+
 def candidate_context(
     candidate: FixCandidate, *, include_reasoning: bool, include_failing_check: bool = False,
 ) -> list[str]:
@@ -309,7 +344,7 @@ def candidate_context(
     lines: list[str] = []
     if include_failing_check and candidate.failing_check:
         lines += [f"**What failed:** {prose(candidate.failing_check, 300)}", ""]
-    if candidate.root_cause:
+    if candidate.root_cause and not _gave_up(candidate):
         cause = prose(candidate.root_cause, 2_000)
         if candidate.failure_type is FailureType.FLAKY:
             cause = f"{sentence(cause)} The failure is flaky."
@@ -326,6 +361,11 @@ def candidate_context(
     notes = own_notes(candidate.validation, " ".join([candidate.root_cause, candidate.reasoning, candidate.verification]))
     if notes:
         lines += [
+            # The session builds and runs nothing, and its notes say so: beside checks that passed, they
+            # read as if those had not run.
+            "<details><summary>The agent's own notes, written before the bot ran the checks above</summary>"
+            if any(_RAN_RE.search(line) for line in candidate.verification.splitlines() if not line.startswith(_REVIEW))
+            else
             "<details><summary>The agent's own notes</summary>",
             "",
             notes,
@@ -396,7 +436,8 @@ _REVIEW = "Review: "
 _CODE_RE = re.compile(r"`([^`\n]+)`")
 # A shell word: runs of plain characters and quoted strings, as one token.
 _SHELL_WORD_RE = re.compile(r"""(?:[^\s'"]+|'[^']*'|"[^"]*")+""")
-_LOOPS = "--loops"
+# How many times a command repeats its tests: runtest's option, gtest-parallel's and the unit-test binary's.
+_LOOPS_RE = re.compile(r"(?:--loops |--repeat=|--gtest_repeat=)(\d+)")
 
 
 def _units(command: str) -> list[str]:
@@ -408,12 +449,45 @@ def _units(command: str) -> list[str]:
     if "".join("".join(words).split()) != "".join(command.split()):
         return []
     units: list[str] = []
-    for word in words:
-        if units and units[-1].startswith("-") and " " not in units[-1] and not word.startswith("-") and word != "&&":
+    for word in (part for word in words for part in _grouping_apart(word)):
+        if (
+            units and units[-1].startswith("-") and " " not in units[-1] and not word.startswith("-")
+            and word not in _GROUPING
+        ):
             units[-1] += f" {word}"
         else:
             units.append(word)
     return units
+
+
+# The words of a command that group its parts, and are no option's value.
+_GROUPING = frozenset({"&&", "||", ";", "(", ")", "{", "}"})
+
+
+def _joined(units: list[str]) -> str:
+    """``units`` as a command again: a space between them, but none inside a parenthesis or before a ``;``."""
+    text = ""
+    for unit in units:
+        text += unit if not text or text.endswith("(") or unit in (")", ";") else f" {unit}"
+    return text
+
+
+def _grouping_apart(word: str) -> list[str]:
+    """``word`` with what groups commands, not words, taken off it: the ``(`` before ``(cd``, a closing ``)`` or ``;``.
+
+    Left on, a test's name ends in the parenthesis that closes the whole
+    command, and a build's last word differs from the same word elsewhere by
+    its ``;``: neither is then shared, and the shared part does not run as
+    printed. A parenthesis the word itself opens and closes, as ``$(nproc)``
+    does, stays.
+    """
+    before: list[str] = []
+    after: list[str] = []
+    while len(word) > 1 and word[0] == "(" and word.count("(") > word.count(")"):
+        before, word = [*before, "("], word[1:]
+    while len(word) > 1 and (word[-1] == ";" or (word[-1] == ")" and word.count(")") > word.count("("))):
+        after, word = [word[-1], *after], word[:-1]
+    return [*before, word, *after]
 
 
 def _check_table(commands: list[tuple[str, str]]) -> list[str]:
@@ -430,13 +504,14 @@ def _check_table(commands: list[tuple[str, str]]) -> list[str]:
     for (text, command), row in zip(commands, rows):
         left, own, loops = list(shared), [], ""
         for unit in row or [command]:
-            if unit.startswith(f"{_LOOPS} "):
-                loops = unit.split()[1]
+            repeats = _LOOPS_RE.fullmatch(unit)
+            if repeats is not None:
+                loops = repeats.group(1)
             elif unit in left:
                 left.remove(unit)
             else:
                 own.append(unit)
-        cells.append((undefused(" ".join(own)), loops, _result(text, command)))
+        cells.append((undefused(_joined(own)), loops, _result(text, command)))
     same = bool(shared) and not any(own for own, _, _ in cells)
     lines: list[str] = []
     if shared:
@@ -444,7 +519,7 @@ def _check_table(commands: list[tuple[str, str]]) -> list[str]:
             "Every check ran this command:" if same else
             "Every command is this shared part plus the words in its Command column:",
             "",
-            *_fenced(undefused(" ".join(unit for unit in shared if not unit.startswith(_LOOPS))), lang="sh").splitlines(),
+            *_fenced(undefused(_joined([unit for unit in shared if not _LOOPS_RE.fullmatch(unit)])), lang="sh").splitlines(),
             "",
         ]
     if same:

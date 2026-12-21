@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from scripts.common.text_utils import compact_text, defused, strip_ansi, unlinked
+from scripts.common.text_utils import compact_text, counts_unlinked, defused, strip_ansi, unlinked
 
 
 def test_strip_ansi_removes_color_codes():
@@ -107,3 +107,18 @@ def test_an_unlinked_reference_reads_the_same_and_links_nothing():
         "Same as #\u200b12, see step #\u200b3 and array[#\u200b3]; color #ff0000, o/r#5 and &#64;x stay; Fixes #\u200b7."
     )
     assert unlinked("#\u200b12 twice") == "#\u200b12 twice"
+
+
+def test_a_small_number_after_a_hash_sign_is_a_count_unless_the_task_is_about_it():
+    """Valkey 5806: "Node #1 (1d1c70ab, primary)" from the job's log, in 16 commit messages and 35 comments."""
+    text = "Node #1 lost its epoch to replica #5, as #4092 and #12 show; see o/r#3 and &#39;."
+
+    assert counts_unlinked(text, frozenset({12})) == (
+        "Node #\u200b1 lost its epoch to replica #\u200b5, as #4092 and #12 show; see o/r#3 and &#39;."
+    )
+    assert counts_unlinked(text) == text.replace("#1 ", "#\u200b1 ").replace("#5,", "#\u200b5,").replace("#12", "#\u200b12")
+    # Three digits and more may be an issue the agent means, and are left as they are.
+    assert counts_unlinked("See #100 and #99.") == "See #100 and #\u200b99."
+    # A format's flag and a colour are not counts, and a count unlinked once stays as it is.
+    assert counts_unlinked("printf(\"%#04x\") in #1a2b3c") == "printf(\"%#04x\") in #1a2b3c"
+    assert counts_unlinked(counts_unlinked("node #1")) == "node #\u200b1"

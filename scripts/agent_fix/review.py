@@ -191,7 +191,7 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
     )
     answered = {
         int(number)
-        for comment in comments if is_bot_author(str(getattr(getattr(comment, "user", None), "login", "") or ""))
+        for comment in comments if is_bot_author(_login(comment))
         for match in _ANSWERED_RE.finditer(str(getattr(comment, "body", "") or ""))
         for number in match.group("reviews").split(",")
     }
@@ -221,8 +221,9 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
     return tuple(summaries)
 
 
-def _login(review: Any) -> str:
-    return str(getattr(getattr(review, "user", None), "login", "") or "")
+def _login(written: Any) -> str:
+    """Who wrote a review or a comment."""
+    return str(getattr(getattr(written, "user", None), "login", "") or "")
 
 
 def _pushed_since(commits: list[Any], reviewed: str) -> tuple[str, ...]:
