@@ -95,84 +95,83 @@ def process_failures(
     summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 0}
     # What a new issue's notes are worked out from, fetched when the first
     # new issue is about to be opened: most runs only update issues.
-    scratch = tempfile.TemporaryDirectory()
-    known = _Known(gh, repo_full_name, branch, tested_sha, Path(scratch.name) / "repo")
+    with tempfile.TemporaryDirectory() as scratch:
+        known = _Known(gh, repo_full_name, branch, tested_sha, Path(scratch) / "repo")
 
-    def upsert_test(failure: UniqueFailure) -> tuple[str, str]:
-        # The render and body_transform hooks are coupled (they share the set
-        # of newly failing environments), so they come from one renderer.
-        renderer = issue_renderer.renderer_for(failure)
+        def upsert_test(failure: UniqueFailure) -> tuple[str, str]:
+            # The render and body_transform hooks are coupled (they share the set
+            # of newly failing environments), so they come from one renderer.
+            renderer = issue_renderer.renderer_for(failure)
 
-        def render(marker: str, occurrences: int) -> IssueContent:
-            # The publisher renders a first occurrence only to open an issue.
-            if occurrences == 1:
-                _add_notes(renderer, failure, known)
-            return renderer.render(marker, occurrences)
+            def render(marker: str, occurrences: int) -> IssueContent:
+                # The publisher renders a first occurrence only to open an issue.
+                if occurrences == 1:
+                    _add_notes(renderer, failure, known)
+                return renderer.render(marker, occurrences)
 
-        action, url = publisher.upsert(
-            repo_full_name,
-            fingerprint=issue_renderer.fingerprint_for(failure),
-            render=render,
-            idempotency_key=idempotency_key,
-            body_transform=renderer.merge_environments,
-            # The title is unchanged by the switch to hashed fingerprints, so
-            # an exact title match adopts issues from the old raw-fingerprint
-            # scheme and re-stamps them instead of creating duplicates.
-            title_fallback=issue_renderer.title_for(failure),
-        )
-        if action == "created":
-            # A later failure of this run may be the same fault as this one.
-            known.opened(int(url.rstrip("/").rsplit("/", 1)[-1]), failure)
-        return action, url
-
-    def upsert_job(failure: JobFailure) -> tuple[str, str]:
-        # No title fallback: job issues have no legacy scheme to adopt, and a
-        # title match would adopt any user's issue that copies the title.
-        return publisher.upsert(
-            repo_full_name,
-            fingerprint=issue_renderer.job_fingerprint_for(failure),
-            render=partial(issue_renderer.render_job_issue, failure),
-            idempotency_key=idempotency_key,
-        )
-
-    work: list[tuple[str, Callable[[], tuple[str, str]]]] = [
-        *((failure.display_name, partial(upsert_test, failure)) for failure in failures),
-        *((f"job {failure.job}", partial(upsert_job, failure)) for failure in job_failures or ()),
-    ]
-    for display_name, upsert in work:
-        # Isolate each failure: a raised exception (e.g. a GitHub API error that
-        # outlasts retries, or an unexpected upsert action) must not abort the
-        # loop and silently drop every remaining failure. Log it, count it, and
-        # move on so the rest of the batch is still processed.
-        try:
-            action, url = upsert()
-            if action == "created":
-                logger.info("Created issue for %s: %s", display_name, url)
-                summary["created"] += 1
-            elif action == "updated":
-                logger.info("Updated issue for %s: %s", display_name, url)
-                summary["updated"] += 1
-                if run_id is not None:
-                    note_recurrence(gh, repo_full_name, int(url.rstrip("/").rsplit("/", 1)[-1]), run_id, bot_login)
-            elif action == "skipped-duplicate":
-                logger.info("Skipped duplicate for %s: %s", display_name, url)
-                summary["skipped"] += 1
-            elif action == "skipped-recently-closed":
-                logger.info(
-                    "Skipped %s (issue recently closed): %s",
-                    display_name, url,
-                )
-                summary["skipped_closed"] += 1
-            else:
-                raise RuntimeError(f"Unexpected upsert action: {action}")
-        except Exception:
-            logger.warning(
-                "Failed to process failure %s; skipping it",
-                display_name, exc_info=True,
+            action, url = publisher.upsert(
+                repo_full_name,
+                fingerprint=issue_renderer.fingerprint_for(failure),
+                render=render,
+                idempotency_key=idempotency_key,
+                body_transform=renderer.merge_environments,
+                # The title is unchanged by the switch to hashed fingerprints, so
+                # an exact title match adopts issues from the old raw-fingerprint
+                # scheme and re-stamps them instead of creating duplicates.
+                title_fallback=issue_renderer.title_for(failure),
             )
-            summary["errors"] += 1
-            continue
-    scratch.cleanup()
+            if action == "created":
+                # A later failure of this run may be the same fault as this one.
+                known.opened(int(url.rstrip("/").rsplit("/", 1)[-1]), failure)
+            return action, url
+
+        def upsert_job(failure: JobFailure) -> tuple[str, str]:
+            # No title fallback: job issues have no legacy scheme to adopt, and a
+            # title match would adopt any user's issue that copies the title.
+            return publisher.upsert(
+                repo_full_name,
+                fingerprint=issue_renderer.job_fingerprint_for(failure),
+                render=partial(issue_renderer.render_job_issue, failure),
+                idempotency_key=idempotency_key,
+            )
+
+        work: list[tuple[str, Callable[[], tuple[str, str]]]] = [
+            *((failure.display_name, partial(upsert_test, failure)) for failure in failures),
+            *((f"job {failure.job}", partial(upsert_job, failure)) for failure in job_failures or ()),
+        ]
+        for display_name, upsert in work:
+            # Isolate each failure: a raised exception (e.g. a GitHub API error that
+            # outlasts retries, or an unexpected upsert action) must not abort the
+            # loop and silently drop every remaining failure. Log it, count it, and
+            # move on so the rest of the batch is still processed.
+            try:
+                action, url = upsert()
+                if action == "created":
+                    logger.info("Created issue for %s: %s", display_name, url)
+                    summary["created"] += 1
+                elif action == "updated":
+                    logger.info("Updated issue for %s: %s", display_name, url)
+                    summary["updated"] += 1
+                    if run_id is not None:
+                        note_recurrence(gh, repo_full_name, int(url.rstrip("/").rsplit("/", 1)[-1]), run_id, bot_login)
+                elif action == "skipped-duplicate":
+                    logger.info("Skipped duplicate for %s: %s", display_name, url)
+                    summary["skipped"] += 1
+                elif action == "skipped-recently-closed":
+                    logger.info(
+                        "Skipped %s (issue recently closed): %s",
+                        display_name, url,
+                    )
+                    summary["skipped_closed"] += 1
+                else:
+                    raise RuntimeError(f"Unexpected upsert action: {action}")
+            except Exception:
+                logger.warning(
+                    "Failed to process failure %s; skipping it",
+                    display_name, exc_info=True,
+                )
+                summary["errors"] += 1
+                continue
 
     logger.info(
         "Done. Created %d, updated %d, skipped %d, skipped-closed %d, errored %d issue(s).",
