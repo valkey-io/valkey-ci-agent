@@ -203,9 +203,10 @@ def _outcomes(collection: Collection) -> list[str]:
     """How the pull requests the bot opened ended: a table for each workflow, a row for each week they were opened in.
 
     One merged as submitted had no commit, review comment or request for
-    changes from a committer. Only those opened in the collection's window
-    are counted: of the older ones the collection holds only those that
-    changed since, so their weeks would come up short.
+    changes from a committer; where not all of what committers did could be
+    read, that is not known, and it is counted apart. Only those opened in
+    the collection's window are counted: of the older ones the collection
+    holds only those that changed since, so their weeks would come up short.
     """
     lines: list[str] = []
     for workflow in WORKFLOWS:
@@ -227,20 +228,23 @@ def _outcomes(collection: Collection) -> list[str]:
                     feedback.kind in ("commit", "review comment") or feedback.state == "CHANGES_REQUESTED"
                     for feedback in item.feedback
                 )
-                ended = "merged after changes" if changed else "merged as submitted"
+                ended = (
+                    "merged after changes" if changed else "merged, not all read" if item.unread
+                    else "merged as submitted"
+                )
             for counts in (weeks.setdefault(monday, Counter()), total):
                 counts["opened"] += 1
                 counts[ended] += 1
                 counts["review comments"] += sum(feedback.kind == "review comment" for feedback in item.feedback)
         lines += [
             "", f"### {workflow[0].upper()}{workflow[1:]}", "",
-            "| Week of | Opened | Merged as submitted | Merged after changes | Closed unmerged | Still open | "
-            "Review comments |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| Week of | Opened | Merged as submitted | Merged after changes | Merged, not all read | Closed unmerged | "
+            "Still open | Review comments |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         lines += [
             f"| {week} | {counts['opened']} | {counts['merged as submitted']} | {counts['merged after changes']} | "
-            f"{counts['closed']} | {counts['open']} | {counts['review comments']} |"
+            f"{counts['merged, not all read']} | {counts['closed']} | {counts['open']} | {counts['review comments']} |"
             for week, counts in [*sorted(weeks.items(), reverse=True), ("Total", total)]
         ]
     if not lines:
@@ -249,7 +253,8 @@ def _outcomes(collection: Collection) -> list[str]:
         "", "## How the bot's pull requests ended", "",
         f"The pull requests the bot opened since {collection.since} and the review comments committers left on them, "
         "by the week each was opened in, a week named by its Monday: merged as submitted means merged with no commit, "
-        "review comment or request for changes from a committer, and a pull request still open may yet merge.",
+        "review comment or request for changes from a committer, merged, not all read means one of those may be in "
+        "what could not be read (under Not read), and a pull request still open may yet merge.",
     ] + lines
 
 
