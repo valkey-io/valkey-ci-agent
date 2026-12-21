@@ -93,6 +93,8 @@ def render_revision(result: FixResult, count: int) -> str:
     if result.kind is ResultKind.PUSHED:
         answered = " Each thread has its answer." if count else ""
         body = [f"Pushed {result.commit_sha} to this branch for {comments}.{answered}", ""]
+        if result.described:
+            body += [result.described, ""]
         checks = check_items(candidate.verification) if candidate is not None else []
         if checks:
             body += ["**What the bot checked**", "", *checks, ""]
@@ -101,6 +103,16 @@ def render_revision(result: FixResult, count: int) -> str:
     if result.kind is ResultKind.FAILED:
         # Why stays in the bot's own workflow run, like every failed attempt's.
         return f"The attempt to address {comments} stopped with an error."
+    if candidate is not None and candidate.withdrawn:
+        # The agent gave the pull request up. Closing it is a maintainer's to do: the bot says what it would do.
+        return "\n".join([
+            f"No change was made for {comments}: the bot now recommends closing this pull request without merging "
+            f"it. {sentence(result.summary)}",
+            "",
+            f"**Instead:** {sentence(candidate.instead)}",
+            "",
+            _footer("The bot does not close a pull request: a maintainer decides."),
+        ])
     return f"No change was made for {comments}. {sentence(result.summary)}"
 
 
@@ -277,6 +289,17 @@ def _context(result: FixResult, *, include_reasoning: bool = True) -> list[str]:
             lines += [f"- and {hidden} more"]
         lines += [""]
     return lines
+
+
+# The heading a description's opening ends at: below it is what the bot generated for a reviewer.
+DETAILS = "## AI generated details"
+
+
+def opening(candidate: FixCandidate) -> list[str]:
+    """The summary's paragraphs, a description's first lines: the description is the squash commit's message."""
+    if not candidate.summary:
+        return []
+    return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
 
 
 def candidate_context(

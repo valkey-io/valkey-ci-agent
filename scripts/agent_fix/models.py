@@ -189,6 +189,9 @@ class OpenFix:
     title: str
     # Its diff to the files the failure names, or its whole diff, shortened.
     diff: str = ""
+    # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
+    # There ``title`` and ``diff`` are a committer's or the bot's own, and "" for anyone else's pull request.
+    where: str = ""
 
 
 @dataclass(frozen=True)
@@ -243,17 +246,15 @@ class UpstreamRun:
     tests: tuple[FailedTest, ...]
     # What code established there, for the pull request.
     verification: str
-    # The change on the default branch: the release branch's own patch when
-    # it applies there and passes, else the agent's adaptation of it.
+    # The change on the default branch, and what the agent wrote of it there:
+    # its commit subject, the pull request's opening, its diagnosis and notes.
     patch: str = ""
     changed_paths: tuple[str, ...] = ()
-    # Set for an adaptation: its commit subject, and why it is the change.
     title: str = ""
+    summary: str = ""
+    root_cause: str = ""
     reasoning: str = ""
-
-    @property
-    def adapted(self) -> bool:
-        return bool(self.title or self.reasoning)
+    validation: str = ""
 
 
 # One revision answers at most this many review threads; the rest wait for the next.
@@ -277,8 +278,10 @@ class ReviewThread:
     """An unresolved review thread on the bot's own pull request, as the agent is shown it."""
 
     node_id: str
-    # The thread's first comment, which a reply answers; 0 for what a
-    # maintainer added to the command that asked for the revision.
+    # The thread's first comment, which a reply answers; 0 for a request
+    # with no place in the diff, which the pull request's own comment
+    # answers: a review's summary, or what a maintainer added to the command
+    # that asked for the revision.
     comment_id: int
     path: str
     # 0 when the line it was left on has since changed.
@@ -288,6 +291,10 @@ class ReviewThread:
     comments: tuple[ThreadComment, ...]
     # When that comment was made (ISO 8601): attempts are counted from it.
     asked_at: str = ""
+    # For a request left on a commit that is no longer the pull request's
+    # head: the commits pushed since, oldest first, each as its short SHA and
+    # subject. The head may already do what it asks.
+    pushed_since: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -323,7 +330,9 @@ class FixTask:
     # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
-    # test or close its detector issue: one may already fix the failure.
+    # test or close its detector issue: one may already fix the failure. For a
+    # labelled issue, the ones into its branch that change the code the issue
+    # names and, once its change is made, the ones that change the same code.
     open_fixes: tuple[OpenFix, ...] = ()
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.
@@ -349,6 +358,11 @@ class FixCandidate:
     validation: str = ""
     # The agent's commit subject for a patch: what the change does.
     title: str = ""
+    # For a revision's patch: the paragraphs that open the pull request's
+    # description, written again for the change as the patch leaves it; ""
+    # while the ones it has still hold. ``title`` is then what the whole
+    # pull request does, and its title too.
+    opening: str = ""
     # The merged upstream commit a patch adapts to this branch, checked by
     # code; set only where an upstream change comes first (FixContext.upstream_first).
     adapts: str = ""
@@ -383,6 +397,20 @@ class FixCandidate:
     upstream_refusal: str = ""
     # For a revision: the agent's answer to each review thread it was shown.
     replies: tuple[ThreadReply, ...] = ()
+    # For a revision the agent gave up (its ``withdraw``): the review showed
+    # that the pull request is not needed, or that its approach is wrong. A
+    # refusal, with what should happen in the pull request's place, which its
+    # report names. The bot closes nothing: a maintainer decides.
+    withdrawn: bool = False
+    instead: str = ""
+    # On the default branch, for a release branch's failure: what in this
+    # branch's code shows it does not have the fault. Only this sends the
+    # release branch's fix alone (``engine.prepare_upstream``).
+    unaffected: str = ""
+    # A refusal that follows a review rejecting the diagnosis: the agent
+    # looked again and made no fix. That is not a finding that the branch
+    # needs none.
+    undiagnosed: bool = False
     # For a labelled issue. Whether it asks for new behaviour, not a bug fix,
     # and the acceptance criteria the agent read from it; on a refusal, the
     # questions it could not answer without guessing.
@@ -421,8 +449,11 @@ class FixContext:
     # Open pull requests into the default branch that may fix the failure
     # (``FixTask.open_fixes``), with their diffs.
     open_fixes: str = ""
+    # For a labelled issue: the open pull requests, anyone's, that change the
+    # code the issue names (``FixTask.open_fixes``), with their diffs.
+    open_changes: str = ""
     # On the default branch: the fix made for the release branch that
-    # failed, to make the same fix here (``engine.prepare_upstream``).
+    # failed, as evidence for the fix here (``engine.prepare_upstream``).
     release_fix: str = ""
     # For a revision: the pull request's whole change, which the working
     # commit already holds, and the review threads to address, as JSON
@@ -470,6 +501,9 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
+    # For a pushed revision: what became of the pull request's title and
+    # description, as a sentence of its report; "" when neither had to change.
+    described: str = ""
 
 
 @dataclass(frozen=True)

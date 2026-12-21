@@ -20,12 +20,12 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from github.GithubException import GithubException
 
 from scripts.agent_fix import upstream
-from scripts.agent_fix.comment import candidate_context, candidate_criteria, prose
+from scripts.agent_fix.comment import DETAILS, candidate_context, candidate_criteria, opening, prose
 from scripts.agent_fix.issue_state import (
     LINKED_PR,
     linked_rejection,
@@ -40,6 +40,7 @@ from scripts.agent_fix.models import (
     FixResult,
     FixTask,
     IssueRequest,
+    OpenFix,
     ResultKind,
     TargetKind,
 )
@@ -64,7 +65,7 @@ from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.backport.sweep_prs import delete_stale_backport_branch, find_existing_pr
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import SIGN_BEFORE_MERGE
+from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
 
 logger = logging.getLogger(__name__)
 
@@ -87,13 +88,21 @@ def leaked_secret(candidate: FixCandidate) -> str:
 
     The lines a patch adds, and every text an agent wrote, the reviewer's
     in the checks too; a patch's context lines are the repository's own.
+    The fix made for the default branch, which a pull request into it
+    publishes in place of the release branch's, and why none could be, too.
     """
+    run = candidate.upstream
+    upstream = (
+        (run.title, run.summary, run.root_cause, run.reasoning, run.validation, run.verification) if run else ()
+    )
     added = "\n".join(
-        line for patch in (candidate.patch, candidate.test_patch) for line in patch.splitlines() if line.startswith("+")
+        line for patch in (candidate.patch, candidate.test_patch, run.patch if run else "")
+        for line in patch.splitlines() if line.startswith("+")
     )
     text = "\n".join((
-        added, candidate.summary, candidate.title, candidate.root_cause, candidate.reasoning,
-        candidate.validation, candidate.verification, *candidate.criteria, *candidate.questions,
+        added, candidate.summary, candidate.title, candidate.opening, candidate.root_cause, candidate.reasoning,
+        candidate.validation, candidate.verification, candidate.instead, *candidate.criteria, *candidate.questions,
+        candidate.upstream_refusal, *upstream,
     ))
     return secret_in(text)
 
@@ -267,7 +276,121 @@ def _publish_update(
         task=task,
         candidate=candidate,
         commit_sha=commit_sha,
+        described=_describe_again(gh, task, candidate),
     )
+
+
+# Who edited a pull request's description, and who renamed it: GitHub keeps both.
+_WRITERS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      lastEditedAt
+      userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editor { __typename login } } }
+      timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: 100) {
+        pageInfo { hasNextPage }
+        nodes { ... on RenamedTitleEvent { actor { __typename login } } }
+      }
+    }
+  }
+}
+"""
+# Where a description's opening ends: at the line that closes its issue, or at the details.
+_OPENING_END_RE = re.compile(rf"^(?:Fixes #\d+|{re.escape(DETAILS)})$", re.MULTILINE)
+_PARTS = {"title": "title", "body": "description"}
+
+
+def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate) -> str:
+    """Bring the pull request's title and its description's opening up to date with the revision just pushed to
+    it, and say in a sentence for the report what became of them; "" when neither had to change, as for a push
+    that is no revision.
+
+    Both are the squash commit's message, and were written for the change
+    before the revision: valkey's pull request 6064 still said its wait has
+    no deadline once a revision had given it one. The title is the
+    revision's, and the opening is replaced when the session wrote it again
+    (``agent.write_revision``). What someone else edited is theirs, and
+    stays. GitHub records who edited the description and who renamed the
+    pull request: where that is not the bot alone, or cannot be read,
+    nothing is changed and the report says the text may be out of date.
+    """
+    revision, number = task.revision, task.failure.pr_number
+    # With no title from the session the candidate's is the pull request's own, however a person wrote it.
+    retitled = revision is not None and candidate.title != revision.title
+    # Until the pull request is read, what the session wrote again is taken to be out of date there.
+    wanted = {part: "" for part, again in (("title", retitled), ("body", bool(candidate.opening))) if again}
+    if revision is None or not wanted:
+        return ""
+    written: dict[str, str] = {}
+    try:
+        repo = gh.get_repo(task.failure.repo_full_name)
+        pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get PR #{number}")
+        title = fit_subject(prose(candidate.title, 120))
+        if retitled and title != str(pull.title or ""):
+            wanted["title"] = title
+        else:
+            wanted.pop("title", None)
+        if candidate.opening:
+            wanted["body"] = _opened_again(str(pull.body or ""), candidate)
+        if not wanted:
+            return ""
+        own = dict(zip(_PARTS, _own_words(repo, number)))
+        mine = {part: text for part, text in wanted.items() if own[part]}
+        if mine:
+            retry_github_call(lambda: pull.edit(**mine), retries=2, description=f"describe PR #{number} again")
+            written = mine
+    except Exception as exc:  # noqa: BLE001 - the revision is pushed either way
+        logger.warning("Could not bring the description of PR #%s up to date: %s", number, exc)
+    said = []
+    if written:
+        said.append(f"Rewrote the pull request's {_listed(written)} for the change as it now is.")
+    left = [part for part in wanted if part not in written]
+    if left:
+        said.append(
+            f"Did not rewrite the pull request's {_listed(left)}, which may be out of date now: the bot rewrites "
+            "only what it can tell nobody else has edited."
+        )
+    return " ".join(said)
+
+
+def _listed(parts: Iterable[str]) -> str:
+    return " and ".join(_PARTS[part] for part in _PARTS if part in parts)
+
+
+def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
+    """Whether the bot alone wrote the pull request's title, and its description.
+
+    Nobody else renamed it, and the description was never edited, or by the
+    bot alone. More of either than one page of them is not read as the bot's.
+    """
+    owner, name = str(repo.full_name).split("/", 1)
+    _headers, answer = retry_github_call(
+        lambda: repo.requester.graphql_query(_WRITERS_QUERY, {"owner": owner, "name": name, "number": number}),
+        retries=2,
+        description=f"read who edited PR #{number}",
+    )
+    # Read as it is: an answer without them must not pass for a pull request nobody edited.
+    pull = answer["data"]["repository"]["pullRequest"]
+
+    def own(found: dict[str, Any], who: str) -> bool:
+        return not found["pageInfo"]["hasNextPage"] and all(
+            node[who] is not None and node[who]["__typename"] == "Bot" and node[who]["login"] == APP_LOGIN
+            for node in found["nodes"]
+        )
+
+    return own(pull["timelineItems"], "actor"), pull["lastEditedAt"] is None or own(pull["userContentEdits"], "editor")
+
+
+def _opened_again(body: str, candidate: FixCandidate) -> str:
+    """``body``, a description the bot wrote, with ``candidate.opening`` in place of the paragraphs it opens with.
+
+    One from before descriptions had an opening is all details, and goes under their heading.
+    """
+    paragraphs = opening(replace(candidate, summary=candidate.opening))
+    end = _OPENING_END_RE.search(body)
+    if end is None:
+        return "\n".join([*paragraphs, DETAILS, "", body])
+    return "\n".join([*paragraphs, body[end.start():]])
 
 
 def _suggest_backport(gh: Any, task: FixTask, candidate: FixCandidate) -> FixResult:
@@ -478,6 +601,9 @@ def _publish_draft(
         return _failed(task, candidate, str(exc))
     if rejection:
         return _refused(task, None if task.request is not None else candidate, rejection)
+    if task.request is not None:
+        # Named in the pull request's description (``_change_body``). None of them keeps it from being opened.
+        task = replace(task, open_fixes=upstream.find_overlapping_changes(gh, task, candidate.patch))
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)
@@ -816,22 +942,29 @@ def _assisted(candidate: FixCandidate | None) -> list[str]:
     return ["", assisted_by()]
 
 
-def _opening(candidate: FixCandidate) -> list[str]:
-    """The summary's paragraphs, a description's first lines: the description is the squash commit's message."""
-    if not candidate.summary:
-        return []
-    return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
+def _change_body(
+    request: IssueRequest, candidate: FixCandidate | None, overlapping: tuple[OpenFix, ...] = (),
+) -> str:
+    """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against.
 
-
-def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
-    """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against."""
+    First of that, the open pull requests that change the same code as
+    ``candidate`` (``overlapping``, from :func:`upstream.find_overlapping_changes`):
+    a reviewer decides between two changes to one function only when told of both.
+    """
     lines = []
     if candidate is not None:
-        lines += _opening(candidate)
-    lines += [f"Fixes #{request.number}", "", "## AI generated details", ""]
+        lines += opening(candidate)
+    lines += [f"Fixes #{request.number}", "", DETAILS, ""]
     if candidate is None:
         lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
     else:
+        if overlapping:
+            # By number and place: a pull request's title is anyone's text.
+            named = ", ".join(f"#{fix.number} ({prose(fix.where, 300)})" for fix in overlapping)
+            lines += [
+                f"**Open pull requests that change the same code:** {named}. This change was checked without them.",
+                "",
+            ]
         lines += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True)
     # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
     labelled = (
@@ -852,15 +985,15 @@ def _change_body(request: IssueRequest, candidate: FixCandidate | None) -> str:
 
 def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
     if task.request is not None:
-        return _change_body(task.request, candidate)
+        return _change_body(task.request, candidate, task.open_fixes)
     failure = task.failure
     # A patch's own two paragraphs first (agent._OPENING). An upstream commit has its own message.
-    opening = _opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []
-    lines = [*opening]
+    opens = opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []
+    lines = [*opens]
     if failure.issue_number:
         lines += [f"Fixes #{failure.issue_number}", ""]
-    if opening:
-        lines += ["## AI generated details", ""]
+    if opens:
+        lines += [DETAILS, ""]
     description = prose(failure.description, 2_000) if failure.description else (
         f"`{failure.job_name}` failed in a {_source_label(failure)} run."
     )

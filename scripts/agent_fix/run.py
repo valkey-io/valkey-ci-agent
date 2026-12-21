@@ -27,7 +27,7 @@ A backport sweep's fix of the bot's own, for a test the default branch has
 too, is made for the default branch before it is published:
 ``plan-upstream`` (:func:`plan_upstream`) resolves the default branch's own
 job of the same name, and a second ``fix`` job, that one (or the bot's
-runner, when it cannot host a fix), makes the same fix there
+runner, when it cannot host a fix), writes the fix there
 (:func:`scripts.agent_fix.engine.prepare_upstream`). Its outcome is the one
 published.
 

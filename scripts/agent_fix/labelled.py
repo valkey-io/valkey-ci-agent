@@ -62,6 +62,7 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, ORG, push_repo
 from scripts.agent_fix.publish import reconcile_draft_pr
+from scripts.agent_fix.upstream import find_named_changes
 from scripts.agent_fix.verification import shows_crash
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
@@ -179,12 +180,13 @@ def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
     """
     return replace(
         candidate,
-        title=unlinked(candidate.title), summary=unlinked(candidate.summary),
+        title=unlinked(candidate.title), summary=unlinked(candidate.summary), opening=unlinked(candidate.opening),
         root_cause=unlinked(candidate.root_cause), reasoning=unlinked(candidate.reasoning),
         validation=unlinked(candidate.validation), verification=unlinked(candidate.verification),
         criteria=tuple(unlinked(item) for item in candidate.criteria),
         questions=tuple(unlinked(item) for item in candidate.questions),
         replies=tuple(replace(reply, reply=unlinked(reply.reply)) for reply in candidate.replies),
+        instead=unlinked(candidate.instead),
     )
 
 
@@ -292,7 +294,12 @@ def plan_request(
     if rejection:
         _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
         return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
-    return plan
+    # Somebody's open pull request may change the code the issue is about without saying it fixes the issue.
+    # The session is shown those: the job it runs in holds no token to look with. Anyone can open one, so only
+    # a committer's or the bot's own is shown with what its author wrote.
+    is_committer = committer_check(repo)
+    shown = find_named_changes(gh, plan.task, lambda login: login == bot_login or is_committer(login))
+    return replace(plan, task=replace(plan.task, open_fixes=shown))
 
 
 def give_up(issue: Any, applied: Labelling, attempts: int) -> None:

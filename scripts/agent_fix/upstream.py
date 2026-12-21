@@ -3,7 +3,7 @@
 A backport sweep's failure that no upstream change fixes, in a test the
 default branch shares, is fixed there: after the release branch's fix, a
 second fix job, the default branch's own CI job (or the bot's runner, when
-it cannot host a fix), makes the same fix for it
+it cannot host a fix), writes the fix for it
 (``engine.prepare_upstream``), and :func:`publish` opens it as a pull request
 into the default branch. The sweep PR is told to backport it
 once it merges. There is one such pull request a failing test, whichever
@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import replace
 from itertools import islice
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from github.GithubException import GithubException
 
-from scripts.agent_fix.comment import candidate_context, check_items, prose
+from scripts.agent_fix.comment import DETAILS, candidate_context, opening, prose
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
     FailedTest,
@@ -59,6 +60,19 @@ def branch_for(tests: tuple[FailedTest, ...]) -> str:
     """The one branch for a fix of ``tests``' first test, whichever release branch failed it."""
     test = tests[0]
     return BRANCH_PREFIX + hashlib.sha256(f"{test.file}\0{test.name}".encode()).hexdigest()[:16]
+
+
+def fixed_tests(branch: str, tests: Iterable[FailedTest]) -> tuple[FailedTest, ...]:
+    """The one of ``tests`` that ``branch`` is the fix branch of (:func:`branch_for`), or none.
+
+    The name is a digest of the test, so it does not say which: it can only
+    be matched against the tests a checkout has. That names the test a pull
+    request was made for from nothing a person can edit.
+    """
+    if not branch.startswith((BRANCH_PREFIX, _EARLIER_BRANCH_PREFIX)):
+        return ()
+    named = BRANCH_PREFIX + branch.rsplit("/", 1)[-1]
+    return next(((test,) for test in tests if branch_for((test,)) == named), ())
 
 
 def _author_query(bot_login: str) -> str:
@@ -147,6 +161,174 @@ def find_open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tu
     except Exception as exc:  # noqa: BLE001 - without them the agent simply is not shown any
         logger.warning("Could not list the open pull requests into %s: %s", branch, exc)
         return ()
+
+
+# --- the open pull requests that change what a labelled issue's change does ---
+
+
+_OPEN_PULLS_QUERY = """
+query($owner: String!, $name: String!, $branch: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, baseRefName: $branch, first: 100, after: $after,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title headRefName author { __typename login } files(first: 100) { nodes { path } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+# Of the pull requests that share a file, how many have their diffs read; and how many places of one are named.
+_MAX_SHARING_A_FILE = 20
+_MAX_PLACES = 3
+# What git writes after a hunk's line numbers: the line it found above the hunk, a function's first in C.
+_HUNK_RE = re.compile(r"@@ [^@]* @@ ?(.*)")
+_FUNCTION_RE = re.compile(r"([A-Za-z_]\w*)\s*\(")
+
+
+def changed_places(patch: str) -> set[tuple[str, str]]:
+    """Where ``patch`` changes product source: each file, with the function git names above a hunk of it.
+
+    The function is "" where git names nothing above a hunk, as in a file of
+    data: the place is then the file's own lines. Test files are left out:
+    two changes that each add a test to one file do not change the same
+    behaviour.
+    """
+    # Imported here: the engine imports this module, for the test a fix branch was made for.
+    from scripts.agent_fix.engine import _hunk_lines, is_test_path
+
+    places = set()
+    for path, line in _hunk_lines(patch):
+        heading = _HUNK_RE.match(line)
+        if heading is not None and not is_test_path(path):
+            function = _FUNCTION_RE.search(heading.group(1))
+            places.add((path, function.group(1) if function else heading.group(1).strip()))
+    return places
+
+
+def find_overlapping_changes(gh: Any, task: FixTask, patch: str) -> tuple[OpenFix, ...]:
+    """Open pull requests into ``task``'s branch, anyone's, that change code ``patch`` changes too.
+
+    The same function of the same file, or the same file where git names no
+    function. A file in common is not the same code. The pull request opened
+    for ``patch`` names them (``publish._change_body``), and none of them
+    keeps it from being opened: which of two changes to one function is
+    right is a reviewer's to say. Each is its number and the place, in the
+    words of ``patch``'s own hunks: no title or diff of theirs is kept.
+    """
+    places = changed_places(patch)
+    files = {path for path, _function in places}
+    return _open_changes(gh, task, files.__contains__, lambda path, function: (path, function) in places)
+
+
+def find_named_changes(gh: Any, task: FixTask, vouched: Callable[[str], bool]) -> tuple[OpenFix, ...]:
+    """Open pull requests into ``task``'s branch, anyone's, that change code its labelled issue names.
+
+    For the session that makes the change, before there is a change to
+    compare with: a file the issue or a committer's comment on it names, in a
+    function it names too, or in that file's own lines where git names no
+    function. A file the issue names is not enough by itself, or an issue
+    about a large file would be shown every pull request to it.
+
+    Anyone can open a pull request that changes what an issue names, so only
+    one whose author ``vouched`` accepts (a committer, the bot) keeps its
+    title and diff. Anyone else's is its number and the place, which is in
+    words the issue already has: nothing its author wrote reaches the session.
+    """
+    request = task.request
+    if request is None:
+        raise ValueError("only a labelled issue names the code it is about")
+    text = "\n".join((request.title, request.body, *request.comments))
+
+    def named(_path: str, function: str) -> bool:
+        return not function or re.search(rf"\b{re.escape(function)}\b", text) is not None
+
+    return _open_changes(gh, task, lambda path: path in text, named, vouched)
+
+
+def _open_changes(
+    gh: Any,
+    task: FixTask,
+    in_file: Callable[[str], bool],
+    in_place: Callable[[str, str], bool],
+    vouched: Callable[[str], bool] | None = None,
+) -> tuple[OpenFix, ...]:
+    """The open pull requests into ``task``'s branch that change a place ``in_place`` accepts.
+
+    Only one that changes a file ``in_file`` accepts has its diff read. The
+    most recently updated come first, each with the places named
+    (``OpenFix.where``), and with its title and its diff to those files when
+    ``vouched`` accepts its author's login. When they cannot be read, none
+    are found: the change is made and opened all the same.
+    """
+    repo_full_name, branch = task.failure.repo_full_name, task.failure.base_branch
+    try:
+        repo = gh.get_repo(repo_full_name)
+        owner, name = repo_full_name.split("/", 1)
+        sharing: list[dict[str, Any]] = []
+        after = None
+        for _page in range(_MAX_SEARCH_PAGES):
+            _headers, answer = retry_github_call(
+                lambda: repo.requester.graphql_query(
+                    _OPEN_PULLS_QUERY, {"owner": owner, "name": name, "branch": branch, "after": after},
+                ),
+                retries=2, description=f"list the open PRs into {branch}",
+            )
+            # Read as it is: an answer without them must not pass for there being none.
+            found = answer["data"]["repository"]["pullRequests"]
+            sharing += [
+                pull for pull in found["nodes"]
+                # Not the change's own pull request, when the change is made again for it.
+                if pull["headRefName"] != task.target.branch
+                # GitHub gives no files for a pull request whose diff it cannot compute.
+                and any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
+            ]
+            if len(sharing) >= _MAX_SHARING_A_FILE or not found["pageInfo"]["hasNextPage"]:
+                break
+            after = found["pageInfo"]["endCursor"]
+        changes: list[OpenFix] = []
+        for pull in sharing[:_MAX_SHARING_A_FILE]:
+            number = int(pull["number"])
+            files = retry_github_call(
+                lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
+            )
+            diffs = {file.filename: _file_diff(file) for file in files if in_file(file.filename)}
+            places = sorted(
+                place for diff in diffs.values() for place in changed_places(diff) if in_place(*place)
+            )
+            if not places:
+                continue
+            where = ", ".join(
+                f"`{function}` in `{path}`" if function else f"`{path}`" for path, function in places[:_MAX_PLACES]
+            )
+            title = diff = ""
+            if vouched is not None and vouched(_author(pull)):
+                title = str(pull["title"])
+                diff = "".join(diffs[path] for path in dict.fromkeys(path for path, _function in places))
+            changes.append(OpenFix(number=number, title=title, diff=diff[:_MAX_DIFF_CHARS], where=where))
+            if len(changes) == _MAX_OPEN_FIXES:
+                break
+        return tuple(changes)
+    except Exception as exc:  # noqa: BLE001 - without them the change is made and opened all the same
+        logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
+        return ()
+
+
+def _author(pull: dict[str, Any]) -> str:
+    """Who opened ``pull``, as the REST API names them; "" for an account that is gone.
+
+    GraphQL names an App by its slug, which a person may have as a login too:
+    only an author it says is a bot is ``slug[bot]``.
+    """
+    author = pull.get("author") or {}
+    login = str(author.get("login") or "")
+    return f"{login}[bot]" if login and author.get("__typename") == "Bot" else login
+
+
+def _file_diff(file: Any) -> str:
+    """One file of a pull request as a diff of its own, from the hunks the API gives for it."""
+    path = str(file.filename)
+    hunks = str(file.patch or "").rstrip("\n")
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}\n"
 
 
 # --- publication --------------------------------------------------------------
@@ -258,15 +440,14 @@ def _open_detector_issues(repo: Any) -> list[tuple[Any, Any]]:
 
 
 def on_upstream(candidate: FixCandidate) -> FixCandidate:
-    """``candidate`` as it is on the default branch: its patch there, and what was checked there."""
+    """``candidate`` as it is on the default branch: the fix the agent wrote there, and what it said of it."""
     run = candidate.upstream
     if run is None:
         raise ValueError("the fix was not made for the default branch")
     return replace(
         candidate, patch=run.patch, changed_paths=run.changed_paths, title=run.title or candidate.title,
-        reasoning=run.reasoning or candidate.reasoning, verification=run.verification,
-        # The agent's notes are on the release branch's tree (an adaptation's session's are not kept).
-        validation="",
+        summary=run.summary, root_cause=run.root_cause, reasoning=run.reasoning,
+        verification=run.verification, validation=run.validation,
     )
 
 
@@ -275,27 +456,20 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
     assert run is not None
     release = failure.base_branch
     tests = " and ".join(f"`{test.name}`" if test.name else f"`{test.file}`" for test in run.tests)
-    how = (
-        f"The fix made on `{release}` does not apply here as it is, so this is the same fix written for this "
-        "branch's code" if run.adapted else "The fix made there applies here as it is"
-    )
+    made = on_upstream(candidate)
     lines = [
+        *opening(made),
+        DETAILS,
+        "",
         f"{tests} failed in `{prose(failure.job_name, 300)}` on `{release}` ([run]({failure.run_url})). "
-        f"No change on `{branch}` fixes it. {how}: it is made here first, and backported to `{release}` once "
+        f"No change on `{branch}` fixes it, so the fix is made here first, and backported to `{release}` once "
         "it merges.",
         "",
-        *candidate_context(on_upstream(candidate), include_reasoning=True),
+        *candidate_context(made, include_reasoning=True),
     ]
-    if run.adapted:
+    if run.patch != candidate.patch:
         lines += [f"<details><summary>The fix made on <code>{release}</code></summary>", "",
                   "```diff", candidate.patch.rstrip("\n"), "```", "", "</details>", ""]
-    lines += [
-        f"<details><summary>What the bot checked on <code>{release}</code></summary>", "",
-        *check_items(candidate.verification), "", "</details>", "",
-    ]
-    if candidate.validation:
-        lines += [f"<details><summary>The agent's notes on <code>{release}</code></summary>", "",
-                  prose(candidate.validation, 2_000), "", "</details>", ""]
     lines += [
         "---",
         "",

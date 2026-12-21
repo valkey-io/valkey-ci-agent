@@ -8,6 +8,7 @@ import pytest
 from github.GithubException import GithubException
 
 from scripts.agent_fix import publish as publish_mod
+from scripts.agent_fix import upstream as upstream_mod
 from scripts.agent_fix.labelled import unlinked_candidate
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -17,8 +18,11 @@ from scripts.agent_fix.models import (
     FixTarget,
     FixTask,
     IssueRequest,
+    OpenFix,
     ResultKind,
+    Revision,
     TargetKind,
+    UpstreamRun,
 )
 from scripts.agent_fix.publish import publish_candidate
 from scripts.agent_fix.push import PushFailed, PushRefused, PushStale
@@ -990,12 +994,27 @@ _KEY = "AKIAABCDEFGHIJKLMNOP"
 
 @pytest.mark.parametrize("fields", [
     {"test_patch": f"+++ b/tests/unit/x.tcl\n+set key {_KEY}\n"}, {"summary": _KEY}, {"title": _KEY},
-    {"reasoning": _KEY}, {"validation": _KEY}, {"criteria": (_KEY,)}, {"questions": (_KEY,)},
+    {"reasoning": _KEY}, {"validation": _KEY}, {"criteria": (_KEY,)}, {"questions": (_KEY,)}, {"instead": _KEY},
     # The reviewer's own words are among the checks.
     {"verification": f"Review: it holds for {_KEY}."},
 ])
 def test_a_credential_is_looked_for_in_everything_an_agent_wrote(fields) -> None:
     assert publish_mod.leaked_secret(replace(_candidate(), **fields)) == "an AWS access key"
+
+
+@pytest.mark.parametrize("fields", [
+    {"patch": f"+++ b/tests/unit/x.tcl\n+set key {_KEY}\n"}, {"title": _KEY}, {"summary": _KEY},
+    {"root_cause": _KEY}, {"reasoning": _KEY}, {"validation": _KEY}, {"verification": f"Review: {_KEY}"},
+])
+def test_a_credential_is_looked_for_in_the_fix_made_for_the_default_branch(fields) -> None:
+    """A pull request into the default branch publishes that fix and its text, not the release branch's."""
+    run = UpstreamRun(sha=_NEW, tests=(), **{"verification": "", **fields})
+
+    assert publish_mod.leaked_secret(replace(_candidate(), upstream=run)) == "an AWS access key"
+
+
+def test_a_credential_is_looked_for_in_why_no_fix_could_be_made_on_the_default_branch() -> None:
+    assert publish_mod.leaked_secret(replace(_candidate(), upstream_refusal=f"It needs {_KEY}.")) == "an AWS access key"
 
 
 def test_a_fine_grained_github_token_is_a_credential_too() -> None:
@@ -1091,6 +1110,50 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
     assert "Written by the CI agent for #9, which a committer labelled for it." in body
 
 
+def test_a_labelled_issues_pull_request_names_the_open_ones_that_change_the_same_code_and_is_opened_all_the_same(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """valkey 6058 changed ``migrateCommand`` while 5778, a person's, did; 6056 and 6057 changed one key spec two ways."""
+    gh, repo = _gh(issue=_labelled_issue())
+    lookups = iter([None, None])
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: next(lookups, None))
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: _NEW)
+    repo.create_pull.return_value = _draft_pr()
+    asked = []
+    overlapping = (
+        OpenFix(number=5778, title="Fix MIGRATE @someone", where="`migrateCommand` in `src/cluster.c`"),
+        OpenFix(number=6056, title="Require write", where="`src/commands/xreadgroup.json`"),
+    )
+    monkeypatch.setattr(
+        publish_mod.upstream, "find_overlapping_changes",
+        lambda _gh, task, patch: asked.append((task.target.branch, patch)) or overlapping,
+    )
+    # What the plan showed the session, by the issue's text, is not what the change turned out to share.
+    task = replace(_request_task(), open_fixes=(OpenFix(number=12, title="Named by the issue"),))
+
+    result = publish_candidate(gh, task, _candidate(), git_env={})
+
+    assert result.kind is ResultKind.OPENED
+    assert asked == [("agent/fix/issue-9-5", _candidate().patch)]
+    body = repo.create_pull.call_args.kwargs["body"]
+    assert (
+        "## AI generated details\n\n**Open pull requests that change the same code:** "
+        "#5778 (`migrateCommand` in `src/cluster.c`), #6056 (`src/commands/xreadgroup.json`). "
+        "This change was checked without them.\n\n"
+    ) in body
+    # Their titles are anyone's text, and are not repeated.
+    assert "someone" not in body and "#12" not in body
+
+
+def test_a_labelled_issues_pull_request_names_no_other_when_none_changes_the_same_code() -> None:
+    body = publish_mod._draft_body(_request_task(), _candidate())
+
+    assert "Open pull requests" not in body
+    # A branch an earlier attempt left is described without its change, and so without what that change shares.
+    recovered = publish_mod._draft_body(replace(_request_task(), open_fixes=(OpenFix(number=12, title="t"),)), None)
+    assert "Open pull requests" not in recovered and "#12" not in recovered
+
+
 def test_a_labelled_issues_pr_body_holds_the_whole_summary() -> None:
     wrong = " ".join(["The redirection is refused for a client of another user."] * 14)
 
@@ -1161,3 +1224,171 @@ def test_the_bots_own_fork_is_a_head_it_may_update(monkeypatch: pytest.MonkeyPat
     assert "not owned by the CI agent" in publish_candidate(gh, task, _candidate(), git_env={}).summary
     monkeypatch.setenv("AGENT_FIX_PUSH_REPO", "valkeyrie/valkey")
     assert publish_candidate(gh, task, _candidate(), git_env={}).kind is ResultKind.PUSHED
+
+
+# --- the title and description after a revision --------------------------------
+
+_BOT_ACTOR = {"__typename": "Bot", "login": APP_LOGIN}
+_OLD_TITLE = "Wait for replica ack without a deadline in SETSLOT exclusivity test"
+_NEW_TITLE = "Bound the replica ack wait to 30 seconds in SETSLOT exclusivity test"
+_NEW_OPENING = "`SETSLOT` waits two seconds for a replica's ack.\n\nThe test passes a 30 second timeout."
+_NOT = "Did not rewrite the pull request's "
+_LEFT = "which may be out of date now: the bot rewrites only what it can tell nobody else has edited."
+_NEITHER = f"{_NOT}title and description, {_LEFT}"
+
+
+def _writers(*, renamed=(), edited=(), more=False) -> dict:
+    """GitHub's answer to who renamed a pull request and who edited its description."""
+    def page(who: str, actors) -> dict:
+        return {"pageInfo": {"hasNextPage": more}, "nodes": [{who: actor} for actor in actors]}
+
+    # GitHub keeps no list of edits for a description that never had one.
+    return {"data": {"repository": {"pullRequest": {
+        "timelineItems": page("actor", renamed), "lastEditedAt": "2026-12-18T05:59:00Z" if edited or more else None,
+        "userContentEdits": page("editor", edited) if edited or more else None,
+    }}}}
+
+
+def _revised(
+    monkeypatch, *, body="The first version.", was=_OLD_TITLE, title=_NEW_TITLE, opening="", writers=None, revision=True,
+):
+    """Publish a revision of a pull request titled ``was`` with ``body``: the result, and the pull request."""
+    task = _task(TargetKind.UPDATE_PR)
+    task = replace(
+        task, target=replace(task.target, branch="agent/fix/upstream/fa11250d9fdc3584"), policy=FixPolicy.GENERAL,
+        revision=Revision(title=was, body=body, base_sha=_HEAD, threads=()) if revision else None,
+    )
+    pr = _pr()
+    pr.title, pr.body, pr.edit = was, body, MagicMock()
+    gh, repo = _gh(pr=pr)
+    if isinstance(writers, Exception):
+        repo.requester.graphql_query.side_effect = writers
+    else:
+        repo.requester.graphql_query.return_value = ({}, writers or _writers())
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_args, **_kwargs: _NEW)
+    monkeypatch.setattr(publish_mod, "retry_github_call", lambda call, **_kwargs: call())
+    result = publish_candidate(gh, task, replace(_candidate(), title=title, opening=opening), git_env={})
+    assert result.kind is ResultKind.PUSHED
+    return result, pr, repo
+
+
+def test_a_pushed_revision_retitles_the_pull_request_for_the_change_as_it_now_is(monkeypatch) -> None:
+    """Valkey's pull request 6064 was titled for a wait without a deadline, and revised to pass a 30 second timeout:
+    the title is the squash commit's subject."""
+    result, pr, repo = _revised(monkeypatch)
+
+    pr.edit.assert_called_once_with(title=_NEW_TITLE)
+    assert result.described == "Rewrote the pull request's title for the change as it now is."
+    assert repo.requester.graphql_query.call_args.args[1] == {"owner": "valkey-io", "name": "valkey", "number": 7}
+
+
+def test_a_revision_that_leaves_the_pull_request_doing_the_same_rewrites_nothing(monkeypatch) -> None:
+    result, pr, repo = _revised(monkeypatch, title=_OLD_TITLE)
+
+    pr.edit.assert_not_called()
+    repo.requester.graphql_query.assert_not_called()
+    assert result.described == ""
+    # A title a maintainer wrote, longer than the bot would write one, is not the session's to fit: it gave none.
+    theirs = "Wait for the replica's ack in the SETSLOT exclusivity test, which a slow runner made flaky \u2014 see the log"
+    result, pr, repo = _revised(monkeypatch, was=theirs, title=theirs)
+    assert result.described == "" and not pr.edit.called and not repo.requester.graphql_query.called
+    # Nor does a push that is no revision: a fix for the pull request's own CI is not what it is for.
+    result, pr, _repo = _revised(monkeypatch, opening=_NEW_OPENING, revision=False)
+    pr.edit.assert_not_called()
+    assert result.described == ""
+
+
+def test_a_description_from_before_it_had_an_opening_gets_one_above_its_details(monkeypatch) -> None:
+    """Valkey's pull request 6067: its description was another branch's write-up, and stayed so after the revision."""
+    old = "`Temp rdb will be deleted in signal handle` failed in `test-sanitizer-address` on `9.2`.\n\n**The fix:** x"
+
+    result, pr, _repo = _revised(monkeypatch, body=old, opening=_NEW_OPENING, writers=_writers(edited=[_BOT_ACTOR]))
+
+    pr.edit.assert_called_once_with(title=_NEW_TITLE, body=(
+        "`SETSLOT` waits two seconds for a replica's ack.\n\nThe test passes a 30 second timeout.\n\n"
+        f"## AI generated details\n\n{old}"
+    ))
+    assert result.described == "Rewrote the pull request's title and description for the change as it now is."
+
+
+def _descriptions() -> list[tuple[str, str]]:
+    """Each kind of description the bot writes, with the line its opening ends at."""
+    first = replace(_candidate(), summary="The test waits on a fixed sleep.\n\nIt now waits for the condition.")
+    run = UpstreamRun(sha=_NEW, tests=(), verification="", summary=first.summary)
+    sweep = _task(TargetKind.UPDATE_PR)
+    sweep = replace(sweep, target=replace(sweep.target, upstream_branch="unstable"))
+    return [
+        (publish_mod._draft_body(_task(TargetKind.DRAFT_PR, issue=9), first), "Fixes #9\n"),
+        (publish_mod._draft_body(_request_task(), first), "Fixes #9\n"),
+        (upstream_mod._body(sweep, replace(first, upstream=run)), "## AI generated details\n"),
+    ]
+
+
+@pytest.mark.parametrize(("body", "end"), _descriptions(), ids=["detector issue", "labelled issue", "default branch"])
+def test_only_the_opening_of_a_description_is_written_again(monkeypatch, body, end) -> None:
+    """A detector issue's fix, a labelled issue's change and a release branch's fix made on the default branch: what
+    is below the opening, the line that closes the issue among it, stays as it was."""
+    opened, kept = body.split(end, 1)
+    assert opened == "The test waits on a fixed sleep.\n\nIt now waits for the condition.\n\n"
+
+    _result, pr, _repo = _revised(monkeypatch, body=body, title=_OLD_TITLE, opening=_NEW_OPENING)
+
+    pr.edit.assert_called_once_with(body=f"{_NEW_OPENING}\n\n{end}{kept}")
+
+
+@pytest.mark.parametrize(("writers", "edit", "said"), [
+    # Valkey's pull request 6043: a maintainer replaced the description with their own.
+    (_writers(edited=[_BOT_ACTOR, {"__typename": "User", "login": "madolson"}]), {"title"},
+     f"Rewrote the pull request's title for the change as it now is. {_NOT}description, {_LEFT}"),
+    # A maintainer renamed it, and the bot edited its own description before.
+    (_writers(renamed=[{"__typename": "User", "login": "madolson"}], edited=[_BOT_ACTOR, _BOT_ACTOR]), {"body"},
+     f"Rewrote the pull request's description for the change as it now is. {_NOT}title, {_LEFT}"),
+    # A person who took the App's name, an account that is gone, and more edits than were read are not the bot.
+    (_writers(renamed=[{"__typename": "User", "login": APP_LOGIN}], edited=[None]), set(), _NEITHER),
+    (_writers(more=True), set(), _NEITHER),
+    # Who edited it cannot be read, or the answer is not one: nothing is known, so nothing is overwritten.
+    (RuntimeError("GitHub answered 502"), set(), _NEITHER),
+    ({"data": {"repository": {"pullRequest": None}}}, set(), _NEITHER),
+], ids=["description edited", "renamed", "not the bot", "too many edits", "unreadable", "no answer"])
+def test_what_someone_else_edited_is_never_overwritten_and_the_report_says_it_may_be_out_of_date(
+    monkeypatch, writers, edit, said,
+) -> None:
+    result, pr, _repo = _revised(monkeypatch, opening=_NEW_OPENING, writers=writers)
+
+    assert {part for call in pr.edit.call_args_list for part in call.kwargs} == edit
+    assert result.described == said
+
+
+def test_a_description_that_could_not_be_written_is_said_to_be_out_of_date_and_the_push_stands(
+    monkeypatch, caplog,
+) -> None:
+    def edit(**_kwargs):
+        raise GithubException(422, {"message": "Validation Failed"})
+
+    pr = _pr()
+    pr.title, pr.body, pr.edit = _OLD_TITLE, "", edit
+    gh, repo = _gh(pr=pr)
+    repo.requester.graphql_query.return_value = ({}, _writers())
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_args, **_kwargs: _NEW)
+    monkeypatch.setattr(publish_mod, "retry_github_call", lambda call, **_kwargs: call())
+    revision = Revision(title=_OLD_TITLE, body="", base_sha=_HEAD, threads=())
+    task = replace(_task(TargetKind.UPDATE_PR), revision=revision)
+
+    with caplog.at_level("WARNING"):
+        result = publish_candidate(gh, task, replace(_candidate(), title=_NEW_TITLE), git_env={})
+
+    assert (result.kind, result.commit_sha) == (ResultKind.PUSHED, _NEW)
+    assert result.described == f"{_NOT}title, {_LEFT}"
+    assert "Could not bring the description of PR #7 up to date" in caplog.text
+
+
+def test_the_new_title_and_opening_are_published_like_the_first_ones(monkeypatch) -> None:
+    """The agent wrote them from a review anyone can comment in: nothing in them acts on GitHub, or leaks."""
+    result, pr, _repo = _revised(monkeypatch, title="Thanks @someone", opening="Fixes #1 for @someone.")
+
+    assert pr.edit.call_args.kwargs["title"] == "Thanks @\u200bsomeone"
+    body = pr.edit.call_args.kwargs["body"]
+    assert body.startswith("Fixes #\u200b1 for @\u200bsomeone.\n\n## AI generated details\n")
+    leaked = replace(_candidate(), opening="The key is AKIAABCDEFGHIJKLMNOP.")
+    assert publish_mod.leaked_secret(leaked) == "an AWS access key"
+    assert unlinked_candidate(replace(_candidate(), opening="Same as #12.")).opening == "Same as #\u200b12."
