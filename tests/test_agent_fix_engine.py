@@ -547,6 +547,10 @@ def test_draft_issue_uses_current_target_sha_with_exact_old_run_evidence(
 
 # --- the feedback loop: test without and with the patch, review, retry -------------
 
+# What a fake author of a test-only patch says the server does.
+_SERVER_IS_RIGHT = "`replicationCron` in `src/replication.c` reconnects within a second, as it promises."
+
+
 def _value_agent(*values, failure_type=None):
     """An agent writing each of ``values`` in turn, recording the feedback it got."""
     from scripts.agent_fix.models import FailureType
@@ -1580,7 +1584,7 @@ def _adapting_agent(adapts: str, path: str = "value.txt", text: str = "fixed\nke
         (Path(repo_dir) / path).write_text(text, encoding="utf-8")
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="value check", root_cause="the branch lacks the fix",
-            reasoning="adapt the upstream fix", changed_paths=(path,), adapts=adapts,
+            reasoning="adapt the upstream fix", changed_paths=(path,), adapts=adapts, server_behaviour=_SERVER_IS_RIGHT,
         )
 
     agent.feedback, agent.contexts = [], []
@@ -1780,7 +1784,7 @@ def test_a_backport_branchs_own_fix_may_change_tests_and_the_harness_only(tmp_pa
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("a fix of the branch's own\n", encoding="utf-8")
         return FixCandidate(action=CandidateAction.PATCH, failing_check="value check", root_cause="a race",
-                            reasoning="fix it here", changed_paths=(path,))
+                            reasoning="fix it here", changed_paths=(path,), server_behaviour=_SERVER_IS_RIGHT)
 
     agent.feedback = []
     candidate = engine_mod.prepare_fix(_backport(_task(head_sha)), _LOG, agent_func=agent)
@@ -2191,7 +2195,7 @@ def _fix_both_agent(repo_dir_file="tests/unit/t.tcl"):
         (Path(repo_dir) / repo_dir_file).write_text("A=good\nB=good\n", encoding="utf-8")
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad",
-            reasoning="fix both", changed_paths=(repo_dir_file,),
+            reasoning="fix both", changed_paths=(repo_dir_file,), server_behaviour=_SERVER_IS_RIGHT,
         )
     return agent
 
@@ -2275,14 +2279,17 @@ def _blocks_pass(repo_dir, command, _timeout=None):
     return TestRun(all(blocks.get(name) == "good" for name in names), "\n".join(lines), "\n".join(lines))
 
 
-def _blocks_fix(tmp_path, monkeypatch, tests, rounds):
-    """A fix for test A whose rounds write ``rounds`` to the file in turn: the candidate, what each round was told, and the reviews made."""
+def _blocks_fix(tmp_path, monkeypatch, tests, rounds, says=()):
+    """A fix for test A whose rounds write ``rounds`` to the file in turn: the candidate, what each round was told, and the reviews made.
+
+    ``says`` is what each round says the server does, where it is not ``_SERVER_IS_RIGHT``.
+    """
     source, head_sha = _blocks_repo(tmp_path, **tests)
     _install_clone(monkeypatch, source)
     monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
     task = replace(_task(head_sha, kind=TargetKind.DRAFT_PR))
     task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
-    told, reviews, written = [], [], iter(rounds)
+    told, reviews, written, said = [], [], iter(rounds), iter(says)
 
     def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
         told.append(feedback)
@@ -2290,7 +2297,7 @@ def _blocks_fix(tmp_path, monkeypatch, tests, rounds):
             "".join(f'test "{name}" {{\n    {state}\n}}\n\n' for name, state in next(written).items()), encoding="utf-8",
         )
         return FixCandidate(action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
-                            changed_paths=("tests/unit/t.tcl",))
+                            changed_paths=("tests/unit/t.tcl",), server_behaviour=next(said, _SERVER_IS_RIGHT))
 
     candidate = engine_mod.prepare_fix(
         task, _LOG, agent_func=agent, test_func=_blocks_pass,
@@ -2311,6 +2318,62 @@ def test_a_fix_that_breaks_the_test_beside_it_goes_back_before_the_review(tmp_pa
     # The review was made of the round that broke nothing, and of no other.
     assert candidate.action is CandidateAction.PATCH and len(reviews) == 1
     assert '-    bad' in candidate.patch and "broken" not in candidate.patch
+
+
+def test_a_fix_in_the_tests_alone_says_why_the_server_is_right(tmp_path, monkeypatch):
+    """A patch to tests alone says the server is right, and nothing asked its author why: told to look in the
+    tests first, it changed tests for failures the server had caused."""
+    candidate, told, reviews = _blocks_fix(
+        tmp_path, monkeypatch, {"A": "bad"}, [{"A": "good"}] * 3, says=["", ""],
+    )
+
+    for again in told[1:]:
+        assert again.startswith("Your patch leaves the server's code as it is, which says the server is right")
+        assert "If the log shows the server breaking what a user could see, the fix is in the server." in again
+    # How the account is written costs no round: the third answer is the first one checked, and the one reviewed.
+    assert candidate.action is CandidateAction.PATCH and len(told) == 3 and len(reviews) == 1
+    assert "Accepted on round" not in candidate.verification
+    assert candidate.server_behaviour == _SERVER_IS_RIGHT
+
+
+def _handed_back(tmp_path, files, *, release=False, **fields):
+    """What code makes of a patch that writes ``files``: the checked candidate, or what its author is sent back."""
+    tmp_path.mkdir()
+    repo, head = _blocks_repo(tmp_path, A="bad")
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text, encoding="utf-8")
+    task = _task(head, kind=TargetKind.DRAFT_PR)
+    candidate = FixCandidate(**{
+        "action": CandidateAction.PATCH, "failing_check": "A", "root_cause": "A is bad", "reasoning": "fix A",
+        "changed_paths": tuple(files), **fields,
+    })
+    try:
+        return engine_mod._checked_candidate(
+            _backport(task) if release else task, str(repo), head, candidate, upstream_first=release,
+        )
+    except engine_mod._Rejected as sent_back:
+        return sent_back
+
+
+def test_a_patch_that_leaves_the_servers_code_alone_owes_an_account_of_it(tmp_path):
+    tests = {"tests/unit/t.tcl": 'test "A" {\n    good\n}\n\n'}
+
+    alone = _handed_back(tmp_path / "alone", tests)
+    assert isinstance(alone, engine_mod._Reworded) and str(alone).endswith("the fix is in the server.")
+    # Documentation beside the tests is no change to the server.
+    assert isinstance(_handed_back(tmp_path / "docs", {**tests, "README.md": "how\n"}), engine_mod._Reworded)
+    # A release branch takes no server fix of its own: there the other answer is a refusal that says what is needed.
+    release = _handed_back(tmp_path / "release", tests, release=True)
+    assert str(release).endswith("choose `refuse` and say in `needs_upstream` what the default branch needs.")
+    # With whatever else is sent back, so that one answer can put both right.
+    both = str(_handed_back(tmp_path / "both", tests, root_cause="It is probably a race"))
+    assert "probably" in both and "`server_behaviour` does not say why" in both
+
+    # Given, it is kept for the reviewer; and a patch that changes the server has none to read.
+    assert _handed_back(tmp_path / "said", tests, server_behaviour=_SERVER_IS_RIGHT).server_behaviour == _SERVER_IS_RIGHT
+    server = _handed_back(tmp_path / "server", {"src/a.c": "int a;\n"}, server_behaviour=_SERVER_IS_RIGHT)
+    assert server.action is CandidateAction.PATCH and server.server_behaviour == ""
 
 
 def test_a_test_beside_the_fix_that_failed_already_is_not_the_fixs_doing(tmp_path, monkeypatch):
@@ -3031,16 +3094,18 @@ def test_every_way_the_servers_code_reports_a_crash_is_one(line):
     assert not shows_crash("[err]: value is right in tests/unit/value.tcl")
 
 
-def test_only_a_failed_jobs_guide_says_to_look_for_the_fix_in_the_test_first():
+def test_only_a_failed_jobs_guide_says_how_to_tell_a_test_bug_from_a_server_bug():
     """A change made from a test written for it has a test that is right, and frozen: the source changes."""
     change, failed_job = engine_mod.guide_for("valkey-io/valkey"), engine_mod.guide_for("valkey-io/valkey", failed_job=True)
 
     assert change.startswith("# Making a change to Valkey\n")
     assert "## Writing the test" in change and "## Running a test" in change and "Do not patch `deps/`" in change
-    assert "First decide what failed" not in change and "Look for the test or harness fix first" not in change
+    assert "First decide what failed" not in change and "start from neither" not in change
     # A failed job gets both: what the failure is, then the conventions every change follows.
     assert failed_job.startswith("# Fixing a failed CI job\n") and failed_job.endswith(change)
-    assert "Look for the test or harness fix first" in failed_job
+    # It is told to start from neither answer: told to look in the tests first, it changed tests the server had broken.
+    assert "Decide which it is before choosing where to fix it, and start from neither\nanswer." in failed_job
+    assert "fix first" not in failed_job and "Say in\n`server_behaviour` what the server did" in failed_job
     assert engine_mod.guide_for("nobody/nothing", failed_job=True) == ""
 
 

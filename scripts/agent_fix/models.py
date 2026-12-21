@@ -424,6 +424,10 @@ class FixCandidate:
     # its diagnosis, and the default branch's fix is often a change to one
     # (``engine.prepare_upstream``).
     server_functions: str = ""
+    # For a patch that leaves product source alone: what the server did in the
+    # failing run, where, and why that is correct. Such a patch says the
+    # server is right, and the reviewer checks that it says why.
+    server_behaviour: str = ""
     # A refusal that follows a review rejecting the diagnosis: the agent
     # looked again and made no fix. That is not a finding that the branch
     # needs none.
@@ -484,6 +488,8 @@ class FixContext:
     # How code verifies a candidate, and whether it does.
     verification: str = ""
     verified_by_code: bool = False
+    # The job that failed and the branch it ran on, for the reviewer.
+    failed_job: str = ""
     # A change already merged upstream comes first: a port, or a patch that
     # adapts one; a fix of the branch's own only where none fixes the failure.
     # Set on a backport branch, and for a failure no command here can run.

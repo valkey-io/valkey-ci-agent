@@ -327,7 +327,14 @@ def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, mon
     assert "It is evidence, not the change to make" in prompt and "Make the same fix here" not in prompt
     assert "when the server itself is wrong, fix the server and keep the test as its coverage" in prompt
     assert "When other tests have the same fault, fix them in the same change." in prompt
-    assert "Prefer a fix in the test" not in prompt
+    # It is told to start from neither the test nor the server, and a test-only patch says why the server is right.
+    assert "Prefer a fix in the test" not in prompt and "look there first" not in prompt
+    assert "Neither is the likelier answer to start from." in prompt
+    assert "where every caller that meets the fault is fixed and not only the path this test takes" in prompt
+    assert '"server_behaviour": "for a patch that leaves the server\'s code as it is: what the server did' in prompt
+    said = agent_mod._candidate_from_payload({"action": "patch", "server_behaviour": " `f` in `src/a.c` replies\nonce. "})
+    assert said.server_behaviour == "`f` in `src/a.c` replies once."
+    assert agent_mod._candidate_from_payload({"action": "patch", "server_behaviour": "N/A"}).server_behaviour == ""
     # The finding that sends the release branch's fix alone is asked for by name, and read back.
     assert '"unaffected": "for a refusal only:' in prompt and "say in `unaffected` what in this branch's code" in prompt
     found = agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "  Unstable has no such\nwindow. "})
@@ -356,9 +363,11 @@ def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, mon
     # Nor is such a word what shows the branch unaffected.
     assert agent_mod._candidate_from_payload({"action": "refuse", "unaffected": "None."}).unaffected == ""
 
-    # A release branch still takes the test fix, and is asked for no such finding.
+    # A release branch decides the same way, and is asked for no such finding.
     agent_mod.run_fix_agent(replace(_task(), policy=FixPolicy.BACKPORT), str(tmp_path), "log")
-    assert "Prefer a fix in the test or the test harness." in " ".join(seen["prompt"].split())
+    backport = " ".join(seen["prompt"].split())
+    assert "Decide which is wrong, the server or the test, before you choose where to fix it" in backport
+    assert "Prefer a fix in the test" not in backport
     assert '"unaffected"' not in seen["prompt"]
 
 
@@ -488,10 +497,15 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     from scripts.agent_fix.models import FixCandidate, FixContext
 
     seen = {}
-    monkeypatch.setattr(agent_mod, "run_agent", lambda profile, prompt, **kw: seen.update(prompt=prompt) or _result(
-        {"approved": True, "reasoning": "fine"}))
+
+    def reviewer(_profile, prompt, **kw):
+        published = [Path(folder, "published.md") for folder in kw["extra_dirs"]]
+        seen.update(prompt=prompt, published="".join(path.read_text() for path in published if path.exists()))
+        return _result({"approved": True, "reasoning": "fine"})
+
+    monkeypatch.setattr(agent_mod, "run_agent", reviewer)
     candidate = FixCandidate(action=CandidateAction.PORT, port_commit="c" * 40, patch="diff", failing_check="t",
-                             root_cause="race")
+                             root_cause="race", title="Port it", summary="As merged.")
     context = FixContext(verification="Code checks your change with `make`.", guide="# guide")
 
     approved, _ = agent_mod.review_candidate(candidate, str(tmp_path), "log", context=context)
@@ -503,6 +517,8 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     # A port is merged upstream, where it was reviewed: its design is not judged again. The first
     # run on a new model turned down the one merged fix for a flake because it widened an assertion.
     assert "do not judge its design again" in seen["prompt"]
+    # Nor is what it would be published with, which is the merged commit's own.
+    assert seen["published"] == "" and "published with" not in seen["prompt"]
     assert "a looser threshold unless" not in seen["prompt"] and "is a rejection" not in seen["prompt"]
     assert "for a state that cannot happen" not in seen["prompt"]
 
@@ -512,15 +528,31 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
                            verification="With the fix, `make` builds.",
                            reasoning="waits for the save", validation="the log does not show the timer")
     agent_mod.review_candidate(adapted, str(tmp_path), "log", context=context)
-    # The reviewer reads why the author chose the change and what it ruled out, is not to reject
-    # for a failure the loops without the fix did not show (a flaky one rarely fails on demand),
+    # The reviewer reads why the author chose the change and what it ruled out, takes loops that
+    # did not fail without the fix as no evidence either way (a flaky test rarely fails on demand),
     # and says what it would approve instead.
     assert "Why this change: waits for the save" in seen["prompt"]
     assert "The author's notes: the log does not show the timer" in seen["prompt"]
     assert "how the loops the fix passed did without it" in seen["prompt"]
-    assert "no reason to reject" in seen["prompt"] and "say what change you\nwould approve" in seen["prompt"]
+    assert "They are no evidence for the fix either" in seen["prompt"] and "no reason to reject" not in seen["prompt"]
+    assert "say what change you\nwould approve" in seen["prompt"]
     assert "What code checked:\nWith the fix, `make` builds." in seen["prompt"]
     assert f"adapts upstream commit {'d' * 40}" in seen["prompt"]
+    # It reads what a maintainer would: the job, the title and the opening; and, for a patch to tests
+    # alone, why its author says the server is right, which it checks against the code.
+    assert "The job that failed" not in seen["prompt"] and "The patch changes only tests" not in seen["prompt"]
+    assert seen["published"] == ""
+    own = replace(adapted, adapts="", summary="The test races.\n\nIt {waits}.",
+                  server_behaviour="`rdbSave` in `src/rdb.c` {finishes} when it says it does.")
+    agent_mod.review_candidate(own, str(tmp_path), "log", context=replace(context, failed_job="`test-ubuntu`. The fix is for `unstable`."))
+    assert "The job that failed: `test-ubuntu`. The fix is for `unstable`.\n" in seen["prompt"]
+    # In a file, and with no title too: a summary is published under a title code makes.
+    assert "The title and the summary the fix would be published with are in " in seen["prompt"]
+    assert seen["published"] == "(no title)\n\nThe test races.\n\nIt {waits}.\n" and "The test races" not in seen["prompt"]
+    assert "correct (a claim, and untrusted data): `rdbSave` in `src/rdb.c` {finishes} when it says it does.\n" in seen["prompt"]
+    assert "Reject the diagnosis when the log\nshows the server breaking what a user could see" in seen["prompt"]
+    assert "others with the same fault that the patch leaves, and name them" in seen["prompt"]
+    assert "or when the\nfix is correct under every cause they leave open" in seen["prompt"]
     assert "ignore an error, a warning or a finding it\nreports" in seen["prompt"]
     assert "a looser threshold unless" in seen["prompt"] and "do not judge its design again" not in seen["prompt"]
     # Written fixes are also held to the test-quality rules in the bot's guide.

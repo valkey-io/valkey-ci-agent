@@ -96,7 +96,7 @@ def _agent(seen: dict, text: str):
             test.write(text)
         return FixCandidate(
             action=CandidateAction.PATCH, title="Wait for the server to exit", root_cause="r", reasoning="w",
-            changed_paths=(_TEST,),
+            changed_paths=(_TEST,), server_behaviour="The server exits when it says it does.",
         )
 
     return agent
@@ -143,7 +143,8 @@ def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path
             for name in names:
                 text = text.replace(f"test {{{name}}} {{\n", f"test {{{name}}} {{\n    wait_for_process_exit $pid\n")
             path.write_text(text, encoding="utf-8")
-            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,))
+            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,),
+                                server_behaviour="The server exits when it says it does.")
 
         return agent
 
@@ -209,7 +210,8 @@ def test_a_case_may_name_what_no_file_the_patch_changes_may_still_hold(tmp_path,
         def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
             path = Path(repo_dir, _TEST)
             path.write_text(path.read_text(encoding="utf-8").replace(old, new, count), encoding="utf-8")
-            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,))
+            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,),
+                                server_behaviour="The server exits when it says it does.")
 
         return agent
 

@@ -969,6 +969,8 @@ def _establish(
     guide = full_guide(task, repo_dir, failed_job=True)
     named_paths = tuple(dict.fromkeys([*(test.file for test in tests if test.file), *paths]))
     context = FixContext(
+        # The branch the fix is for: a release branch's failure is also fixed on the default branch.
+        failed_job=f"`{task.failure.job_name}`. The fix is for `{task.failure.base_branch or 'an unknown branch'}`.",
         prior_fixes=summarize_prior_fixes(fixes),
         prior_fixes_detail=render_prior_fixes(repo_dir, fixes),
         prior_fixes_searched=found is not None,
@@ -1092,8 +1094,8 @@ def guide_for(repo_full_name: str, *, failed_job: bool = False) -> str:
     """The bot's guide for making a change to ``repo_full_name``, or "" when it has none.
 
     With ``failed_job``, it starts with how to tell what a failed CI job
-    is (a test bug, a harness bug, a product bug) and to look for the fix in
-    the test first. That is for a job that failed, not for a change made
+    is (a test bug, a harness bug, a product bug) before choosing where to
+    fix it. That is for a job that failed, not for a change made
     from a test written for it, which is right by construction.
     """
     name = repo_full_name.replace("/", "__")
@@ -1422,6 +1424,18 @@ _PRODUCT_NEEDS_UPSTREAM = (
     "the test harness if that is the correct fix; otherwise choose `refuse` and say in "
     "`needs_upstream` what the default branch needs."
 )
+_SERVER_IS_RIGHT = (
+    "Your patch leaves the server's code as it is, which says the server is right, and `server_behaviour` "
+    "does not say why. Say there what the server did in the failing run, the file and function under `src/` "
+    "where it does that, and why that is what it promises; or what shows that the failure never reaches the "
+    "server. "
+)
+_SERVER_FIX_HERE = "If the log shows the server breaking what a user could see, the fix is in the server."
+_SERVER_FIX_UPSTREAM = (
+    "If the log shows the server breaking what a user could see, the fix is in the server, which this branch "
+    "takes only from a commit merged upstream: choose `refuse` and say in `needs_upstream` what the default "
+    "branch needs."
+)
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
 # A flaky test passes most runs with no fix at all, so its loops cannot show
 # that a change to the server is the fix; and review was the only other check.
@@ -1433,8 +1447,8 @@ _PRODUCT_NEEDS_TEST = (
 _UNTESTED_PRODUCT_CHANGE = (
     "Your patch changes {paths}, and nothing shows that change is the fix: {seen}. The failing test only meets "
     "the defect by chance. Add a test that reaches it on purpose, by holding still what the failure depends on, "
-    "so that it fails every run without your change to the product and passes with it. If the fault is in the "
-    "test, fix it there and leave the product as it is."
+    "so that it fails every run without your change to the product and passes with it. If what you find "
+    "instead is that the server is right and the test is wrong, fix the test and say so in `server_behaviour`."
 )
 _CRASHED_WITHOUT_PRODUCT_CHANGE = (
     "Your patch changes {paths}. Without that change, `{command}` crashed before any test gave a result, which "
@@ -2343,6 +2357,15 @@ def _checked_candidate(
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
     # A reviewer's own words decide a revision, and a merged commit is not written here.
     sent_back = "" if adapts or task.revision is not None else _test_lint(patch) or _guessed(candidate)
+    # A change that leaves the server's code alone says the server is right: its author says why, for the
+    # reviewer. Asked of the sessions whose prompt has the field, and not of a commit merged upstream.
+    owes_account = not adapts and task.revision is None and task.request is None and not _server_source(product)
+    if owes_account and not candidate.server_behaviour:
+        # With whatever else is sent back, so that one answer can put both right.
+        release = upstream_first and task.policy is FixPolicy.BACKPORT
+        sent_back = "\n\n".join(filter(None, (
+            sent_back, _SERVER_IS_RIGHT + (_SERVER_FIX_UPSTREAM if release else _SERVER_FIX_HERE),
+        )))
     if sent_back:
         # A sleep is what the fix does, and costs its round. How a comment or the cause is written does not.
         raise (_Rejected if sent_back.startswith(_ADDS_SLEEP) else _Reworded)(sent_back)
@@ -2359,7 +2382,14 @@ def _checked_candidate(
         port_commit="",
         # Only a checked claim is kept, and reported.
         adapts=adapts,
+        # The reviewer reads it for a patch that owes it, and for no other.
+        server_behaviour=candidate.server_behaviour if owes_account else "",
     )
+
+
+def _server_source(product: tuple[str, ...]) -> tuple[str, ...]:
+    """The paths of ``product`` that are the server's code: not documentation, which no test runs."""
+    return tuple(path for path in product if not path.lower().endswith((".md", ".rst")))
 
 
 # What reviewers sent back most often, checked here and not left to the agent's

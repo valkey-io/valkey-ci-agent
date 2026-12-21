@@ -14,7 +14,7 @@ is the case where the evidence already exists, as the log of a job that
 failed. An issue has no failed job, so the bot makes the evidence first. From
 there on both go through the same engine, the same three jobs and the same
 publisher. What differs is kept apart: how a failed job is told from a test
-bug, and the preference for fixing the test, are for CI fixes only.
+bug is for CI fixes only.
 
 ## Asking for a change
 

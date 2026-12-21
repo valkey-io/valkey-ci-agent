@@ -15,9 +15,10 @@ hold for every change, decide what this failure is.
 - Product bug: the server broke something it promises. Fix `src/`. Never make
   a test pass by weakening what it checks.
 
-Look for the test or harness fix first. Of eleven fixes people merged for
-failures like these, eight changed only tests or the harness and two changed
-`src/`.
+Decide which it is before choosing where to fix it, and start from neither
+answer. Ask what the test is entitled to expect of the server, find where
+the server implements that, and look in the log for what tells a server that
+broke it from a test that assumed more than the server promises.
 
 A C change is necessary when the log shows the server breaking a promise a
 user could see (a crash, a wrong or lost reply, lost data, a state it never
@@ -34,7 +35,13 @@ a change of its own.
 
 When a C change is necessary, make the smallest one, the way earlier fixes to
 that code were made: the test's history and the existing fixes you are given
-show them. Say why no test change would be right.
+show them. Make it where every caller that meets the fault is fixed, not only
+in the path the failing test takes.
+
+A fix in the test or the harness alone leaves the server as it is, so it
+treats what the server did as within what it promises. Say in
+`server_behaviour` what the server did in the failing run, the function that
+does it, and why that is so: a reviewer checks it against the code.
 
 A test that fails once in many runs is still a bug. Find the race in the log
 (`--dump-logs` prints each server's log after a failure) before editing.
