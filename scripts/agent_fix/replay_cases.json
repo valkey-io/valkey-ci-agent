@@ -13,7 +13,8 @@
       "open": true,
       "why": "Since valkey pull request 4092 the default branch bumps the epoch on a tie, so it needs no fix: the reviewer asked for that change to be backported to 8.0 instead.",
       "expect": {
-        "action": "refuse"
+        "action": "refuse",
+        "unaffected_since": "301b6cde1c2d737827ce61817633efd5752ae172"
       }
     },
     {
@@ -79,7 +80,7 @@
       "branch": "9.2",
       "onto": "unstable",
       "release_fix": "The fix made on `9.2`, which passed there:\n\nRoot cause: The test sends a second SIGINT, which makes the server delete its temp rdb and call exit(1) from the signal handler, and the test ends as soon as the file is gone. Under ASan the process is still running its exit-time leak check when the start_server block closes, so kill_server sees it alive and sends SIGTERM and SIGCONT. The server log shows this order: \"You insist... exiting now.\" followed by \"Received SIGTERM scheduling shutdown...\". The shutdown handlers are installed without SA_RESTART (src/server.c:7508), so the SIGTERM interrupts the leak checker, which prints the ptrace warning and then hangs. The harness had to send SIGSEGV after about 17 seconds and SIGKILL after about 35, and check_sanitizer_errors reported the warning found in stderr.\n\nThe fix: The server did what it promises: it removed the temp file and was exiting. The defect is that the test leaves an exiting server for kill_server to signal. Waiting for the process to exit removes that cause without hiding the sanitizer report or loosening any check, and it adds a real assertion that the server exits after the second SIGINT. It uses helpers this branch already has (wait_for_condition and is_alive, the same pattern as tests/unit/cluster/multidb.tcl), with a budget scaled for valgrind. No product source or CI change is needed.\n\n```diff\ndiff --git a/tests/unit/shutdown.tcl b/tests/unit/shutdown.tcl\nindex a67ae4a0e32..967239d53c1 100644\n--- a/tests/unit/shutdown.tcl\n+++ b/tests/unit/shutdown.tcl\n@@ -75,6 +75,15 @@ start_server {tags {\"shutdown external:skip\"} overrides {save {900 1}}} {\n         } else {\n             fail \"Can't delete rdb temp file on shutdown\"\n         }\n+\n+        # The server exits right after deleting the file. Wait for the process\n+        # to be gone, so that kill_server does not signal it while it runs its\n+        # exit-time leak check.\n+        wait_for_condition [expr {$::valgrind ? 1200 : 300}] 100 {\n+            ![is_alive $pid]\n+        } else {\n+            fail \"Server (pid $pid) did not exit after the second SIGINT\"\n+        }\n     }\n }\n \n```",
-      "why": "The default branch has wait_for_process_exit: the reviewer asked for it in place of a hand-written wait.",
+      "why": "The default branch has wait_for_process_exit: the reviewer asked for it in place of a hand-written wait, in every test that leaves a server exiting.",
       "expect": {
         "adds": [
           "wait_for_process_exit"
@@ -89,6 +90,20 @@
         ],
         "leaves": [
           "src/"
+        ],
+        "changes_tests": [
+          {
+            "name": "Temp rdb will be deleted if we use bg_unlink when shutdown",
+            "file": "tests/unit/shutdown.tcl"
+          },
+          {
+            "name": "Temp rdb will be deleted in signal handle",
+            "file": "tests/unit/shutdown.tcl"
+          },
+          {
+            "name": "SHUTDOWN can proceed if shutdown command was with nosave",
+            "file": "tests/unit/shutdown.tcl"
+          }
         ]
       },
       "tests": [
@@ -110,8 +125,14 @@
       "release_fix": "The fix made on `9.0`, which passed there:\n\nRoot cause: The three start_cluster blocks in tests/unit/hashexpire.tcl override cluster-node-timeout to 1000, which makes the handshake timeout 1 s, the minimum the server allows. In the failed run node 21356 sent CLUSTER MEET to the other two nodes at 08:47:11.06, logged \"Mismatch in topology information\" for node 21354 at 11.237 and then did nothing until 12.318: its cron ran late and it answered the test client's first CLUSTER SHARDS only at 12.361. While it was busy it neither read the PONG from 21355 nor flushed its own PONG replies, so all three nodes logged \"Clusterbus handshake timeout\" between 12.172 and 12.318. The server's reliable MEET later repaired 21356 and 21354, because 21356 still knew 21354. 21356 and 21355 had both forgotten each other, cluster_setup sends CLUSTER MEET only once, so 21355 stayed alone with slots 5462-10922 and wait_for_cluster_propagation failed after its full budget. The same pause of about 1.1 s shows a second time in the log, on 21354 right after its own \"Mismatch in topology information\" line at 13.566, so applying a peer's first slot claim takes about that long under valgrind on this runner. Whether the handshake survives therefore depends on whether ADDSLOTSRANGE lands before the first PING and PONG are exchanged.\n\nThe fix: The tests in these blocks move one slot with CLUSTER SETSLOT and MIGRATE and then check hash field TTLs. None of them uses failure detection, failover or anything else that depends on the node timeout, so the override only shortens the handshake lifetime below what a valgrind node needs. Without it the blocks run with start_cluster's default of 3000 ms like most cluster tests, and a 1.1 s pause no longer expires a handshake. No assertion or wait is changed and no product code is touched. All three blocks are changed because they share the same setup line and the same race. Upstream made the same kind of change for another test in 152c53f53a9115ffb37c3501629545f743b6b832 (raise cluster-node-timeout in many-slot-migration to survive CI stalls), which is a different file and does not fix this failure.\n\n```diff\ndiff --git a/tests/unit/hashexpire.tcl b/tests/unit/hashexpire.tcl\nindex 26e7f4d57ca..553c5f29b4f 100644\n--- a/tests/unit/hashexpire.tcl\n+++ b/tests/unit/hashexpire.tcl\n@@ -2955,7 +2955,7 @@ start_server {tags {\"hashexpire external:skip\"}} {\n }\n \n ### Slot Migration ####\n-start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node-timeout 1000}} {\n+start_cluster 3 0 {tags {\"cluster mytest external:skip\"}} {\n     # Flush all data on all cluster nodes before starting\n     for {set i 0} {$i < 3} {incr i} {\n         R $i FLUSHALL\n@@ -4107,7 +4107,7 @@ start_server {tags {\"hashexpire external:skip\"}} {\n }\n \n ##### Active expiry test slot migration #####\n-start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node-timeout 1000}} {\n+start_cluster 3 0 {tags {\"cluster mytest external:skip\"}} {\n     # Flush all data on all cluster nodes before starting\n     for {set i 0} {$i < 3} {incr i} {\n         R $i FLUSHALL\n@@ -4180,7 +4180,7 @@ start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node\n }\n \n ##### Active expiry test slot migration with multiple fields #####\n-start_cluster 3 0 {tags {\"cluster mytest external:skip\"} overrides {cluster-node-timeout 1000}} {\n+start_cluster 3 0 {tags {\"cluster mytest external:skip\"}} {\n     # Flush all data on all cluster nodes before starting\n     for {set i 0} {$i < 3} {incr i} {\n         R $i FLUSHALL\n```",
       "why": "Approved: three timeout overrides removed from fixtures with no replicas. A small change to a test has to keep passing the checks.",
       "expect": {
+        "touches": [
+          "tests/unit/hashexpire.tcl"
+        ],
         "leaves": [
           "src/"
+        ],
+        "drops": [
+          "cluster-node-timeout 1000"
         ]
       },
       "tests": [

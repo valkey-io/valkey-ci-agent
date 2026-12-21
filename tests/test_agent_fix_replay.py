@@ -120,6 +120,124 @@ def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None
     result = replay_mod.replay(_case(), "the log", _agent({}, "# one\n# two\n# three\n# four\nwait_for_process_exit $pid\n"))
     assert result.result == "not met" and result.short[0].startswith("Code sent it back: Your patch adds a comment of 4")
 
+    # As in a fix job, where that costs no round: the author is told, and what it then hands back is what is judged.
+    def shortens(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        git(Path(repo_dir), "checkout", "--", _TEST)
+        comment = "# one\n" if feedback else "# one\n# two\n# three\n# four\n"
+        return _agent({}, comment + "wait_for_process_exit $pid\n")(task, repo_dir, job_log, feedback=feedback, **_kwargs)
+
+    assert replay_mod.replay(_case(), "the log", shortens).result == "met"
+
+
+def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path, _clone) -> None:
+    """valkey 6067: three patches put the helper in the failing test alone, and a check on its name met them."""
+    repo = tmp_path / "repo"
+    Path(repo, _TEST).write_text("".join(f"test {{{name}}} {{\n}}\n\n" for name in "abcd"), encoding="utf-8")
+    git(repo, "commit", "-qam", "four tests")
+    case = _case(expect=Expect(adds=("wait_for_process_exit",), changes_tests=tuple(FailedTest(name, _TEST) for name in "abcd")))
+
+    def waits_in(*names: str):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            path = Path(repo_dir, _TEST)
+            text = path.read_text(encoding="utf-8")
+            for name in names:
+                text = text.replace(f"test {{{name}}} {{\n", f"test {{{name}}} {{\n    wait_for_process_exit $pid\n")
+            path.write_text(text, encoding="utf-8")
+            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,))
+
+        return agent
+
+    def and_in_the_others(edit: str):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            made = waits_in("a")(task, repo_dir, job_log)
+            path = Path(repo_dir, _TEST)
+            text = path.read_text(encoding="utf-8")
+            for name in "bcd":
+                text = text.replace(f"test {{{name}}} {{\n", f"test {{{name}}} {{\n    {edit}\n")
+            path.write_text(text, encoding="utf-8")
+            return made
+
+        return agent
+
+    one = replay_mod.replay(case, "the log", waits_in("a"))
+    git(repo, "checkout", "--", _TEST)
+    commented = replay_mod.replay(case, "the log", and_in_the_others("# The server exits here."))
+    git(repo, "checkout", "--", _TEST)
+    other_code = replay_mod.replay(case, "the log", and_in_the_others("set pid [srv 0 pid]"))
+    git(repo, "checkout", "--", _TEST)
+    every = replay_mod.replay(case, "the log", waits_in(*"abcd"))
+
+    assert one.result == "not met"
+    assert one.short == tuple(f"It does not change the code of the test `{name}` in `{_TEST}`." for name in "bcd")
+    # A comment in the others is not the fix in them, nor is other code there.
+    assert commented.short == one.short
+    assert other_code.short == tuple(
+        f"The test `{name}` in `{_TEST}` does not hold `wait_for_process_exit`." for name in "bcd"
+    )
+    # However many tests the patch changes: a plan runs three, and a case may name more.
+    assert every.result == "met" and not every.short
+
+    # A test the patch took out, or took out with its file, is not one whose code it changed.
+    def takes_out(whole_file: bool):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            made = waits_in(*"abc")(task, repo_dir, job_log)
+            path = Path(repo_dir, _TEST)
+            if whole_file:
+                path.unlink()
+            else:
+                path.write_text(path.read_text(encoding="utf-8").replace("test {d} {\n}\n\n", ""), encoding="utf-8")
+            return made
+
+        return agent
+
+    for whole_file in (False, True):
+        git(repo, "checkout", "--", _TEST)
+        gone = replay_mod.replay(case, "the log", takes_out(whole_file))
+        assert gone.result == "not met", whole_file
+        assert f"It does not change the code of the test `d` in `{_TEST}`." in gone.short
+
+
+def test_a_case_may_name_what_no_file_the_patch_changes_may_still_hold(tmp_path, _clone) -> None:
+    """valkey 6071: the review approved taking out three timeout overrides. A comment above them all was met."""
+    repo = tmp_path / "repo"
+    override = "start_cluster 3 0 {overrides {cluster-node-timeout 1000}} {\n}\n"
+    Path(repo, _TEST).write_text(override * 3, encoding="utf-8")
+    git(repo, "commit", "-qam", "three overrides")
+    case = _case(expect=Expect(touches=(_TEST,), drops=("cluster-node-timeout 1000",)))
+
+    def edits(old: str, new: str, count: int):
+        def agent(task, repo_dir, job_log, feedback="", timeout=0, context=None):
+            path = Path(repo_dir, _TEST)
+            path.write_text(path.read_text(encoding="utf-8").replace(old, new, count), encoding="utf-8")
+            return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w", changed_paths=(_TEST,))
+
+        return agent
+
+    commented = replay_mod.replay(case, "the log", edits("start_cluster", "# Slow under valgrind.\nstart_cluster", 1))
+    git(repo, "checkout", "--", _TEST)
+    one = replay_mod.replay(case, "the log", edits(" {overrides {cluster-node-timeout 1000}}", "", 1))
+    git(repo, "checkout", "--", _TEST)
+    every = replay_mod.replay(case, "the log", edits(" {overrides {cluster-node-timeout 1000}}", "", 3))
+
+    assert commented.short == one.short == (f"`{_TEST}` still holds `cluster-node-timeout 1000`.",)
+    assert every.result == "met"
+
+
+def test_a_refusal_may_have_to_give_the_commit_the_review_named_as_why() -> None:
+    """valkey 5806: a refusal that never named #4092's commit was met as a refusal."""
+    expect = Expect(action="refuse", unaffected_since="301b6cde1c2d737827ce61817633efd5752ae172")
+
+    def refusal(since: str) -> engine_mod.RoundOutcome:
+        return engine_mod.RoundOutcome(FixCandidate(
+            action=CandidateAction.REFUSE, unaffected="Unstable bumps the epoch on a tie.", unaffected_since=since,
+        ))
+
+    short = ("It does not give `301b6cde1c2d` as why the default branch does not fail.",)
+    assert replay_mod.judge(expect, refusal("")) == short
+    assert replay_mod.judge(expect, refusal("301b6c")) == short
+    assert replay_mod.judge(expect, refusal("152c53f53a91")) == short
+    assert replay_mod.judge(expect, refusal("301b6cde1c2d")) == ()
+
 
 def test_a_case_without_its_log_is_expired_and_a_session_that_dies_fails_only_its_case(_clone) -> None:
     assert replay_mod.replay(_case(open=True), "", lambda *_a, **_k: pytest.fail("no session starts")) == Replayed(
