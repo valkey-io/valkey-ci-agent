@@ -92,7 +92,6 @@ from scripts.agent_fix.prior_fixes import (
 from scripts.agent_fix.push import PushFailed, PushRefused, check_port, cherry_pick_refusal
 from scripts.agent_fix.verification import (
     ISOLATED_COPY_PATTERN,
-    MAX_OK_LINES,
     JobCommands,
     TestRun,
     VerifyPlan,
@@ -1584,8 +1583,38 @@ def other_issues_touched(task: FixTask, candidate: FixCandidate, repo_dir: str) 
 
 
 def _logged_here(repo_dir: str, plan: VerifyPlan) -> tuple[FailedTest, ...]:
-    """The tests ``plan`` runs that the log names and this checkout has by that name."""
-    return tuple(test for test in plan.tests if test.name and _in_tree(repo_dir, test))
+    """The tests ``plan`` runs that the log names and this checkout has by that name, literal or built."""
+    return tuple(
+        test for test in plan.tests if test.name and (_in_tree(repo_dir, test) or _built_here(repo_dir, test))
+    )
+
+
+# A Tcl test's title in double quotes, and what Tcl puts a value in the place of: a variable or a command.
+_QUOTED_TITLE_RE = re.compile(r'^\s*test\s+"((?:[^"\\]|\\.)*)"')
+_SUBSTITUTED_RE = re.compile(r"\$\{\w+\}|\$\w+(?:\([^)]*\))?|\[[^\]]*\]")
+# The least of a built title that has to be its own words, for a name to be read as built from it.
+_TITLE_WORDS = 8
+
+
+def _built_here(repo_dir: str, test: FailedTest) -> bool:
+    """Whether ``test``'s file has a test that builds its name from a variable or a command, and can build this one.
+
+    ``test "Sync with $compression"`` runs as one test for each value, and
+    the log names the one that failed by the value it ran with. That name is
+    nowhere in the file, and the test is still in the checkout: read as
+    missing, it let a test its author named, which passed, stand in for it.
+    """
+    path = Path(repo_dir, test.file)
+    if not _inside_checkout(repo_dir, path) or not path.is_file():
+        return False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        title = _QUOTED_TITLE_RE.match(line)
+        if title is None or not _SUBSTITUTED_RE.search(title.group(1)):
+            continue
+        words = _SUBSTITUTED_RE.split(title.group(1))
+        if sum(map(len, words)) >= _TITLE_WORDS and re.fullmatch(".*".join(map(re.escape, words)), test.name):
+            return True
+    return False
 
 
 def _shared_test_code(path: str) -> bool:
@@ -1593,6 +1622,27 @@ def _shared_test_code(path: str) -> bool:
     return path.startswith(("tests/support/", "tests/helpers/", "tests/assets/")) or (
         path.startswith("tests/") and path.count("/") == 1
     )
+
+
+def _own_result(plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float) -> tuple[bool | None, TestRun]:
+    """Whether ``plan``'s tests pass, by their own result in a run of it or of a plan it falls back to; and the last run.
+
+    None when no run gave one: a build that breaks, a worker that dies before
+    the test, a command that never reaches it. None of those is the test
+    failing, and none is the test passing.
+    """
+    run = _run(run_test, repo_dir, plan.build, deadline)
+    if not run.passed:
+        return None, run
+    failed, current = False, plan
+    while True:
+        run = _run(run_test, repo_dir, current.command(1), deadline)
+        if run.passed and current.ran(run):
+            return True, run
+        failed = failed or current.failed(run)
+        if current.fallback is None:
+            return (False if failed else None), run
+        current = current.fallback
 
 
 def _once(plan: VerifyPlan) -> VerifyPlan:
@@ -1671,25 +1721,32 @@ def _verify_changed_tests(
             continue
         once = _once(found)
         try:
-            failed = _verify_with_plan(once, repo_dir, run_test, limit, [])
-            if not failed:
+            passed, run = _own_result(once, repo_dir, run_test, limit)
+            if passed:
                 checks.append(f"The patch changes {named}, which passed with it.")
                 continue
-            if not _verify_with_plan(once, repo_dir, run_test, limit, []):
-                checks.append(f"The patch changes {named}, which failed once and passed once with it.")
+            if _own_result(once, repo_dir, run_test, limit)[0]:
+                checks.append(f"The patch changes {named}, which did not pass once and passed once with it.")
                 continue
             with _taken_out(repo_dir, candidate.patch):
-                before = [_verify_with_plan(once, repo_dir, run_test, limit, []) for _ in range(2)]
+                before = [_own_result(once, repo_dir, run_test, limit)[0] for _ in range(2)]
         except RuntimeError:
             left.append(named)
             continue
-        if not any(before):
-            output = failed.partition("\n\nIts output:\n")[2]
+        if False in before:
+            checks.append(f"The patch changes {named}, which does not pass with it or without it.")
+        elif True in before:
+            # It passed in every run without the patch that gave its result. A run that gave none, a worker
+            # that died before the test, is no sign that the test failed before the patch.
             return (
                 f"Your patch changes {named}, which passes without your patch and does not pass with it."
-                + (f"\n\nIts output with your patch:\n{output}" if output else "")
+                + (f"\n\nIts output with your patch:\n{run.output}" if run.output else "")
             )
-        checks.append(f"The patch changes {named}, which does not pass, or does not run, with it or without it.")
+        else:
+            checks.append(
+                f"The patch changes {named}, which does not pass with it. Without it no run gave the test's own "
+                "result, so the two were not compared: check that the patch does not break it."
+            )
     if left:
         checks.append(f"The patch also changes {', '.join(left)}, which could not be run here.")
     return ""
@@ -2107,10 +2164,7 @@ def _loops_seen(plan: VerifyPlan, result: TestRun, loops: int) -> int:
     result line can be counted, and the loops are taken as run.
     """
     counted = [loop_counts(result.report, test, loops)[1] for test in plan.tests if not test.whole_file]
-    # A report cut to its first lines no longer shows every loop.
-    if not counted or len(result.report.splitlines()) >= MAX_OK_LINES:
-        return loops
-    return min(loops, *counted)
+    return min(loops, *counted) if counted else loops
 
 
 def _without_fix(
@@ -2162,9 +2216,12 @@ def _without_fix(
             for test, failed, ran in counts if ran
         ) + f"; with it, 0 of {passed}."
     if result.passed and plan.ran(result):
+        seen = _loops_seen(plan, result, loops)
         return (
-            f"Without the fix, the same {loops} loop(s) did not fail either, so passing them does not show "
-            "that the fix works."
+            (f"Without the fix, the same {loops} loop(s) did not fail either"
+             if seen == loops else
+             f"Without the fix, the same command shows {seen} of its {loops} loop(s), and none of them failed")
+            + ", so passing them does not show that the fix works."
         )
     if plan.failed(result):
         # A valgrind or sanitizer report, or an exception that ended the run, is no one loop's.

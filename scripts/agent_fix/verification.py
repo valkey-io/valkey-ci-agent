@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -52,7 +53,13 @@ _FAILURE_LINE_RE = re.compile(
 _OK_LINE_RE = re.compile(r"\[ok\]:|\[       OK \]|^\[\d+/\d+\] \S+ \(\d+ ms\)$")
 _TEST_FRAME_RE = re.compile(r"\btest [\"{]")
 _MAX_FAILURE_LINES = 200
-MAX_OK_LINES = 2_000
+MAX_OK_LINES = 20_000
+# The passing results kept for one test: more than a looped run prints for it, so the loops a test
+# finished can be counted whatever else its command ran. Cut by lines alone, a report of a looped
+# block kept the first tests' results and none of the last one's.
+_MAX_OK_PER_TEST = 400
+# What differs between two results of one test: gtest-parallel's place in the run, and the time taken.
+_RESULT_NOISE_RE = re.compile(r"^\[\d+/\d+\] | \(\d+ ms\)$")
 # runtest's no-progress watchdog (``--timeout``) in verification: the job's
 # own, up to the cap, else 600s rather than runtest's 20-minute default (a
 # hang without valgrind shows well before 600s). Daily's valgrind jobs pass
@@ -221,12 +228,17 @@ def failure_report(output: str) -> str:
     """The lines of ``output`` that say which tests failed and how, then which passed."""
     failures: list[str] = []
     passed: list[str] = []
+    kept: Counter[str] = Counter()
     for line in output.splitlines():
         if _FAILURE_LINE_RE.search(line):
             failures.append(line.strip())
         elif _OK_LINE_RE.search(line):
-            passed.append(line.strip())
-    return "\n".join(failures[:_MAX_FAILURE_LINES] + passed[:MAX_OK_LINES])
+            text = line.strip()
+            test = _RESULT_NOISE_RE.sub("", text)
+            kept[test] += 1
+            if kept[test] <= _MAX_OK_PER_TEST and len(passed) < MAX_OK_LINES:
+                passed.append(text)
+    return "\n".join(failures[:_MAX_FAILURE_LINES] + passed)
 
 
 def ran_tests(report: str, tests: tuple[FailedTest, ...]) -> bool:

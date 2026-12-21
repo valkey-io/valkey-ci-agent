@@ -2250,7 +2250,7 @@ def test_an_issue_whose_test_does_not_pass_with_the_patch_is_only_mentioned(tmp_
     # C is not in the file, so its test never runs.
     candidate = _prepare_with_others(tmp_path, monkeypatch, [(12, "C")])
     assert candidate.also_touches == (12,)
-    assert "The patch changes `C`, issue `#12`'s test, which does not pass, or does not run, with it or without it." in candidate.verification
+    assert "The patch changes `C`, issue `#12`'s test, which does not pass with it or without it." in candidate.verification
     # Unlinked: a bare #12 would let this PR keep #12 from a fix of its own.
     assert "#12" not in candidate.verification.replace("`#12`", "")
 
@@ -2383,7 +2383,7 @@ def test_a_test_beside_the_fix_that_failed_already_is_not_the_fixs_doing(tmp_pat
 
     assert candidate.action is CandidateAction.PATCH and told == [""]
     # Said to the reviewer too, before it decides.
-    line = "The patch changes `B`, which does not pass, or does not run, with it or without it."
+    line = "The patch changes `B`, which does not pass with it or without it."
     assert line in reviews[0] and line in candidate.verification
 
 
@@ -2442,6 +2442,8 @@ def _beside_run(tmp_path, monkeypatch, with_patch, without_patch, *, deadline=72
         outcome = next(results["changed" in (Path(repo_dir) / _T).read_text(encoding="utf-8")])
         if outcome == "slow":
             return TestRun(False, "timed out", timed_out=True)
+        if outcome == "dead":
+            return TestRun(False, "", "[exception]: Executing test client: couldn't open socket")
         return TestRun(outcome, "", "[ok]: B (1 ms)" if outcome else f"[err]: B in {_T}")
 
     checks: list[str] = []
@@ -2459,9 +2461,20 @@ def test_a_test_beside_the_fix_is_blamed_on_it_only_when_it_passes_every_run_wit
 
     # A flaky one that fails twice with the patch and once of two without it was failing before.
     flaky, checks = _beside_run(tmp_path / "flaky", monkeypatch, [False, False], [True, False])
-    assert flaky == "" and checks == ["The patch changes `B`, which does not pass, or does not run, with it or without it."]
+    assert flaky == "" and checks == ["The patch changes `B`, which does not pass with it or without it."]
     once, checks = _beside_run(tmp_path / "once", monkeypatch, [False, True], [])
-    assert once == "" and checks == ["The patch changes `B`, which failed once and passed once with it."]
+    assert once == "" and checks == ["The patch changes `B`, which did not pass once and passed once with it."]
+
+    # A run without the patch that gave no result of the test's own, a worker that died before it, is no sign
+    # that the test failed before the patch: B passed in the run that did give one.
+    dead, checks = _beside_run(tmp_path / "dead", monkeypatch, [False, False], [True, "dead"])
+    assert dead.startswith("Your patch changes `B`, which passes without your patch and does not pass with it.")
+    # With no such result at all, nothing was compared, and the reviewer is told so.
+    unknown, checks = _beside_run(tmp_path / "unknown", monkeypatch, [False, False], ["dead", "dead"])
+    assert unknown == "" and checks == [
+        "The patch changes `B`, which does not pass with it. Without it no run gave the test's own result, so the "
+        "two were not compared: check that the patch does not break it."
+    ]
 
 
 def test_a_test_beside_the_fix_that_cannot_be_run_in_time_is_named_and_fails_no_attempt(tmp_path, monkeypatch):
@@ -2625,13 +2638,41 @@ def test_the_loops_a_run_shows_are_the_loops_reported(tmp_path):
         )
 
 
-def test_a_report_cut_to_its_first_lines_does_not_lower_the_loops_seen():
-    """Without `--only` every test of a block prints a result each loop, and the report keeps the first 2,000."""
-    plan = VerifyPlan(build="make", test="isolated", tests=(FailedTest("t", "tests/unit/a.tcl"),))
-    cut = "\n".join(["[ok]: other (1 ms)"] * (engine_mod.MAX_OK_LINES - 5) + ["[ok]: t (1 ms)"] * 5)
+def test_the_loops_a_test_finished_are_counted_whatever_else_its_command_ran():
+    """One result of the test among 1,999 of the tests beside it was reported as 40 loops passed: a report that
+    was cut was taken to show every loop, and it was cut by lines, whichever test they were of."""
+    from scripts.agent_fix.verification import failure_report
 
-    assert engine_mod._loops_seen(plan, TestRun(True, "", cut), 40) == 40
-    assert engine_mod._loops_seen(plan, TestRun(True, "", "[ok]: t (1 ms)\n" * 5), 40) == 5
+    plan = VerifyPlan(build="make", test="isolated", tests=(FailedTest("t", "tests/unit/a.tcl"),))
+    once = TestRun(True, "", failure_report("\n".join(["[ok]: other (1 ms)"] * 1_999 + ["[ok]: t (1 ms)"])))
+    assert engine_mod._loops_seen(plan, once, 40) == 1
+    with pytest.raises(RuntimeError, match="shows 1 of its 40 loop"):
+        engine_mod._verify_with_plan(plan, ".", lambda *_args: once, time.monotonic() + 600, [], min_loops=10)
+
+    # A block of 60 tests looped 40 times prints 2,400 results, the last test's last: each test keeps its own.
+    block = [f"[ok]: test {number} ({loop} ms)" for loop in range(40) for number in range(59)] + ["[ok]: t (1 ms)"] * 40
+    assert engine_mod._loops_seen(plan, TestRun(True, "", failure_report("\n".join(block))), 40) == 40
+    # gtest-parallel numbers each result, and the same test's results are still one test's.
+    unit = failure_report("\n".join(f"[{number}/5000] Suite.Case ({number} ms)" for number in range(1, 5_001)))
+    assert len(unit.splitlines()) == 400
+
+
+def test_a_logged_test_whose_name_its_file_builds_is_in_the_checkout(tmp_path):
+    """`test "Sync with $compression"` failed as `Sync with lz4`, a name that is nowhere in the file: read as
+    missing, it let a test its author named, which passed, stand in for it."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "sync.tcl").write_text(
+        'foreach compression {none lz4} {\n    test "Sync with $compression after [s role] restarts" {\n    }\n}\n'
+        'test "$title" {\n}\ntest {Sync with $braces} {\n}\n', encoding="utf-8",
+    )
+
+    def here(*names):
+        plan = VerifyPlan(build="make", test="only", tests=tuple(FailedTest(name, "tests/sync.tcl") for name in names))
+        return [test.name for test in engine_mod._logged_here(str(tmp_path), plan)]
+
+    assert here("Sync with lz4 after master restarts", "Sync with zstd") == ["Sync with lz4 after master restarts"]
+    # A title that is all variable can build any name, and braces substitute nothing: neither says the test is here.
+    assert here("Anything at all", "Sync with lz4") == []
 
 
 def test_a_test_that_failed_alone_is_not_passed_by_one_run_of_its_whole_file(tmp_path):
@@ -2782,6 +2823,10 @@ def test_the_run_without_the_fix_takes_the_loops_that_fit_and_leaves_the_review_
     # Nor is a crash before any test gave a result.
     (False, TestRun(False, "crashed by signal: 11", "", crashed=True),
      "Without the fix, the same command could not run the failing test, so nothing was compared."),
+    # One loop that passed without the fix is not 40 that did not fail: the run says what it shows.
+    (False, TestRun(True, "", "[ok]: t (1 ms)"),
+     "Without the fix, the same command shows 1 of its 40 loop(s), and none of them failed, so passing them does "
+     "not show that the fix works."),
     # A run that passed counts no failure, whatever lines a retry left in its output.
     (False, TestRun(True, "", "[err]: t in tests/unit/a.tcl\n" + "[ok]: t (1 ms)\n" * 39),
      "Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works."),
