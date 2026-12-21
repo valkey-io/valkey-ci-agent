@@ -13,6 +13,7 @@ from scripts.backport.eligibility_evidence import (
     branch_evidence,
     is_docs_only_change,
     is_non_product_change,
+    missing_prerequisites,
     subject_identifiers,
 )
 from scripts.release_notes.models import MergedPR
@@ -196,3 +197,145 @@ def test_docs_only_pr_is_never_a_candidate(repo):
     result = eligibility.assess(clone, _source(fix, "Document shutdown"), ["9.0"],
                                 base=f"{fix}^", history=BranchHistory(clone))
     assert result == {"action": "not-eligible", "detail": "changes only docs"}
+
+
+def _is_test(path: str) -> bool:
+    return path.startswith("tests/") or path.startswith("src/unit/test_")
+
+
+_OLD_TEST = "test {old} {\n    wait_for_sync\n}\n"
+
+
+@pytest.fixture
+def picked(tmp_path: Path) -> dict[str, str]:
+    """A fix whose tests lean on three changes that came after 9.0 forked, picked onto 9.0 by hand.
+
+    Upstream, after the fork: a test helper (#2), a feature with a unit test
+    file of its own (#3), the fix (#4), and a later repair of the test file
+    the fix added (#5). On 9.0 the fix's Tcl test was rewritten without the
+    helper, and its change to the unit test file, which 9.0 lacks, was dropped.
+    """
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q", "-b", "unstable")
+    _git(upstream, "config", "user.email", "t@example.com")
+    _git(upstream, "config", "user.name", "T")
+    _commit(upstream, {
+        "src/server.c": "int served;\n",
+        "tests/support/util.tcl": "proc wait_for_sync {} {}\n",
+        "tests/unit/repl.tcl": _OLD_TEST,
+    }, "base (#1)")
+    _git(upstream, "branch", "9.0")
+    _commit(upstream, {"tests/support/util.tcl": "proc wait_for_sync {} {}\nproc test_defer {script} {}\n"},
+            "Add per-test cleanup to the test framework (#2)")
+    _commit(upstream, {
+        "src/timer.c": "long timerHeapPeek(void) { return 0; }\n",
+        "src/unit/test_timer.cpp": "TEST_F(TimerTest, Fires) { timerHeapPeek(); }\n",
+    }, "Cache the earliest timer (#3)")
+    fix = _commit(upstream, {
+        "src/server.c": "int served = 1;\n",
+        "tests/unit/repl.tcl": _OLD_TEST + "test {new} {\n    test_defer { cleanup }\n    wait_for_sync\n}\n",
+        "tests/unit/epoch.tcl": "test {epoch} {}\n",
+        "src/unit/test_timer.cpp": "TEST_F(TimerTest, Fires) { timerHeapPeek(); }\n"
+                                   "TEST_F(TimerTest, Backwards) { timerHeapPeek(); }\n",
+    }, "Fix timers when the clock jumps backwards (#4)")
+    _commit(upstream, {"tests/unit/epoch.tcl": "test {epoch} {after other units}\n"},
+            "Fix the epoch test when run after other units (#5)")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", "--branch", "9.0", str(upstream), str(clone)], check=True, capture_output=True)
+    _git(clone, "config", "user.email", "t@example.com")
+    _git(clone, "config", "user.name", "T")
+    before = _git(clone, "rev-parse", "HEAD")
+    _commit(clone, {
+        "src/server.c": "int served = 1;\n",
+        "tests/unit/repl.tcl": _OLD_TEST + "test {new} {\n    wait_for_sync\n    cleanup\n}\n",
+        "tests/unit/epoch.tcl": "test {epoch} {}\n",
+    }, "Fix timers when the clock jumps backwards (#4)")
+    return {"clone": str(clone), "fix": fix, "before": before}
+
+
+def test_the_merged_changes_an_adapted_pick_leans_on_are_read_from_history(picked):
+    """Valkey's pull request 5866: tests were rewritten by hand where one merged change had the helper they use,
+    put in another file where the branch lacked theirs, and repaired where upstream had since fixed them."""
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True)
+
+    assert notes == [
+        "upstream added src/unit/test_timer.cpp in #3, which this branch does not have",
+        # The change that brought the most of the names comes first.
+        "to take its tests as they are, backport first: #3 (brings TEST_F, TimerTest, timerHeapPeek), "
+        "#2 (brings test_defer)",
+        "upstream changed tests/unit/epoch.tcl again in #5, which this branch does not have",
+    ]
+
+
+def test_a_later_change_already_waiting_on_the_board_is_not_named(picked):
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True, on_board={5})
+
+    assert not any("epoch.tcl" in note for note in notes) and len(notes) == 2
+
+
+def test_a_later_change_the_branch_already_has_is_not_named(picked):
+    """The repair of the pick's test file was backported with ``-x`` before this pick: the branch is not missing it."""
+    clone = Path(picked["clone"])
+    repair = _git(clone, "rev-parse", "origin/HEAD").strip()
+    _git(clone, "cherry-pick", "-x", repair)
+
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True)
+
+    assert not any("epoch.tcl" in note for note in notes) and len(notes) == 2
+
+
+def test_a_later_change_the_branch_took_and_reverted_is_named(picked):
+    """The branch's history names the repair, but a revert took it out again: the file is not upstream's."""
+    clone = Path(picked["clone"])
+    _git(clone, "cherry-pick", "-x", _git(clone, "rev-parse", "origin/HEAD").strip())
+    _git(clone, "revert", "--no-edit", "HEAD")
+
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True)
+
+    assert "upstream changed tests/unit/epoch.tcl again in #5, which this branch does not have" in notes
+
+
+def test_a_pick_that_was_not_applied_is_not_asked_which_names_the_branch_lacks(picked):
+    """Without the pick on the branch, every name its own tests bring would count as one the branch lacks."""
+    _git(Path(picked["clone"]), "reset", "-q", "--hard", picked["before"])
+
+    notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=False)
+
+    assert notes == [
+        "upstream added src/unit/test_timer.cpp in #3, which this branch does not have",
+        "upstream changed tests/unit/epoch.tcl again in #5, which this branch does not have",
+    ]
+
+
+def test_a_pick_whose_tests_use_only_what_the_branch_has_leans_on_nothing(tmp_path):
+    """Another layout, and a helper that came after the fork and was backported since: nothing to say."""
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q", "-b", "main")
+    _git(upstream, "config", "user.email", "t@example.com")
+    _git(upstream, "config", "user.name", "T")
+    _commit(upstream, {
+        "src/query.cc": "int Query() { return 0; }\n",
+        "integration/utils.py": "def wait_for_index():\n    pass\n",
+        "integration/test_query.py": "def test_query():\n    wait_for_index()\n",
+    }, "base (#1)")
+    _git(upstream, "branch", "1.2")
+    helper = _commit(
+        upstream, {"integration/utils.py": "def wait_for_index():\n    pass\ndef wait_for_backfill():\n    pass\n"},
+        "Add a backfill helper (#2)",
+    )
+    fix = _commit(upstream, {
+        "src/query.cc": "int Query() { return 1; }\n",
+        "integration/test_query.py": "def test_query():\n    wait_for_index()\n"
+                                     "def test_query_limit():\n    wait_for_backfill()\n",
+    }, "Fix the query limit (#3)")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", "--branch", "1.2", str(upstream), str(clone)], check=True, capture_output=True)
+    _git(clone, "config", "user.email", "t@example.com")
+    _git(clone, "config", "user.name", "T")
+    _git(clone, "cherry-pick", helper, fix)
+
+    assert missing_prerequisites(
+        str(clone), fix, lambda path: path.startswith("integration/test_"), applied=True,
+    ) == []
