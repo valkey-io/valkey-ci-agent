@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scripts.agent_fix import agent as agent_mod
 from scripts.agent_fix import change as change_mod
 from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix.agent import AgentTimeout
@@ -25,6 +27,7 @@ from scripts.agent_fix.models import (
     FixTarget,
     FixTask,
     IssueRequest,
+    OpenFix,
     ReviewThread,
     Revision,
     TargetKind,
@@ -37,8 +40,12 @@ from tests.test_agent_fix_engine import _LOG, _install_clone, _source_repo, _tas
 
 @pytest.fixture(autouse=True)
 def _a_passing_plan_and_no_real_sessions(monkeypatch):
-    """As in the engine's tests: every test gets a plan whose build and test pass, unless it plans its own."""
+    """As in the engine's tests: every test gets a plan whose build and test pass, unless it plans its own.
+
+    And, as there, a CI fix that changes one product file and brings no test is not asked for one.
+    """
     monkeypatch.setattr(engine_mod, "review_candidate", lambda *a, **k: (True, "looks right"))
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
     monkeypatch.setattr(engine_mod, "isolated_user", lambda: "")
     for module in (engine_mod, change_mod):
         monkeypatch.setattr(
@@ -144,6 +151,34 @@ def test_a_labelled_issue_gets_its_test_first_and_then_the_change(tmp_path, monk
     assert "assert_equal right" in seen["test"]
 
 
+def test_an_open_pull_request_to_the_same_code_is_shown_to_the_change_and_never_stops_it(tmp_path, monkeypatch):
+    """valkey 6058: a person's pull request to the same function was open, and the session was not shown it."""
+    seen = {}
+    author = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        seen.update(context=kwargs["context"])
+        return author(task, repo_dir, job_log, **kwargs)
+
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    shown = OpenFix(number=5778, title="Fix MIGRATE", diff="+++ b/value.txt\n+other\n", where="`value.txt`")
+    # A stranger's: the plan kept its number and the place, and nothing its author wrote.
+    strangers = OpenFix(number=5779, title="", where="`value.txt`")
+    task = replace(_issue_task(head_sha), open_fixes=(shown, strangers))
+
+    candidate = change_mod.prepare_change(
+        task, agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert seen["context"].open_changes == (
+        "## #5778: Fix MIGRATE\n\nIt changes `value.txt`.\n\n```diff\n+++ b/value.txt\n+other\n```\n\n"
+        "## #5779\n\nIt changes `value.txt`.\n\n"
+    )
+    assert candidate.action is CandidateAction.PATCH and "value.txt" in candidate.changed_paths
+
+
 def test_the_evidence_is_committed_in_the_scrubbed_environment(tmp_path, monkeypatch):
     """The commit is made in the tree the test's session wrote: run_git's default gives it the App's identity on a
     scrubbed environment, and the call passes no environment of its own, which would be this process's."""
@@ -223,6 +258,44 @@ def test_a_feature_the_issue_does_not_settle_is_refused_with_its_questions(tmp_p
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
     assert candidate.questions == ("What does the command reply for a missing key?",)
+
+
+def _session_writing_the_test(monkeypatch, **stated):
+    """The real test-writing step, with a session that writes the issue's test and says what its fix would end."""
+
+    def run_agent(_profile, _prompt, *, cwd, **_kwargs):
+        target = Path(cwd) / _TEST_FILE
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f'test "{_TEST_NAME}" {{\n    assert_equal right [value]\n}}\n', encoding="utf-8")
+        return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+            "action": "test", "kind": "bug", "summary": "Wrote the test.", "changed_paths": [_TEST_FILE],
+            "failing_tests": [{"file": _TEST_FILE, "name": _TEST_NAME}], **stated,
+        }))
+
+    monkeypatch.setattr(agent_mod, "run_agent", run_agent)
+    return agent_mod.write_failing_test
+
+
+def test_a_fix_that_would_end_a_use_nobody_decided_is_one_question_and_no_change(tmp_path, monkeypatch):
+    """valkey 6026: the test fixed in place a rule the issue proposed, that a redirect which works today is refused."""
+    writer = _session_writing_the_test(monkeypatch, ends="A redirect to another user's client works today.", decided="")
+    author = _value_agent("right")
+
+    candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=author)
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.patch and not candidate.changed_paths
+    assert candidate.questions == ("Does this have to keep working? A redirect to another user's client works today.",)
+    # The test was never run as evidence, and no change was made from it.
+    assert author.feedback == []
+
+
+def test_a_plain_bug_fix_whose_only_behaviour_change_is_the_bug_still_gets_its_change(tmp_path, monkeypatch):
+    writer = _session_writing_the_test(monkeypatch, ends="", decided="")
+
+    candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=writer)
+
+    assert candidate.action is CandidateAction.PATCH and candidate.changed_paths == (_TEST_FILE, "value.txt")
+    assert not candidate.questions
 
 
 def test_a_crash_nobody_reported_stops_the_run_and_publishes_nothing(tmp_path, monkeypatch, caplog):
@@ -1215,6 +1288,91 @@ def test_the_decision_the_project_approved_reaches_the_changes_rules(tmp_path, m
     assert candidate.action is CandidateAction.PATCH and "src/commands/xnack.json" in candidate.changed_paths
     # The command table is regenerated from the change's JSON, as Valkey's CI checks it.
     assert "python3 utils/generate-command-code.py" in seen
+
+
+def _documented_repo(tmp_path):
+    """A source repository with two pages of documentation, as its default branch has them."""
+    source, _head = _source_repo(tmp_path)
+    for path in ("docs/commands/client-tracking.md", "README.md"):
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text("A redirect sends invalidations to another client.\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the documentation")
+    return source, git(source, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(("path", "issue", "sent_back"), [
+    # valkey 6026: two pages reworded for a change the issue asked of the server. They were not wrong.
+    ("docs/commands/client-tracking.md", {}, True),
+    # Documentation wherever the repository keeps it, not one repository's layout.
+    ("README.md", {}, True),
+    # The issue names the page, or a committer does on it: the page is then the issue's to have changed.
+    ("docs/commands/client-tracking.md", {"body": "docs/commands/client-tracking.md says the opposite."}, False),
+    ("docs/commands/client-tracking.md", {"comments": ("alice: correct client-tracking.md too",)}, False),
+    # A page the change adds is its own: nothing that was right is reworded.
+    ("docs/commands/client-caching.md", {}, False),
+    ("value.txt", {}, False),
+])
+def test_a_labelled_issues_change_leaves_documentation_the_issue_does_not_name(tmp_path, path, issue, sent_back):
+    source, head_sha = _documented_repo(tmp_path)
+    (source / path).write_text("A redirect has to be to a client of the same user.\n", encoding="utf-8")
+    request = _issue_task(head_sha, **issue).request
+
+    problem = change_mod._unasked_documentation(str(source), (path, "value.txt"), request)
+
+    assert bool(problem) == sent_back
+    if sent_back:
+        assert problem == (
+            f"The change edits documentation the issue does not name (`{path}`). Documentation changes only where "
+            "it is wrong: leave it as it is, and say in `validation` what a person should correct in it, if anything."
+        )
+
+
+def _documenting_agent(*pages):
+    """An agent that makes the change, rewording each of ``pages`` on its first round only."""
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        agent.feedback.append(feedback)
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        reworded = pages if len(agent.feedback) == 1 else ()
+        for page in pages:
+            text = "Reworded.\n" if page in reworded else "A redirect sends invalidations to another client.\n"
+            (Path(repo_dir) / page).write_text(text, encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, changed_paths=("value.txt", *reworded))
+
+    agent.feedback = []
+    return agent
+
+
+def test_documentation_the_issue_does_not_ask_for_goes_back_to_the_agent_and_the_change_is_still_made(
+    tmp_path, monkeypatch,
+):
+    source, head_sha = _documented_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    agent = _documenting_agent("docs/commands/client-tracking.md")
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha), agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert "The change edits documentation the issue does not name (`docs/commands/client-tracking.md`)." in agent.feedback[1]
+    assert candidate.action is CandidateAction.PATCH and candidate.changed_paths == (_TEST_FILE, "value.txt")
+
+
+def test_documentation_the_issue_names_is_changed_with_the_fix(tmp_path, monkeypatch):
+    source, head_sha = _documented_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    agent = _documenting_agent("docs/commands/client-tracking.md")
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha, body="It says before, and docs/commands/client-tracking.md says so too."),
+        agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert agent.feedback == [""]
+    assert candidate.changed_paths == ("docs/commands/client-tracking.md", _TEST_FILE, "value.txt")
 
 
 def test_an_outage_or_the_time_running_out_is_a_failed_attempt_not_an_answer(tmp_path, monkeypatch):

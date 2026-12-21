@@ -48,6 +48,7 @@ from scripts.agent_fix.engine import (
     _RESET_TREE,
     _TEST_OUTPUT_CHARS,
     _TREE_CHANGED,
+    EVIDENCE_RUNS,
     PREPARE_BUDGET_S,
     AgentFunc,
     ReviewFunc,
@@ -59,9 +60,13 @@ from scripts.agent_fix.engine import (
     _hunk_lines,
     _ignore_generated_copies,
     _log_failed_output,
+    _passing,
     _refusal,
     _retried,
     _run,
+    _runs_before,
+    _shows_failure,
+    _taken_out,
     _verify_with_plan,
     added_tests,
     branch_point,
@@ -93,10 +98,10 @@ from scripts.agent_fix.verification import (
     crash_named,
     default_commands,
     plan_for,
-    shows_failure_of,
     to_the_end,
 )
 from scripts.ai.runtime import discard_kept_sessions
+from scripts.backport.eligibility_evidence import DOC_PATTERNS
 from scripts.common.proc import (
     EmptyPatch,
     build_approved_patch,
@@ -109,10 +114,9 @@ from scripts.common.proc import (
 logger = logging.getLogger(__name__)
 
 
-# A labelled issue's evidence is a test written first. It has to fail this
-# many runs in a row on the unchanged code, and the agent gets this many
-# attempts at writing one.
-EVIDENCE_RUNS = 3
+# A labelled issue's evidence is a test written first. It has to fail
+# ``EVIDENCE_RUNS`` runs in a row on the unchanged code, and the agent gets
+# this many attempts at writing one.
 EVIDENCE_ATTEMPTS = 5
 
 
@@ -364,6 +368,12 @@ def _make_change(
             "every test file the change touches in full, and the test once in a build with AddressSanitizer."
         ),
         verified_by_code=True,
+        open_changes="".join(
+            # With its title and diff when the plan kept them: a committer's, or the bot's own.
+            f"## #{fix.number}{f': {fix.title}' if fix.title else ''}\n\nIt changes {fix.where}.\n\n"
+            + (f"```diff\n{fix.diff.rstrip()}\n```\n\n" if fix.diff else "")
+            for fix in task.open_fixes
+        ),
     )
 
     def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
@@ -372,7 +382,7 @@ def _make_change(
         return change_rejection(
             repo_dir, changed_paths, patch, evidence.patch, evidence.tests,
             decision_approved=_request(task).decision_approved,
-        )
+        ) or _unasked_documentation(repo_dir, changed_paths, _request(task))
 
     def checks(candidate: FixCandidate, found: list[str]) -> str:
         return _fails_as_it_was(candidate, repo_dir, plan, run_test, deadline) or _change_checks(
@@ -672,43 +682,6 @@ def _asserts_on_the_log(patch: str) -> bool:
     return any(sign == "+" and _LOG_ASSERTION_RE.search(line) for _path, sign, line in _changes(patch))
 
 
-def _runs_before(
-    plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float,
-) -> tuple[VerifyPlan, list[TestRun]]:
-    """Run ``plan``'s tests on code that should fail them: the plan that reached them, and its runs.
-
-    A plan that cannot run a test alone is followed by its fallbacks, as a
-    fix's verification is. One run when it does not show the tests failing,
-    else ``EVIDENCE_RUNS``.
-    """
-    while True:
-        first = _run(run_test, repo_dir, plan.command(1), deadline)
-        if _shows_failure(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
-            break
-        plan = plan.fallback
-    if not _shows_failure(plan, first):
-        return plan, [first]
-    return plan, [first, *(_run(run_test, repo_dir, plan.command(1), deadline) for _ in range(EVIDENCE_RUNS - 1))]
-
-
-def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
-    """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
-
-    A crash is the failure a crash report's test shows. Anywhere else, one on
-    the unchanged code has stopped the run before this is asked
-    (:func:`_runners`), and one with the change in the tree is the change's.
-    """
-    return not run.passed and (plan.failed(run) or run.crashed)
-
-
-def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
-    """The tests of ``plan`` that ``runs``, each of which shows a failure, do not all show failing."""
-    return [
-        test for test in plan.tests
-        if not all(shows_failure_of(run.report, (test,), attributed=True) or run.crashed for run in runs)
-    ]
-
-
 def _fails_without(
     repo_dir: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, checks: list[str],
 ) -> str:
@@ -808,16 +781,6 @@ def _fails_as_it_was(
         f"With {named} as it was when the test failed, the test does not pass, so what you changed there is what "
         f"makes it pass. The change to the product has to.\n\n{failed}"
     )
-
-
-@contextmanager
-def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
-    """The working tree without ``patch``, which is put back on the way out."""
-    run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
-    try:
-        yield
-    finally:
-        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
 
 
 _MAKE_RE = re.compile(r"^(\s*make)(?=\s|$)", re.MULTILINE)
@@ -1185,6 +1148,31 @@ def change_rejection(
             "`wait_for_condition` or a `wait_for_*` helper:\n" + "\n".join(sleeps[:_MAX_SLEEPS_SHOWN])
         )
     return ""
+
+
+def _unasked_documentation(repo_dir: str, changed_paths: tuple[str, ...], request: IssueRequest) -> str:
+    """Why a labelled issue's change may not edit the documentation it edits, or "".
+
+    Documentation changes where it is wrong, and which page that is, is the
+    issue's to say, by naming the file in its text or in a committer's
+    comment on it. A change made for the server otherwise leaves the pages as
+    they are, however much more precise it could make them. A page the change
+    adds is its own. A revision is not held to this: a committer's review
+    may ask for a page (:func:`prepare_review`).
+    """
+    asked = "\n".join((request.title, request.body, *request.comments))
+    pages = [
+        path for path in changed_paths
+        if any(fnmatch.fnmatch(path, pattern) for pattern in DOC_PATTERNS)
+        and Path(path).name not in asked and _in_head(repo_dir, path)
+    ]
+    if not pages:
+        return ""
+    return (
+        "The change edits documentation the issue does not name (" + ", ".join(f"`{path}`" for path in pages) + "). "
+        "Documentation changes only where it is wrong: leave it as it is, and say in `validation` what a person "
+        "should correct in it, if anything."
+    )
 
 
 def _too_large(patch: str) -> str:
