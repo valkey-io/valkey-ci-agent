@@ -275,7 +275,11 @@ def main(argv: list[str] | None = None) -> int:
     if step_summary:
         with open(step_summary, "a", encoding="utf-8") as out:
             out.write(table)
-    turned = [result.name for result in results if result.result == "failed" or (result.result == "not met" and not result.open)]
+    # A case with no log was not tried: the run is incomplete, whatever the others showed.
+    turned = [
+        result.name for result in results
+        if result.result in ("failed", "expired") or (result.result == "not met" and not result.open)
+    ]
     return 1 if turned else 0
 
 

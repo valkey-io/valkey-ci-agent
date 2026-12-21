@@ -116,7 +116,9 @@ def _prepare_upstream(repo: str, patch: str, run_test, **changes):
 
 
 def _passing(tree, command, timeout):
-    return TestRun(True, _OK, report=_OK, seconds=1.0)
+    # A result for every loop, as the runner prints them.
+    report = "\n".join([_OK] * 40)
+    return TestRun(True, report, report=report, seconds=1.0)
 
 
 @pytest.fixture
@@ -305,6 +307,48 @@ def test_a_fix_the_release_branch_cannot_take_is_made_on_unstable(tmp_path, monk
     named = _prepare_upstream(repo, "", _passing, **refused)
     assert named.action is CandidateAction.REFUSE and named.backport_commit == change.sha
     assert named.upstream_refusal.endswith("which `8.0` lacks: backport it. It is dropped since #4092.")
+
+
+def test_a_test_the_author_names_does_not_stand_in_for_the_failing_one_unstable_has(tmp_path, monkeypatch, _no_isolation) -> None:
+    """The release branch's failing test is in unstable's checkout and still fails there. The session named another
+    test, which passes, and code ran that one in its place."""
+    repo, patch = _repo(tmp_path, "before\n")
+    other = FailedTest("Replica reports its shard_id", _TEST.file)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda _repo, tests, **_k: VerifyPlan(
+        build="true", test="run " + " + ".join(test.name for test in tests), tests=tests,
+    ))
+    ran: list[str] = []
+
+    def agent(task, repo_dir, job_log, **_kwargs):
+        Path(repo_dir, "value.txt").write_text("after\n", encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, title="t", root_cause="r", reasoning="w",
+                            changed_paths=("value.txt",), failing_tests=(other,))
+
+    def run(_tree, command, _timeout):
+        if command == "true":
+            return TestRun(True, "")
+        ran.append(command.split(" && ")[-1])
+        # The other test passes. The one the log shows failing still fails, whenever it is run.
+        fails = _TEST.name in command
+        lines = [f"[err]: {_TEST.name} in {_TEST.file}"] if fails else []
+        report = "\n".join([*lines, *([f"[ok]: {other.name} (1 ms)"] * 40 if other.name in command else [])])
+        return TestRun(not fails, report, report=report)
+
+    def made(log):
+        return engine_mod.prepare_upstream(
+            _task(), log, _candidate(upstream=None, patch=patch), agent, lambda *_a, **_k: (True, "ok"), run,
+            sha=git(Path(repo), "rev-parse", "HEAD"), repo_dir=repo,
+        )
+
+    candidate = made(_FAILED)
+
+    assert candidate.upstream is None and "the failing test still fails" in candidate.upstream_refusal
+    assert set(ran) == {f"run {_TEST.name}"}
+
+    # A logged test unstable has by another name is run by the name the author gives, beside the one it has.
+    ran.clear()
+    made(f"{_FAILED}\n[err]: Replica kept its shard_id in {_TEST.file}")
+    assert set(ran) == {f"run {_TEST.name} + {other.name}"}
 
 
 def test_a_refusal_that_does_not_say_unstable_is_unaffected_holds_the_fix(tmp_path, _no_isolation, _adapted) -> None:

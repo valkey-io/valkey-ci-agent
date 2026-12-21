@@ -274,6 +274,9 @@ def test_a_run_fails_on_a_case_that_turned_and_not_on_an_open_one(tmp_path, monk
 
     results["6003"] = Replayed("6003", "not met", ("It does not change `src/`.",))
     assert replay_mod.main(["run", "--logs", str(tmp_path), "--out", str(out), "--case", "6003"]) == 1
+    # A case with no log was not tried, and a run that tried nothing has not passed.
+    results["6003"] = Replayed("6003", "expired")
+    assert replay_mod.main(["run", "--logs", str(tmp_path), "--out", str(out), "--case", "6003"]) == 1
 
 
 # The bot's own patches as it first opened them, and what the checks on a patch make of each. The six were sent

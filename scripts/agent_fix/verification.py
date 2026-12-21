@@ -52,7 +52,7 @@ _FAILURE_LINE_RE = re.compile(
 _OK_LINE_RE = re.compile(r"\[ok\]:|\[       OK \]|^\[\d+/\d+\] \S+ \(\d+ ms\)$")
 _TEST_FRAME_RE = re.compile(r"\btest [\"{]")
 _MAX_FAILURE_LINES = 200
-_MAX_OK_LINES = 2_000
+MAX_OK_LINES = 2_000
 # runtest's no-progress watchdog (``--timeout``) in verification: the job's
 # own, up to the cap, else 600s rather than runtest's 20-minute default (a
 # hang without valgrind shows well before 600s). Daily's valgrind jobs pass
@@ -226,7 +226,7 @@ def failure_report(output: str) -> str:
             failures.append(line.strip())
         elif _OK_LINE_RE.search(line):
             passed.append(line.strip())
-    return "\n".join(failures[:_MAX_FAILURE_LINES] + passed[:_MAX_OK_LINES])
+    return "\n".join(failures[:_MAX_FAILURE_LINES] + passed[:MAX_OK_LINES])
 
 
 def ran_tests(report: str, tests: tuple[FailedTest, ...]) -> bool:

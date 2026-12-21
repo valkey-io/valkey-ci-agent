@@ -45,8 +45,11 @@ def _a_passing_plan_and_no_real_sessions(monkeypatch):
     """As in the engine's tests: every test gets a plan whose build and test pass, unless it plans its own.
 
     And, as there, a CI fix that changes one product file and brings no test is not asked for one.
+    The runners here print one result however many loops are asked for, so the loops a run shows are
+    taken as the loops asked for: the engine's tests count them.
     """
     monkeypatch.setattr(engine_mod, "review_candidate", lambda *a, **k: (True, "looks right"))
+    monkeypatch.setattr(engine_mod, "_loops_seen", lambda _plan, _result, loops: loops)
     monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
     monkeypatch.setattr(engine_mod, "isolated_user", lambda: "")
     for module in (engine_mod, change_mod):
