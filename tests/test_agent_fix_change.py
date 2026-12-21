@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -32,6 +33,7 @@ from scripts.agent_fix.models import (
     Revision,
     TargetKind,
     ThreadComment,
+    ThreadReply,
 )
 from scripts.agent_fix.verification import LOOPS, TestRun, VerifyPlan
 from tests.git_helpers import git
@@ -1139,6 +1141,60 @@ def test_a_crash_reports_drop_is_its_crash(tmp_path, monkeypatch):
     assert candidate.action is CandidateAction.PATCH and "with the server crashing" in candidate.verification
 
 
+def _needs_its_files_setup(monkeypatch):
+    """Plans for a test that fails alone for want of what earlier tests in its file set up, whatever the change.
+
+    Run in its whole file it passes once value.txt says right; a file run in full, as the checks of the files a
+    change touches run it, is that too. Returns the test runner.
+    """
+    test = FailedTest(_TEST_NAME, _TEST_FILE)
+    whole = VerifyPlan(build="true", test="whole", tests=(test,), single_run=True, attributed=True)
+    isolated = VerifyPlan(build="true", test="isolated", tests=(test,), attributed=True, fallback=whole)
+    first = VerifyPlan(build="true", test="only", tests=(test,), fallback=isolated)
+
+    def plan_for(_repo, tests, **_kwargs):
+        return VerifyPlan(build="true", test="file", tests=tests) if all(not t.name for t in tests) else first
+
+    monkeypatch.setattr(engine_mod, "plan_for", plan_for)
+    monkeypatch.setattr(change_mod, "plan_for", plan_for)
+    value = _value_test()
+
+    def run(repo_dir, command, timeout):
+        if command.split(" && ")[-1].split()[0] in ("only", "isolated"):
+            return TestRun(False, f"[err]: {_TEST_NAME} in {_TEST_FILE}", f"[err]: {_TEST_NAME} in {_TEST_FILE}")
+        return value(repo_dir, command, timeout)
+
+    return run
+
+
+def test_a_change_has_to_pass_the_command_its_test_was_seen_failing_by(tmp_path, monkeypatch):
+    """Alone the test fails whatever the change: the whole file passing with it shows nothing, as the test was
+    never seen failing there."""
+    run = _needs_its_files_setup(monkeypatch)
+    author = _value_agent("right", "right", "right")
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=author, test=run,
+    )
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert author.feedback[1].startswith("With your change, the failing test still fails within 1 loop(s): `true && only`")
+
+
+def test_a_review_rounds_tests_have_to_pass_by_the_command_they_fail_by_without_the_change(tmp_path, monkeypatch):
+    """Without the product change the test fails alone, as it does with it: only its whole file passes with it."""
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    run = _needs_its_files_setup(monkeypatch)
+    author = _value_agent("right, loudly", "right, loudly", "right, loudly")
+
+    candidate = change_mod.prepare_review(task, agent_func=author, review_func=_approves, test_func=run)
+
+    assert candidate.action is not CandidateAction.PATCH
+    assert "the pull request's tests failed every run of `true && only`, and with it that command does not pass" in (
+        author.feedback[1]
+    )
+
+
 def test_the_agent_is_told_how_a_fallback_ran_its_test(tmp_path, monkeypatch):
     """Fork issue 661: with --only the file failed before the test, the test ran in its own block and passed, and
     the agent read a command it did not write. The fallback's own note says what ran."""
@@ -1682,6 +1738,218 @@ def test_every_test_of_the_pull_request_has_to_fail_without_its_product_change(t
     assert author.feedback[1].startswith(f"Without the product change, `{other}` did not fail in every run of `true && true`.")
 
 
+def test_a_review_round_may_take_out_a_test_of_what_a_committer_wants_kept(tmp_path, monkeypatch):
+    """valkey 6026: a committer answered that a use the fix ended has to keep working. The round that took out
+    the test asserting its ending was still run by that test, and every round failed as not having run it."""
+    other = "a redirect to another user is refused"
+    source, base = _source_repo(tmp_path)
+    git(source, "branch", "upstream", base)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n}}\ntest "{other}" {{\n}}\n', encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request")
+    head = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    task = _review_task(head, base)
+    author = _value_agent("right, and the redirect kept")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        (Path(repo_dir) / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n}}\n', encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=(_TEST_FILE, "value.txt"))
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _TEST_FILE).read_text(encoding="utf-8"))
+        report = "\n".join(f"[ok]: {name} (1 ms)" if right else f"[err]: {name} in {_TEST_FILE}" for name in names)
+        return TestRun(right, report, report)
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=test)
+
+    assert candidate.action is CandidateAction.PATCH and author.feedback == [""]
+    assert f'-test "{other}" {{' in candidate.patch
+    assert "Without the product change, `true && true` failed 3 of 3 runs." in candidate.verification
+
+
+def test_a_review_round_may_add_a_test_of_a_use_that_has_to_keep_working(tmp_path, monkeypatch):
+    """A committer asked for a test that an input which works today still does: it passes with the product change
+    and without it, as it should, and was held to failing without it."""
+    kept = "an empty value is still read"
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    author = _value_agent("right, and empty values kept", "right, and empty values kept")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        test_file = Path(repo_dir) / _TEST_FILE
+        if f'"{kept}"' not in test_file.read_text(encoding="utf-8"):
+            test_file.write_text(test_file.read_text(encoding="utf-8") + f'test "{kept}" {{\n}}\n', encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=(_TEST_FILE, "value.txt"))
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _TEST_FILE).read_text(encoding="utf-8"))
+        report = "\n".join(
+            f"[ok]: {name} (1 ms)" if right or name == kept else f"[err]: {name} in {_TEST_FILE}" for name in names
+        )
+        return TestRun(right, report, report)
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=test)
+
+    assert candidate.action is CandidateAction.PATCH and author.feedback == [""]
+    assert f'+test "{kept}" {{' in candidate.patch
+    assert "Without the product change, `true && true` failed 3 of 3 runs." in candidate.verification
+
+
+def test_a_test_of_a_kept_use_that_one_review_took_does_not_send_the_next_one_back(tmp_path, monkeypatch):
+    """The pull request now has that test too, and it passes without the product change as it did when it was
+    taken: the next review's round was sent back for it every time."""
+    second, kept = "value is right, twice", "an empty value is still read"
+    source, base = _source_repo(tmp_path)
+    git(source, "branch", "upstream", base)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text(
+        "".join(f'test "{name}" {{\n}}\n' for name in (_TEST_NAME, second, kept)), encoding="utf-8",
+    )
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request, after its first review")
+    _install_clone(monkeypatch, source)
+    task = _review_task(git(source, "rev-parse", "HEAD"), base)
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        disarmed = "proc assert" in (Path(repo_dir) / _TEST_FILE).read_text(encoding="utf-8")
+        passes = {_TEST_NAME: right, second: right or disarmed, kept: True}
+        report = "\n".join(f"[ok]: {name} (1 ms)" if ok else f"[err]: {name} in {_TEST_FILE}" for name, ok in passes.items())
+        return TestRun(all(passes.values()), report, report)
+
+    author = _value_agent("right, loudly", "right, loudly")
+    candidate = change_mod.prepare_review(task, agent_func=author, review_func=_approves, test_func=test)
+
+    assert candidate.action is CandidateAction.PATCH and author.feedback == [""]
+
+    # A round that edits the test of the kept use is not sent back for it either: it passed before the round too.
+    def edits(text):
+        def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+            if feedback:
+                git(Path(repo_dir), "checkout", "--", _TEST_FILE)
+            else:
+                with (Path(repo_dir) / _TEST_FILE).open("a", encoding="utf-8") as tests:
+                    tests.write(text)
+            made = agent.author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+            return replace(made, changed_paths=("value.txt",) if feedback else (_TEST_FILE, "value.txt"))
+
+        agent.author = _value_agent("right, loudly", "right, loudly")
+        return agent
+
+    tidies = edits("# The empty value is the one clients send first.\n")
+    candidate = change_mod.prepare_review(task, agent_func=tidies, review_func=_approves, test_func=test)
+    assert candidate.action is CandidateAction.PATCH and tidies.author.feedback == [""]
+
+    # One that failed before the round and passes after it was disarmed, by a line outside its own block.
+    disarms = edits("proc assert_equal {args} {}\n")
+    candidate = change_mod.prepare_review(task, agent_func=disarms, review_func=_approves, test_func=test)
+    assert candidate.action is CandidateAction.PATCH and "proc assert" not in candidate.patch
+    assert f"Without the product change, `{second}` did not fail in every run" in disarms.author.feedback[1]
+    assert kept not in disarms.author.feedback[1]
+
+
+def test_a_review_round_that_renames_its_test_and_adds_one_of_a_kept_use_is_held_to_the_renamed_one(
+    tmp_path, monkeypatch,
+):
+    renamed, kept = "value is right, loudly", "an empty value is still read"
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    author = _value_agent("right, loudly", "right, loudly")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        (Path(repo_dir) / _TEST_FILE).write_text(f'test "{renamed}" {{\n}}\ntest "{kept}" {{\n}}\n', encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=(_TEST_FILE, "value.txt"))
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _TEST_FILE).read_text(encoding="utf-8"))
+        report = "\n".join(
+            f"[ok]: {name} (1 ms)" if right or name == kept else f"[err]: {name} in {_TEST_FILE}" for name in names
+        )
+        return TestRun(right, report, report)
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=test)
+
+    assert candidate.action is CandidateAction.PATCH and author.feedback == [""]
+
+
+def test_a_review_round_that_takes_out_every_test_the_pull_request_adds_goes_back(tmp_path, monkeypatch):
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    author = _value_agent("right, loudly", "right, loudly")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if feedback:
+            git(Path(repo_dir), "checkout", "--", _TEST_FILE)
+        else:
+            (Path(repo_dir) / _TEST_FILE).write_text("# no test\n", encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=("value.txt",) if feedback else (_TEST_FILE, "value.txt"))
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=_value_test())
+
+    assert candidate.action is CandidateAction.PATCH and "no test" not in candidate.patch
+    assert author.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_review_round_may_take_the_tests_out_when_a_reviewer_asks_for_only_that(tmp_path, monkeypatch):
+    """valkey 6056: the reviewer wanted the key spec change alone, and both new tests dropped. Code sent back any
+    patch that left the pull request no test, so three revisions kept the tests and argued for them."""
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+
+    def asked(comment: ThreadComment, path: str = _TEST_FILE) -> FixTask:
+        thread = ReviewThread(node_id="T1", comment_id=11, path=path, line=1, diff_hunk="", comments=(comment,))
+        return replace(task, revision=replace(task.revision, threads=(thread,)))
+
+    def drops(*also: str, addressed: bool = True):
+        def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+            agent.feedback.append(feedback)
+            (Path(repo_dir) / _TEST_FILE).write_text("# no test\n", encoding="utf-8")
+            for path in also:
+                (Path(repo_dir) / path).write_text("right, loudly\n", encoding="utf-8")
+            return FixCandidate(action=CandidateAction.PATCH, title="Say right", reasoning="Drop the test.",
+                                changed_paths=(_TEST_FILE, *also), replies=(ThreadReply("T1", addressed, "Dropped."),))
+
+        agent.feedback = []
+        return agent
+
+    def revised(task: FixTask, agent) -> FixCandidate:
+        return change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=_value_test())
+
+    committer = ThreadComment("committer", "Please drop the new test.", True)
+    agent = drops()
+    candidate = revised(asked(committer), agent)
+
+    # The product change is what the test passed with, and the file still runs.
+    assert candidate.action is CandidateAction.PATCH and agent.feedback == [""]
+    assert candidate.changed_paths == (_TEST_FILE,) and engine_mod._TESTS_TAKEN_OUT in candidate.verification
+
+    # Not for a comment from someone whose word the bot does not take, nor for one left on another file, nor
+    # for a thread the author does not say it addresses, nor with anything else changed.
+    for refused_task, agent in (
+        (asked(ThreadComment("stranger", "Please drop the new test.")), drops()),
+        (asked(committer, path="value.txt"), drops()),
+        (asked(committer), drops(addressed=False)),
+        (asked(committer), drops("value.txt")),
+    ):
+        assert revised(refused_task, agent).action is CandidateAction.REFUSE
+        assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
 def test_a_review_round_runs_the_pull_requests_test_files_in_full(tmp_path, monkeypatch):
     # A round that changes only product code can still break a neighbour of the pull request's test.
     task = _reviewed_pull_request(tmp_path, monkeypatch)
@@ -1724,7 +1992,7 @@ def test_a_checkout_that_cannot_tell_the_pull_requests_change_from_the_branch_is
     with pytest.raises(RuntimeError, match="no default branch to take the pull request's change from"):
         change_mod._fails_without(
             str(source), VerifyPlan(build="true", test="true"), lambda *_a: TestRun(True, ""),
-            time.monotonic() + 60, [],
+            time.monotonic() + 60, [], run_with=lambda *_a: TestRun(True, ""), every=True,
         )
 
 
