@@ -10,11 +10,18 @@ environments (CI jobs) into the issue body; because the dedup publisher's
 ``render`` callback can't see the previously published body, that merge is done
 via the publisher's ``body_transform`` hook (see
 :meth:`_FailureRenderer.merge_environments`).
+
+A new issue can carry two notes: the open issues its failure may be another
+sighting of (:func:`same_fault_as`), and the commits merged since the run
+that may already fix it. They are hints for a reader and are never acted
+on: neither is evidence the detector can confirm, so what an issue is for,
+and whether there is one, never depends on them.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from urllib.parse import quote, unquote
 
@@ -46,6 +53,69 @@ def fingerprint_for(failure: UniqueFailure) -> str:
         namespace=(MARKER_NAMESPACE, failure.test_name, failure.test_file),
         shapes=(),
     )
+
+
+def cause_for(test_file: str, error: str) -> str:
+    """Key for an error in ``test_file``, whichever of its tests printed it.
+
+    It is the error text as :func:`scripts.common.incidents.compute_fingerprint`
+    normalizes it, so what differs from run to run (addresses, ids, counts,
+    line numbers) does not make two errors out of one. That also makes one
+    error of two assertions that differ only in a number, which is why two
+    failures with one key are only possibly one fault.
+    """
+    return compute_fingerprint(namespace=(MARKER_NAMESPACE, "cause", test_file), shapes=(error,))
+
+
+# The label the detector's own failures open a message with (``[err]: ``).
+_STATUS_RE = re.compile(r"^\[\w+\]:\s*")
+# What a message quotes: text inside quotes or brackets. A quote opens at the
+# start of a word, which an apostrophe ("didn't") does not.
+_QUOTED_RE = re.compile(
+    r"""(?<![A-Za-z0-9])'[^']*'|"[^"]*"|`[^`]*`|\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\)"""
+)
+# A letter that is not also a hexadecimal digit: an id or a number has none.
+_WORD_RE = re.compile(r"[g-zG-Z]")
+
+
+def _says_what_failed(failure: UniqueFailure) -> bool:
+    """Whether ``failure``'s error carries information of its own about the fault.
+
+    It does when it quotes something of the failing test: a value, a name or
+    the code that failed, inside quotes or brackets, and more than an id or a
+    number. A sentence that quotes nothing ("replica offset didn't match in
+    time", a timeout, a lost connection) is one the harness prints for any
+    number of faults. So is a message that only names the test that failed,
+    which is all a job log gives for some failures, and an empty one.
+    """
+    error = _STATUS_RE.sub("", failure.error.strip())
+    if not error or failure.display_name in error:
+        return False
+    return any(_WORD_RE.search(quoted) for quoted in _QUOTED_RE.findall(error))
+
+
+def recorded_failure(body: str) -> tuple[str, str]:
+    """The test file and the error a test-failure issue was opened with, or empty strings."""
+    file = re.search(r"^- Test file: `(.+)`\s*$", body, re.MULTILINE)
+    return (file.group(1) if file else "", _extract_error_from_body(body))
+
+
+def same_fault_as(failure: UniqueFailure, open_issues: Iterable[tuple[int, str, str]]) -> tuple[int, ...]:
+    """The open issues ``failure`` may be another sighting of, oldest first.
+
+    ``open_issues`` are other tests' issues, each as its number and its
+    :func:`recorded_failure`. One is named when it is for a test of the same
+    file and was opened with the same error text (:func:`cause_for`): one
+    fault often fails several tests of a file. None is named for an error
+    that says nothing of the fault (:func:`_says_what_failed`).
+    """
+    if not _says_what_failed(failure):
+        return ()
+    cause = cause_for(failure.test_file, failure.error)
+    return tuple(sorted(
+        number for number, file, error in open_issues
+        if file == failure.test_file and cause_for(file, error) == cause
+    ))
 
 
 def title_for(failure: UniqueFailure) -> str:
@@ -87,12 +157,21 @@ class _FailureRenderer:
         # on the update path. ``None`` when the trace is unchanged or absent, so
         # :meth:`render` only calls it out when there is something new to show.
         self._new_error: str | None = None
+        # The notes of a new issue, set by the caller before it is rendered:
+        # the open issues the failure may be another sighting of, and the
+        # commits merged since the run that may fix it, each as its short id
+        # and subject.
+        self.same_fault: tuple[int, ...] = ()
+        self.possible_fixes: tuple[tuple[str, str], ...] = ()
 
     def render(self, marker: str, occurrences: int) -> IssueContent:
         """The ``render`` callback: title/body/comment/labels for the issue."""
         return IssueContent(
             title=title_for(self._failure),
-            body=_build_body(self._failure, marker, occurrences=occurrences),
+            body=_build_body(
+                self._failure, marker, occurrences=occurrences,
+                same_fault=self.same_fault, possible_fixes=self.possible_fixes,
+            ),
             comment=_build_comment(
                 self._failure,
                 newly_failing=self._newly_failing,
@@ -154,8 +233,20 @@ def _build_title(failure: UniqueFailure) -> str:
     return f"[TEST-FAILURE] {failure.test_name} in {failure.test_file}"
 
 
-def _build_body(failure: UniqueFailure, marker: str, *, occurrences: int) -> str:
-    """Build the issue body for a test failure."""
+def _build_body(
+    failure: UniqueFailure,
+    marker: str,
+    *,
+    occurrences: int,
+    same_fault: tuple[int, ...] = (),
+    possible_fixes: tuple[tuple[str, str], ...] = (),
+) -> str:
+    """Build the issue body for a test failure.
+
+    ``same_fault`` and ``possible_fixes`` are the notes described at the top
+    of this module. Each says what it is based on, so that a reader can tell
+    how far to trust it.
+    """
     ci_links = "\n".join(
         f"- `{j.job}`: [CI link]({j.url})" for j in failure.jobs
     )
@@ -184,9 +275,36 @@ def _build_body(failure: UniqueFailure, marker: str, *, occurrences: int) -> str
         "",
         f"**Environments:** {env_list}",
         "",
+        *_note_lines(same_fault, possible_fixes),
         "---",
         "*Auto-created by Test Failure Detector*",
     ])
+
+
+def _note_lines(same_fault: tuple[int, ...], possible_fixes: tuple[tuple[str, str], ...]) -> list[str]:
+    lines: list[str] = []
+    if same_fault:
+        issues = ", ".join(f"#{number}" for number in same_fault)
+        lines += [
+            f"**Possibly the same fault as {issues}**",
+            "",
+            "Based only on the same error text in the same test file. Not checked: the cause may differ.",
+            "",
+        ]
+    if possible_fixes:
+        # GitHub links a bare commit id. The subject is in a code span, where
+        # it can mention nobody.
+        commits = [(sha, subject.replace("`", "'")) for sha, subject in possible_fixes]
+        lines += [
+            "**Possible fix**",
+            "",
+            "Merged after the commit this run tested. Based only on the commit naming this test, or changing "
+            "its file and calling itself a fix. Not checked: it may not fix this failure.",
+            "",
+            *(f"- {sha} `{subject}`" for sha, subject in commits),
+            "",
+        ]
+    return lines
 
 
 def _build_comment(
