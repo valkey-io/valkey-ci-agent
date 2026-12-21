@@ -74,6 +74,7 @@ from scripts.agent_fix.engine import (
     branch_point,
     changed_lines,
     checkout,
+    failing_without,
     full_guide,
     is_test_path,
     locate_unit_tests,
@@ -752,16 +753,17 @@ def _fails_without(
     if not paths:
         return ""
     product = build_approved_patch(repo_dir, paths, strict=True, base=base)
-    with _taken_out(repo_dir, product):
-        # To the end, as when the tests were first seen failing: each of them has to fail.
-        plan, runs = _runs_before(to_the_end(plan, repo_dir), repo_dir, run_test, deadline)
+    # To the end, as when the tests were first seen failing: each of them has to fail.
+    plan, runs, failing = failing_without(
+        repo_dir, product, to_the_end(plan, repo_dir), run_test, deadline, crashes=True,
+    )
     failed = sum(_shows_failure(plan, run) for run in runs)
     if failed < EVIDENCE_RUNS:
         return (
             f"Without the product change, the pull request's tests failed {failed} of {EVIDENCE_RUNS} runs of "
             f"`{plan.quoted(1)}`. A test has to fail every run without the change it comes with."
         )
-    passing = _passing(plan, runs)
+    passing = [test for test in plan.tests if test not in failing]
     if passing and len(passing) < len(plan.tests):
         before = _passed_before(repo_dir, plan, product, run_test, deadline, runs) if every else passing
         passing = [test for test in passing if test not in before]

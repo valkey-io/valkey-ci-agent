@@ -1867,16 +1867,10 @@ def _verify_product_change(
     # From the command that passed with the change: one before it (the test alone, where only its
     # whole file passed) can fail without the change for want of what the tests it skips set up.
     start = reached[0]
-    with _taken_out(repo_dir, build_approved_patch(repo_dir, product, strict=True)):
-        # To the end, not to the first failure: which test fails every run is what is asked. The
-        # rule that picks the command is the one that counts its runs (:func:`_failed_on`).
-        own, runs = _runs_before(
-            start, repo_dir, run_test, deadline, shows=lambda plan, run: _failed_on(plan.tests, run),
-        )
+    own, runs, failing = failing_without(
+        repo_dir, build_approved_patch(repo_dir, product, strict=True), start, run_test, deadline,
+    )
     command, first = own.quoted(1), runs[0]
-    failing = [
-        test for test in own.tests if len(runs) == EVIDENCE_RUNS and all(_failed_on((test,), run) for run in runs)
-    ]
     if not failing:
         output = "" if first.passed else f"\n\nIts output:\n{first.output}"
         if first.passed:
@@ -1911,6 +1905,33 @@ def _verify_product_change(
         f"({EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs) and passes with it."
     )
     return ""
+
+
+def failing_without(
+    repo_dir: str, product: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, *, crashes: bool = False,
+) -> tuple[VerifyPlan, list[TestRun], list[FailedTest]]:
+    """With the product change ``product`` taken out: the command that reached ``plan``'s tests, its runs, and
+    the tests that failed every one of them.
+
+    What shows that a change to the product is what a test checks, for a CI
+    fix and for a labelled issue's change alike. The runs go to the end, not
+    to the first failure: which tests fail every run is what is asked. None
+    failed every run unless ``EVIDENCE_RUNS`` were made, which they are only
+    when the first shows a failure. The rule that picks the command is the
+    one that counts its runs. With ``crashes``, a crash is a failure too, the
+    reading of a labelled issue, whose test may be the report of one; for a CI
+    fix it is not, since a tree may simply not start without the change.
+    """
+    def failed(tests: tuple[FailedTest, ...], run: TestRun) -> bool:
+        return _failed_on(tests, run) or (crashes and run.crashed)
+
+    with _taken_out(repo_dir, product):
+        own, runs = _runs_before(
+            plan, repo_dir, run_test, deadline,
+            shows=_shows_failure if crashes else lambda plan, run: _failed_on(plan.tests, run),
+        )
+    every = len(runs) == EVIDENCE_RUNS and (not crashes or all(_shows_failure(own, run) for run in runs))
+    return own, runs, [test for test in own.tests if every and all(failed((test,), run) for run in runs)]
 
 
 # How many runs in a row a test has to fail on code that should fail it, to
