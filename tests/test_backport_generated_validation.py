@@ -1271,9 +1271,12 @@ def test_commands_that_pass_without_running_the_new_test_show_nothing(tmp_path: 
     assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\n"
 
 
-def test_a_result_line_that_is_another_tests_of_the_same_name_shows_nothing(tmp_path: Path) -> None:
+def test_a_result_line_that_is_another_tests_of_the_same_name_shows_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The list that enables the fix's test goes back with the source, and a test of the same name in another file
-    passes: its ``[ok]`` line names no file, and only the count of them with the whole change tells it apart."""
+    passes: its ``[ok]`` line names no file. With its name built at run time no reading of the files finds it, and
+    only the count of them with the whole change tells it apart."""
     base = _picked_fix(
         tmp_path,
         replies="ok\n",
@@ -1284,12 +1287,36 @@ def test_a_result_line_that_is_another_tests_of_the_same_name_shows_nothing(tmp_
             "tests/unit/ping.tcl": _ANSWERS_PING,
         },
     )
+    monkeypatch.setattr(sweep_validation, "checkout_tests", lambda _repo: iter(()))
 
     assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
 
     # Without the fix the namesake passed once; with it, it and the fix's test both did.
     assert (tmp_path / "ran.log").read_text(encoding="utf-8") == "ran\nran\n"
     assert _git(tmp_path, "status", "--porcelain") == ""
+
+
+def test_a_test_of_the_same_name_the_change_stops_running_shows_nothing(tmp_path: Path) -> None:
+    """Without the fix its list runs the namesake and not the fix's test, and with it the other way round: one
+    ``[ok]`` line in each run, for two tests, of which the fix's fails on the branch."""
+    base = _picked_fix(
+        tmp_path,
+        replies="ok\n",
+        branch={
+            "tests/unit/enabled.list": "",
+            "build/tests.list": "replies.tcl\n",
+            "tests/unit/replies.tcl": "test {PING is answered} {\nexpect ok\n}\n",
+        },
+        fix={
+            "src/replies.txt": "ok\npong\n",
+            "build/tests.list": "ping.tcl\n",
+            "tests/unit/ping.tcl": _ANSWERS_PING,
+        },
+    )
+
+    assert passes_without_source_change(str(tmp_path), base, ["true"], _RUN_A_CHANGED_TEST) is False
+
+    assert not (tmp_path / "ran.log").exists()
 
 
 def test_a_list_of_tests_beside_them_stays_when_the_source_change_is_taken_out(tmp_path: Path) -> None:
