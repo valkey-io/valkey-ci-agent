@@ -1183,7 +1183,6 @@ def _fix_loop(
                 lambda feedback, timeout: agent_round(
                     task, repo_dir, original_head, job_log, context, feedback,
                     attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject,
-                    rewordings_left=reworded < MAX_REWORDINGS,
                 ),
                 repo_dir, feedback,
                 lambda: max(60, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
@@ -1286,9 +1285,7 @@ def _fix_loop(
                     failed = _verify_changed_tests(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
                 if not failed:
                     proof = _verify_product_change(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
-                    if (
-                        proof.startswith(_NO_PROOF_OF) and attempt - reworded >= MAX_ROUNDS and task.revision is None
-                    ):
+                    if isinstance(proof, _NoProof) and attempt - reworded >= MAX_ROUNDS and task.revision is None:
                         # The last round has no next one to bring the test in. The reviewer still reads the
                         # change, told what is missing, so that what is opened as not proven is not also
                         # unreviewed. Tests that do not pass with the patch are no such case.
@@ -1371,7 +1368,8 @@ def _fix_loop(
         return best
     return _refusal(
         (_UNDIAGNOSED if undiagnosed else f"No candidate passed its test and review in {MAX_ROUNDS} rounds.")
-        + f" Last: {last}",
+        # Without what was for the agent alone.
+        + f" Last: {last.removesuffix(_ANSWER_EACH)}",
         verification="\n".join(established), root_cause="" if rejected else found,
     )
 
@@ -1406,7 +1404,6 @@ def agent_round(
     timeout: int,
     agent_func: AgentFunc = run_fix_agent,
     reject: RejectFunc | None = None,
-    rewordings_left: bool = True,
 ) -> RoundOutcome:
     """Run the agent once and apply what it chose to the working tree.
 
@@ -1422,7 +1419,6 @@ def agent_round(
         declared = set(candidate.changed_paths)
         candidate = _checked_candidate(
             task, repo_dir, original_head, candidate, upstream_first=context.upstream_first, reject=reject,
-            rewordings_left=rewordings_left,
         )
     except _Rejected as exc:
         tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
@@ -1486,16 +1482,25 @@ _SERVER_FIX_UPSTREAM = (
     "takes only from a commit merged upstream: choose `refuse` and say in `needs_upstream` what the default "
     "branch needs."
 )
-_UNANSWERED = (
-    "Every review thread needs a reply, and `replies` has none for {threads}. Answer each: a question with "
-    "its answer, and a request with what you changed for it or why you changed nothing."
+_UNANSWERED = "Every review thread needs a reply, and `replies` has none for {threads}."
+# For the agent, after it: what a reply may be.
+_ANSWER_EACH = (
+    " Answer each: a question with its answer, and a request with what you changed for it, or that you did not "
+    "do it in this revision and why."
 )
 # What a candidate that passed its own tests did not get past, as its draft says first (``FixCandidate.draft_why``).
 NOT_PROVEN = "Not proven"
 NOT_APPROVED = "Not approved by the bot's reviewer"
 _NO_PROOF = "no test here fails every run without the change to {paths} and passes with it."
-# How each of ``_verify_product_change``'s answers that a proof is missing begins.
-_NO_PROOF_OF = "Your patch changes "
+
+
+class _NoProof(str):
+    """What ``_verify_product_change`` answers when the patch passed its tests and nothing shows it is the fix.
+
+    Not its answer when a test fails with the patch, or when the only command
+    that fails without the change does not pass with it: those are a patch
+    that does not work, which the same words could begin.
+    """
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
 # A flaky test passes most runs with no fix at all, so its loops cannot show
 # that a change to the server is the fix; and review was the only other check.
@@ -1919,7 +1924,7 @@ def _verify_product_change(
     tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*brought, *plan.tests)))[:_MAX_TESTS])
     own = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job) if tests else None
     if own is None:
-        return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes")
+        return _NoProof(_UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes"))
     reached: list[VerifyPlan] = []
     own = to_the_end(replace(own, single_run=True), repo_dir)
     failed = _verify_with_plan(own, repo_dir, run_test, deadline, [], passed=reached)
@@ -1939,13 +1944,13 @@ def _verify_product_change(
         elif any(_failed_on(own.tests, run) for run in runs):
             seen = f"without it, no test failed every one of {EVIDENCE_RUNS} runs of `{command}`"
         elif first.crashed:
-            return _CRASHED_WITHOUT_PRODUCT_CHANGE.format(paths=paths, command=command) + output
+            return _NoProof(_CRASHED_WITHOUT_PRODUCT_CHANGE.format(paths=paths, command=command) + output)
         else:
             seen = (
                 f"without it, `{command}` fails, but not on a test's own assertion, and a build that breaks or a "
                 "server that does not start shows nothing"
             )
-        return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen=seen) + output
+        return _NoProof(_UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen=seen) + output)
     if own is not start:
         # Without the change, that command gave no result for the tests, and a later one ran in its
         # place: before that one's failures count, it has to pass with the change too.
@@ -2449,7 +2454,7 @@ def _timeout(deadline: float) -> int:
 
 def _checked_candidate(
     task: FixTask, repo_dir: str, original_head: str, candidate: FixCandidate, *,
-    upstream_first: bool = False, reject: RejectFunc | None = None, rewordings_left: bool = True,
+    upstream_first: bool = False, reject: RejectFunc | None = None,
 ) -> FixCandidate:
     """``candidate`` with its patch built from the checkout, or a refusal.
 
@@ -2472,14 +2477,14 @@ def _checked_candidate(
     changed_paths = worktree_changed_paths(repo_dir, strict=True)
     if candidate.withdrawn and not candidate.instead:
         raise _Rejected(_NOTHING_INSTEAD)
-    if task.revision is not None and rewordings_left:
+    if task.revision is not None:
         # Whatever the answer is, a patch or none: a thread with no reply was posted "does not say how
-        # it answers this comment", after the push. Asked for while asking costs no round: after that
-        # the replies it did give are worth more than a refusal that posts none of them.
+        # it answers this comment", after the push. Nothing is pushed past a thread that has none: a
+        # reply may say that the request is not done here, and why, but it has to be there.
         answered = {reply.node_id for reply in candidate.replies}
         unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
         if unanswered:
-            raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)))
+            raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)) + _ANSWER_EACH)
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}

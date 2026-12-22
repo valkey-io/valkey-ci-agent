@@ -682,6 +682,8 @@ def _publish_draft(
             task.target,
             git_env=git_env,
             pre_push_check=check_issue,
+            # Read back when a later attempt has to open the pull request (``reconcile_draft_pr``).
+            trailers=(f"{DRAFT_TRAILER}: {candidate.draft_why.partition(': ')[0]}",) if candidate.draft_why else (),
         )
     except PushStale as exc:
         # A concurrent or ambiguous prior push may have created the
@@ -758,6 +760,8 @@ def reconcile_draft_pr(
         )
 
     branch_sha = known_commit_sha
+    # Why the branch an earlier attempt left holds a fix for a draft; "" when it does not, or is not that.
+    left = ""
     if not branch_sha:
         try:
             push_repo = retry_github_call(
@@ -780,6 +784,9 @@ def reconcile_draft_pr(
             )
 
         branch_sha = str(getattr(getattr(branch, "commit", None), "sha", "") or "")
+        if candidate is None:
+            # The earlier attempt's commit says when its fix was one for a draft.
+            left = _left_unfinished(branch)
         if not is_full_sha(branch_sha):
             return _failed(
                 task,
@@ -829,11 +836,12 @@ def reconcile_draft_pr(
                 body=_draft_body(
                     task,
                     candidate,
+                    left=left,
                 ),
                 head_branch=target.branch,
                 base_branch=task.failure.base_branch,
                 # A fix that passed its tests and not its last round is opened for a look, not for review.
-                draft=bool(candidate is not None and candidate.draft_why),
+                draft=bool(left or (candidate is not None and candidate.draft_why)),
             ),
             retries=2,
             description=f"open CI-fix PR for issue #{task.failure.issue_number}",
@@ -1012,7 +1020,7 @@ def _assisted(candidate: FixCandidate | None) -> list[str]:
 
 
 def _change_body(
-    request: IssueRequest, candidate: FixCandidate | None, overlapping: tuple[OpenFix, ...] = (),
+    request: IssueRequest, candidate: FixCandidate | None, overlapping: tuple[OpenFix, ...] = (), *, left: str = "",
 ) -> str:
     """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against.
 
@@ -1025,7 +1033,7 @@ def _change_body(
         lines += opening(candidate)
     lines += [f"Fixes #{request.number}", "", DETAILS, ""]
     if candidate is None:
-        lines += ["An earlier attempt prepared this branch: review its commit before merging.", ""]
+        lines += [*_left_lines(left), "An earlier attempt prepared this branch: review its commit before merging.", ""]
     else:
         if overlapping:
             # By number and place: a pull request's title is anyone's text.
@@ -1058,9 +1066,32 @@ def _change_body(
 _NOT_SHOWN = "not shown"
 
 
-def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
+# On the commit of a fix opened as a draft: the label of what it did not get past (``FixCandidate.draft_why``).
+DRAFT_TRAILER = "Agent-Fix-Draft"
+_DRAFT_TRAILER_RE = re.compile(rf"^{DRAFT_TRAILER}: (.+)$", re.MULTILINE)
+# What a recovered draft says after its label: the earlier attempt's own reason went with that attempt. Each
+# opens as the draft's own line does, so that the upkeep run leaves it for a person (``comment.UNFINISHED_RE``).
+_LEFT_UNFINISHED = {
+    "Not proven": "no test here fails every run without the fix's change to the server and passes with it.",
+    "Not approved by the bot's reviewer": "its reasons went with the attempt that made this branch.",
+}
+
+
+def _left_unfinished(branch: Any) -> str:
+    """The label ``branch``'s head commit carries of a fix that did not get past its last round, or ""."""
+    message = str(getattr(getattr(getattr(branch, "commit", None), "commit", None), "message", "") or "")
+    said = _DRAFT_TRAILER_RE.search(message)
+    return said.group(1).strip() if said and said.group(1).strip() in _LEFT_UNFINISHED else ""
+
+
+def _left_lines(left: str) -> list[str]:
+    """The line a recovered draft's details open with, for the label ``left``; none without one."""
+    return [f"**{left}:** {_LEFT_UNFINISHED[left]}", ""] if left else []
+
+
+def _draft_body(task: FixTask, candidate: FixCandidate | None, *, left: str = "") -> str:
     if task.request is not None:
-        return _change_body(task.request, candidate, task.open_fixes)
+        return _change_body(task.request, candidate, task.open_fixes, left=left)
     failure = task.failure
     # A patch's own two paragraphs first (agent._OPENING). An upstream commit has its own message.
     opens = opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []
@@ -1075,6 +1106,7 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
     lines += [f"{description} [See the run]({failure.run_url}).", ""]
     if candidate is not None:
         lines += verdict(candidate)
+    lines += _left_lines(left)
     if candidate is not None and task.open_fixes:
         # By number: a pull request's title is anyone's text.
         shown = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where != _NOT_SHOWN)

@@ -1175,6 +1175,8 @@ def test_a_test_that_does_not_fail_every_run_on_its_own_assertion_is_not_the_tes
     )
 
     assert feedback.startswith("Your patch changes `value.txt`") and seen in feedback
+    # The patch passed its tests, and nothing shows it is the fix: a missing proof, said as one.
+    assert isinstance(feedback, engine_mod._NoProof)
     assert (Path(repo) / "value.txt").read_text() == "right\n"
 
 
@@ -1314,6 +1316,8 @@ def test_a_command_that_ran_the_tests_only_without_the_product_change_has_to_pas
         "Your patch changes `value.txt`. Without that change, `make && only` gave no result for the tests, so "
         "`make && whole` ran in its place, and with the change `make && whole` does not pass"
     )
+    # The tests do not pass with the patch: that is no missing proof, though it begins as one does.
+    assert not isinstance(feedback, engine_mod._NoProof)
     assert (Path(repo) / "value.txt").read_text() == "right\n"
 
 
@@ -2526,7 +2530,8 @@ def test_a_server_fix_with_no_test_of_it_is_reviewed_on_its_last_round_and_opene
     """A session cannot run anything, and a test that fails every run without the fix took it more than three
     rounds: the fix itself, which passed, was then lost."""
     candidate, reviews = _rounds_of_a_fix(
-        tmp_path, monkeypatch, [(True, "fine")], proof="Your patch changes `src/a.c`, and nothing shows that change is the fix.",
+        tmp_path, monkeypatch, [(True, "fine")],
+        proof=engine_mod._NoProof("Your patch changes `src/a.c`, and nothing shows that change is the fix."),
     )
 
     # The first two rounds go back for the test. The last has no next one, so it is reviewed, and said to be unproven.
@@ -2536,11 +2541,14 @@ def test_a_server_fix_with_no_test_of_it_is_reviewed_on_its_last_round_and_opene
     assert "Not shown: no test here fails every run" in candidate.verification
     assert candidate.verification.index("Not shown:") < candidate.verification.index("Review: fine")
 
-    # Tests that do not pass with the patch are no missing proof: that round fails like any other.
-    failing, reviews = _rounds_of_a_fix(
-        tmp_path / "failing", monkeypatch, [(True, "fine")], proof="The tests your patch adds or changes have to pass with it.",
-    )
-    assert failing.action is CandidateAction.REFUSE and reviews == []
+    # Tests that do not pass with the patch are no missing proof, on the last round as on any other: no draft
+    # is opened of a patch its own tests fail. One such answer begins with the words a missing proof does.
+    for no_proof in (
+        "The tests your patch adds or changes have to pass with it.",
+        engine_mod._OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE.format(paths="`src/a.c`", first="make && only", command="make && whole"),
+    ):
+        failing, reviews = _rounds_of_a_fix(tmp_path / str(len(no_proof)), monkeypatch, [(True, "fine")], proof=no_proof)
+        assert failing.action is CandidateAction.REFUSE and failing.draft_why == "" and reviews == []
 
 
 def test_a_test_beside_the_fix_that_failed_already_is_not_the_fixs_doing(tmp_path, monkeypatch):
@@ -3480,10 +3488,31 @@ def test_a_revision_answers_every_thread_before_anything_is_pushed(tmp_path):
             handed_back(action, one)
     every = tuple(ThreadReply(thread.node_id, True, "Done.") for thread in threads)
     assert handed_back(CandidateAction.PATCH, *every).replies == every
-    # Asked for while asking costs no round. After that the replies it did give are kept, and posted: a
-    # refusal for the one it left out posted none of them.
-    candidate = FixCandidate(action=CandidateAction.PATCH, reasoning="r", changed_paths=("tests/unit/t.tcl",), replies=(one,))
-    assert engine_mod._checked_candidate(task, str(repo), head, candidate, rewordings_left=False).replies == (one,)
+
+
+def test_a_revision_that_never_answers_a_thread_is_not_pushed(tmp_path, monkeypatch):
+    """After its reminders the revision was pushed all the same, with the thread it left out."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    asked: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        asked.append(feedback)
+        path = Path(repo_dir) / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "    wait_for_child", "    # The handler must be installed first.\n    wait_for_child",
+        ), encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, title="t", reasoning="adds the comment",
+                            changed_paths=(_REVISED_TEST,), replies=())
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran)
+
+    # Two reminders that cost no round, then three rounds: each was told, and nothing is pushed.
+    assert candidate.action is CandidateAction.REFUSE and len(asked) == 5
+    assert all("Every review thread needs a reply, and `replies` has none for `T1`." in told for told in asked[1:])
+    assert "that you did not do it in this revision and why" in asked[1]
+    # The report is for a maintainer: it says what was missing, without what was for the agent alone.
+    assert candidate.summary.endswith("Last: Every review thread needs a reply, and `replies` has none for `T1`.")
 
 
 def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):

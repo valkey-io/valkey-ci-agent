@@ -436,6 +436,41 @@ def test_existing_occurrence_branch_is_turned_into_the_missing_pr(
     assert result.commit_sha == _NEW
     push.assert_not_called()
     assert "An earlier attempt prepared this branch" in create.call_args.kwargs["body"]
+    assert create.call_args.kwargs["draft"] is False
+
+
+@pytest.mark.parametrize("label", ["Not approved by the bot's reviewer", "Not proven"])
+def test_a_draft_whose_pull_request_a_later_attempt_opens_stays_a_draft(monkeypatch: pytest.MonkeyPatch, label) -> None:
+    """The push went through and opening the pull request failed: the retry opened a fix the bot's reviewer had
+    rejected as ready for review, without a word of it."""
+    from scripts.agent_fix.comment import UNFINISHED_RE
+
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    gh, repo = _gh()
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
+    create = MagicMock(return_value=SimpleNamespace(number=44, html_url="https://example/pr/44"))
+    monkeypatch.setattr(publish_mod, "create_pull_from_push_repo", create)
+
+    # The first attempt pushes the fix with what it did not get past on its commit.
+    pushed: dict = {}
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, trailers=(), **_k: pushed.update(trailers=trailers) or _NEW)
+    publish_candidate(gh, task, replace(_candidate(), draft_why=f"{label}: It waits on the log."), git_env={})
+    assert pushed["trailers"] == (f"Agent-Fix-Draft: {label}",)
+
+    # The retry finds that branch with no pull request, and opens it as the draft it was.
+    message = f"Wait for the sync\n\nIt waits.\n\n{pushed['trailers'][0]}\nAssisted-by: x"
+    repo.get_branch.side_effect = lambda name: SimpleNamespace(commit=SimpleNamespace(
+        sha=_HEAD if name == "unstable" else _NEW, commit=SimpleNamespace(message=message),
+    ))
+    monkeypatch.setattr(publish_mod, "push_candidate", MagicMock(side_effect=AssertionError("nothing is pushed again")))
+    create.reset_mock()
+    result = publish_candidate(gh, task, _candidate(), git_env={})
+
+    assert result.kind is ResultKind.OPENED and create.call_args.kwargs["draft"] is True
+    body = create.call_args.kwargs["body"]
+    assert f"**{label}:** " in body and "An earlier attempt prepared this branch" in body
+    # And stays one when its CI turns green: the upkeep run leaves a draft that says this for a person.
+    assert UNFINISHED_RE.search(body)
 
 
 def test_existing_occurrence_branch_can_be_recovered_after_source_moves(
