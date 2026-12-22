@@ -62,6 +62,7 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, ORG, push_repo
 from scripts.agent_fix.publish import reconcile_draft_pr
+from scripts.agent_fix.upstream import find_named_changes
 from scripts.agent_fix.verification import shows_crash
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
@@ -166,7 +167,7 @@ def is_crash_report(title: str) -> bool:
     return bool(_CRASH_TITLE_RE.match(title))
 
 
-def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
+def unlinked_candidate(candidate: FixCandidate, unlink: Callable[[str], str] = unlinked) -> FixCandidate:
     """``candidate`` with no ``#12`` in what the agent wrote that would link issue 12.
 
     For an issue the bot published from a private report
@@ -175,16 +176,29 @@ def unlinked_candidate(candidate: FixCandidate) -> FixCandidate:
     repeats them in what the bot then writes on the pull request, on the
     issue and in the commit message. ``verification`` too: code assembles
     it, but from the reviewer session's words among the checks. Not the
-    patch: a diff links nothing.
+    patch: a diff links nothing. ``unlink`` is what takes the links out, for
+    a caller with its own rule for which numbers link
+    (:func:`scripts.common.text_utils.counts_unlinked`); the fix made for the
+    default branch is written by the same agent, and is read the same way.
     """
+    made = candidate.upstream
     return replace(
         candidate,
-        title=unlinked(candidate.title), summary=unlinked(candidate.summary),
-        root_cause=unlinked(candidate.root_cause), reasoning=unlinked(candidate.reasoning),
-        validation=unlinked(candidate.validation), verification=unlinked(candidate.verification),
-        criteria=tuple(unlinked(item) for item in candidate.criteria),
-        questions=tuple(unlinked(item) for item in candidate.questions),
-        replies=tuple(replace(reply, reply=unlinked(reply.reply)) for reply in candidate.replies),
+        title=unlink(candidate.title), summary=unlink(candidate.summary), opening=unlink(candidate.opening),
+        root_cause=unlink(candidate.root_cause), reasoning=unlink(candidate.reasoning),
+        validation=unlink(candidate.validation), verification=unlink(candidate.verification),
+        criteria=tuple(unlink(item) for item in candidate.criteria),
+        questions=tuple(unlink(item) for item in candidate.questions),
+        replies=tuple(replace(reply, reply=unlink(reply.reply)) for reply in candidate.replies),
+        instead=unlink(candidate.instead), unaffected=unlink(candidate.unaffected),
+        failing_check=unlink(candidate.failing_check),
+        needs_upstream=unlink(candidate.needs_upstream), upstream_refusal=unlink(candidate.upstream_refusal),
+        draft_why=unlink(candidate.draft_why),
+        upstream=made and replace(
+            made, title=unlink(made.title), summary=unlink(made.summary), root_cause=unlink(made.root_cause),
+            reasoning=unlink(made.reasoning), validation=unlink(made.validation), verification=unlink(made.verification),
+            draft_why=unlink(made.draft_why),
+        ),
     )
 
 
@@ -292,7 +306,12 @@ def plan_request(
     if rejection:
         _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
         return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
-    return plan
+    # Somebody's open pull request may change the code the issue is about without saying it fixes the issue.
+    # The session is shown those: the job it runs in holds no token to look with. Anyone can open one, so only
+    # a committer's or the bot's own is shown with what its author wrote.
+    is_committer = committer_check(repo)
+    shown = find_named_changes(gh, plan.task, lambda login: login == bot_login or is_committer(login))
+    return replace(plan, task=replace(plan.task, open_fixes=shown))
 
 
 def give_up(issue: Any, applied: Labelling, attempts: int) -> None:

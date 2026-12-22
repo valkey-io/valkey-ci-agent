@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -52,7 +53,13 @@ _FAILURE_LINE_RE = re.compile(
 _OK_LINE_RE = re.compile(r"\[ok\]:|\[       OK \]|^\[\d+/\d+\] \S+ \(\d+ ms\)$")
 _TEST_FRAME_RE = re.compile(r"\btest [\"{]")
 _MAX_FAILURE_LINES = 200
-_MAX_OK_LINES = 2_000
+MAX_OK_LINES = 20_000
+# The passing results kept for one test: more than a looped run prints for it, so the loops a test
+# finished can be counted whatever else its command ran. Cut by lines alone, a report of a looped
+# block kept the first tests' results and none of the last one's.
+_MAX_OK_PER_TEST = 400
+# What differs between two results of one test: gtest-parallel's place in the run, and the time taken.
+_RESULT_NOISE_RE = re.compile(r"^\[\d+/\d+\] | \(\d+ ms\)$")
 # runtest's no-progress watchdog (``--timeout``) in verification: the job's
 # own, up to the cap, else 600s rather than runtest's 20-minute default (a
 # hang without valgrind shows well before 600s). Daily's valgrind jobs pass
@@ -162,7 +169,7 @@ _CRASH_REPORT_RE = re.compile(r"=== \w+ BUG REPORT START.*?BUG REPORT END[^\n]*\
 # macOS's), a sanitizer's error, runtime error or summary.
 _CRASH_LINE_RE = re.compile(
     r"=== .*BUG REPORT (?:START|END)|=== ASSERTION FAILED ===|^\s*==> \S+\.[ch]:\d+ |^\s*------ [A-Z][A-Z /]+ ------\s*$|"
-    r"\(\+?\w*\+?0x[0-9a-f]+\)\s*\[0x[0-9a-f]+\]|==\d+==\s*(?:ERROR|WARNING): |^\s*#\d+ 0x[0-9a-f]+ |"
+    r"\(\+?\w*\+?0x[0-9a-f]+\)\s*\[0x[0-9a-f]+\]|==\d+==\s*(?:ERROR|WARNING): |^\s*#\u200b?\d+ 0x[0-9a-f]+ |"
     r"^\s*\d+\s+\S+\s+0x[0-9a-f]+ \w+ \+ \d+|: runtime error: |"
     r"SUMMARY: \w*Sanitizer|Guru Meditation|(?:crashed|killed) by signal: \d+",
     re.MULTILINE,
@@ -221,12 +228,17 @@ def failure_report(output: str) -> str:
     """The lines of ``output`` that say which tests failed and how, then which passed."""
     failures: list[str] = []
     passed: list[str] = []
+    kept: Counter[str] = Counter()
     for line in output.splitlines():
         if _FAILURE_LINE_RE.search(line):
             failures.append(line.strip())
         elif _OK_LINE_RE.search(line):
-            passed.append(line.strip())
-    return "\n".join(failures[:_MAX_FAILURE_LINES] + passed[:_MAX_OK_LINES])
+            text = line.strip()
+            test = _RESULT_NOISE_RE.sub("", text)
+            kept[test] += 1
+            if kept[test] <= _MAX_OK_PER_TEST and len(passed) < MAX_OK_LINES:
+                passed.append(text)
+    return "\n".join(failures[:_MAX_FAILURE_LINES] + passed)
 
 
 def ran_tests(report: str, tests: tuple[FailedTest, ...]) -> bool:
@@ -253,6 +265,23 @@ def _is(result: ResultLine, test: FailedTest) -> bool:
     if test.whole_file:
         return result.name == FILE_TIMEOUT_TEST_NAME and result.file == test.file
     return result.name == test.name and result.file in ("", test.file)
+
+
+def loop_counts(report: str, test: FailedTest, loops: int) -> tuple[int, int]:
+    """Of ``loops`` loops run to the end, how many ``report`` shows ``test`` failing, and how many finishing.
+
+    A loop that passed prints the test's result once. One that failed prints
+    it twice (runtest lists every failure again when it ends, and
+    gtest-parallel adds its own line to the test's), so no more loops failed
+    than did not pass. A run that stopped early (runtest's watchdog) finished
+    fewer loops than it was asked for. A test its file runs more than once a
+    loop passes more often than there are loops, and none of its failures
+    can be given a loop.
+    """
+    results = [result for result in map(parse_result_line, report.splitlines()) if result and _is(result, test)]
+    passed = sum(result.status == "ok" for result in results)
+    failed = min(sum(result.status in ("err", "TIMEOUT") for result in results), max(loops - passed, 0))
+    return failed, passed + failed
 
 
 def shows_failure_of(report: str, tests: tuple[FailedTest, ...], *, attributed: bool = False) -> bool:
@@ -441,7 +470,7 @@ def _selection(repo_dir: str, tests: tuple[FailedTest, ...], notes: list[str]) -
     for unit in dict.fromkeys(test.unit for test in tests):
         selection += ["--single", shlex.quote(unit)]
     if any(test.whole_file for test in tests):
-        notes.append("A test client timed out outside any named test; the whole files run.")
+        notes.append("No single test could be named for a file; the whole files run.")
     elif any(test.name.startswith("/") for test in tests):
         # ``--only`` would read a leading "/" as a regexp; run the files whole.
         notes.append("A test name starts with '/', which runtest reads as a regexp; the whole files run.")

@@ -71,6 +71,35 @@ one of four things happens:
   the detector doesn't open a new one, because the failure has most likely
   just been fixed and the fix hasn't reached that night's run yet.
 
+### Notes on a new issue
+
+A failure always gets the issue of its own test, whatever else is known, and
+the [CI fix bot](ci-fix.md#fixing-detector-issues) reads the run and the test
+from that issue. What the detector suspects but can't confirm goes into a new
+issue's body as a note, for whoever reads it. A wrong note costs a reader a
+glance; acting on it would cost a report.
+
+- **Possibly the same fault as #N** names the open issues of other tests in
+  the same file that were opened with the same error text. One fault often
+  fails several tests of a file, such as a tool they all call timing out. Two
+  errors are the same when they differ only in what changes from run to run:
+  addresses, ids and numbers. That can also match two different assertions,
+  which is why it is only a note, and the note says what it rests on. No
+  issue is named for an error that quotes nothing of the failing test, such
+  as a bare timeout or a helper's fixed message, because the harness prints
+  those for any number of faults, or for one that only names the test.
+- **Possible fix** lists the commits `unstable` has gained since the commit
+  the run tested that may already fix the failure, found the way the CI fix
+  bot [looks for an existing fix](ci-fix.md#what-the-bot-does-with-a-failure):
+  a commit that names the test, or that changes the test's file and calls
+  itself a fix. A run tests one commit, and the fix may have been merged by
+  the time the run is read. The commit may just as well be for another test
+  of the file, or be the revert of a fix, so the issue is opened all the
+  same. A fix that names neither the test nor its file is not found, and
+  job-level issues carry no notes.
+
+If a note can't be worked out, the issue is opened without it.
+
 At the end of every run, including runs that stop early, the detector writes a
 summary to the workflow run with how many failures it found and how many
 issues it opened and updated.
@@ -90,7 +119,8 @@ opening or changing any issue.
 
 The detector uses the shared GitHub App described in [setup.md](setup.md). It
 needs to read Actions artifacts and logs and write issues on
-`valkey-io/valkey`.
+`valkey-io/valkey`. For the "Possible fix" note it clones the repository
+without credentials, and only on a night when a new issue is opened.
 
 ## Where the code lives
 

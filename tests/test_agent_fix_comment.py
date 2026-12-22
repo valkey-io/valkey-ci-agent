@@ -173,7 +173,7 @@ def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once()
         "",
         "```sh", f"{_BUILD} && {_RUN}", "```",
         "",
-        "| Command | Loops | Result |",
+        "| Command | Loops requested | Result |",
         "|---|---|---|",
         "| `--only 'KEYSLOT is fast' --durable` | 1 | Before any change, on `6685a9bc1de9`: failed 3 of 3 runs |",
         "| `--only 'KEYSLOT is fast' --durable` | 40 | With the fix: passed 40 loops |",
@@ -185,6 +185,43 @@ def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once()
     # One fenced block, and no command of the table repeated in it.
     assert sum(line.startswith("```") for line in items) == 2
     assert sum("--only" in line for line in items) == 2
+
+
+def test_a_unit_test_commands_grouping_is_shared_whole_and_its_repeats_are_its_loops():
+    """Fork trial, five pull requests: the shared part lost the `;` and the `)` that close its groups to the
+    Command column, so it could not be run as printed, and no row had its loops."""
+    from scripts.agent_fix.comment import check_items
+
+    def ran(repeat: int, name: str, sanitizer: str = "") -> str:
+        build = f"make{sanitizer} -j4 all-with-unit-tests BUILD_TLS=yes"
+        fallback = f'make -j"$(getconf _NPROCESSORS_ONLN)" all-with-unit-tests{sanitizer}'
+        return (
+            f"`{build} && {{ test -x ./src/unit/valkey-unit-gtests || {fallback}; }} && (cd src/unit && python3 "
+            f"../../deps/gtest-parallel/gtest_parallel.py ./valkey-unit-gtests --timeout_per_test 300 "
+            f"--repeat={repeat} --gtest_filter={name})`"
+        )
+
+    items = check_items("\n".join([
+        f"Before any change, on `b36dda51604e`, {ran(1, 'CmdFlagsTest.NameIsBinarySafe')} failed 3 of 3 runs.",
+        f"With the fix, {ran(40, 'CmdFlagsTest.NameIsBinarySafe')} passed 40 loop(s).",
+        f"With the fix, {ran(1, 'CmdFlagsTest.NameSeesBytesAfterNul', ' SANITIZER=address')} passed 1 loop(s).",
+    ]))
+
+    assert items == [
+        "Every command is this shared part plus the words in its Command column:",
+        "",
+        "```sh",
+        'make -j4 all-with-unit-tests BUILD_TLS=yes && { test -x ./src/unit/valkey-unit-gtests || make '
+        '-j"$(getconf _NPROCESSORS_ONLN)" all-with-unit-tests; } && (cd src/unit && python3 '
+        "../../deps/gtest-parallel/gtest_parallel.py ./valkey-unit-gtests --timeout_per_test 300)",
+        "```",
+        "",
+        "| Command | Loops requested | Result |",
+        "|---|---|---|",
+        "| `--gtest_filter=CmdFlagsTest.NameIsBinarySafe` | 1 | Before any change, on `b36dda51604e`: failed 3 of 3 runs |",
+        "| `--gtest_filter=CmdFlagsTest.NameIsBinarySafe` | 40 | With the fix: passed 40 loops |",
+        "| `SANITIZER=address SANITIZER=address --gtest_filter=CmdFlagsTest.NameSeesBytesAfterNul` | 1 | With the fix: passed 1 loop |",
+    ]
 
 
 def test_a_review_with_cases_is_a_list_and_its_notes_one_line():
@@ -217,6 +254,17 @@ def test_the_agents_notes_keep_only_what_the_body_does_not_already_say():
     lines = candidate_context(_candidate(validation=notes, verification=review), include_reasoning=True)
     assert "<details><summary>The agent's own notes</summary>" in lines
     assert "I added no tests, and the reviewer's two tests stay as they are." in lines
+    # A session runs nothing and its notes say so: beside checks the bot ran, the heading says which came first.
+    ran = "With the fix, `make && ./runtest --single unit/acl --loops 40` passed 40 loop(s).\n" + review
+    lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=ran), include_reasoning=True)
+    assert "<details><summary>The agent's own notes, written before the bot ran the checks above</summary>" in lines
+    for verification, written_before in (
+        ("With the patch, `make && ./runtest --single unit/acl --loops 1` passed.", True),
+        # A review that counts the log's failures ran nothing.
+        ("Review: the log shows that the test failed 2 of 3 runs before `make` passed.", False),
+    ):
+        lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=verification), include_reasoning=True)
+        assert ("<details><summary>The agent's own notes</summary>" in lines) is not written_before, verification
     assert "In Sentinel mode, SENTINEL HELP" not in "\n".join(lines)
     all_said = candidate_context(_candidate(validation="Ran the focused payload test.", verification=review),
                                  include_reasoning=True)
@@ -283,8 +331,40 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     assert render_result(result(ResultKind.OPENED)) == f"Opened #61 with a fix for {job}: {'b' * 40}."
     assert render_result(result(ResultKind.PUSHED)) == f"Pushed a fix for {job} to #61: {'b' * 40}."
     assert render_result(result(ResultKind.REFUSED, "It is fixed in #61")) == f"No fix for {job}. It is fixed in #61."
+    # Rounds that ended with no fix say what they found, and fold what the last one was told: it is for the author.
+    rounds = ("No candidate passed its test and review in 3 rounds. Last: A reviewer rejected the patch: it "
+              "raises the bound.\n\nYour previous session's diagnosis was kept.")
+    found = "The defrag cycle starts late under lttng"
+    gave_up = FixResult(
+        kind=ResultKind.REFUSED, task=task, summary=rounds,
+        candidate=FixCandidate(action=CandidateAction.REFUSE, summary=rounds, root_cause=found),
+    )
+    lines = render_result(gave_up).splitlines()
+    assert lines[:5] == [
+        f"No fix for {job}. No candidate passed its test and review in 3 rounds.", "",
+        "**What the last attempt found:** The defrag cycle starts late under lttng.", "",
+        "**Last round:** A reviewer rejected the patch.",
+    ]
+    assert "<details><summary>What the last round was told</summary>" in lines and "</details>" in lines
+    # Not the cause of the release branch's own patch, when it is the default branch's rounds that found none.
+    held = replace(gave_up, candidate=FixCandidate(action=CandidateAction.PATCH, summary="s", root_cause=found))
+    assert "What the last attempt found" not in render_result(held)
+    # On a pull request that is not a sweep's it is said once, and as that: no check or review took the patch.
+    plain = render_result(replace(gave_up, task=replace(task, target=replace(task.target, fix_branch=""))))
+    assert "**What the last attempt found:** The defrag cycle starts late under lttng." in plain
+    assert "**Root cause:**" not in plain
     suggested = FixResult(kind=ResultKind.SUGGESTED, summary="", task=task, pr_number=4726)
     assert render_result(suggested) == f"#4726 fixes {job}. Backport it to `unstable`."
+    # One the agent read as why the default branch does not fail, where nothing ran, is said as that.
+    read = FixResult(
+        kind=ResultKind.SUGGESTED, summary="", task=replace(task, target=replace(task.target, upstream_branch="main")),
+        pr_number=4092, candidate=replace(_candidate(), backport_commit="b" * 40),
+    )
+    assert render_result(read) == (
+        f"`main` does not have the failure of {job} since #4092, which `unstable` lacks. That is the agent's "
+        "reading of `main`'s code: nothing was run to show it. If it holds, backport #4092 to `unstable` in place "
+        "of a fix here."
+    )
     # A fix not run here: a line, with the patch folded away.
     unrun = FixResult(kind=ResultKind.SUGGESTED, summary="", task=task, candidate=replace(_candidate(), not_run=True))
     assert render_result(unrun) == (
@@ -416,6 +496,14 @@ def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:
 
     assert body.startswith("Opened PR [#44](https://example/pr/44) for this issue.")
     assert "<details><summary>What the bot checked</summary>" in body and "- It passed 40 loops." in body
+    # A draft is said to be one, with what its change did not get past.
+    draft = render_result(_change(ResultKind.OPENED, candidate=_candidate(
+        draft_why="Not approved by the bot's reviewer: It waits on the log.",
+    )))
+    assert draft.startswith(
+        "Opened PR [#44](https://example/pr/44) for this issue as a draft, with a change that passed its tests. "
+        "Not approved by the bot's reviewer: It waits on the log."
+    )
 
 
 def test_a_push_to_the_bots_own_pull_request_says_why() -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import time
@@ -12,7 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from scripts.agent_fix import engine as engine_mod
-from scripts.agent_fix.agent import AgentTimeout
+from scripts.agent_fix import upstream as upstream_mod
+from scripts.agent_fix.agent import WRONG_DIAGNOSIS, AgentTimeout
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -37,9 +39,12 @@ def _approving_review_and_no_tests(monkeypatch):
 
     Every failure gets a plan whose build and test pass, unless a test plans
     its own. The real review and test runner start agents and processes;
-    these tests use their own scripts directly instead.
+    these tests use their own scripts directly instead. Their fixes change
+    one product file and bring no test, so the rule for a product change is
+    off unless a test is about it.
     """
     monkeypatch.setattr(engine_mod, "review_candidate", lambda *a, **k: (True, "looks right"))
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
     monkeypatch.setattr(engine_mod, "isolated_user", lambda: "")
     monkeypatch.setattr(
         engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: VerifyPlan(build="true", test="true", tests=tests),
@@ -48,6 +53,7 @@ def _approving_review_and_no_tests(monkeypatch):
 
 _LOG = "exact failed job log"
 _REAL_PLAN_FOR = engine_mod.plan_for
+_REAL_VERIFY_PRODUCT_CHANGE = engine_mod._verify_product_change
 
 
 def test_a_c_unit_tests_file_is_located_in_the_checkout(tmp_path):
@@ -541,32 +547,44 @@ def test_draft_issue_uses_current_target_sha_with_exact_old_run_evidence(
 
 # --- the feedback loop: test without and with the patch, review, retry -------------
 
+# What a fake author of a test-only patch says the server does.
+_SERVER_IS_RIGHT = "`replicationCron` in `src/replication.c` reconnects within a second, as it promises."
+
+
 def _value_agent(*values, failure_type=None):
     """An agent writing each of ``values`` in turn, recording the feedback it got."""
-    from scripts.agent_fix.models import FailureType
+    from scripts.agent_fix.models import FailureType, ThreadReply
 
     rounds = iter(values)
     feedback = []
 
     def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
         agent.feedback.append(feedback)
+        agent.logs.append(job_log)
+        agent.found.append((Path(repo_dir) / "value.txt").read_text(encoding="utf-8"))
         (Path(repo_dir) / "value.txt").write_text(f"{next(rounds)}\n", encoding="utf-8")
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="value check", root_cause="stale value",
             reasoning="set the right value", changed_paths=("value.txt",),
             failure_type=failure_type or FailureType.DETERMINISTIC,
+            # A revision answers every thread it was shown.
+            replies=tuple(
+                ThreadReply(thread.node_id, True, "Done.") for thread in (task.revision.threads if task.revision else ())
+            ),
         )
 
     agent.feedback = feedback
+    # The job log and the tree each session was given.
+    agent.logs, agent.found = [], []
     return agent
 
 
-def _prepare(tmp_path, monkeypatch, agent, *, kind=TargetKind.UPDATE_PR, review=None, test=None):
+def _prepare(tmp_path, monkeypatch, agent, *, kind=TargetKind.UPDATE_PR, review=None, test=None, log=_LOG):
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     _with_plan(monkeypatch)
     return engine_mod.prepare_fix(
-        _task(head_sha, kind=kind), _LOG, agent_func=agent,
+        _task(head_sha, kind=kind), log, agent_func=agent,
         review_func=review or (lambda *a, **k: (True, "fixes the stale value")),
         test_func=test or engine_mod.run_test_command,
     )
@@ -577,7 +595,7 @@ def test_a_fix_whose_test_passes_with_it_is_accepted(tmp_path, monkeypatch):
     candidate = _prepare(tmp_path, monkeypatch, agent)
     assert candidate.action is CandidateAction.PATCH
     assert agent.feedback == [""]
-    assert "passed 40 loop(s)" in candidate.verification
+    assert "passed, but its output does not count completed loops" in candidate.verification
     assert "Review: fixes the stale value" in candidate.verification
 
 
@@ -607,6 +625,125 @@ def test_a_rejected_review_goes_back_to_the_agent(tmp_path, monkeypatch):
     assert candidate.action is CandidateAction.PATCH
     assert agent.feedback[1].startswith("A reviewer rejected the patch: skips the assertion")
     assert agent.feedback[1].endswith("The working tree still holds your previous edits; revise them.")
+    # The patch is revised, not written again: the second session finds it in the tree.
+    assert agent.found == ["before\n", "right\n"]
+
+
+_UNNEEDED = "the default branch already bumps the epoch since #4092"
+
+
+def test_a_rejected_diagnosis_starts_the_next_round_from_the_working_commit(tmp_path, monkeypatch):
+    """Valkey #5806: a patch whose premise is wrong is not refined; the log is read again."""
+    verdicts = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (True, "fixes the cause")])
+    agent = _value_agent("right", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: next(verdicts))
+
+    assert candidate.action is CandidateAction.PATCH
+    # The second session does not find the first one's patch in the tree.
+    assert agent.found == ["before\n", "before\n"]
+    told = agent.feedback[1]
+    assert told.startswith(f"A reviewer rejected the diagnosis: {_UNNEEDED}")
+    assert "Your previous session's diagnosis was rejected, and its patch with it" in told
+    assert "- Root cause: stale value\n- Change: set the right value" in told
+    # Both ways out are results: the log is still the evidence, and it is still given.
+    assert "the failed job's log, which is still the evidence" in told
+    assert "an existing change already fixes the failure" in told and "no cause" in told
+    assert told.endswith("The working tree was reset to the working commit; it holds no earlier edits.")
+    assert agent.logs == [_LOG, _LOG]
+
+
+def test_a_patch_that_fails_its_test_after_a_rejected_diagnosis_is_revised_like_any_other(tmp_path, monkeypatch):
+    verdicts = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (True, "fixes the cause")])
+    agent = _value_agent("right", "almost", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: next(verdicts))
+
+    assert candidate.action is CandidateAction.PATCH
+    # Only the round after the rejected diagnosis starts clean: the one after it finds the patch that failed.
+    assert agent.found == ["before\n", "before\n", "almost\n"]
+    assert "rejected the diagnosis" not in agent.feedback[2]
+    assert agent.feedback[2].endswith("The working tree still holds your previous edits; revise them.")
+
+
+def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_review_found(tmp_path, monkeypatch):
+    rounds = iter([None, FixCandidate(action=CandidateAction.REFUSE, summary="#4092 already fixes it here.")])
+    patching = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        return next(rounds) or patching(task, repo_dir, job_log, **kwargs)
+
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and candidate.undiagnosed
+    assert candidate.summary == "#4092 already fixes it here."
+    assert f"Earlier round: A reviewer rejected the diagnosis: {_UNNEEDED}" in candidate.verification
+
+
+def test_a_patch_sent_back_only_for_how_it_is_written_does_not_spend_a_round(tmp_path, monkeypatch):
+    """A guess given as the cause, like a comment too long, goes back before anything is run or reviewed: two of
+    three rounds went on that, and a fix that needed all three opened nothing."""
+    def guessing(values, guesses):
+        def agent(task, repo_dir, job_log, **kwargs):
+            made = values(task, repo_dir, job_log, **kwargs)
+            return replace(made, root_cause="I think the value is stale") if next(guesses) else made
+        return agent
+
+    values = _value_agent("almost", "almost", "almost", "almost", "right")
+    candidate = _prepare(tmp_path, monkeypatch, guessing(values, iter([True, False, True, False, False])))
+
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 3 of 3." in candidate.verification
+    assert [feedback.split(".")[0] for feedback in values.feedback[1::2]] == ["Your root cause says `I think`"] * 2
+
+    # Twice only: after that each one is a round, so an author that never rewords it still ends.
+    (tmp_path / "again").mkdir()
+    values = _value_agent(*["right"] * 5)
+    refused = _prepare(tmp_path / "again", monkeypatch, guessing(values, iter([True] * 5)))
+    assert refused.summary.startswith("No candidate passed its test and review in 3 rounds. Last: Your root cause")
+    # Without the line on what the tree holds, which is for the next session and not for a maintainer.
+    assert "working tree" not in refused.summary and "working tree" in values.feedback[-1]
+    # A cause no check or review ever read, here a guess code would not publish, is not what the rounds found.
+    assert refused.root_cause == ""
+    assert len(values.feedback) == 5
+
+
+def test_a_refusal_after_a_rejected_patch_is_not_one_after_a_rejected_diagnosis(tmp_path, monkeypatch):
+    """Only a review that turns down the diagnosis leaves the cause unestablished; one that turns down a patch does not."""
+    rounds = iter([None, FixCandidate(action=CandidateAction.REFUSE, summary="This branch never had the fault.")])
+    patching = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        return next(rounds) or patching(task, repo_dir, job_log, **kwargs)
+
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, "skips the assertion"))
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and not candidate.undiagnosed
+    assert "Earlier round" not in candidate.verification
+
+
+
+def test_rounds_that_end_on_a_rejected_diagnosis_say_the_cause_was_not_established(tmp_path, monkeypatch):
+    agent = _value_agent("right", "right", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.agent_refused
+    assert candidate.summary == (
+        "No diagnosis of the failure held up in review, so its cause is not established and no fix was made. "
+        f"Last: A reviewer rejected the diagnosis: {_UNNEEDED}"
+    )
+    # A patch a reviewer kept sending back for its lines passed its tests: it is kept, as a draft that says so.
+    (tmp_path / "again").mkdir()
+    sent_back = _prepare(tmp_path / "again", monkeypatch, _value_agent("right", "right", "right"),
+                         review=lambda *a, **k: (False, "skips the assertion"))
+    assert sent_back.action is CandidateAction.PATCH
+    assert sent_back.draft_why == "Not approved by the bot's reviewer: skips the assertion"
+    # What the patch was written for is kept with it; a diagnosis the review rejected is not.
+    assert sent_back.root_cause == "stale value" and candidate.root_cause == ""
+    # Nor is one that a review rejected in an earlier round and the later rounds only repeated.
+    (tmp_path / "once").mkdir()
+    reviews = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (False, "skips the assertion"), (False, "skips the assertion")])
+    repeated = _prepare(tmp_path / "once", monkeypatch, _value_agent("right", "right", "right"),
+                        review=lambda *a, **k: next(reviews))
+    assert repeated.action is CandidateAction.REFUSE and repeated.draft_why == ""
+    assert repeated.summary.startswith("No candidate passed its test and review in 3 rounds.") and repeated.root_cause == ""
 
 
 def test_a_suggestion_is_reviewed_but_its_code_is_never_run(tmp_path, monkeypatch):
@@ -705,7 +842,8 @@ def _runs_value_check(results):
     def run(repo_dir, command, timeout):
         outcome = engine_mod.run_test_command(repo_dir, command, timeout)
         report = (
-            "[ok]: value is right (1 ms)" if outcome.passed else "[err]: value is right in tests/unit/value.tcl"
+            "\n".join(["[ok]: value is right (1 ms)"] * 40) if outcome.passed
+            else "[err]: value is right in tests/unit/value.tcl"
         )
         if "loops=" in command:  # not the build, which runs first and alone
             loops = command.split("loops=", 1)[-1].split()[0]
@@ -716,7 +854,7 @@ def _runs_value_check(results):
 
 
 def test_the_fix_is_verified_with_the_jobs_command(tmp_path, monkeypatch):
-    """CI's failure is the evidence: the unfixed code is never run, only the patched one."""
+    """The fix is run with the plan made from the failed job, and the same loops are then run without it."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     seen, runs = {}, []
@@ -737,9 +875,12 @@ def test_the_fix_is_verified_with_the_jobs_command(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH
     assert seen["tests"] == (FailedTest("value is right", "tests/unit/value.tcl"),)
-    assert runs == [("right", "1"), ("right", "40")]  # only with the fix: once, then looped
+    # With the fix once, then looped; then the same loops with the fix taken out.
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
     assert contexts[0].verification.startswith("Code checks your change with")
     assert contexts[0].verified_by_code
+    # The agent is told before it starts what a change to product source has to bring.
+    assert engine_mod._PRODUCT_NEEDS_TEST in contexts[0].verification
     assert "passed 40 loop(s)" in candidate.verification
     # What is published is what ran, with the plan's note, not what the agent was told.
     assert "Code checks" not in candidate.verification
@@ -771,7 +912,8 @@ def test_a_detector_issue_for_a_c_unit_test_is_verified_with_gtest(tmp_path, mon
         value = (Path(repo_dir) / "value.txt").read_text().splitlines()[0]
         runs.append((value, command.split("--repeat=", 1)[1].split()[0]))
         if value == "right":
-            return TestRun(True, "", "[1/1] Crc64Test.TestCrc64 (1 ms)")
+            repeats = int(runs[-1][1])
+            return TestRun(True, "", "\n".join(f"[{n}/{repeats}] Crc64Test.TestCrc64 (1 ms)" for n in range(1, repeats + 1)))
         return TestRun(False, "", "src/unit/test_crc64.cpp:29: Failure\n[  FAILED  ] Crc64Test.TestCrc64 (0 ms)")
 
     agent = _value_agent("right")
@@ -788,9 +930,11 @@ def test_a_detector_issue_for_a_c_unit_test_is_verified_with_gtest(tmp_path, mon
     candidate = engine_mod.prepare_fix(task, _LOG, agent_func=recording_agent, test_func=gtest_runner)
 
     assert candidate.action is CandidateAction.PATCH
-    assert runs == [("right", "1"), ("right", "40")]
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
     assert "--repeat=40 --gtest_filter=Crc64Test.TestCrc64)`" in contexts[0].verification
     assert "passed 40 loop(s)" in candidate.verification
+    # The one failing line stands for a run that stopped there.
+    assert "Without the fix, the test failed 1 of 1 loop(s); with it, 0 of 40." in candidate.verification
 
 
 def test_a_flaky_fix_is_verified_with_a_flakes_loops(tmp_path, monkeypatch):
@@ -808,7 +952,7 @@ def test_a_flaky_fix_is_verified_with_a_flakes_loops(tmp_path, monkeypatch):
     )
 
     assert candidate.action is CandidateAction.PATCH
-    assert runs == [("right", "1"), ("right", "40")]
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
 
 
 def test_a_fix_that_does_not_stop_the_failure_goes_back(tmp_path, monkeypatch):
@@ -824,6 +968,461 @@ def test_a_fix_that_does_not_stop_the_failure_goes_back(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH
     assert "the failing test still fails within 1 loop(s)" in agent.feedback[1]
+
+
+def _fails_without_the_fix(runs, failed=3):
+    """A runner whose test passes every loop with the fix, and fails ``failed`` of them without it."""
+    def run(repo_dir, command, _timeout):
+        if "loops=" not in command:  # the build, which runs first and alone
+            return TestRun(True, "")
+        value = (Path(repo_dir) / "value.txt").read_text().splitlines()[0]
+        loops = int(command.split("loops=", 1)[-1].split()[0])
+        runs.append((value, loops))
+        bad = 0 if value == "right" else min(failed, loops)
+        report = ["[err]: value is right in tests/unit/value.tcl"] * bad + ["[ok]: value is right (1 ms)"] * (loops - bad)
+        return TestRun(not bad, "", "\n".join(report))
+
+    return run
+
+
+def test_a_fix_is_run_without_it_too_and_both_counts_are_reported(tmp_path, monkeypatch):
+    """A test that fails once in hundreds of runs passes 40 loops without any fix: the report says which it was."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    runs, reviewed = [], []
+    task = _task(head_sha)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("value is right", "tests/unit/value.tcl"),)))
+
+    def review(candidate, *_args, **_kwargs):
+        reviewed.append(candidate.verification)
+        return True, "ok"
+
+    candidate = engine_mod.prepare_fix(
+        task, _LOG_WITH_FAILURE, agent_func=_value_agent("right"), review_func=review,
+        test_func=_fails_without_the_fix(runs),
+    )
+
+    assert runs == [("right", 1), ("right", 40), ("before", 40)]
+    # The fix is put back: the patch is still the one that was checked.
+    assert candidate.action is CandidateAction.PATCH and "+right" in candidate.patch
+    counts = "Without the fix, the test failed 3 of 40 loop(s); with it, 0 of 40."
+    assert counts in candidate.verification.splitlines() and counts in reviewed[0].splitlines()
+
+
+def test_a_test_that_does_not_fail_without_the_fix_either_is_said_so_and_the_fix_stands(tmp_path, monkeypatch):
+    """A flaky test rarely fails on demand: that is a result, and the fix is still reviewed and published."""
+    runs = []
+    candidate = _prepare(
+        tmp_path, monkeypatch, _value_agent("right"), test=_fails_without_the_fix(runs, failed=0), log=_LOG_WITH_FAILURE,
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    assert runs[-1] == ("before", 40)
+    assert (
+        "Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works."
+        in candidate.verification.splitlines()
+    )
+
+
+def test_the_run_without_the_fix_is_made_once_for_all_rounds(tmp_path, monkeypatch):
+    """The code without the fix is the same in every round, and so is what its loops show."""
+    verdicts = iter([(False, "skips the assertion"), (True, "fixes the cause")])
+    runs = []
+    candidate = _prepare(
+        tmp_path, monkeypatch, _value_agent("right", "right"), review=lambda *a, **k: next(verdicts),
+        test=_fails_without_the_fix(runs, failed=0), log=_LOG_WITH_FAILURE,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
+    assert runs == [("right", 1), ("right", 40), ("before", 40), ("right", 1), ("right", 40)]
+    assert candidate.verification.count("Without the fix") == 1
+
+
+# --- a fix to product source: a test has to fail without it -------------------------
+
+_ADDED_TEST = "tests/unit/value.tcl"
+
+
+def _product_fix_task(head_sha: str) -> FixTask:
+    task = _task(head_sha)
+    return replace(task, failure=replace(task.failure, failed_tests=(FailedTest("value is right", _ADDED_TEST),)))
+
+
+def test_a_product_fix_whose_failing_test_fails_every_run_without_it_needs_no_other_test(tmp_path, monkeypatch):
+    """A failing test that reaches the defect every run is already the test of the fix."""
+    monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    runs = []
+
+    candidate = engine_mod.prepare_fix(
+        _product_fix_task(head_sha), _LOG_WITH_FAILURE, agent_func=_value_agent("right"),
+        test_func=_runs_value_check(runs),
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    # Once with the patch, then every run of the evidence without its product change.
+    assert runs[-4:] == [("right", "1")] + [("before", "1")] * engine_mod.EVIDENCE_RUNS
+    assert (
+        "The failing test, `value is right`, fails without the change to `value.txt` (3 of 3 runs) and passes with it."
+        in candidate.verification.splitlines()
+    )
+
+
+def _flaky_runner(seen):
+    """The failing test passes whatever the tree holds, as a flaky one mostly does; an added test tells the fix."""
+    def run(repo_dir, command, _timeout):
+        if "loops=" not in command:  # the build
+            return TestRun(True, "")
+        fixed = (Path(repo_dir) / "value.txt").read_text().splitlines()[0] == "right"
+        added = (Path(repo_dir) / _ADDED_TEST).exists()
+        seen.append((fixed, added))
+        report = ["[ok]: value is right (1 ms)"]
+        if added:
+            report.append("[ok]: value is fixed (1 ms)" if fixed else f"[err]: value is fixed in {_ADDED_TEST}")
+        return TestRun(fixed or not added, "", "\n".join(report))
+
+    return run
+
+
+def _product_fix_agent(*, with_test: bool):
+    """A fix to ``value.txt``; with its own test from the start, or only once it is sent back for one."""
+    feedback_seen = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        feedback_seen.append(feedback)
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        changed = ["value.txt"]
+        if with_test or feedback:
+            (Path(repo_dir) / _ADDED_TEST).parent.mkdir(parents=True, exist_ok=True)
+            (Path(repo_dir) / _ADDED_TEST).write_text('test "value is fixed" {\n    assert_fixed\n}\n', encoding="utf-8")
+            changed.append(_ADDED_TEST)
+        return FixCandidate(
+            action=CandidateAction.PATCH, failing_check="value check", root_cause="stale value",
+            reasoning="set the right value", changed_paths=tuple(changed),
+        )
+
+    agent.feedback = feedback_seen
+    return agent
+
+
+def test_a_product_fix_brings_a_test_that_fails_without_it_and_passes_with_it(tmp_path, monkeypatch):
+    """Valkey's pull request 6003: the server fix, with a test built to fail without it."""
+    monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    seen = []
+    agent = _product_fix_agent(with_test=True)
+
+    candidate = engine_mod.prepare_fix(
+        _product_fix_task(head_sha), _LOG_WITH_FAILURE, agent_func=agent, test_func=_flaky_runner(seen),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and agent.feedback == [""]
+    assert candidate.changed_paths == (_ADDED_TEST, "value.txt")
+    # Only the product change is left out: the patch's own test stays, and fails every run there.
+    assert seen[-engine_mod.EVIDENCE_RUNS:] == [(False, True)] * engine_mod.EVIDENCE_RUNS
+    assert (
+        "A test the patch adds, `value is fixed`, fails without the change to `value.txt` (3 of 3 runs) and passes with it."
+        in candidate.verification.splitlines()
+    )
+    assert "+right" in candidate.patch and '+test "value is fixed"' in candidate.patch
+
+
+def test_a_product_fix_with_no_test_that_fails_without_it_goes_back_for_one(tmp_path, monkeypatch):
+    """The failing test passes without the fix too: nothing shows that the change to the product is the fix."""
+    monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+    agent = _product_fix_agent(with_test=False)
+
+    candidate = engine_mod.prepare_fix(
+        _product_fix_task(head_sha), _LOG_WITH_FAILURE, agent_func=agent, test_func=_flaky_runner([]),
+    )
+
+    assert agent.feedback[1].startswith(
+        "Your patch changes `value.txt`, and nothing shows that change is the fix: without it, `true && test"
+    )
+    assert "passes. The failing test only meets the defect by chance. Add a test that reaches it on purpose" in agent.feedback[1]
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
+    assert "A test the patch adds, `value is fixed`, fails without the change to `value.txt`" in candidate.verification
+
+
+@pytest.mark.parametrize(("results", "seen"), [
+    # Now and then is chance, not a test of the defect.
+    ([TestRun(False, "", "[err]: t in tests/unit/a.tcl"), TestRun(True, "", "[ok]: t (1 ms)"),
+      TestRun(False, "", "[err]: t in tests/unit/a.tcl")],
+     "without it, no test failed every one of 3 runs of `true && true`"),
+    # Nor is a build the test's own file breaks, or a server that does not start.
+    ([TestRun(False, "a.c:1:5: error: unknown type name bool", "")],
+     "fails, but not on a test's own assertion"),
+])
+def test_a_test_that_does_not_fail_every_run_on_its_own_assertion_is_not_the_test_of_a_product_fix(tmp_path, results, seen):
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    without = iter(results)
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else next(without)
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _LOOPED, run, time.monotonic() + 600, [], None,
+    )
+
+    assert feedback.startswith("Your patch changes `value.txt`") and seen in feedback
+    # The patch passed its tests, and nothing shows it is the fix: a missing proof, said as one.
+    assert isinstance(feedback, engine_mod._NoProof)
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+
+
+def _without_product_change(tmp_path, results):
+    """What the check makes of ``results``, the runs with the product change taken out: (feedback, checks)."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    without, checks = iter(results), []
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else next(without)
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _LOOPED, run, time.monotonic() + 600, checks, None,
+    )
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+    return feedback, checks
+
+
+def test_a_crash_before_any_test_gave_a_result_is_not_a_test_failing_without_the_product_change(tmp_path):
+    """Without the product change the tree may simply not start: that says nothing about a test."""
+    crashed = TestRun(False, "=== VALKEY BUG REPORT START ===\ncrashed by signal: 11", "", crashed=True)
+
+    feedback, checks = _without_product_change(tmp_path, [crashed] * engine_mod.EVIDENCE_RUNS)
+
+    assert checks == []
+    assert feedback.startswith(
+        "Your patch changes `value.txt`. Without that change, `true && true` crashed before any test gave a result"
+    )
+    # Said apart from a test that does not fail without the change, which asks for another test.
+    assert "nothing shows that change is the fix" not in feedback and "crashed by signal: 11" in feedback
+
+
+@pytest.mark.parametrize("report", [
+    # runtest's own line for the test, as --durable reports a crash under it.
+    "[err]: t in tests/unit/a.tcl",
+    # The test client lost its server while the test ran: the stack names the test.
+    '[exception]: Executing test client: I/O error reading reply.\n"test "t" {',
+])
+def test_a_crash_the_report_ties_to_a_test_is_that_test_failing_without_the_product_change(tmp_path, report):
+    crashed = TestRun(False, "crashed by signal: 11", report, crashed=True)
+
+    feedback, checks = _without_product_change(tmp_path, [crashed] * engine_mod.EVIDENCE_RUNS)
+
+    assert feedback == ""
+    assert checks == [
+        "The failing test, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
+    ]
+
+
+def test_a_crash_in_one_run_does_not_stand_for_the_test_failing_in_it(tmp_path):
+    """Every run has to show the test's own failure: a crash with no result is not one of them."""
+    failed = TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+
+    feedback, checks = _without_product_change(tmp_path, [failed, crashed, failed])
+
+    assert checks == [] and "no test failed every one of 3 runs" in feedback
+
+
+def test_a_filtered_command_that_crashed_before_any_test_ran_falls_back_to_the_tests_whole_file(tmp_path, monkeypatch):
+    """A crash with no result says nothing about the test, so the next plan is tried, as for a run that cannot reach it."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    seen, checks = [], []
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+
+    def run(repo_dir, command, _timeout):
+        name = command.split(" && ")[-1].split()[0]
+        if (Path(repo_dir) / "value.txt").read_text() == "right\n":
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        seen.append(name)
+        return crashed if name in ("only", "isolated") else TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, checks, None,
+    )
+
+    assert seen == ["only", "isolated", "whole", "whole", "whole"]
+    assert feedback == ""
+    assert checks == [
+        "The failing test, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
+    ]
+
+
+def test_a_test_that_passes_only_in_its_whole_file_is_run_there_without_the_product_change_too(tmp_path, monkeypatch):
+    """Alone it fails for want of an earlier test's setup, with the change or without: that is no test of the change."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    seen, checks = [], []
+
+    def run(repo_dir, command, _timeout):
+        if command == "make":
+            return TestRun(True, "")
+        name = command.split(" && ")[-1].split()[0]
+        seen.append(((Path(repo_dir) / "value.txt").read_text().strip(), name))
+        if name == "whole":
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        return TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, checks, None,
+    )
+
+    # One pass of the whole file does not tell such a test from a flaky one whose fix does not hold: three do.
+    assert seen == [("right", "only"), ("right", "isolated"), *[("right", "whole")] * 3, ("before", "whole")]
+    assert checks == []
+    assert feedback.startswith(
+        "Your patch changes `value.txt`, and nothing shows that change is the fix: without it, `make && whole` passes."
+    )
+
+
+def test_a_command_that_ran_the_tests_only_without_the_product_change_has_to_pass_with_it(tmp_path, monkeypatch):
+    """Without the change the filtered command crashed before any result, and the whole file failed: with the change, so does it."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+    checks = []
+
+    def run(repo_dir, command, _timeout):
+        name = command.split(" && ")[-1].split()[0]
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        if name == "whole":
+            return TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+        return TestRun(True, "", "[ok]: t (1 ms)") if fixed else crashed
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, checks, None,
+    )
+
+    assert checks == []
+    assert feedback.startswith(
+        "Your patch changes `value.txt`. Without that change, `make && only` gave no result for the tests, so "
+        "`make && whole` ran in its place, and with the change `make && whole` does not pass"
+    )
+    # The tests do not pass with the patch: that is no missing proof, though it begins as one does.
+    assert not isinstance(feedback, engine_mod._NoProof)
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+
+
+def test_a_runner_flag_cannot_be_evidence_of_a_product_fix(tmp_path, monkeypatch):
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _LOOPED)
+    checks = []
+
+    def run(_repo, command, _timeout):
+        if command == "make" or "--fastfail" in command:
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        return TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _LOOPED, run, time.monotonic() + 600, checks, None,
+    )
+
+    assert "make && only --loops 1" in feedback
+    assert not checks
+
+
+def test_a_later_command_is_run_with_the_product_change_only_before_its_failures_count(tmp_path, monkeypatch):
+    """Without the change every command crashed before a result: nothing is credited, so nothing more is run with it."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _chain())
+    crashed = TestRun(False, "crashed by signal: 11", "", crashed=True)
+    fixed_runs = []
+
+    def run(repo_dir, command, _timeout):
+        if (Path(repo_dir) / "value.txt").read_text() == "right\n":
+            fixed_runs.append(command)
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        return crashed
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _chain(), run, time.monotonic() + 600, [], None,
+    )
+
+    assert feedback.startswith("Your patch changes `value.txt`. Without that change, `make && whole` crashed")
+    assert fixed_runs == ["make", "make && only"]
+
+
+def test_a_run_that_passed_counts_for_nothing_whatever_its_output_holds(tmp_path):
+    """A wrapper that retries the tests exits 0 with the failed attempt's lines still in its output."""
+    failed = TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+    retried = TestRun(True, "", "[err]: t in tests/unit/a.tcl\n[ok]: t (1 ms)")
+
+    feedback, checks = _without_product_change(tmp_path, [failed, retried, retried])
+
+    assert checks == [] and "no test failed every one of 3 runs" in feedback
+
+
+def test_a_failing_test_the_patch_also_changes_is_reported_as_changed(tmp_path):
+    """The report says whose test told the fix: the failing test as it was, or one the patch touched."""
+    source, _ = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / "tests" / "unit" / "a.tcl").write_text('test "t" {\n    assert_old\n}\n', encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-qm", "the test")
+    (source / "tests" / "unit" / "a.tcl").write_text('test "t" {\n    assert_new\n}\n', encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    candidate = FixCandidate(
+        action=CandidateAction.PATCH, patch=engine_mod.tree_patch(str(source)),
+        changed_paths=("tests/unit/a.tcl", "value.txt"),
+    )
+    seen, checks = [], []
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        seen.append((fixed, "assert_new" in (Path(repo_dir) / "tests" / "unit" / "a.tcl").read_text()))
+        return TestRun(fixed, "", "[ok]: t (1 ms)" if fixed else "[err]: t in tests/unit/a.tcl")
+
+    assert _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, str(source), _LOOPED, run, time.monotonic() + 600, checks, None,
+    ) == ""
+
+    # The test stays as the patch has it while the product change is out.
+    assert seen[-engine_mod.EVIDENCE_RUNS:] == [(False, True)] * engine_mod.EVIDENCE_RUNS
+    assert checks == [
+        "A test the patch changes, `t`, fails without the change to `value.txt` (3 of 3 runs) and passes with it.",
+    ]
+
+
+def test_only_a_fix_written_here_for_a_failing_test_is_asked_for_a_test_of_its_product_change(tmp_path):
+    """A merged commit was reviewed where it merged; a revision and a labelled issue's change have rules of their own."""
+    from scripts.agent_fix.models import Revision
+
+    task = _task("a" * 40)
+    written = FixCandidate(action=CandidateAction.PATCH, changed_paths=("src/server.c", "tests/unit/a.tcl"))
+    no_run = lambda *_args: pytest.fail("nothing is run")  # noqa: E731
+
+    for exempt_task, candidate, plan in (
+        (task, replace(written, adapts="d" * 40), _LOOPED),
+        (task, replace(written, action=CandidateAction.PORT, changed_paths=()), _LOOPED),
+        (task, replace(written, changed_paths=("tests/unit/a.tcl",)), _LOOPED),
+        (replace(task, revision=Revision(title="t", body="", base_sha="b" * 40, threads=())), written, _LOOPED),
+        (replace(task, request=IssueRequest(number=7, title="t", body="")), written, _LOOPED),
+        # A job that failed in its build names no test, and its build is the check.
+        (task, written, VerifyPlan(build="make", test="", build_only=True)),
+    ):
+        assert _REAL_VERIFY_PRODUCT_CHANGE(
+            exempt_task, candidate, str(tmp_path), plan, no_run, time.monotonic() + 600, [], None,
+        ) == ""
 
 
 def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_path, monkeypatch):
@@ -873,6 +1472,7 @@ def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):
     calls = iter([
         built, TestRun(True, "", ""),  # with the fix: nothing ran
         built, ran, ran,
+        ran,  # the loops again, without the fix
     ])
     agent = _value_agent("skip it", "right")
 
@@ -893,6 +1493,7 @@ def test_a_harness_error_with_the_fix_is_not_reported_as_the_same_failure(tmp_pa
     calls = iter([
         built, TestRun(False, "", "[exception]: Executing test client: broken pipe"),
         built, ran, ran,
+        ran,  # the loops again, without the fix
     ])
     agent = _value_agent("broken", "right")
 
@@ -997,7 +1598,7 @@ def test_the_review_reads_what_the_checks_found(tmp_path, monkeypatch):
 
     _prepare(tmp_path, monkeypatch, _value_agent("right"), review=review)
 
-    assert "passed 40 loop(s)" in reviewed[0]
+    assert "passed, but its output does not count completed loops" in reviewed[0]
 
 
 # --- where a change already merged upstream comes first ------------------------
@@ -1014,7 +1615,7 @@ def _adapting_agent(adapts: str, path: str = "value.txt", text: str = "fixed\nke
         (Path(repo_dir) / path).write_text(text, encoding="utf-8")
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="value check", root_cause="the branch lacks the fix",
-            reasoning="adapt the upstream fix", changed_paths=(path,), adapts=adapts,
+            reasoning="adapt the upstream fix", changed_paths=(path,), adapts=adapts, server_behaviour=_SERVER_IS_RIGHT,
         )
 
     agent.feedback, agent.contexts = [], []
@@ -1037,6 +1638,22 @@ def test_a_backport_branch_takes_a_fix_of_its_own_where_none_is_upstream(tmp_pat
     assert agent.contexts[0].upstream_first and agent.feedback == [""]
     assert candidate.action is CandidateAction.PATCH and candidate.adapts == ""
     assert "the default branch does not have it" in candidate.verification
+
+
+def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_much_a_comment_says():
+    guide = " ".join(engine_mod.guide_for("valkey-io/valkey", failed_job=True).split())
+
+    assert "fix the server and leave the test as its coverage" in guide
+    assert "no correct test could pass without it" not in guide
+    assert "a comment says why in one to three lines" in guide
+    assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
+    # valkey 6067: three fixes put the wait in other files and missed the two tests beside the failing one.
+    assert "Find those tests from the failing one, starting in its own file" in guide
+    assert "one that expects otherwise, such as a server that must stay up, does not" in guide
+    assert "Wait on what a client can see through the server's own commands first" in guide
+    assert "replace the approach with one that cannot race" in guide
+    assert "A wait with no deadline hangs the suite" in guide and "a helper beside the helpers it resembles" in guide
+    assert "bring a test that reaches it on purpose" in guide
 
 
 def test_the_guide_ends_with_the_repositorys_own_guidelines_from_its_default_branch(tmp_path, monkeypatch):
@@ -1198,7 +1815,7 @@ def test_a_backport_branchs_own_fix_may_change_tests_and_the_harness_only(tmp_pa
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("a fix of the branch's own\n", encoding="utf-8")
         return FixCandidate(action=CandidateAction.PATCH, failing_check="value check", root_cause="a race",
-                            reasoning="fix it here", changed_paths=(path,))
+                            reasoning="fix it here", changed_paths=(path,), server_behaviour=_SERVER_IS_RIGHT)
 
     agent.feedback = []
     candidate = engine_mod.prepare_fix(_backport(_task(head_sha)), _LOG, agent_func=agent)
@@ -1432,6 +2049,29 @@ def test_a_failure_no_test_was_named_for_runs_the_test_the_agent_named(tmp_path,
     assert "this fix was reviewed, not run" not in candidate.verification
 
 
+@pytest.mark.parametrize("logged_present", [False, True])
+def test_a_logged_test_without_a_runner_cannot_be_cleared_by_another_suite(tmp_path, monkeypatch, logged_present):
+    source, _ = _valgrind_repo(tmp_path)
+    test = FailedTest("Restart sentinel", "tests/sentinel/tests/restart.tcl")
+    if logged_present:
+        path = source / test.file
+        path.parent.mkdir(parents=True)
+        path.write_text(f'test "{test.name}" {{}}\n', encoding="utf-8")
+        git(source, "add", test.file)
+        git(source, "commit", "-qm", "add sentinel test")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    commands = []
+    named = FailedTest("Save with bgsave", "tests/unit/save.tcl")
+    candidate = engine_mod.prepare_fix(
+        _task(git(source, "rev-parse", "HEAD")), f"[err]: {test.name} in {test.file}", _naming_agent(named),
+        test_func=lambda _repo, cmd, _timeout: commands.append(cmd) or TestRun(True, "", f"[ok]: {named.name} (1 ms)"),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and candidate.not_run == logged_present
+    assert bool(commands) == (not logged_present)
+
+
 @pytest.mark.parametrize("named", [
     ("Not a test in the file", "tests/unit/save.tcl"),
     ("Save with bgsave", "tests/unit/missing.tcl"),
@@ -1609,7 +2249,7 @@ def _fix_both_agent(repo_dir_file="tests/unit/t.tcl"):
         (Path(repo_dir) / repo_dir_file).write_text("A=good\nB=good\n", encoding="utf-8")
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad",
-            reasoning="fix both", changed_paths=(repo_dir_file,),
+            reasoning="fix both", changed_paths=(repo_dir_file,), server_behaviour=_SERVER_IS_RIGHT,
         )
     return agent
 
@@ -1657,16 +2297,403 @@ def test_another_issue_whose_test_passes_with_the_patch_is_touched_not_claimed(t
     candidate = _prepare_with_others(tmp_path, monkeypatch, [(11, "B")])
     assert candidate.action is CandidateAction.PATCH
     assert candidate.also_touches == (11,)
-    assert "The patch changes `B`, issue `#11`'s test, which passed 40 loop(s) with it." in candidate.verification
+    assert "The patch changes `B`, issue `#11`'s test, which passed with it." in candidate.verification
 
 
 def test_an_issue_whose_test_does_not_pass_with_the_patch_is_only_mentioned(tmp_path, monkeypatch):
     # C is not in the file, so its test never runs.
     candidate = _prepare_with_others(tmp_path, monkeypatch, [(12, "C")])
     assert candidate.also_touches == (12,)
-    assert "The patch changes `C`, issue `#12`'s test, which did not pass with it." in candidate.verification
+    assert "The patch changes `C`, issue `#12`'s test, which does not pass with it or without it." in candidate.verification
     # Unlinked: a bare #12 would let this PR keep #12 from a fix of its own.
     assert "#12" not in candidate.verification.replace("`#12`", "")
+
+
+def _blocks_repo(tmp_path: Path, **tests: str) -> tuple[Path, str]:
+    """A checkout whose one Tcl file holds a named test for each of ``tests``, each good or bad."""
+    repo, _head = _two_test_repo(tmp_path)
+    (repo / "tests" / "unit" / "t.tcl").write_text(
+        "".join(f'test "{name}" {{\n    {state}\n}}\n\n' for name, state in tests.items()), encoding="utf-8",
+    )
+    git(repo, "commit", "-qam", "named tests")
+    return repo, git(repo, "rev-parse", "HEAD")
+
+
+def _blocks_pass(repo_dir, command, _timeout=None):
+    """Each test the command selects passes when its block says good, once for every loop asked for."""
+    import re as _re
+
+    names = [quoted or bare for quoted, bare in _re.findall(r"--only (?:'([^']*)'|(\S+))", command)]
+    asked = _re.search(r"--loops (\d+)", command)
+    blocks = dict(_re.findall(r'test "(\w+)" \{\n\s+(\w+)', (Path(repo_dir) / "tests" / "unit" / "t.tcl").read_text()))
+    lines: list[str] = []
+    for name in names:
+        good = blocks.get(name) == "good"
+        lines += [f"[ok]: {name} (1 ms)"] * int(asked.group(1) if asked else 1) if good else [f"[err]: {name} in tests/unit/t.tcl"]
+    return TestRun(all(blocks.get(name) == "good" for name in names), "\n".join(lines), "\n".join(lines))
+
+
+def _blocks_fix(tmp_path, monkeypatch, tests, rounds, says=()):
+    """A fix for test A whose rounds write ``rounds`` to the file in turn: the candidate, what each round was told, and the reviews made.
+
+    ``says`` is what each round says the server does, where it is not ``_SERVER_IS_RIGHT``.
+    """
+    source, head_sha = _blocks_repo(tmp_path, **tests)
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    task = replace(_task(head_sha, kind=TargetKind.DRAFT_PR))
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
+    told, reviews, written, said = [], [], iter(rounds), iter(says)
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        told.append(feedback)
+        (Path(repo_dir) / "tests" / "unit" / "t.tcl").write_text(
+            "".join(f'test "{name}" {{\n    {state}\n}}\n\n' for name, state in next(written).items()), encoding="utf-8",
+        )
+        return FixCandidate(action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
+                            changed_paths=("tests/unit/t.tcl",), server_behaviour=next(said, _SERVER_IS_RIGHT))
+
+    candidate = engine_mod.prepare_fix(
+        task, _LOG, agent_func=agent, test_func=_blocks_pass,
+        review_func=lambda candidate, *_a, **_k: reviews.append(candidate.verification) or (True, "fixes A"),
+    )
+    return candidate, told, reviews
+
+
+def test_a_fix_that_breaks_the_test_beside_it_goes_back_before_the_review(tmp_path, monkeypatch):
+    """A was fixed and B, which passed, was broken: B ran after the review had approved, and the fix was accepted
+    with B's failure in its checks."""
+    candidate, told, reviews = _blocks_fix(
+        tmp_path, monkeypatch, {"A": "bad", "B": "good"},
+        [{"A": "good", "B": "broken"}, {"A": "good", "B": "good"}],
+    )
+
+    assert told[1].startswith("Your patch changes `B`, which passes without your patch and does not pass with it.")
+    # The review was made of the round that broke nothing, and of no other.
+    assert candidate.action is CandidateAction.PATCH and len(reviews) == 1
+    assert '-    bad' in candidate.patch and "broken" not in candidate.patch
+
+
+def test_a_fix_in_the_tests_alone_says_why_the_server_is_right(tmp_path, monkeypatch):
+    """A patch to tests alone says the server is right, and nothing asked its author why: told to look in the
+    tests first, it changed tests for failures the server had caused."""
+    candidate, told, reviews = _blocks_fix(
+        tmp_path, monkeypatch, {"A": "bad"}, [{"A": "good"}] * 3, says=["", ""],
+    )
+
+    for again in told[1:]:
+        assert again.startswith("Your patch leaves the server's code as it is, which says the server is right")
+        assert "If the log shows the server breaking what a user could see, the fix is in the server." in again
+    # How the account is written costs no round: the third answer is the first one checked, and the one reviewed.
+    assert candidate.action is CandidateAction.PATCH and len(told) == 3 and len(reviews) == 1
+    assert "Accepted on round" not in candidate.verification
+    assert candidate.server_behaviour == _SERVER_IS_RIGHT
+
+
+def _handed_back(tmp_path, files, *, release=False, **fields):
+    """What code makes of a patch that writes ``files``: the checked candidate, or what its author is sent back."""
+    tmp_path.mkdir()
+    repo, head = _blocks_repo(tmp_path, A="bad")
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text, encoding="utf-8")
+    task = _task(head, kind=TargetKind.DRAFT_PR)
+    candidate = FixCandidate(**{
+        "action": CandidateAction.PATCH, "failing_check": "A", "root_cause": "A is bad", "reasoning": "fix A",
+        "changed_paths": tuple(files), **fields,
+    })
+    try:
+        return engine_mod._checked_candidate(
+            _backport(task) if release else task, str(repo), head, candidate, upstream_first=release,
+        )
+    except engine_mod._Rejected as sent_back:
+        return sent_back
+
+
+def test_a_patch_that_leaves_the_servers_code_alone_owes_an_account_of_it(tmp_path):
+    tests = {"tests/unit/t.tcl": 'test "A" {\n    good\n}\n\n'}
+
+    alone = _handed_back(tmp_path / "alone", tests)
+    assert isinstance(alone, engine_mod._Reworded) and str(alone).endswith("the fix is in the server.")
+    # Documentation beside the tests is no change to the server.
+    assert isinstance(_handed_back(tmp_path / "docs", {**tests, "README.md": "how\n"}), engine_mod._Reworded)
+    # A release branch takes no server fix of its own: there the other answer is a refusal that says what is needed.
+    release = _handed_back(tmp_path / "release", tests, release=True)
+    assert str(release).endswith("choose `refuse` and say in `needs_upstream` what the default branch needs.")
+    # With whatever else is sent back, so that one answer can put both right.
+    both = str(_handed_back(tmp_path / "both", tests, root_cause="It is probably a race"))
+    assert "probably" in both and "`server_behaviour` does not say why" in both
+
+    # Given, it is kept for the reviewer; and a patch that changes the server has none to read.
+    assert _handed_back(tmp_path / "said", tests, server_behaviour=_SERVER_IS_RIGHT).server_behaviour == _SERVER_IS_RIGHT
+    server = _handed_back(tmp_path / "server", {"src/a.c": "int a;\n"}, server_behaviour=_SERVER_IS_RIGHT)
+    assert server.action is CandidateAction.PATCH and server.server_behaviour == ""
+
+
+def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof=""):
+    """A fix for test A that passes its test every round, reviewed as ``verdicts`` say in turn: the candidate and the reviews made."""
+    tmp_path.mkdir(exist_ok=True)
+    source, head_sha = _blocks_repo(tmp_path, A="bad")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: proof)
+    task = _task(head_sha, kind=TargetKind.DRAFT_PR)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
+    rounds, reviews, answers = [], [], iter(verdicts)
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        rounds.append(feedback)
+        (Path(repo_dir) / "tests" / "unit" / "t.tcl").write_text(
+            f'test "A" {{\n    good\n}}\n\n# round {len(rounds)}\n', encoding="utf-8",
+        )
+        return FixCandidate(action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
+                            changed_paths=("tests/unit/t.tcl",), server_behaviour=_SERVER_IS_RIGHT)
+
+    def review(candidate, *_args, **_kwargs):
+        reviews.append(candidate.patch)
+        return next(answers)
+
+    return engine_mod.prepare_fix(task, _LOG, agent_func=agent, test_func=_blocks_pass, review_func=review), reviews
+
+
+def test_a_fix_that_passed_its_tests_is_a_draft_when_its_rounds_run_out(tmp_path, monkeypatch):
+    """Three rounds that each passed the test and not the review ended in nothing: the last one was thrown away
+    with what it had passed."""
+    rejected = (False, "It waits on the log, not on the state.")
+    candidate, reviews = _rounds_of_a_fix(tmp_path, monkeypatch, [rejected] * 3)
+
+    assert candidate.action is CandidateAction.PATCH and len(reviews) == 3
+    assert candidate.draft_why == "Not approved by the bot's reviewer: It waits on the log, not on the state."
+    # The last round's patch, with what its tests showed.
+    assert "+# round 3" in candidate.patch and "passed 40 loop(s)" in candidate.verification
+
+    # A reviewer that gives no reason still names what stopped it.
+    silent, _ = _rounds_of_a_fix(tmp_path / "silent", monkeypatch, [(False, "")] * 3)
+    assert silent.draft_why == "Not approved by the bot's reviewer: it gave no reason."
+    # A diagnosis the review turned down leaves no earlier patch standing, and a round that is accepted is no draft.
+    wrong = (False, "The log shows another cause.", WRONG_DIAGNOSIS)
+    refused, _ = _rounds_of_a_fix(tmp_path / "wrong", monkeypatch, [rejected, wrong, wrong])
+    assert refused.action is CandidateAction.REFUSE and refused.draft_why == ""
+    accepted, _ = _rounds_of_a_fix(tmp_path / "accepted", monkeypatch, [rejected, (True, "fine")])
+    assert accepted.action is CandidateAction.PATCH and accepted.draft_why == ""
+
+
+def test_the_draft_is_the_last_round_that_passed_its_tests_whatever_the_later_ones_did(tmp_path, monkeypatch):
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+
+    def prepared(agent, **kwargs):
+        return engine_mod.prepare_fix(
+            _task(head_sha), _LOG, agent_func=agent, review_func=lambda *a, **k: (False, "skips the assertion"),
+            test_func=engine_mod.run_test_command, **kwargs,
+        )
+
+    # Rounds two and three fail their own test: the first, which passed it, is the draft, with its own patch.
+    kept = prepared(_value_agent("right", "wrong", "wrong"))
+    assert kept.draft_why.startswith("Not approved by the bot's reviewer") and "+right" in kept.patch
+    assert "wrong" not in kept.patch
+
+    # A later session that runs out of time loses nothing an earlier round passed.
+    rounds = iter(["right"])
+    first = _value_agent("right")
+
+    def timed_out(task, repo_dir, job_log, **kwargs):
+        if next(rounds, None) is None:
+            raise AgentTimeout("the session ran out of time")
+        return first(task, repo_dir, job_log, **kwargs)
+
+    late = prepared(timed_out)
+    assert late.action is CandidateAction.PATCH and late.draft_why.startswith("Not approved")
+
+
+def test_a_patch_that_was_only_built_or_adapts_a_merged_commit_is_no_draft_when_it_is_rejected(tmp_path, monkeypatch):
+    """Nothing ran such a patch's test, so "passed its tests" would be false of it; and a merged commit adapted
+    is named to backport, which a rejected one is not."""
+    source, head_sha = _source_repo(tmp_path)
+    commit = _upstream_commit(source, head_sha)
+    _install_clone(monkeypatch, source)
+    rejected = dict(review_func=lambda *a, **k: (False, "not the change the failure needs"))
+
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: None)
+    built = engine_mod.prepare_fix(_task(head_sha), _LOG, agent_func=_adapting_agent(""),
+                                   test_func=lambda *_args: TestRun(True, ""), **rejected)
+    assert built.action is CandidateAction.REFUSE and built.draft_why == ""
+
+    _with_plan(monkeypatch)
+    adapted = engine_mod.prepare_fix(_backport(_task(head_sha)), _LOG, agent_func=_adapting_agent(commit),
+                                     test_func=lambda *_args: TestRun(True, "", "[ok]: t (1 ms)\n" * 40), **rejected)
+    assert adapted.action is CandidateAction.REFUSE and adapted.draft_why == ""
+
+
+def test_a_server_fix_with_no_test_of_it_is_reviewed_on_its_last_round_and_opened_as_not_proven(tmp_path, monkeypatch):
+    """A session cannot run anything, and a test that fails every run without the fix took it more than three
+    rounds: the fix itself, which passed, was then lost."""
+    candidate, reviews = _rounds_of_a_fix(
+        tmp_path, monkeypatch, [(True, "fine")],
+        proof=engine_mod._NoProof("Your patch changes `src/a.c`, and nothing shows that change is the fix."),
+    )
+
+    # The first two rounds go back for the test. The last has no next one, so it is reviewed, and said to be unproven.
+    assert len(reviews) == 1 and "+# round 3" in reviews[0]
+    assert candidate.action is CandidateAction.PATCH and candidate.draft_why.startswith("Not proven: no test here fails every run")
+    # The reviewer was told what is missing, and approved knowing it.
+    assert "Not shown: no test here fails every run" in candidate.verification
+    assert candidate.verification.index("Not shown:") < candidate.verification.index("Review: fine")
+
+    # Tests that do not pass with the patch are no missing proof, on the last round as on any other: no draft
+    # is opened of a patch its own tests fail. One such answer begins with the words a missing proof does.
+    for no_proof in (
+        "The tests your patch adds or changes have to pass with it.",
+        engine_mod._OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE.format(paths="`src/a.c`", first="make && only", command="make && whole"),
+    ):
+        failing, reviews = _rounds_of_a_fix(tmp_path / str(len(no_proof)), monkeypatch, [(True, "fine")], proof=no_proof)
+        assert failing.action is CandidateAction.REFUSE and failing.draft_why == "" and reviews == []
+
+
+def test_a_test_beside_the_fix_that_failed_already_is_not_the_fixs_doing(tmp_path, monkeypatch):
+    candidate, told, reviews = _blocks_fix(
+        tmp_path, monkeypatch, {"A": "bad", "B": "bad"}, [{"A": "good", "B": "worse"}],
+    )
+
+    assert candidate.action is CandidateAction.PATCH and told == [""]
+    # Said to the reviewer too, before it decides.
+    line = "The patch changes `B`, which does not pass with it or without it."
+    assert line in reviews[0] and line in candidate.verification
+
+
+def test_a_fix_is_held_to_every_test_it_adds(tmp_path, monkeypatch):
+    """The first three were run, and a patch whose fourth test failed was accepted."""
+    names = ("B", "C", "D", "E")
+    with_tests = {"A": "good", **dict.fromkeys(names, "good")}
+    candidate, told, _reviews = _blocks_fix(
+        tmp_path, monkeypatch, {"A": "bad"}, [{**with_tests, "E": "bad"}, with_tests],
+    )
+
+    assert told[1].startswith("Your patch adds `E` in `tests/unit/t.tcl`, which does not pass.")
+    assert candidate.action is CandidateAction.PATCH
+
+
+def _beside_checkout(tmp_path, before: str, after: str) -> tuple[str, SimpleNamespace]:
+    """A checkout of tests/unit/t.tcl as ``before`` with ``after`` in its tree, and the candidate that patch is."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    repo, _head = _two_test_repo(tmp_path)
+    path = repo / "tests" / "unit" / "t.tcl"
+    path.write_text(before, encoding="utf-8")
+    git(repo, "commit", "-qam", "before")
+    path.write_text(after, encoding="utf-8")
+    return str(repo), SimpleNamespace(patch=engine_mod.tree_patch(str(repo)))
+
+
+_TWO = 'proc wait {} {\n    slow\n}\n\ntest "A" {\n    bad\n}\n\ntest "B" {\n    good\n}\n'
+_T = "tests/unit/t.tcl"
+
+
+def test_a_change_outside_every_named_test_is_a_change_to_the_whole_file(tmp_path):
+    """A helper proc of the file, or its setup, is run by any test of it: a change to both the helper and the
+    failing test named only the failing test, and nothing else ran."""
+    repo, candidate = _beside_checkout(tmp_path, _TWO, _TWO.replace("slow", "fast").replace("bad", "good"))
+    assert engine_mod._beside(repo, candidate.patch) == ((FailedTest("A", _T), FailedTest("", _T)), ())
+
+    # A change inside named tests alone is those tests, and shared test code is nothing a file's run shows.
+    repo, candidate = _beside_checkout(tmp_path / "named", _TWO, _TWO.replace("bad", "good"))
+    assert engine_mod._beside(repo, candidate.patch) == ((FailedTest("A", _T),), ())
+    shared, unit = (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+        for path in ("tests/support/util.tcl", "src/unit/test_a.cpp")
+    )
+    assert engine_mod._beside(repo, shared + unit) == ((), ("tests/support/util.tcl", "src/unit/test_a.cpp"))
+
+
+@pytest.mark.parametrize(("patched", "baseline", "breaks_b"), [
+    (("B", "B"), ("ok", "ok"), True),
+    (("B", "C"), ("ok", "ok"), False),
+    (("B", "B"), ("ok", "err"), False),
+    (("B", "B"), ("unreached", "unreached"), False),
+])
+def test_a_helper_change_that_trades_one_failing_test_for_another(tmp_path, monkeypatch, patched, baseline, breaks_b):
+    source = _TWO + '\ntest "C" {\n    good\n}\n'
+    repo, candidate = _beside_checkout(tmp_path, source, source.replace("slow", "fast"))
+    Path(repo, "tests/test_helper.tcl").write_text("{--fastfail} {--durable}")
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    patched_runs, baseline_runs = iter(patched), iter(baseline)
+
+    def run(repo_dir, command, _timeout):
+        if "./runtest" not in command:
+            return TestRun(True, "")
+        assert "--single unit/t" in command and "--only" not in command
+        if "fast" in Path(repo_dir, _T).read_text():
+            report = f"[ok]: A (1 ms)\n[err]: {next(patched_runs)} in {_T}"
+        else:
+            report = f"[err]: A in {_T}"
+            status = next(baseline_runs)
+            if "--fastfail" not in command and status != "unreached":
+                report += "\n[ok]: B (1 ms)" if status == "ok" else f"\n[err]: B in {_T}"
+        return TestRun(False, report, report)
+
+    feedback = engine_mod._verify_changed_tests(
+        _task("a" * 40), candidate, repo, VerifyPlan("make", "A", tests=(FailedTest("A", _T),)),
+        run, time.monotonic() + 7200, [], None,
+    )
+    if breaks_b:
+        assert feedback.startswith(f"`B` in `{_T}` failed twice with your patch and passed without it.")
+    else:
+        assert feedback == ""
+
+
+def _beside_run(tmp_path, monkeypatch, with_patch, without_patch, *, deadline=7200.0):
+    """What the check of the tests beside a fix says of B, whose runs give ``with_patch`` and ``without_patch`` in turn."""
+    repo, candidate = _beside_checkout(tmp_path, _TWO, _TWO.replace("bad", "fixed").replace("good", "changed"))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda _repo, tests, **_k: VerifyPlan(build="make", test="one", tests=tests))
+    results = {True: iter(with_patch), False: iter(without_patch)}
+
+    def run(repo_dir, command, _timeout):
+        if command == "make":
+            return TestRun(True, "")
+        outcome = next(results["changed" in (Path(repo_dir) / _T).read_text(encoding="utf-8")])
+        if outcome == "slow":
+            return TestRun(False, "timed out", timed_out=True)
+        if outcome == "dead":
+            return TestRun(False, "", "[exception]: Executing test client: couldn't open socket")
+        return TestRun(outcome, "", "[ok]: B (1 ms)" if outcome else f"[err]: B in {_T}")
+
+    checks: list[str] = []
+    plan = VerifyPlan(build="make", test="one", tests=(FailedTest("A", _T),))
+    feedback = engine_mod._verify_changed_tests(
+        _task("a" * 40), candidate, repo, plan, run, time.monotonic() + deadline, checks, None,
+    )
+    assert engine_mod.tree_patch(repo) == candidate.patch
+    return feedback, checks
+
+
+def test_a_test_beside_the_fix_is_blamed_on_it_only_when_it_passes_every_run_without_it(tmp_path, monkeypatch):
+    broken, checks = _beside_run(tmp_path, monkeypatch, [False, False], [True, True])
+    assert broken.startswith("Your patch changes `B`, which passes without your patch and does not pass with it.")
+
+    # A flaky one that fails twice with the patch and once of two without it was failing before.
+    flaky, checks = _beside_run(tmp_path / "flaky", monkeypatch, [False, False], [True, False])
+    assert flaky == "" and checks == ["The patch changes `B`, which does not pass with it or without it."]
+    once, checks = _beside_run(tmp_path / "once", monkeypatch, [False, True], [])
+    assert once == "" and checks == ["The patch changes `B`, which did not pass once and passed once with it."]
+
+    # A run without the patch that gave no result of the test's own, a worker that died before it, is no sign
+    # that the test failed before the patch: B passed in the run that did give one.
+    dead, checks = _beside_run(tmp_path / "dead", monkeypatch, [False, False], [True, "dead"])
+    assert dead.startswith("Your patch changes `B`, which passes without your patch and does not pass with it.")
+    # With no such result at all, nothing was compared, and the reviewer is told so.
+    unknown, checks = _beside_run(tmp_path / "unknown", monkeypatch, [False, False], ["dead", "dead"])
+    assert unknown == "" and checks == [
+        "The patch changes `B`, which does not pass with it. Without it no run gave the test's own result, so the "
+        "two were not compared: check that the patch does not break it."
+    ]
+
+
+def test_a_test_beside_the_fix_that_cannot_be_run_in_time_is_named_and_fails_no_attempt(tmp_path, monkeypatch):
+    """Its run takes the time the review needs, or does not finish: the fix's own checks passed, and stand."""
+    late, checks = _beside_run(tmp_path, monkeypatch, [], [], deadline=60.0)
+    assert late == "" and checks == ["The patch also changes `B`, which could not be run here."]
+    slow, checks = _beside_run(tmp_path / "slow", monkeypatch, ["slow"], [])
+    assert slow == "" and checks == ["The patch also changes `B`, which could not be run here."]
 
 
 def test_an_issue_in_another_file_is_not_considered(tmp_path, monkeypatch):
@@ -1748,6 +2775,7 @@ def test_a_build_break_no_test_names_is_fixed_and_verified_by_the_jobs_build(tmp
 
     assert candidate.action is CandidateAction.PATCH
     assert f"`{build}`: it must pass." in seen[0].verification
+    assert engine_mod._PRODUCT_NEEDS_TEST not in seen[0].verification  # the build is the check: no test fails
     assert "the job failed in its step `make`" in seen[0].verification
     assert f"With the fix, `{build}` passes." in candidate.verification
 
@@ -1787,7 +2815,7 @@ def test_a_test_that_fails_under_only_is_verified_in_its_own_block(tmp_path):
     seen, checks = [], []
     results = {"make": TestRun(True, ""),
                "only": TestRun(False, "", "[err]: t in tests/unit/a.tcl"),
-               "isolated": TestRun(True, "", "[ok]: t (1 ms)")}
+               "isolated": TestRun(True, "", "[ok]: t (1 ms)\n" * 40)}
 
     def run(_repo, command, _timeout):
         name = command.split(" && ")[-1].split()[0]
@@ -1799,6 +2827,116 @@ def test_a_test_that_fails_under_only_is_verified_in_its_own_block(tmp_path):
     # The build, each plan once until one passes, then that one looped.
     assert feedback == "" and seen == ["make", "only", "isolated", "isolated"]
     assert "`make && isolated` passed 40 loop(s)" in checks[0]
+
+
+def test_the_loops_a_run_shows_are_the_loops_reported(tmp_path):
+    """A runner that ignores its loop count exits zero after one, and the check said 40 loops had passed."""
+    plan = VerifyPlan(build="make", test=f"only --loops {LOOPS}", tests=(FailedTest("t", "tests/unit/a.tcl"),))
+    checks: list[str] = []
+
+    feedback = engine_mod._verify_with_plan(
+        plan, str(tmp_path), lambda *_args: TestRun(True, "", "[ok]: t (1 ms)"), time.monotonic() + 600, checks,
+    )
+
+    assert feedback == "" and checks == [
+        "With the fix, `make && only --loops 40` passed 1 loop(s): its output shows 1 of the 40 asked for.",
+    ]
+    # Where a fix has to pass more loops than the output shows, nothing is known of it.
+    with pytest.raises(RuntimeError, match="shows 1 of its 40 loop"):
+        engine_mod._verify_with_plan(
+            plan, str(tmp_path), lambda *_args: TestRun(True, "", "[ok]: t (1 ms)"), time.monotonic() + 600, [],
+            min_loops=10,
+        )
+
+
+@pytest.mark.parametrize("also_named", [False, True])
+def test_a_whole_file_run_cannot_confirm_a_repeat_count(tmp_path, also_named):
+    repo, candidate = _fixed_checkout(tmp_path)
+    Path(repo, "runtest").touch()
+    tests = (FailedTest("", "tests/unit/a.tcl"),)
+    if also_named:
+        tests += (FailedTest("t", "tests/unit/b.tcl"),)
+    plan = _REAL_PLAN_FOR(repo, tests, scheduled=False)
+    checks, unfixed = [], {}
+
+    def run(_repo, _command, _timeout):
+        return TestRun(True, "", "[ok]: t (1 ms)\n" * (40 if also_named else 1))
+
+    assert engine_mod._verify(candidate, repo, plan, run, time.monotonic() + 7200, checks, unfixed=unfixed) == ""
+    assert any("passed, but its output does not count completed loops" in check for check in checks)
+    assert checks[-1] == "Without the fix, the command passed once too, so this run does not show that the fix works."
+    assert len(unfixed) == 1 and "--loops 1" in next(iter(unfixed))
+    with pytest.raises(RuntimeError, match="cannot confirm 10 loops"):
+        engine_mod._verify(candidate, repo, plan, run, time.monotonic() + 7200, [], min_loops=10)
+
+
+def test_the_loops_a_test_finished_are_counted_whatever_else_its_command_ran():
+    """One result of the test among 1,999 of the tests beside it was reported as 40 loops passed: a report that
+    was cut was taken to show every loop, and it was cut by lines, whichever test they were of."""
+    from scripts.agent_fix.verification import failure_report
+
+    plan = VerifyPlan(build="make", test="isolated", tests=(FailedTest("t", "tests/unit/a.tcl"),))
+    once = TestRun(True, "", failure_report("\n".join(["[ok]: other (1 ms)"] * 1_999 + ["[ok]: t (1 ms)"])))
+    assert engine_mod._loops_seen(plan, once, 40) == 1
+    with pytest.raises(RuntimeError, match="shows 1 of its 40 loop"):
+        engine_mod._verify_with_plan(plan, ".", lambda *_args: once, time.monotonic() + 600, [], min_loops=10)
+
+    # A block of 60 tests looped 40 times prints 2,400 results, the last test's last: each test keeps its own.
+    block = [f"[ok]: test {number} ({loop} ms)" for loop in range(40) for number in range(59)] + ["[ok]: t (1 ms)"] * 40
+    assert engine_mod._loops_seen(plan, TestRun(True, "", failure_report("\n".join(block))), 40) == 40
+    # gtest-parallel numbers each result, and the same test's results are still one test's.
+    unit = failure_report("\n".join(f"[{number}/5000] Suite.Case ({number} ms)" for number in range(1, 5_001)))
+    assert len(unit.splitlines()) == 400
+
+
+def test_a_logged_test_whose_name_its_file_builds_is_in_the_checkout(tmp_path):
+    """`test "Sync with $compression"` failed as `Sync with lz4`, a name that is nowhere in the file: read as
+    missing, it let a test its author named, which passed, stand in for it."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "sync.tcl").write_text(
+        'foreach compression {none lz4} {\n    test "Sync with $compression after [s role] restarts" {\n    }\n}\n'
+        'test "$title" {\n}\ntest {Sync with $braces} {\n}\n', encoding="utf-8",
+    )
+
+    def here(*names):
+        tests = tuple(FailedTest(name, "tests/sync.tcl") for name in names)
+        return [test.name for test in engine_mod._logged_here(str(tmp_path), tests)]
+
+    assert here("Sync with lz4 after master restarts", "Sync with zstd") == ["Sync with lz4 after master restarts"]
+    assert here("") == [""]  # A timeout can name only the file.
+    # A title that is all variable can build any name, and braces substitute nothing: neither says the test is here.
+    assert here("Anything at all", "Sync with lz4") == []
+
+
+def test_a_test_that_failed_alone_is_not_passed_by_one_run_of_its_whole_file(tmp_path):
+    """A test that needs the tests before it fails alone and passes in its file. So does a flaky one whose fix does
+    not hold, and one pass of the file accepted it."""
+    def runner(whole):
+        results = iter(whole)
+
+        def run(_repo, command, _timeout):
+            name = command.split(" && ")[-1].split()[0]
+            if name == "whole":
+                return next(results)
+            return TestRun(name == "make", "", "" if name == "make" else "[err]: t in tests/unit/a.tcl")
+
+        return run
+
+    passed, failed = TestRun(True, "", "[ok]: t (1 ms)"), TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+    checks: list[str] = []
+
+    assert engine_mod._verify_with_plan(_chain(), str(tmp_path), runner([passed] * 3), time.monotonic() + 600, checks) == ""
+    assert checks[0] == (
+        "Run without the rest of its file, the test failed with the fix, so the whole file was run 3 times, and the "
+        "test passed each. Check that it cannot run without the rest."
+    )
+    with pytest.raises(RuntimeError, match="Only 1 loop"):
+        engine_mod._verify_with_plan(_chain(), str(tmp_path), runner([passed] * 3), time.monotonic() + 600, [], min_loops=10)
+    # Another test of the file failing in one of those runs is not this one failing.
+    beside = TestRun(False, "", "[ok]: t (1 ms)\n[err]: u in tests/unit/a.tcl")
+    assert engine_mod._verify_with_plan(_chain(), str(tmp_path), runner([passed, beside, passed]), time.monotonic() + 600, []) == ""
+    feedback = engine_mod._verify_with_plan(_chain(), str(tmp_path), runner([passed, failed]), time.monotonic() + 600, [])
+    assert feedback.startswith("With your change, the failing test still fails within 1 loop(s): `make && whole`.")
 
 
 def test_a_test_that_passes_once_and_fails_in_its_loops_is_not_passed_by_a_fallback(tmp_path):
@@ -1827,18 +2965,137 @@ def test_a_slow_test_gets_the_loops_that_fit(tmp_path):
 
     def run(_repo, command, _timeout):
         seen.append(command)
-        return TestRun(True, "", "[ok]: t (1 ms)", seconds=79.0)
+        return TestRun(True, "", "[ok]: t (1 ms)\n" * 40, seconds=79.0)
 
     plan = VerifyPlan(build="make", test=f"only --loops {LOOPS}", tests=(FailedTest("t", "tests/unit/a.tcl"),))
 
     assert engine_mod._verify_with_plan(plan, str(tmp_path), run, time.monotonic() + 7200, checks) == ""
     assert seen[-1] == "make && only --loops 34"
-    assert "passed 34 loop(s)" in checks[0] and checks[1] == "One loop takes 79s, so 34 loop(s) ran, not 40."
+    assert "passed 34 loop(s)" in checks[0] and checks[1] == "One loop takes 79s, so the command requested 34 of 40 loop(s)."
 
     # With no time for a second run, the one that passed is the check.
     seen.clear(), checks.clear()
     assert engine_mod._verify_with_plan(plan, str(tmp_path), run, time.monotonic() + 100, checks) == ""
     assert seen == ["make", "make && only --loops 1"] and "passed 1 loop(s)" in checks[0]
+
+
+def _fixed_checkout(tmp_path: Path, path: str = "value.txt") -> tuple[str, FixCandidate]:
+    """A checkout whose tree holds a fix to ``path``, and that fix as a candidate."""
+    source, _ = _source_repo(tmp_path)
+    (source / path).parent.mkdir(parents=True, exist_ok=True)
+    (source / path).write_text("before\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "--allow-empty", "-qm", "the file to fix")
+    (source / path).write_text("right\n", encoding="utf-8")
+    return str(source), FixCandidate(action=CandidateAction.PATCH, patch=engine_mod.tree_patch(str(source)))
+
+
+_LOOPED = VerifyPlan(
+    build="make", test=f"only --fastfail --loops {LOOPS}", tests=(FailedTest("t", "tests/unit/a.tcl"),),
+)
+
+
+def test_the_run_without_the_fix_goes_to_the_end_of_its_loops(tmp_path):
+    """Use the same runner options on both trees so the failure rates can be compared."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    seen, checks = [], []
+
+    def run(repo_dir, command, _timeout):
+        value = (Path(repo_dir) / "value.txt").read_text().strip()
+        seen.append((value, command))
+        failed = 0 if value == "right" or command == "make" else 12
+        report = ["[err]: t in tests/unit/a.tcl"] * failed + ["[ok]: t (1 ms)"] * (40 - failed) + ["[ok]: u (1 ms)"] * 40
+        return TestRun(not failed, "", "\n".join(report))
+
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, checks, unfixed={}) == ""
+
+    assert seen[-2:] == [("right", "make && only --loops 40"), ("before", "make && only --loops 40")]
+    assert checks[-1] == "Without the fix, the test failed 12 of 40 loop(s); with it, 0 of 40."
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+    # Several tests are each named with their own count.
+    both = replace(_LOOPED, tests=(*_LOOPED.tests, FailedTest("u", "tests/unit/a.tcl")))
+    assert engine_mod._verify(candidate, repo, both, run, time.monotonic() + 7200, checks, unfixed={}) == ""
+    assert checks[-1] == "Without the fix, `t` failed 12 of 40 loop(s) and `u` failed 0 of 40 loop(s); with it, 0 of 40."
+    # Without the asking, as for a revision, whose patch is not the fix: nothing is taken out.
+    seen.clear()
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, []) == ""
+    assert [value for value, _command in seen] == ["right"] * 3
+
+
+def test_the_run_without_the_fix_takes_the_loops_that_fit_and_leaves_the_review_its_time(tmp_path):
+    """Under valgrind or a sanitizer one loop is slow: fewer loops run, and the count says how many."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    seen, checks = [], []
+
+    def run(_repo_dir, command, timeout):
+        seen.append((command, timeout))
+        return TestRun(True, "", "[ok]: t (1 ms)\n" * 40, seconds=79.0)
+
+    # 18 loops of 79s fit in the 25 minutes left; without the fix, 7 in what is not the review's.
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 1500, checks, unfixed={}) == ""
+    command, timeout = seen[-1]
+    assert command == "make && only --loops 7" and timeout <= 1500 - engine_mod._REVIEW_RESERVE_S
+    assert "passed 18 loop(s)" in checks[0]
+    assert checks[-1].startswith("Without the fix, the same 7 loop(s) did not fail either")
+
+    # With no time for one loop, none is run, and that is said.
+    seen.clear(), checks.clear()
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 960, checks, unfixed={}) == ""
+    assert [command for command, _timeout in seen] == ["make", "make && only --loops 1", "make && only --loops 12"]
+    assert checks[-1] == "No time was left to run the same loops without the fix."
+
+
+@pytest.mark.parametrize(("valgrind", "result", "said"), [
+    # A valgrind or sanitizer report is no one loop's.
+    (True, TestRun(False, "", "*** [err]: Valgrind error in tests/unit/a.tcl\n[ok]: t (1 ms)"),
+     "Without the fix, the same 4 loop(s) did not pass; with it, they did."),
+    # Killed from outside, it says nothing, and is not the fix's failed attempt.
+    (False, TestRun(False, "timed out after 2700s", timed_out=True),
+     "Without the fix, the same 40 loop(s) did not finish in the time for them, so nothing was compared."),
+    # A server that cannot start, or a build that breaks, is not the test failing.
+    (False, TestRun(False, "", "[exception]: Executing test client: couldn't open socket"),
+     "Without the fix, the same command could not run the failing test, so nothing was compared."),
+    # Nor is a crash before any test gave a result.
+    (False, TestRun(False, "crashed by signal: 11", "", crashed=True),
+     "Without the fix, the same command could not run the failing test, so nothing was compared."),
+    # One loop that passed without the fix is not 40 that did not fail: the run says what it shows.
+    (False, TestRun(True, "", "[ok]: t (1 ms)"),
+     "Without the fix, the same command shows 1 of its 40 loop(s), and none of them failed, so passing them does "
+     "not show that the fix works."),
+    # A run that passed counts no failure, whatever lines a retry left in its output.
+    (False, TestRun(True, "", "[err]: t in tests/unit/a.tcl\n" + "[ok]: t (1 ms)\n" * 39),
+     "Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works."),
+])
+def test_a_run_without_the_fix_that_counts_no_loops_says_what_it_shows(tmp_path, valgrind, result, said):
+    repo, candidate = _fixed_checkout(tmp_path)
+    checks = []
+
+    def run(repo_dir, _command, _timeout):
+        fixed = (Path(repo_dir) / "value.txt").read_text() == "right\n"
+        return TestRun(True, "", "[ok]: t (1 ms)\n" * 40) if fixed else result
+
+    plan = replace(_LOOPED, valgrind=valgrind)
+    assert engine_mod._verify(candidate, repo, plan, run, time.monotonic() + 7200, checks, unfixed={}) == ""
+    assert checks[-1] == said
+    assert (Path(repo) / "value.txt").read_text() == "right\n"
+
+
+def test_a_fix_under_deps_is_taken_out_of_the_libraries_too(tmp_path):
+    """The run without the fix must not link the library built with it, nor a later run the one built without."""
+    repo, candidate = _fixed_checkout(tmp_path, "deps/libvalkey/src/net.c")
+    settings = Path(repo, "src", ".make-settings")
+    settings.parent.mkdir()
+    seen = []
+
+    def run(repo_dir, _command, _timeout):
+        seen.append((Path(repo_dir, "deps/libvalkey/src/net.c").read_text().strip(), settings.exists()))
+        settings.write_text("PREV_FINAL_CFLAGS=-O2\n", encoding="utf-8")  # as the build leaves it
+        return TestRun(True, "", "[ok]: t (1 ms)")
+
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, [], unfixed={}) == ""
+
+    assert seen == [("right", False), ("right", True), ("right", True), ("before", False)]
+    assert not settings.exists()
 
 
 def test_a_change_that_does_not_build_is_told_so(tmp_path):
@@ -2117,16 +3374,18 @@ def test_every_way_the_servers_code_reports_a_crash_is_one(line):
     assert not shows_crash("[err]: value is right in tests/unit/value.tcl")
 
 
-def test_only_a_failed_jobs_guide_says_to_look_for_the_fix_in_the_test_first():
+def test_only_a_failed_jobs_guide_says_how_to_tell_a_test_bug_from_a_server_bug():
     """A change made from a test written for it has a test that is right, and frozen: the source changes."""
     change, failed_job = engine_mod.guide_for("valkey-io/valkey"), engine_mod.guide_for("valkey-io/valkey", failed_job=True)
 
     assert change.startswith("# Making a change to Valkey\n")
     assert "## Writing the test" in change and "## Running a test" in change and "Do not patch `deps/`" in change
-    assert "First decide what failed" not in change and "Look for the test or harness fix first" not in change
+    assert "First decide what failed" not in change and "start from neither" not in change
     # A failed job gets both: what the failure is, then the conventions every change follows.
     assert failed_job.startswith("# Fixing a failed CI job\n") and failed_job.endswith(change)
-    assert "Look for the test or harness fix first" in failed_job
+    # It is told to start from neither answer: told to look in the tests first, it changed tests the server had broken.
+    assert "Decide which it is before choosing where to fix it, and start from neither\nanswer." in failed_job
+    assert "fix first" not in failed_job and "Say in\n`server_behaviour` what the server did" in failed_job
     assert engine_mod.guide_for("nobody/nothing", failed_job=True) == ""
 
 
@@ -2202,7 +3461,58 @@ def _revising_agent(seen: dict, *, action=CandidateAction.PATCH):
 
 
 def _ran(*_args) -> TestRun:
-    return TestRun(passed=True, output="", report="[ok]: child is killed (3 ms)")
+    return TestRun(passed=True, output="", report="[ok]: child is killed (3 ms)\n" * 40)
+
+
+def test_a_revision_answers_every_thread_before_anything_is_pushed(tmp_path):
+    """A thread the session left out was answered "does not say how it answers this comment", after the push."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment, ThreadReply
+
+    tmp_path.mkdir(exist_ok=True)
+    repo, head = _blocks_repo(tmp_path, A="bad")
+    (repo / "tests" / "unit" / "t.tcl").write_text('test "A" {\n    good\n}\n\n', encoding="utf-8")
+    threads = tuple(
+        ReviewThread(node_id=name, comment_id=number, path="tests/unit/t.tcl", line=1, diff_hunk="",
+                     comments=(ThreadComment("alice", "Why?"),))
+        for number, name in enumerate(("T1", "T2", "review-9"), 1)
+    )
+    task = replace(_task(head), revision=Revision(title="t", body="", base_sha=head, threads=threads))
+
+    def handed_back(action, *replies):
+        candidate = FixCandidate(action=action, reasoning="r", changed_paths=("tests/unit/t.tcl",), replies=replies)
+        return engine_mod._checked_candidate(task, str(repo), head, candidate)
+
+    one = ThreadReply("T1", True, "Done.")
+    for action in (CandidateAction.PATCH, CandidateAction.REFUSE):
+        with pytest.raises(engine_mod._Reworded, match="has none for `T2`, `review-9`"):
+            handed_back(action, one)
+    every = tuple(ThreadReply(thread.node_id, True, "Done.") for thread in threads)
+    assert handed_back(CandidateAction.PATCH, *every).replies == every
+
+
+def test_a_revision_that_never_answers_a_thread_is_not_pushed(tmp_path, monkeypatch):
+    """After its reminders the revision was pushed all the same, with the thread it left out."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    asked: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        asked.append(feedback)
+        path = Path(repo_dir) / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "    wait_for_child", "    # The handler must be installed first.\n    wait_for_child",
+        ), encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, title="t", reasoning="adds the comment",
+                            changed_paths=(_REVISED_TEST,), replies=())
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran)
+
+    # Two reminders that cost no round, then three rounds: each was told, and nothing is pushed.
+    assert candidate.action is CandidateAction.REFUSE and len(asked) == 5
+    assert all("Every review thread needs a reply, and `replies` has none for `T1`." in told for told in asked[1:])
+    assert "that you did not do it in this revision and why" in asked[1]
+    # The report is for a maintainer: it says what was missing, without what was for the agent alone.
+    assert candidate.summary.endswith("Last: Every review thread needs a reply, and `replies` has none for `T1`.")
 
 
 def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):
@@ -2214,10 +3524,20 @@ def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):
     patch = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -7,3 +7,3 @@\n test {{child is killed}} {{\n-    after\n+    wait\n }}\n"
 
     assert engine_mod.changed_tests(str(tmp_path), patch) == (FailedTest("child is killed", _REVISED_TEST),)
-    # A change outside every test, or to a file that is not a Tcl test, names none.
+    # A change outside every named test is run with its whole file; a file that is not a Tcl test names none.
     outside = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -1 +1 @@\n-proc helper {{}} {{ }}\n+proc helper {{}} {{}}\n"
-    assert engine_mod.changed_tests(str(tmp_path), outside) == ()
+    assert engine_mod.changed_tests(str(tmp_path), outside) == (FailedTest("", _REVISED_TEST),)
     assert engine_mod.changed_tests(str(tmp_path), "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n-a\n+b\n") == ()
+
+
+def test_a_changed_test_whose_name_is_built_at_run_time_is_run_with_its_whole_file(tmp_path):
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / _REVISED_TEST).write_text(
+        'foreach mode {no lz4} {\n    test "child is killed (mode $mode)" {\n        wait\n    }\n}\n', encoding="utf-8",
+    )
+    patch = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -3 +3 @@\n-        after\n+        wait\n"
+
+    assert engine_mod.changed_tests(str(tmp_path), patch) == (FailedTest("", _REVISED_TEST),)
 
 
 def test_the_pull_requests_diff_the_agent_is_given_has_a_cap_like_every_other_field(tmp_path, monkeypatch):
@@ -2276,8 +3596,254 @@ def test_a_revision_is_made_on_the_pull_requests_head_and_run_with_the_tests_it_
     assert "+    # The handler must be installed first." in candidate.patch
     assert "after 100" not in candidate.patch
     assert "passed 40 loop(s)" in candidate.verification
+    # The revision is not the fix, so nothing is run without it.
+    assert "Without the fix" not in candidate.verification
     # Only a thread the agent was shown is answered.
     assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", True)]
+
+
+def test_a_revision_that_renames_its_test_is_run_by_the_name_the_pull_request_has_now(tmp_path, monkeypatch):
+    """A reviewer asked for a test to be renamed: every round was run by the old name, and failed as not run."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    renamed = "child is killed once its handler is set"
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
+        path = Path(repo_dir) / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace('"child is killed"', f'"{renamed}"'), encoding="utf-8")
+        return FixCandidate(
+            action=CandidateAction.PATCH, title="Wait for the child", reasoning="renames the test",
+            changed_paths=(_REVISED_TEST,), replies=(ThreadReply("T1", True, "Renamed it."),),
+        )
+
+    agent.feedback = []
+
+    def run(repo_dir, _command, _timeout):
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _REVISED_TEST).read_text(encoding="utf-8"))
+        report = "\n".join(f"[ok]: {name} (3 ms)" for name in names)
+        return TestRun(passed=True, output=report, report=report)
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=run)
+
+    assert candidate.action is CandidateAction.PATCH and agent.feedback == [""]
+    assert planned[0] == (FailedTest("child is killed", _REVISED_TEST),)
+    assert planned[-1] == (FailedTest(renamed, _REVISED_TEST),)
+    assert f"so code ran the ones it has now: `{renamed}` in `{_REVISED_TEST}`." in candidate.verification
+    assert "the tests this pull request changes must run and pass" not in candidate.verification
+
+
+def _planned_revision(tmp_path, monkeypatch, edit, *, authorized=False):
+    """The tests each plan of a revision ran, for a pull request that changes the last of four tests and a round
+    that ``edit`` makes in the tree. Its one comment is a request only when ``authorized``."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment, ThreadReply
+
+    source, base = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    tests = "".join(f'test "{name}" {{\n    after 100\n}}\n\n' for name in ("a", "b", "c", "d"))
+    (source / _REVISED_TEST).write_text(tests, encoding="utf-8")
+    git(source, "add", "tests")
+    git(source, "commit", "-m", "add the tests")
+    git(source, "branch", "upstream")
+    (source / _REVISED_TEST).write_text(tests.replace('"d" {\n    after 100', '"d" {\n    wait_for_child'), encoding="utf-8")
+    git(source, "commit", "-am", "Wait for the child")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(node_id="T1", comment_id=11, path=_REVISED_TEST, line=14, diff_hunk="",
+                          comments=(ThreadComment("alice", "Fix the others the same way.", authorized),))
+    task = replace(_task(git(source, "rev-parse", "HEAD")),
+                   revision=Revision(title="Wait", body="", base_sha=base, threads=(thread,)))
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
+        changed = edit(Path(repo_dir))
+        return FixCandidate(action=CandidateAction.PATCH, title="Wait", reasoning="r", changed_paths=changed,
+                            replies=(ThreadReply("T1", True, "Done."),))
+
+    agent.feedback = []
+
+    def run(repo_dir, _command, _timeout):
+        names = re.findall(r'test "([^"]+)"', (Path(repo_dir) / _REVISED_TEST).read_text(encoding="utf-8"))
+        report = "\n".join(f"[ok]: {name} (3 ms)" for name in names)
+        return TestRun(passed=True, output=report, report=report)
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=run)
+    return candidate, agent.feedback, planned
+
+
+def test_a_round_that_changes_other_tests_still_runs_the_one_its_pull_request_changes(tmp_path, monkeypatch):
+    """Three tests are all a plan runs: a round fixing the same fault in three others put the pull request's own out."""
+    def same_fault_in_the_others(repo: Path) -> tuple[str, ...]:
+        path = repo / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace("after 100", "wait_for_child"), encoding="utf-8")
+        return (_REVISED_TEST,)
+
+    candidate, feedback, planned = _planned_revision(tmp_path, monkeypatch, same_fault_in_the_others)
+
+    assert candidate.action is CandidateAction.PATCH and feedback == [""]
+    assert planned[0] == (FailedTest("d", _REVISED_TEST),)
+    assert planned[1][0] == FailedTest("d", _REVISED_TEST) and len(planned[1]) == 3
+
+
+def test_a_round_that_moves_the_fix_out_of_the_test_is_still_run_by_it(tmp_path, monkeypatch):
+    """A reviewer asked for the change to the test to go, and the harness to be fixed instead."""
+    def into_the_harness(repo: Path) -> tuple[str, ...]:
+        git(repo, "checkout", "upstream", "--", _REVISED_TEST)
+        (repo / "tests" / "support").mkdir(parents=True, exist_ok=True)
+        (repo / "tests" / "support" / "util.tcl").write_text("proc wait_for_child {} {}\n", encoding="utf-8")
+        return (_REVISED_TEST, "tests/support/util.tcl")
+
+    candidate, feedback, planned = _planned_revision(tmp_path, monkeypatch, into_the_harness)
+
+    assert candidate.action is CandidateAction.PATCH and feedback == [""]
+    # The harness file is run whole besides, as the change to it is a change to a file of tests.
+    assert planned[0] == (FailedTest("d", _REVISED_TEST),) and planned[1][0] == FailedTest("d", _REVISED_TEST)
+
+
+def test_a_revision_that_leaves_its_pull_request_no_test_goes_back_to_the_agent(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    agent = _withdrawing_agent("Close it: the committer wants the redirect kept.")
+    removing = _revising_agent({})
+
+    def first_removes_then_withdraws(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if not feedback:
+            agent.feedback.append(feedback)
+            made = removing(task, repo_dir, job_log, **kwargs)
+            Path(repo_dir, _REVISED_TEST).unlink()
+            return made
+        return agent(task, repo_dir, job_log, feedback=feedback, **kwargs)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=first_removes_then_withdraws, test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.withdrawn
+    assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_revision_that_takes_out_the_test_that_failed_is_not_checked_by_the_rest_of_its_file(tmp_path, monkeypatch):
+    """With `child is killed` taken out, its file run whole passed by `server starts` alone."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+    agent = _withdrawing_agent("Close it: the test was all it fixed.")
+    revising = _revising_agent({})
+
+    def first_takes_the_test_out_then_withdraws(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if not feedback:
+            agent.feedback.append(feedback)
+            made = revising(task, repo_dir, job_log, **kwargs)
+            path = Path(repo_dir, _REVISED_TEST)
+            path.write_text(path.read_text(encoding="utf-8").split('test "child is killed"')[0], encoding="utf-8")
+            return made
+        return agent(task, repo_dir, job_log, feedback=feedback, **kwargs)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=first_takes_the_test_out_then_withdraws,
+        test_func=lambda *_args: TestRun(passed=True, output="[ok]: server starts (3 ms)", report="[ok]: server starts (3 ms)"),
+    )
+
+    assert candidate.withdrawn
+    assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_revision_that_takes_out_the_test_that_failed_is_not_checked_by_the_test_after_it(tmp_path, monkeypatch):
+    """A deletion marks the line now in its place, the next test's first, as changed: with `d` taken out of the
+    middle of its file, the test after it stood in for it and passed."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment, ThreadReply
+
+    source, base = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    tests = "".join(f'test "{name}" {{\n    after 100\n}}\n\n' for name in ("c", "d", "e"))
+    (source / _REVISED_TEST).write_text(tests, encoding="utf-8")
+    git(source, "add", "tests")
+    git(source, "commit", "-m", "add the tests")
+    git(source, "branch", "upstream")
+    (source / _REVISED_TEST).write_text(tests.replace('"d" {\n    after 100', '"d" {\n    wait_for_child'), encoding="utf-8")
+    git(source, "commit", "-am", "Wait for the child")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(node_id="T1", comment_id=11, path=_REVISED_TEST, line=6, diff_hunk="",
+                          comments=(ThreadComment("alice", "Is this test needed?"),))
+    task = replace(_task(git(source, "rev-parse", "HEAD")),
+                   revision=Revision(title="Wait", body="", base_sha=base, threads=(thread,)))
+    agent = _withdrawing_agent("Close it: the test was all it fixed.")
+
+    def first_takes_the_test_out_then_withdraws(task, repo_dir, job_log, *, feedback="", **kwargs):
+        if feedback:
+            return agent(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        agent.feedback.append(feedback)
+        path = Path(repo_dir, _REVISED_TEST)
+        path.write_text(path.read_text(encoding="utf-8").replace('test "d" {\n    wait_for_child\n}\n\n', ""), encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, title="Wait", reasoning="r", changed_paths=(_REVISED_TEST,),
+                            replies=(ThreadReply("T1", True, "Removed."),))
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=first_takes_the_test_out_then_withdraws, test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.withdrawn
+    assert agent.feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_revision_that_folds_its_test_into_the_one_after_it_is_checked_by_that_one(tmp_path, monkeypatch):
+    """A reviewer asked for the test to go into the one after it: that one the round changed, and it stands in."""
+    def folds_d_into_the_last(repo: Path) -> tuple[str, ...]:
+        path = repo / _REVISED_TEST
+        text = path.read_text(encoding="utf-8")
+        assert 'test "c" {' in text and 'test "d" {\n    wait_for_child\n}\n\n' in text
+        text = text.replace('test "c" {\n    after 100', 'test "c" {\n    wait_for_child')
+        path.write_text(text.replace('test "d" {\n    wait_for_child\n}\n\n', ""), encoding="utf-8")
+        return (_REVISED_TEST,)
+
+    candidate, feedback, planned = _planned_revision(tmp_path, monkeypatch, folds_d_into_the_last)
+
+    assert candidate.action is CandidateAction.PATCH and feedback == [""]
+    assert planned[-1] == (FailedTest("c", _REVISED_TEST),)
+
+
+def test_a_revision_that_takes_its_test_out_is_not_checked_by_one_it_only_gave_a_comment(tmp_path, monkeypatch):
+    """A comment added to the test before it marked that one as changed by the round, and it stood in."""
+    def takes_d_out_and_comments_c(repo: Path) -> tuple[str, ...]:
+        path = repo / _REVISED_TEST
+        text = path.read_text(encoding="utf-8").replace('test "d" {\n    wait_for_child\n}\n\n', "")
+        path.write_text(text.replace('test "c" {\n    after', 'test "c" {\n    # Covers the child too.\n\n    after'), encoding="utf-8")
+        return (_REVISED_TEST,)
+
+    candidate, feedback, _planned = _planned_revision(tmp_path, monkeypatch, takes_d_out_and_comments_c)
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_revision_of_a_fix_that_is_its_test_may_not_take_that_test_out_whoever_asks(tmp_path, monkeypatch):
+    """A pull request that changes only tests has its fix in them: with the test gone nothing is left to merge,
+    and the answer to a reviewer who wants that is to withdraw."""
+    def takes_d_out(repo: Path) -> tuple[str, ...]:
+        path = repo / _REVISED_TEST
+        path.write_text(path.read_text(encoding="utf-8").replace('test "d" {\n    wait_for_child\n}\n\n', ""), encoding="utf-8")
+        return (_REVISED_TEST,)
+
+    candidate, feedback, _planned = _planned_revision(tmp_path, monkeypatch, takes_d_out, authorized=True)
+
+    assert candidate.action is CandidateAction.REFUSE and feedback[1].startswith(engine_mod.NO_TEST_LEFT)
+
+
+def test_a_line_is_only_a_comment_by_the_language_of_its_file():
+    only = engine_mod._only_a_comment
+    assert only("    # waits for the child", "tests/unit/a.tcl") and only("", "tests/unit/a.tcl")
+    assert only("  // waits for the child", "src/unit/test_a.cpp")
+    # A directive is not a comment, and a comment that ends in a backslash takes the next line with it.
+    assert not only("#if 0", "src/unit/test_a.cpp") and not only("#endif", "src/unit/test_a.cpp")
+    assert not only("    # the assert below is off \\", "tests/unit/a.tcl")
+    assert not only("    *value = 0;", "src/unit/test_a.cpp") and not only("    assert_equal 1 1", "tests/unit/a.tcl")
 
 
 def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypatch):
@@ -2290,6 +3856,51 @@ def test_a_revision_that_changes_nothing_addresses_no_thread(tmp_path, monkeypat
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
     assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", False)]
+    assert not candidate.withdrawn
+
+
+def _withdrawing_agent(*instead: str):
+    """An agent that gives the pull request up each round, naming each of ``instead`` in turn as what to do."""
+    from scripts.agent_fix.models import ThreadReply
+
+    rounds = iter(instead)
+    feedback: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
+        return FixCandidate(
+            action=CandidateAction.REFUSE, withdrawn=True, instead=next(rounds),
+            summary="The default branch already prevents the failure since #4092.",
+            replies=(ThreadReply("T1", True, "You are right: this change is redundant here."),),
+        )
+
+    agent.feedback = feedback
+    return agent
+
+
+def test_a_revision_may_give_the_pull_request_up_and_say_what_should_happen_instead(tmp_path, monkeypatch):
+    """Valkey #5806: the reviewer showed the fix is not needed, and the bot agreed and could only keep it."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    agent = _withdrawing_agent("Backport #4092 to 8.0.")
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and candidate.withdrawn
+    assert candidate.instead == "Backport #4092 to 8.0." and candidate.patch == ""
+    assert candidate.summary == "The default branch already prevents the failure since #4092."
+    # Nothing was changed, so no thread is addressed by a commit: each has its answer.
+    assert [(reply.node_id, reply.addressed) for reply in candidate.replies] == [("T1", False)]
+    assert agent.feedback == [""]
+
+
+def test_giving_a_pull_request_up_without_saying_what_instead_goes_back_to_the_agent(tmp_path, monkeypatch):
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    agent = _withdrawing_agent("", "Backport #4092 to 8.0.")
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert candidate.withdrawn and candidate.instead == "Backport #4092 to 8.0."
+    assert agent.feedback[1].startswith("You chose `withdraw` but `instead` does not say what should happen")
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):
@@ -2305,19 +3916,32 @@ def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs
     monkeypatch.setattr(engine_mod, "plan_for", lambda _repo, tests, **_kwargs: planned.append(tests))
     task = _reviewed_pr_task(git(source, "rev-parse", "HEAD"), base)
 
-    engine_mod.prepare_revision(task, agent_func=lambda *a, **k: pytest.fail("no session starts"))
+    engine_mod.prepare_revision(task, agent_func=_revising_agent({}, action=CandidateAction.REFUSE))
 
     assert planned == [(FailedTest("ValueTest.is_right", "src/unit/test_value.cpp"),)]
 
 
-def test_a_pull_request_that_changes_no_test_the_bot_can_run_is_not_revised(tmp_path, monkeypatch):
+def test_a_pull_request_that_changes_no_test_the_bot_can_run_is_answered_and_not_changed(tmp_path, monkeypatch):
     task = _reviewed_pr(tmp_path, monkeypatch)
     monkeypatch.setattr(engine_mod, "plan_for", lambda *a, **k: None)
+    seen: dict = {}
 
-    candidate = engine_mod.prepare_revision(task, agent_func=lambda *a, **k: pytest.fail("no session starts"))
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
 
-    assert candidate.action is CandidateAction.REFUSE and not candidate.agent_refused
-    assert "changes no test the bot can run" in candidate.summary
+    # The agent is told no change can be checked, and its answer to the thread is kept.
+    assert "no change to it can be checked and none is pushed: choose `refuse`" in seen["context"].verification
+    assert not seen["context"].verified_by_code
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert [(reply.node_id, reply.addressed, reply.reply) for reply in candidate.replies] == [
+        ("T1", False, "Added the reason."),
+    ]
+    # A patch all the same is sent back, never pushed unrun.
+    patch = FixCandidate(action=CandidateAction.PATCH)
+    assert engine_mod._no_change(patch, "", (), "") == engine_mod._UNCHECKED_REVISION
+    assert engine_mod._no_change(candidate, "", (), "") == ""
 
 
 def test_a_fix_that_changes_only_the_server_is_revised_with_the_tests_it_was_made_for(tmp_path, monkeypatch):
@@ -2358,3 +3982,111 @@ def test_a_fix_that_changes_only_the_server_is_revised_with_the_tests_it_was_mad
 
     assert planned == {"tests": (fixed,)}
     assert "the tests this pull request fixes must run and pass" in seen["context"].verification
+
+
+def _harness_pr(tmp_path: Path, monkeypatch, *, changed: str, tests: dict[str, str], branch: str) -> FixTask:
+    """A pull request from ``branch`` whose one commit changes ``changed`` alone, in a checkout that has ``tests``."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    source, _initial = _source_repo(tmp_path)
+    for path, text in {**tests, changed: "# before\n", "runtest": "#!/bin/sh\n"}.items():
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text(text, encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the base")
+    base_sha = git(source, "rev-parse", "HEAD")
+    git(source, "branch", "upstream", base_sha)
+    (source / changed).write_text("# after\n", encoding="utf-8")
+    git(source, "commit", "-am", "The fix")
+    head_sha = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    thread = ReviewThread(node_id="T1", comment_id=11, path=changed, line=1, diff_hunk="",
+                          comments=(ThreadComment("alice", "Say why."),))
+    task = _task(head_sha)
+    return replace(
+        task, target=replace(task.target, branch=branch),
+        revision=Revision(title="The fix", body="", base_sha=base_sha, threads=(thread,)),
+    )
+
+
+def test_a_fix_that_changes_only_the_test_harness_is_revised_with_the_test_its_branch_is_named_for(
+    tmp_path, monkeypatch,
+):
+    """Valkey's pull request 6012 changes tests/support/cluster_util.tcl alone, which no command runs, and its
+    revision was declined for want of a test. Its branch is named for the suite it was made for."""
+    suite = "tests/unit/cluster/replica-migration.tcl"
+    task = _harness_pr(
+        tmp_path, monkeypatch, changed="tests/support/cluster_util.tcl", branch="agent/fix/upstream/741f1522e006f682",
+        tests={suite: 'test "Migrated replica reports zero repl offset" {\n    assert 1\n}\n'},
+    )
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    seen: dict = {}
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    # The real plan: the harness file is no test, and the suite the failure timed out in is run whole.
+    assert seen["context"].verified_by_code
+    assert "--single unit/cluster/replica-migration " in seen["context"].verification
+    assert "--only" not in seen["context"].verification
+    assert "the tests this pull request fixes must run and pass" in seen["context"].verification
+    assert candidate.action is CandidateAction.REFUSE
+
+
+def test_a_fix_that_changes_only_the_server_is_revised_with_the_test_its_branch_is_named_for(tmp_path, monkeypatch):
+    """Another shape: a named test, written with braces, behind a fix to the server, from the branch's earlier name."""
+    fixed = FailedTest("child is killed", _REVISED_TEST)
+    branch = upstream_mod.branch_for((fixed,)).replace("agent/fix/", "agent/ci-fix/")
+    task = _harness_pr(
+        tmp_path, monkeypatch, changed="src/server.c", branch=branch,
+        tests={_REVISED_TEST: 'test "server starts" {\n}\n\ntest {child is killed} {\n    wait_for_child\n}\n'},
+    )
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: dict = {}
+
+    engine_mod.prepare_revision(task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE), test_func=_ran)
+
+    assert planned == [(fixed,)]
+    assert "the tests this pull request fixes must run and pass" in seen["context"].verification
+
+
+def test_a_branch_named_for_a_test_the_checkout_does_not_name_leaves_the_revision_unchecked(tmp_path, monkeypatch):
+    """The test was renamed since, or its name is built at run time: nothing stands in, and nothing is pushed unrun."""
+    gone = upstream_mod.branch_for((FailedTest("child is killed (mode lz4)", _REVISED_TEST),))
+    task = _harness_pr(
+        tmp_path, monkeypatch, changed="tests/support/util.tcl", branch=gone,
+        tests={_REVISED_TEST: 'foreach mode {no lz4} {\n    test "child is killed (mode $mode)" {\n    }\n}\n'},
+    )
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    seen: dict = {}
+
+    engine_mod.prepare_revision(
+        task, agent_func=_revising_agent(seen, action=CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert not seen["context"].verified_by_code
+    assert seen["context"].verification == engine_mod._UNCHECKED_REVISION
+
+
+def test_the_tests_a_checkout_names_are_its_tcl_files_and_tests_and_its_c_unit_tests(tmp_path):
+    for path, text in {
+        _REVISED_TEST: (
+            'test "server starts" {\n}\nforeach m {a b} {\n    test "child $m" {\n    }\n}\ntest {child is killed} {\n}\n'
+        ),
+        "src/unit/test_value.cpp": "TEST_F(ValueTest, is_right) {\n}\n",
+    }.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text, encoding="utf-8")
+
+    assert list(engine_mod.checkout_tests(str(tmp_path))) == [
+        FailedTest("", _REVISED_TEST), FailedTest("server starts", _REVISED_TEST),
+        FailedTest("child is killed", _REVISED_TEST),
+        # A log names a C unit test's file by its base name, the checkout by its path: a branch may be named for either.
+        FailedTest("ValueTest.is_right", "src/unit/test_value.cpp"), FailedTest("ValueTest.is_right", "test_value.cpp"),
+    ]

@@ -117,6 +117,75 @@ def test_a_workflow_whose_feedback_was_nearly_all_set_aside_is_flagged() -> None
     assert "4 piece(s) of feedback asked nothing of the bot" in text
 
 
+def _opened(number: int, created_at: str, outcome: str, *feedback: tuple[str, str], **fields: Any) -> Item:
+    """A CI fix's pull request the bot opened, with what a committer did on it as (kind, state)."""
+    return Item(**{
+        **_item(number, workflow=CI_FIXES).__dict__, "created_at": created_at, "outcome": outcome,
+        "feedback": tuple(
+            Feedback(kind=kind, url=f"{_PR}/{number}#r{index}", author="madolson", created_at=created_at, text="t",
+                     state=state)
+            for index, (kind, state) in enumerate(feedback)
+        ), **fields,
+    })
+
+
+def test_the_report_counts_how_the_bots_pull_requests_ended_for_each_workflow_and_week_before_the_points() -> None:
+    collection = Collection(since="2026-09-11", collected_at="2026-12-07T05:17:00+00:00", items=(
+        # Merged as submitted: nothing from a committer, or an approval and a comment in the conversation. A week
+        # runs from its Monday to its Sunday.
+        _opened(1, "2026-11-30T00:00:00Z", "merged"),
+        _opened(2, "2026-12-06T23:59:59Z", "merged", ("review", "APPROVED"), ("comment", "")),
+        # Merged after changes: a committer pushed a commit, left a review comment, or asked for changes.
+        _opened(3, "2026-12-01T10:00:00Z", "merged", ("commit", "")),
+        _opened(4, "2026-12-02T10:00:00Z", "merged", ("review comment", ""), ("review comment", "")),
+        _opened(5, "2026-12-03T10:00:00Z", "merged", ("review", "CHANGES_REQUESTED")),
+        # Opened as a draft that says what its fix did not get past.
+        _opened(6, "2026-12-07T00:00:00Z", "open", ("review comment", ""), unfinished="Not proven"),
+        _opened(7, "2026-11-24T10:00:00Z", "closed"),
+        # Merged, with the review threads not read: whether a committer asked for changes is not known.
+        _opened(13, "2026-11-25T10:00:00Z", "merged", unread="review threads: 502 Bad Gateway"),
+        # Not counted: one opened before the window, an issue, and someone else's pull request the bot wrote on.
+        _opened(8, "2026-09-10T23:59:59Z", "merged", ("review comment", "")),
+        _opened(9, "2026-12-01T10:00:00Z", "completed", is_pull_request=False),
+        _opened(10, "2026-12-01T10:00:00Z", "merged", ("review comment", ""), opened_by_bot=False),
+        _opened(11, "2026-12-01T10:00:00Z", "open", workflow=SOFTWARE_FACTORY),
+        _opened(12, "2026-09-10T23:59:59Z", "merged", workflow=RELEASE_NOTES),
+    ))
+    reflection = Reflection(since=collection.since, collected_at=collection.collected_at,
+                            points=(_point("stale-comments", NEEDS_CODE, f"{_PR}/4#r0", workflow=CI_FIXES),))
+
+    text = report.render_report(collection, reflection, week="2026-12-07")
+
+    header = ("| Week of | Opened | Of those, as an unfinished draft | Merged as submitted | Merged after changes | "
+              "Merged, not all read | Closed unmerged | Still open | Review comments |\n"
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+    assert (
+        f"### CI fixes\n\n{header}"
+        "| 2026-12-07 | 1 | 1 | 0 | 0 | 0 | 0 | 1 | 1 |\n"
+        "| 2026-11-30 | 5 | 0 | 2 | 3 | 0 | 0 | 0 | 2 |\n"
+        "| 2026-11-23 | 2 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |\n"
+        "| Total | 8 | 1 | 2 | 3 | 1 | 1 | 1 | 3 |\n"
+    ) in text
+    assert (f"### Software factory\n\n{header}| 2026-11-30 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |\n"
+            "| Total | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |\n") in text
+    # A workflow with no pull request the bot opened in the window has no table.
+    assert "### Release notes" not in text
+    # One sentence says what is counted, and the tables come before the points.
+    assert ("\n\n## How the bot's pull requests ended\n\nThe pull requests the bot opened since 2026-09-11 and the "
+            "review comments committers left on them, by the week each was opened in, a week named by its Monday: "
+            "merged as submitted means merged with no commit, review comment or request for changes from a "
+            "committer, merged, not all read means one of those may be in what could not be read (under Not read), "
+            "and a pull request still open may yet merge. An unfinished draft is one whose fix passed its tests "
+            "and not its last round: its description says first that it is not proven, or not approved by the "
+            "bot's reviewer.\n\n### Software factory\n") in text
+    assert text.index("\n## How the bot's pull requests ended\n") < text.index("\n## CI fixes\n")
+
+    # With none to count, the section is left out.
+    none = Collection(**{**collection.__dict__, "items": collection.items[8:11]})
+    reflection = Reflection(since=collection.since, collected_at=collection.collected_at, points=())
+    assert "pull requests ended" not in report.render_report(none, reflection, week="2026-12-07")
+
+
 class _Issue(SimpleNamespace):
     def edit(self, **fields: Any) -> None:
         self.__dict__.update(fields)

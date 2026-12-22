@@ -118,6 +118,56 @@ checks that running it a second time gives the same result, and folds the
 output into the backport commit. If a generator changes any file it isn't
 declared to change, the backport is stopped.
 
+## When a backport does not apply as it was merged
+
+A cherry-pick that applies cleanly is built, tested and kept, and nothing
+more is asked of it. One that needed a conflict resolved, its tests adapted
+or a repair is asked two more things, because that is where a release branch
+is given a fix it did not need, or a test rewritten for it.
+
+First, does the branch have the fault? When the backport adds tests, the
+agent takes the rest of the change out again and runs those tests once more.
+Files beside the tests stay, such as a list of them or a generated header,
+since they may decide whether a test runs. If the run shows every test the
+backport adds running and passing without the fix, the backport's line in
+the PR description says so and asks the reviewer to check that the branch
+needs it. The backport stays in the sweep either way: one passing run is a
+hint, not proof, because a test can pass most of the time without its fix,
+or fail only on another platform. Dropping it is the reviewer's decision.
+
+The agent says this only when it saw the tests run. Commands that pass prove
+nothing by themselves: a test that a build list outside its directory
+enables is not run once that list has gone back with the rest of the change.
+So the agent looks in the run's output for the result line of each added
+test, as Valkey's Tcl and unit test runners print them. Where no such line
+can name the backport's tests, as in a repository whose runner prints
+results another way, or where no validation command is the tests' own,
+nothing is run and nothing is said.
+
+Second, what would have let it apply? The agent reads that from history,
+without Claude, and adds it to the backport's line in the PR description:
+
+- a file the backport changes that the branch lacks, and the pull request
+  that added it upstream;
+- the names its tests use that upstream had before it and the branch has
+  nowhere, such as a test helper, and the pull request that brought each.
+  That is the change to backport first to take the tests as they are;
+- a test file it adds that upstream changed again later, when that later
+  change is not waiting on the board.
+
+A backport that could not be applied gets the first and the last of these in
+its "Needs attention" line. The sweep never picks what it names: a backport
+is known by its pull request and its card, so a maintainer adds the named one
+to the board if it belongs on the branch.
+
+A backport can also change a test file the branch does not have. Claude then
+ports the tests it changes into a test file the branch has, and never writes
+a new one: a build file whose wildcard matches the new file shows that
+something reads that directory, not that the branch's test run would execute
+the file. The backport's line names the upstream file the tests came from,
+and the first item above names the pull request that added it, so a reviewer
+can decide to bring that file over.
+
 ## When a backport fails its checks
 
 A repository can opt in to two kinds of help with
@@ -160,16 +210,23 @@ failing test or close its detector issue. Otherwise the agent writes a fix on
 the sweep PR's latest commit. When unstable has the failing test, the fix is
 made there too, in a second fix job: unstable's own CI job of the same name,
 with its setup and build, or the bot's runner when that job cannot host a fix
-(one that builds inside `docker run`). The fix is the same patch when it
-applies and passes, or else the agent's own version of it for unstable's code,
-which is checked and reviewed like any other fix. It has to pass at least 10
+(one that builds inside `docker run`). The agent writes that fix for unstable's
+code, with the release branch's as evidence and not as the change to make: the
+release branch's was held to tests and to its own helpers. It is checked and
+reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
 and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
 committer signs its commit before it merges. The sweep PR is told to backport it once
-it merges, and the job is left alone until then. When the agent finds that
-unstable needs no fix, because its code differs, the fix is the release
-branch's own and goes to the CI-sweep PR, which says why. When no fix for
-unstable can be made, nothing is published, and the sweep PR says why.
+it merges, and the job is left alone until then. When no round of that fix is
+accepted and one passed its tests there, it is opened as a draft that says
+what stopped it, with the release branch's fix folded in it: the sweep PR is
+told of the draft, and the job waits for it as for any open fix. When the agent shows from
+unstable's code that it needs no fix, the fix is the release branch's own
+and goes to the CI-sweep PR, which says why. A refusal that leaves open
+whether unstable has the fault is not that. When no fix for
+unstable can be made, or the bot's own review rejected the diagnosis and the
+agent then made none, nothing is published, and the sweep PR says why: no
+cause found on unstable is not a finding that unstable needs no fix.
 
 There is one such PR per failing test, whichever release branches fail it: a
 test that fails again finds its open PR instead of getting a second one. There
@@ -244,7 +301,9 @@ failure, such as a test that is flaky on `unstable` too, it writes the fix on
 the backport branch, and its comment says that `unstable` does not have it.
 Such a fix may change tests and the test harness only: server code changes on
 a backport branch only by a commit merged on `unstable`. A fix the bot could
-not run is posted as a patch in a comment, never pushed.
+not run is posted as a patch in a comment, never pushed, and so is one that
+passed its tests and not its last round: nothing the bot's own checks did not
+pass goes onto the CI-sweep PR.
 
 ## Suggesting backports
 
@@ -410,9 +469,10 @@ The sweep starts in `scripts/backport/sweep.py`, which reads the registry and
 works through each branch. For each PR, `source_plan.py` works out which
 commits to pick, `candidate_apply.py` applies them and calls Claude on
 conflicts, the `sweep_validation.py` module runs the checks along with the
-repair and test-adaptation passes, and `pr_creator.py` opens or updates the
-pull request. The remaining `sweep_*.py` modules handle git, the GitHub API
-and the PR description.
+repair and test-adaptation passes and the run without the fix, and
+`pr_creator.py` opens or updates the pull request. The remaining `sweep_*.py`
+modules handle git, the GitHub API and the PR description. What a backport
+leans on upstream is read in `eligibility_evidence.py`.
 
 The other workflows each have their own entry point: `poller.py` for the
 hourly poll, `mark_done.py` for the boards, `ci_followup.py` for the CI

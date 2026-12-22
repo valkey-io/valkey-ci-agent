@@ -275,6 +275,24 @@ _RELEASE_FIX = FixCandidate(
 )
 
 
+def test_a_fix_that_opens_its_own_pull_request_is_shown_the_ones_already_open(front_door, workflows, tmp_path, monkeypatch):
+    """Only a sweep's fix was: a detector issue's fix opened a second pull request for a defect that had one."""
+    from scripts.agent_fix.models import OpenFix
+
+    asked = []
+    monkeypatch.setattr(run.upstream, "find_open_fixes", lambda _gh, task, tests: asked.append(task) or (
+        OpenFix(number=11, title="Fix it"),
+    ))
+    pr = _pr_plan()
+    draft = replace(pr, task=replace(pr.task, target=replace(pr.task.target, kind=TargetKind.DRAFT_PR)))
+
+    for planned, shown in ((_sweep_plan("test-ubuntu-latest"), True), (draft, True), (pr, False)):
+        front_door.planned = planned
+        _plan(tmp_path, planned)
+        saved = load(tmp_path / run.PLAN_FILE, FixPlan)
+        assert [fix.number for fix in saved.task.open_fixes] == ([11] if shown else []), planned.task.target
+
+
 def test_a_sweeps_fix_is_planned_for_unstable_after_its_own(front_door, workflows, tmp_path):
     front_door.planned = _sweep_plan()
 
@@ -325,9 +343,36 @@ def test_a_fix_for_a_test_unstable_lacks_is_published_as_it_is(workflows, tmp_pa
     assert load(tmp_path / "result" / run.OUTCOME_FILE, FixOutcome) == FixOutcome(candidate=_RELEASE_FIX, started=True)
 
 
+@pytest.mark.parametrize("present", [_SHARD_TEST.file, "tests/unit/other.tcl"])
+def test_upstream_planning_checks_the_logged_file_before_the_authors_alternative(workflows, tmp_path, present):
+    other = FailedTest("Another test", "tests/unit/other.tcl")
+    plan = replace(_sweep_plan(), job_log=f"[err]: {_SHARD_TEST.name} in {_SHARD_TEST.file}")
+    gh = _unstable_repo(files=(present,))
+
+    result = _plan_upstream(tmp_path, gh, replace(_RELEASE_FIX, failing_tests=(other,)), plan)
+
+    assert result["mode"] == "job"
+    paths = [call.args[0] for call in gh.get_repo.return_value.get_contents.call_args_list]
+    assert paths == ([_SHARD_TEST.file] if present == _SHARD_TEST.file else [_SHARD_TEST.file, other.file])
+
+
+@pytest.mark.parametrize("location", ["src/unit/test_crc64.cpp:29: Failure\n", ""])
+def test_upstream_plans_a_gtest_whose_repo_path_the_log_does_not_establish(workflows, tmp_path, location):
+    log = f"[ RUN      ] Crc64Test.TestCrc64\n{location}[  FAILED  ] Crc64Test.TestCrc64 (0 ms)"
+    gh = _unstable_repo(files=())
+
+    outputs = _plan_upstream(tmp_path, gh, plan=replace(_sweep_plan(), job_log=log))
+
+    assert outputs["mode"] == "job"
+    gh.get_repo.return_value.get_contents.assert_not_called()
+
+
 @pytest.mark.parametrize("candidate", [
     None, replace(_RELEASE_FIX, adapts="c" * 40), replace(_RELEASE_FIX, not_run=True),
     replace(_RELEASE_FIX, action=CandidateAction.PORT), FixCandidate(action=CandidateAction.REFUSE),
+    # A product change is needed, but an open pull request already makes it, or no review took the diagnosis.
+    FixCandidate(action=CandidateAction.REFUSE, needs_upstream="Drop it.", failing_tests=(_SHARD_TEST,), open_fix=2283),
+    FixCandidate(action=CandidateAction.REFUSE, needs_upstream="Drop it.", failing_tests=(_SHARD_TEST,), undiagnosed=True),
 ])
 def test_only_a_run_fix_of_the_bots_own_is_made_for_unstable(workflows, tmp_path, candidate):
     gh = _unstable_repo()
@@ -335,6 +380,18 @@ def test_only_a_run_fix_of_the_bots_own_is_made_for_unstable(workflows, tmp_path
     assert _plan_upstream(tmp_path, gh, candidate) == {"mode": ""}
     assert load(tmp_path / "result" / run.OUTCOME_FILE, FixOutcome).candidate == candidate
     gh.get_repo.assert_not_called()
+
+
+def test_a_refusal_because_the_fix_is_a_product_change_is_tried_on_unstable(workflows, tmp_path):
+    refused = FixCandidate(
+        action=CandidateAction.REFUSE, summary="The fix is in the server.",
+        needs_upstream="clusterProcessPacket has to drop the packet.", failing_tests=_RELEASE_FIX.failing_tests,
+    )
+
+    outputs = _plan_upstream(tmp_path, _unstable_repo(), refused)
+
+    assert outputs["mode"] == "job" and load(tmp_path / "out" / run.RELEASE_FILE, FixCandidate) == refused
+    assert not (tmp_path / "result" / run.OUTCOME_FILE).exists()
 
 
 def test_a_fix_whose_job_has_no_result_is_left_to_publish(tmp_path):
@@ -871,6 +928,43 @@ def test_a_labelled_issues_change_is_prepared_from_a_test_not_a_log(monkeypatch,
 
     assert outcome == FixOutcome(candidate=_CANDIDATE, started=True)
     assert seen == {"task": _label_plan().task, "repo_dir": "/checkout", "job": None}
+
+
+def test_a_ci_fix_is_written_without_a_link_from_a_count_in_the_log(monkeypatch, tmp_path):
+    from scripts.agent_fix.models import UpstreamRun
+
+    plan = _sweep_plan()
+    task = replace(plan.task, failure=replace(plan.task.failure, pr_number=77))
+    save(tmp_path / run.PLAN_FILE, replace(plan, task=task))
+    made = UpstreamRun(sha=_UNSTABLE, tests=(), verification="Review: node #2 is the one.", summary="Replica #5 lags.")
+    written = replace(_RELEASE_FIX, root_cause="Node #1 lost its epoch, as #77 and #4092 show.", upstream=made,
+                      failing_check="Node #1 never syncs")
+    monkeypatch.setattr(run, "prepare_fix", lambda *_a, **_k: written)
+
+    candidate = run.fix(tmp_path, tmp_path / "out", repo_dir="/checkout").candidate
+
+    # The first node, not issue 1; the sweep's own pull request and an upstream one are what they were.
+    assert candidate.root_cause == "Node #\u200b1 lost its epoch, as #77 and #4092 show."
+    assert candidate.failing_check == "Node #\u200b1 never syncs"
+    # What the same agent wrote of the fix for the default branch is read the same way.
+    assert candidate.upstream.summary == "Replica #\u200b5 lags."
+    assert candidate.upstream.verification == "Review: node #\u200b2 is the one."
+    assert candidate.patch == written.patch
+
+
+def test_only_what_a_reviewer_the_bot_listens_to_wrote_is_a_reference_a_revision_may_repeat():
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
+
+    thread = ReviewThread(
+        node_id="T1", comment_id=1, path="tests/unit/a.tcl", line=3, diff_hunk="@@ -1 +1 @@ test {Instance #5 synced} {",
+        comments=(ThreadComment("stranger", "Same as #13?"), ThreadComment("committer", "Do it as #12 did.", True)),
+    )
+    task = replace(_sweep_plan().task, revision=Revision(
+        title="Wait (#9)", body="| `--only 'Instance #5 synced'` | 40 |", base_sha=_HEAD, threads=(thread,),
+    ))
+
+    # Not the bot's own title and table, the diff, or a comment that asks for nothing.
+    assert run._referred(task) == {12, 5077, 0}
 
 
 def test_a_published_reports_change_is_written_without_a_link_to_an_issue_of_a_private_reports_number(monkeypatch, tmp_path):

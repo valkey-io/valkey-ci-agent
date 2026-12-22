@@ -91,9 +91,9 @@ It groups the feedback into points, and gives each one answer:
 | Answer | When |
 |---|---|
 | already done | The current code or instructions already do it |
-| needs code | A property that must always hold, data the bot did not have, a retry or state bug |
+| needs code | A property that must always hold, data the bot did not have, a retry or state bug, or anything code can check in what the bot hands back |
 | needs decision | Project policy, or committers asked for opposite things |
-| propose | Judgment the instructions should guide: the line, and the file it goes in |
+| propose | Judgment the instructions should guide and no check can make: the line, and the file it goes in |
 | keep | One case, a preference, or something that does not transfer |
 | not enough evidence | Too little, or contradictory, to act on |
 
@@ -175,7 +175,20 @@ cases they come from; that is the next step of
 
 ## The report
 
-The report goes to the run's summary: for each workflow, its points with the
+The report goes to the run's summary. Before the points, it counts how the
+pull requests the bot opened ended, so that a reader can tell whether they
+are getting better or worse: a table for each workflow, with a row for each
+week any were opened in, named by its Monday, and a total. Each row counts
+those opened, how many of those were opened as an unfinished draft (a fix that
+passed its tests and not its last round), merged as submitted, merged after
+changes, closed unmerged and still open, and the review comments committers
+left on them. One merged as
+submitted had no commit, review comment or request for changes from a
+committer; one still open may yet merge. Issues are not counted, nor is a
+pull request opened before the twelve weeks: of those, only the ones that
+changed since are collected.
+
+Then come, for each workflow, its points with the
 answer, what is behind them, what would avoid them, and links to the feedback,
 then what could not be read or placed. It goes nowhere else: what it says of
 a point, the review's pull request or the point's issue says too, and an

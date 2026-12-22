@@ -15,7 +15,12 @@ that job's own setup and build (``scripts/agent_fix/job.sh``):
    looped, the way its CI job runs it (:mod:`scripts.agent_fix.verification`
    plans the command; when the test cannot run alone, its own block, then
    its whole file), and a separate read-only review must approve it.
-   Otherwise the result goes back to the agent, up to ``MAX_ROUNDS`` times.
+   Otherwise the result goes back to the agent, up to ``MAX_ROUNDS`` times:
+   to revise its patch, or, when the review rejects the diagnosis under it,
+   to start again from the log on a clean tree. The loops it passed are
+   then run without it, and the report says how many failed there. A patch
+   that changes product source also needs a test that fails every run
+   without that change.
 
 On a backport branch, and for a failure no command here can run, a change
 already merged upstream comes first: a port, or a patch that adapts one
@@ -40,14 +45,16 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol, TypeVar
 
+from scripts.agent_fix import upstream
 from scripts.agent_fix.agent import (
     API_ERROR_PAUSE_S,
+    WRONG_DIAGNOSIS,
     AgentTimeout,
     ModelUnavailable,
     review_candidate,
@@ -68,10 +75,14 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import target_capabilities
 from scripts.agent_fix.prior_fixes import (
+    FUNCTION_COMMITS,
+    FunctionChange,
     failing_test_history,
     find_prior_fixes,
+    function_changes,
     paths_in_log,
     pending_fixes,
+    render_function_changes,
     render_prior_fixes,
     sibling_branch_changes,
     summarize_prior_fixes,
@@ -87,8 +98,12 @@ from scripts.agent_fix.verification import (
     build_plan,
     default_commands,
     failure_report,
+    loop_counts,
     plan_for,
+    ran_tests,
     shows_crash,
+    shows_failure_of,
+    to_the_end,
     upstream_plan,
 )
 from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
@@ -114,6 +129,10 @@ logger = logging.getLogger(__name__)
 # A candidate that fails its test or its review goes back to the agent with
 # the result, this many times in all.
 MAX_ROUNDS = 3
+# Besides those, the times a patch goes back only for how it is written: a
+# comment too long, a guess given as the cause. Nothing was run or reviewed,
+# and what is sent back is a line or two to change, so no round is spent.
+MAX_REWORDINGS = 2
 TEST_TIMEOUT_S = 30 * 60
 # The model's AWS session (agent-fix-run.yml's role-duration-seconds). The whole
 # preparation, review included, must end inside it, so rounds stop when the
@@ -153,9 +172,11 @@ AgentFunc = Callable[..., FixCandidate]
 
 
 class ReviewFunc(Protocol):
+    """Whether a candidate is approved, and why; with ``WRONG_DIAGNOSIS`` third when its diagnosis is what is rejected."""
+
     def __call__(
         self, candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
-    ) -> tuple[bool, str]: ...
+    ) -> tuple[bool, str] | tuple[bool, str, str]: ...
 
 
 TestFunc = Callable[[str, str, int], TestRun]
@@ -206,7 +227,7 @@ def prepare_fix(
         return _fix_loop(
             task, repo_dir, original_head, job_log, context, plan,
             agent_func=agent_func, review=review_func or review_candidate,
-            run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject,
+            run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject, logged_tests=tests,
         )
 
 
@@ -226,8 +247,8 @@ def upstream_task(task: FixTask, sha: str) -> FixTask:
         task,
         failure=replace(task.failure, base_branch=branch, head_sha=sha, workflow_sha="", description=(
             f"{task.failure.description} It failed on release branch `{release}`, where the fix below was made. "
-            f"The working tree is the default branch, `{branch}`, which has the failing test: make the same fix "
-            f"here, written for this branch's code, or refuse and say why this branch needs none."
+            f"The working tree is the default branch, `{branch}`, which has the failing test: fix it here, "
+            f"or refuse and show why this branch needs none."
         )),
         target=FixTarget(
             kind=TargetKind.DRAFT_PR, repo_full_name=task.target.repo_full_name,
@@ -255,58 +276,82 @@ def prepare_upstream(
     A sweep's failure in a test the default branch shares is fixed there
     once, and backported. ``repo_dir`` is the default branch's own CI job's
     checkout, after that job's setup and build, or, when that job cannot
-    host a fix, a clone is made on the bot's runner. The release branch's
-    patch is applied there, and has to build and pass, looped at least
-    ``UPSTREAM_MIN_LOOPS`` times. When it does not apply, or does not pass,
-    the agent makes the same fix for the default branch's code, which is
-    checked and reviewed like any other. Either is ``release.upstream``. When
-    the agent finds the default branch needs none, ``release`` is the release
-    branch's own fix, and says why in its verification; when no fix can be
-    made there, ``release.upstream_refusal`` says why.
+    host a fix, a clone is made on the bot's runner. The agent writes the
+    fix there with the release branch's as evidence, not as the change to
+    make: that one was held to tests and to the release branch's helpers. It
+    is checked and reviewed like any other, looped at least
+    ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
+    the agent shows from the default branch's code that it needs none
+    (``FixCandidate.unaffected``), ``release`` is the release branch's own
+    fix, and says why in its verification, unless the agent names as the
+    reason a commit here that changed a function the release branch's
+    diagnosis names (:func:`function_changes`): then the release branch
+    needs that commit (``release.backport_commit``), and its pull request
+    is the fix to backport. A ``release`` that is a refusal, because the fix
+    is a product change the release branch cannot take
+    (``FixCandidate.needs_upstream``), becomes a patch when one is made
+    here, with no patch of the release branch's beside it, and stays the
+    refusal it was when none is. A commit the agent names that is not one of
+    those holds the fix, as any other refusal does:
+    ``release.upstream_refusal`` says why and nothing is published.
     """
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
     with checkout(on_branch, repo_dir) as (repo_dir, _head):
         deadline = time.monotonic() + PREPARE_BUDGET_S
-        run_test = test_func or run_test_command
-        review = review_func or review_candidate
         tests = locate_unit_tests(repo_dir, failed_tests(task, job_log)) or release.failing_tests
-        failed = ""
-        try:
-            run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=release.patch)
-        except subprocess.CalledProcessError:
-            logger.info("The fix does not apply to %s at %s as it is", branch, sha[:12])
-        else:
-            plan = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job)
-            checks = [f"The fix applies to `{branch}` at `{sha[:12]}`, and was run there too."]
-            if plan is None:
-                failed = f"No command here can run the failing test on `{branch}`."
-            else:
-                failed = _verify(
-                    release, repo_dir, plan, run_test, deadline, checks, min_loops=UPSTREAM_MIN_LOOPS,
-                ) or _verify_added_tests(on_branch, release, repo_dir, run_test, deadline, checks, job)
-            if not failed:
-                return replace(release, upstream=UpstreamRun(
-                    sha=sha, tests=tests, verification="\n".join(checks),
-                    patch=release.patch, changed_paths=release.changed_paths,
-                ))
-            restore(repo_dir)
-        made = _made_upstream(
-            on_branch, task.failure.base_branch, repo_dir, release, tests, job_log, failed,
-            agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
+        refs = (task.failure.head_sha, f"origin/{task.failure.base_branch}")
+        changes = function_changes(
+            repo_dir, refs, "\n".join(filter(None, (release.root_cause, release.reasoning, release.needs_upstream))),
         )
-    if made.agent_refused:
-        # The default branch needs no fix: the release branch's is its own.
+        # Then by the functions the session was asked for: a diagnosis of a test names them only by chance.
+        # After what the diagnosis found, so that those commits are shown as they were before.
+        seen = {change.sha for change in changes}
+        asked = function_changes(repo_dir, refs, release.server_functions, listed=True) if len(changes) < FUNCTION_COMMITS else ()
+        changes = (*changes, *(change for change in asked if change.sha not in seen))[:FUNCTION_COMMITS]
+        made = _made_upstream(
+            on_branch, task.failure.base_branch, repo_dir, release, tests, job_log,
+            agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
+            deadline=deadline, job=job, changes=changes,
+        )
+    needs_none = made.agent_refused and made.unaffected and not made.undiagnosed
+    # The release branch could take no fix of its own: what the default branch gets is the only one.
+    refused = release.action is CandidateAction.REFUSE
+    backport = _named_change(made.unaffected_since, changes) if needs_none and made.unaffected_since else None
+    if backport is not None:
+        return replace(release, backport_commit=backport.sha, upstream_refusal=(
+            f"`{branch}` does not have the failure since `{backport.sha[:12]}` {backport.subject}, which "
+            f"`{task.failure.base_branch}` lacks: backport it{'' if refused else ' in place of this fix'}. {made.unaffected}"
+        ))
+    if refused and (made.action is not CandidateAction.PATCH or made.not_run):
+        why = "the one written could not be run there." if made.action is CandidateAction.PATCH else made.unaffected or made.summary
+        return replace(release, summary=" ".join(filter(None, (release.summary, f"No fix was made on `{branch}` either: {why}"))))
+    if needs_none and made.unaffected_since:
+        # A commit code cannot find is no reason it can check, nor one to name for a backport: a person decides.
+        return replace(release, upstream_refusal=(
+            f"The agent gave `{made.unaffected_since}` as why `{branch}` does not have the failure, but that is "
+            f"not one of the changes found to the functions the diagnosis names, so this fix waits. {made.unaffected}"
+        ))
+    if needs_none:
+        # The agent showed that the default branch needs no fix: the release
+        # branch's is its own. Not knowing, or a diagnosis the review turned
+        # down, is not that.
         return replace(release, verification="\n".join(filter(None, (
-            release.verification, f"On `{branch}`, which has the failing test, the agent made no fix: {made.summary}",
+            release.verification,
+            f"On `{branch}`, which has the failing test, the agent found that it needs no fix: {made.unaffected}",
         ))))
     if made.action is not CandidateAction.PATCH or made.not_run:
+        # Unaffected or not, the release branch's own fix waits: a person decides.
         return replace(release, upstream_refusal=(
             f"`{branch}` has the failing test, but no fix for it could be made there. {made.summary}"
         ))
+    if refused:
+        # A patch now, and the default branch's: the release branch gets it by backport.
+        release = replace(release, action=CandidateAction.PATCH, agent_refused=False, needs_upstream="")
     return replace(release, upstream=UpstreamRun(
         sha=sha, tests=tests, verification=made.verification, patch=made.patch, changed_paths=made.changed_paths,
-        title=made.title or release.title, reasoning=made.reasoning,
+        title=made.title or release.title, summary=made.summary, root_cause=made.root_cause,
+        reasoning=made.reasoning, validation=made.validation, draft_why=made.draft_why,
     ))
 
 
@@ -317,16 +362,16 @@ def _made_upstream(
     candidate: FixCandidate,
     tests: tuple[FailedTest, ...],
     job_log: str,
-    failed: str,
     *,
     agent_func: AgentFunc,
     review: ReviewFunc,
     run_test: TestFunc,
     deadline: float,
     job: JobCommands | None,
+    changes: tuple[FunctionChange, ...],
 ) -> FixCandidate:
-    """The agent's fix for ``task``, the default branch's: ``candidate``, the release branch's, made for its code."""
-    branch, sha = task.failure.base_branch, task.failure.head_sha
+    """The agent's fix for ``task``, the default branch's, shown ``candidate``, the release branch's, and ``changes``."""
+    sha = task.failure.head_sha
     context, plan = _establish(
         task, repo_dir, tests, paths_in_log(repo_dir, job_log), runs_tests=True, job=job, job_log=job_log,
     )
@@ -334,18 +379,36 @@ def _made_upstream(
     if refusal is not None:
         return refusal
     shown = "\n\n".join(part for part in (
-        f"The fix made on `{release_branch}`, which passed there:",
+        f"The fix made on `{release_branch}`, which passed its tests there, and no more than that: {candidate.draft_why}"
+        if candidate.draft_why else f"The fix made on `{release_branch}`, which passed there:",
         f"Root cause: {candidate.root_cause}" if candidate.root_cause else "",
         f"The fix: {candidate.reasoning}" if candidate.reasoning else "",
         f"```diff\n{candidate.patch}\n```",
-        f"On `{branch}` as it is, it did not pass:\n\n{failed}" if failed else
-        f"It does not apply to `{branch}` as it is: this branch's code differs.",
+    ) if part) if candidate.action is CandidateAction.PATCH else "\n\n".join(part for part in (
+        f"No fix was made on `{release_branch}`: it has to change product source, which a release branch takes only "
+        "from a commit merged here. What its author found:",
+        f"Root cause: {candidate.root_cause}" if candidate.root_cause else "",
+        candidate.summary,
+        f"What it needs here: {candidate.needs_upstream}",
     ) if part)
     return _fix_loop(
-        task, repo_dir, sha, job_log, replace(context, release_fix=shown), plan,
+        task, repo_dir, sha, job_log,
+        replace(context, release_fix=shown, function_changes=render_function_changes(changes)), plan,
         agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
-        min_loops=UPSTREAM_MIN_LOOPS,
+        min_loops=UPSTREAM_MIN_LOOPS, logged_tests=tests,
     )
+
+
+# The shortest hash that names one of the commits.
+_MIN_HASH_CHARS = 7
+
+
+def _named_change(named: str, changes: tuple[FunctionChange, ...]) -> FunctionChange | None:
+    """The one of ``changes`` whose hash ``named`` is, or starts, or None."""
+    named = named.strip().lower()
+    if len(named) < _MIN_HASH_CHARS:
+        return None
+    return next((change for change in changes if change.sha.startswith(named)), None)
 
 
 # A revision is made on the bot's own runner: no failed job names its commands.
@@ -385,10 +448,19 @@ def revise(
     The working commit is the pull request's head, which already holds the
     fix. The agent makes what the reviewers ask for on top of it, and answers
     each thread. The revision has to build and pass the tests the pull
-    request changes or adds, looped, and a separate review, like any fix. A
+    request changes or adds, looped, and a separate review, like any fix.
+    Where it has none that can be run, the tests it was made for stand in. A
     pull request with no test the bot can run is not revised: a change that
     was not run is never pushed. ``reject`` and ``also`` are the caller's own
     rules for the revision (:func:`_fix_loop`).
+
+    When the review shows that the pull request is not needed, or that its
+    approach is wrong, the agent gives it up (``FixCandidate.withdrawn``):
+    nothing is changed, and the report says what should happen in its place.
+
+    A review may ask for a test to be renamed, replaced or taken out. Each
+    round is checked by the tests the pull request has with that round's
+    patch on, not the ones it had before.
     """
     revision = task.revision
     if revision is None:
@@ -396,37 +468,50 @@ def revise(
     # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
     base = branch_point(repo_dir)
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
-    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*changed_tests(repo_dir, diff), *added_tests(diff)))))
-    # A fix that changes only the server names no test of its own: the tests
-    # it was made for (a detector issue's) stand in.
+    own = _pull_request_tests(repo_dir, base)
+    tests = own[:_MAX_TESTS]
+    plan = plan_for(repo_dir, tests, scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
-    if not tests and task.failure.failed_tests:
-        tests, what = locate_unit_tests(repo_dir, task.failure.failed_tests), "fixes"
-    plan = plan_for(repo_dir, tests[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB)
+    replan: Callable[[], VerifyPlan | None] | None = None
+    if plan is not None:
+        def replan() -> VerifyPlan | None:
+            now = round_tests(repo_dir, own, _pull_request_tests(repo_dir, base))
+            if now == tests:
+                return plan
+            return plan_for(repo_dir, now, scheduled=False, job=_REVISION_JOB) if now else None
     if plan is None:
-        return _refusal(
-            "The pull request changes no test the bot can run, so a revision could not be checked. "
-            "No change was made."
+        # A fix that changes only the server, or the test harness, has no test of its own that can be run: the
+        # tests it was made for stand in, a detector issue's or the one its branch is named for.
+        made_for = locate_unit_tests(
+            repo_dir, task.failure.failed_tests or upstream.fixed_tests(task.target.branch, checkout_tests(repo_dir)),
         )
-    _ignore_generated_copies(repo_dir)
-    loops = plan.loops
-    logger.info("Verification plan: %s", plan.command(loops))
-    context = FixContext(
-        revision_diff=_capped_diff(diff, base),
-        revision_threads=review_threads_json(revision),
-        verification=" ".join([
+        if made_for:
+            plan, what = plan_for(repo_dir, made_for[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB), "fixes"
+    if plan is None:
+        # A change that was not run is never pushed, but a reviewer is still answered.
+        checked = _UNCHECKED_REVISION
+    else:
+        _ignore_generated_copies(repo_dir)
+        loops = plan.loops
+        logger.info("Verification plan: %s", plan.command(loops))
+        checked = " ".join([
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the tests this "
             f"pull request {what} must run and pass, once and then looped (up to {loops} loop(s), fewer "
             "when one loop is slow).",
             *plan.notes,
-        ]),
-        verified_by_code=True,
+        ])
+    context = FixContext(
+        revision_diff=_capped_diff(diff, base),
+        revision_threads=review_threads_json(revision),
+        verification=checked,
+        verified_by_code=plan is not None,
         guide=full_guide(task, repo_dir),
     )
     candidate = _fix_loop(
         task, repo_dir, original_head, "", context, plan,
         agent_func=agent_func, review=review_func or review_candidate,
-        run_test=run_test, deadline=deadline, job=_REVISION_JOB, reject=reject, also=also,
+        run_test=run_test if plan else None, deadline=deadline, job=_REVISION_JOB,
+        reject=reject if plan else _no_change, also=also if plan else None, replan=replan,
     )
     # Only a thread the agent was shown is answered, and only a patch addresses one.
     shown = {thread.node_id for thread in revision.threads}
@@ -434,6 +519,152 @@ def revise(
     return replace(candidate, replies=tuple(
         replace(reply, addressed=reply.addressed and patched) for reply in candidate.replies if reply.node_id in shown
     ))
+
+
+# For a pull request with no test code can run: it changes none, and none it was made for is found.
+_UNCHECKED_REVISION = (
+    "No command here can run a test this pull request changes, so no change to it can be checked and none is "
+    "pushed: choose `refuse`, or `withdraw` when the pull request should not merge. Answer every thread all the "
+    "same: a question with its answer, and a request with the change you would make, saying that a maintainer "
+    "has to make it."
+)
+
+
+def pull_request_change(repo_dir: str, base: str) -> str:
+    """The pull request's whole change from ``base`` as the tree holds it, a revision's patch on it included."""
+    paths = (
+        *git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base, "HEAD"),
+        *worktree_changed_paths(repo_dir, strict=True),
+    )
+    try:
+        return build_approved_patch(repo_dir, tuple(dict.fromkeys(paths)), strict=True, base=base)
+    except EmptyPatch:
+        return ""
+
+
+def _pull_request_tests(repo_dir: str, base: str) -> tuple[FailedTest, ...]:
+    """Every test the pull request changes or adds, as the tree holds them."""
+    change = pull_request_change(repo_dir, base)
+    return locate_unit_tests(repo_dir, tuple(dict.fromkeys((
+        *changed_tests(repo_dir, change, limit=None), *added_tests(change, limit=None),
+    ))))
+
+
+def _only_a_comment(line: str, path: str) -> bool:
+    """Whether ``line`` of the test file ``path`` is blank or a comment, and nothing a test runs.
+
+    ``#`` opens a comment in Tcl and a directive in C++. A line that ends in
+    a backslash takes the next one with it, so it is not judged alone.
+    """
+    text = line.strip()
+    return not text or (not text.endswith("\\") and text.startswith("#" if path.endswith(".tcl") else "//"))
+
+
+def round_tests(repo_dir: str, before: tuple[FailedTest, ...], now: tuple[FailedTest, ...]) -> tuple[FailedTest, ...]:
+    """The tests a revision's round is checked by: ``before``, the pull request's own, while the tree has them, then ``now``.
+
+    A round that also changes other tests, or takes its own change to a test
+    back, still runs the tests the pull request had. Only one the round
+    renamed or took out is left, and then a test the round wrote or changed
+    takes its place: not the test after it, which a deletion marks as changed
+    too, nor its file run whole, neither of which showed the failure. None
+    is left when there is no such test.
+    """
+    kept = tuple(test for test in before if _in_tree(repo_dir, test))
+    if any(not test.whole_file for test in before if test not in kept):
+        now = tuple(test for test in now if test in kept or test.whole_file or _changed_since_head(repo_dir, test))
+        if all(test.whole_file for test in (*kept, *now)):
+            return ()
+    return tuple(dict.fromkeys((*kept, *now)))[:_MAX_TESTS]
+
+
+def _changed_since_head(repo_dir: str, test: FailedTest) -> bool:
+    """Whether the working tree's own block of ``test`` is not the one the checked-out commit has, if it has one.
+
+    By its code: a test given only a comment, or a blank line, is the test it was.
+    """
+    def blocks(source: list[str]) -> list[list[str]]:
+        return [
+            [line.strip() for line in source[start - 1:end] if not _only_a_comment(line, test.file)]
+            for start, end in named_blocks(source, test.name)
+        ]
+
+    try:
+        committed = git_output(repo_dir, "show", f"HEAD:{test.file}")
+    except subprocess.CalledProcessError:
+        return True
+    tree = Path(repo_dir, test.file).read_text(encoding="utf-8", errors="replace")
+    return blocks(tree.splitlines()) != blocks(committed.splitlines())
+
+
+def _in_tree(repo_dir: str, test: FailedTest) -> bool:
+    """Whether the working tree still has ``test``: its file, and a test of that exact name in it."""
+    path = Path(repo_dir, test.file)
+    if not _inside_checkout(repo_dir, path) or not path.is_file():
+        return False
+    if not test.name:
+        return True
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if test.is_unit_test and "." in test.name:
+        suite, _, case = test.name.partition(".")
+        return re.search(rf"\bTEST(?:_F)?\(\s*{re.escape(suite)}\s*,\s*{re.escape(case)}\s*\)", text) is not None
+    name = re.escape(test.name)
+    return re.search(rf'\btest\s+(?:"{name}"|\{{{name}\}})', text) is not None
+
+
+# For a revision whose patch leaves its pull request no test that can be run.
+NO_TEST_LEFT = (
+    "With your patch the pull request has no test that code can run, so it could not be checked. A revision keeps "
+    "a test of what the pull request fixes. The one exception is a pull request that changes product source, when "
+    "a thread on each test file you change asks for its tests to go: then mark that thread addressed, change "
+    "nothing but those files, and leave each in place. When a committer's answer leaves no fix to make, choose "
+    "`withdraw`."
+)
+_TESTS_TAKEN_OUT = (
+    "The patch takes the pull request's tests out and changes nothing else: its product change is the code those "
+    "tests passed with. Check that the thread the author marked as addressed asks for them to go."
+)
+
+
+def _without_its_tests(
+    task: FixTask, candidate: FixCandidate, repo_dir: str, run_test: TestFunc | None, deadline: float, checks: list[str],
+) -> str:
+    """For a revision whose patch leaves its pull request no test to run: "" when a reviewer may have asked for that.
+
+    A reviewer may find the tests unwanted, and the fix is then the product
+    change alone. Code cannot read a comment, so it holds the patch to what
+    it can see, and the review to the rest. The pull request changes product
+    source, or its tests are its fix. The patch changes test files only, so
+    nothing the tests passed with has changed. Each is a file with a thread
+    that holds a comment the bot takes requests from, and that the author
+    says the patch addresses. And each still runs, whole.
+    """
+    paths = candidate.changed_paths
+    addressed = {reply.node_id for reply in candidate.replies if reply.addressed}
+    asked = {
+        thread.path for thread in (task.revision.threads if task.revision else ())
+        if thread.node_id in addressed and any(comment.authorized for comment in thread.comments)
+    }
+    product = any(
+        not is_test_path(path)
+        for path in git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", branch_point(repo_dir), "HEAD")
+    )
+    if not (product and paths and all(is_test_path(path) for path in paths) and asked.issuperset(paths)):
+        return NO_TEST_LEFT
+    files = tuple(FailedTest("", path) for path in paths if Path(repo_dir, path).is_file())
+    plan = plan_for(repo_dir, files, scheduled=False, job=_REVISION_JOB) if len(files) == len(paths) else None
+    if plan is None or run_test is None:
+        return NO_TEST_LEFT
+    ran = _run(run_test, repo_dir, plan.command(1), deadline)
+    if not ran.passed:
+        return f"With your patch, `{plan.quoted(1)}` does not pass.\n\n{ran.output}"
+    checks.extend((f"With the patch, `{plan.quoted(1)}` passed.", _TESTS_TAKEN_OUT))
+    return ""
+
+
+def _no_change(candidate: FixCandidate, *_: object) -> str:
+    """A patch to a pull request nothing here can check goes back to the agent."""
+    return _UNCHECKED_REVISION if candidate.action is CandidateAction.PATCH else ""
 
 
 # The most of the pull request's own diff the agent is given, as every other field has its cap.
@@ -451,8 +682,12 @@ def _capped_diff(diff: str, base_sha: str) -> str:
     )
 
 
-def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
-    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them."""
+def changed_tests(repo_dir: str, patch: str, *, limit: int | None = _MAX_TESTS) -> tuple[FailedTest, ...]:
+    """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them.
+
+    A change none of a file's named tests holds, in a test whose name is built
+    at run time or in the file's own setup, is run with the whole file.
+    """
     changed = changed_lines(patch)
     tests: list[FailedTest] = []
     for path in changed:
@@ -462,13 +697,33 @@ def changed_tests(repo_dir: str, patch: str) -> tuple[FailedTest, ...]:
             source = Path(repo_dir, path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
-        for text in source:
-            match = _ADDED_TEST_RE.match(f"+{text}")
+        named = [test for test in _literal_tests(source, path) if _changes_test(repo_dir, changed, test)]
+        tests += named or [FailedTest("", path)]
+    return tuple(dict.fromkeys(tests))[:limit]
+
+
+def _literal_tests(source: Iterable[str], file: str) -> Iterator[FailedTest]:
+    """Each test that ``source``, the lines of the Tcl file ``file``, gives a literal name."""
+    for line in source:
+        match = _ADDED_TEST_RE.match(f"+{line}")
+        if match:
+            yield FailedTest(match.group(1) or match.group(2), file)
+
+
+def checkout_tests(repo_dir: str) -> Iterator[FailedTest]:
+    """Every test the checkout names: each Tcl test file under ``tests/``, whole and by each test in it with a
+    literal name, and each C unit test under ``src/unit/``, by its file's path and by its base name as a log has it."""
+    for path in sorted(Path(repo_dir, "tests").rglob("*.tcl")):
+        file = path.relative_to(repo_dir).as_posix()
+        yield FailedTest("", file)
+        yield from _literal_tests(path.read_text(encoding="utf-8", errors="replace").splitlines(), file)
+    for path in sorted(Path(repo_dir, "src", "unit").rglob("*.cpp")):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _ADDED_UNIT_TEST_RE.match(f"+{line}")
             if match:
-                test = FailedTest(match.group(1) or match.group(2), path)
-                if _changes_test(repo_dir, changed, test):
-                    tests.append(test)
-    return tuple(dict.fromkeys(tests))[:_MAX_TESTS]
+                name = f"{match.group(1)}.{match.group(2)}"
+                yield FailedTest(name, path.relative_to(repo_dir).as_posix())
+                yield FailedTest(name, path.name)
 
 
 def _unverifiable_refusal(context: FixContext, plan: VerifyPlan | None) -> FixCandidate | None:
@@ -702,6 +957,7 @@ def _establish(
             f"Code checks your change with `{plan.command(loops)}`: the build must pass and the failing test "
             f"must run and pass, once and then looped (up to {loops} loop(s), fewer when one loop is slow).",
             *plan.notes,
+            *([_PRODUCT_NEEDS_TEST] if task.policy is FixPolicy.GENERAL and not plan.build_only else []),
         ])
     history = failing_test_history(repo_dir, tests)
     found = find_prior_fixes(
@@ -714,6 +970,8 @@ def _establish(
     guide = full_guide(task, repo_dir, failed_job=True)
     named_paths = tuple(dict.fromkeys([*(test.file for test in tests if test.file), *paths]))
     context = FixContext(
+        # The branch the fix is for: a release branch's failure is also fixed on the default branch.
+        failed_job=f"`{task.failure.job_name}`. The fix is for `{task.failure.base_branch or 'an unknown branch'}`.",
         prior_fixes=summarize_prior_fixes(fixes),
         prior_fixes_detail=render_prior_fixes(repo_dir, fixes),
         prior_fixes_searched=found is not None,
@@ -837,8 +1095,8 @@ def guide_for(repo_full_name: str, *, failed_job: bool = False) -> str:
     """The bot's guide for making a change to ``repo_full_name``, or "" when it has none.
 
     With ``failed_job``, it starts with how to tell what a failed CI job
-    is (a test bug, a harness bug, a product bug) and to look for the fix in
-    the test first. That is for a job that failed, not for a change made
+    is (a test bug, a harness bug, a product bug) before choosing where to
+    fix it. That is for a job that failed, not for a change made
     from a test written for it, which is right by construction.
     """
     name = repo_full_name.replace("/", "__")
@@ -870,22 +1128,52 @@ def _fix_loop(
     min_loops: int = 1,
     reject: RejectFunc | None = None,
     also: Callable[[FixCandidate, list[str]], str] | None = None,
+    replan: Callable[[], VerifyPlan | None] | None = None,
+    logged_tests: tuple[FailedTest, ...] = (),
 ) -> FixCandidate:
     """The rounds of one fix: the agent, then the checks and the review, until a candidate passes them all.
 
     A caller with rules of its own for the candidate passes them in:
     ``reject`` for what it may not be, before anything runs, and ``also``
     for what it has to pass besides its test. Each returns feedback for the
-    agent, or "".
+    agent, or "". ``replan``, for a revision, is the plan for the tree with
+    the round's patch on, or None when it leaves no test to run.
+
+    A candidate that fails goes back to the agent with its edits still in the
+    tree, to be revised. One whose diagnosis the review rejects does not: no
+    revision of it is the fix, so the tree is reset and the next round reads
+    the log again. That round may find that no fix is needed, or that the
+    cause is not established: either is a result, reported as the agent's.
     """
     established = _established_checks(context)
+    # A logged test can have another name on this branch. Determine which ones exist before the author edits them.
+    logged = _logged_here(repo_dir, logged_tests)
     feedback = ""
     last = "no attempt was made"
-    for attempt in range(1, MAX_ROUNDS + 1):
+    # Whether the round before ended on the review rejecting its diagnosis, not its patch.
+    undiagnosed = False
+    # What the review said when it last rejected a diagnosis, in any round: a
+    # refusal after that found no cause that held up, whatever came between.
+    rejected = ""
+    # The cause the last patch that code checked was written for: what rounds that end with no fix still
+    # found, unless a review rejected a diagnosis on the way.
+    found = ""
+    # What the failing test's loops do without the fix, run once for every
+    # round. Not for a revision, whose patch is a change to the fix and not
+    # the fix, nor for a labelled issue's change, whose test was seen to fail
+    # before it was made.
+    unfixed: dict[str, TestRun] | None = {} if task.revision is None and task.request is None else None
+    attempt = reworded = 0
+    # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
+    best: FixCandidate | None = None
+    while attempt - reworded < MAX_ROUNDS:
+        attempt += 1
         remaining = int(deadline - time.monotonic())
         # Running out of time, or an agent crash, says nothing about the
         # failure: it is a failed attempt, which may be retried, not a refusal.
         if attempt > 1 and remaining < _MIN_ROUND_S:
+            if best is not None:
+                return best
             raise RuntimeError(f"Ran out of time after {attempt - 1} round(s). Last: {last}")
         # What comes after the agent: verification and review, or review
         # alone. In a short budget, at most half of what is left.
@@ -905,6 +1193,8 @@ def _fix_loop(
             # evidence-backed fix; a fresh one repeats the same reading.
             # Report that as a refusal, which ends this occurrence.
             logger.info("Agent-fix round %d: the agent found no fix within its session", attempt)
+            if best is not None:
+                return best
             return _refusal(
                 "The fix agent investigated for its whole session without finding an "
                 "evidence-backed fix. No change was made.",
@@ -915,16 +1205,44 @@ def _fix_loop(
                 raise
             raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
         candidate = outcome.candidate
-        if candidate.action is CandidateAction.REFUSE:
-            return replace(candidate, verification="\n".join(established))
         if outcome.feedback:
-            feedback = last = outcome.feedback
+            feedback = outcome.feedback
+            # Without the line on what the tree holds, which is for the next session alone.
+            last = feedback.partition("\n\n")[0]
+            undiagnosed = False
+            if outcome.reworded and reworded < MAX_REWORDINGS:
+                reworded += 1
             logger.info("Agent-fix round %d: %s", attempt, last)
             continue
+        if candidate.action is CandidateAction.REFUSE:
+            # What the review found is why the agent looked again, and part of what it then concluded.
+            return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
+                [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
+            ))
 
         checks = list(established)
         round_plan = plan
+        if replan is not None:
+            round_plan = replan()
+            if round_plan is not None and round_plan is not plan:
+                # Not the plan code made before the agent ran: the patch renamed, replaced or took out a test.
+                checks = [check for check in checks if check != context.verification]
+                checks.append(
+                    f"The patch changes the pull request's tests, so code ran the ones it has now: {_listed(round_plan.tests)}."
+                )
         named = _named_plan(task, repo_dir, candidate, context, job) if run_test is not None else None
+        if named is not None and logged:
+            if round_plan is not None and set(logged) == set(round_plan.tests):
+                if set(named[1]) - set(logged):
+                    checks.append(
+                        f"The author named {_listed(named[1])} as the failing test. Code ran the one the log shows "
+                        f"failing, {_listed(logged)}."
+                    )
+                named = None
+            else:
+                both = tuple(dict.fromkeys((*logged, *named[1])))
+                merged = plan_for(repo_dir, both, scheduled=task.failure.scheduled, job=job)
+                named = (merged, merged.tests) if merged is not None and set(logged) <= set(merged.tests) else None
         if named is not None:
             round_plan, named_tests = named
             # Not the plan code made before the agent ran, which ran nothing.
@@ -933,8 +1251,7 @@ def _fix_loop(
                 ("On this branch the failing test may have another name, so code ran the ones the author named: "
                  if context.release_fix else
                  "Code could not tell from the log which test failed, so it ran the one the author named: ")
-                + ", ".join(f"`{test.name}` in `{test.file}`" if test.name else f"`{test.file}`" for test in named_tests)
-                + ". Check against the log that it is the test that failed."
+                + f"{_listed(named_tests)}. Check against the log that it is the test that failed."
             )
         if context.upstream_first and candidate.action is CandidateAction.PATCH and not candidate.adapts:
             checks.append(_OWN_FIX)
@@ -950,50 +1267,110 @@ def _fix_loop(
         # accepted; a changed tree is a changed candidate, and goes back.
         checked_tree = tree_patch(repo_dir)
         touches: tuple[int, ...] = ()
+        restart = False
+        # Why this round's candidate, which passed its own tests, is worth a draft though the round failed.
+        draft = unproven = ""
         try:
             failed = ""
-            if run_test is not None and round_plan is not None:
-                failed = _verify(reviewed, repo_dir, round_plan, run_test, deadline, checks, min_loops=min_loops)
+            if replan is not None and round_plan is None:
+                failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
+            elif run_test is not None and round_plan is not None:
+                failed = _verify(
+                    reviewed, repo_dir, round_plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed,
+                )
                 if not failed:
                     failed = _verify_added_tests(task, reviewed, repo_dir, run_test, deadline, checks, job)
+                if not failed and also is None:
+                    # A caller with checks of its own runs the changed test files whole itself.
+                    failed = _verify_changed_tests(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
+                if not failed:
+                    proof = _verify_product_change(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
+                    if isinstance(proof, _NoProof) and attempt - reworded >= MAX_ROUNDS and task.revision is None:
+                        # The last round has no next one to bring the test in. The reviewer still reads the
+                        # change, told what is missing, so that what is opened as not proven is not also
+                        # unreviewed. Tests that do not pass with the patch are no such case.
+                        unproven = _NO_PROOF.format(paths=", ".join(
+                            f"`{path}`" for path in reviewed.changed_paths if not is_test_path(path)
+                        ))
+                        checks.append(f"Not shown: {unproven}")
+                    else:
+                        failed = proof
                 if not failed and also is not None:
                     failed = also(reviewed, checks)
             if not failed:
                 # The reviewer sees what the checks showed, not only the plan.
-                approved, reasoning = review(
+                approved, reasoning, *grounds = review(
                     replace(reviewed, verification="\n".join(checks)), repo_dir, job_log,
                     context=context, timeout=_timeout(deadline),
                 )
+                restart = not approved and grounds == [WRONG_DIAGNOSIS]
+                # A patch written here that its own tests were run on: not one only built or only read, which
+                # is posted when it is approved and is nothing when it is not; nor a merged commit adapted.
+                tested = (
+                    run_test is not None and round_plan is not None and not round_plan.build_only
+                    and candidate.action is CandidateAction.PATCH and not candidate.adapts
+                    and not ((context.reviewed_only or context.only_built) and named is None)
+                )
                 if not approved:
-                    failed = f"A reviewer rejected the {_noun(candidate)}: {reasoning}"
-                    logger.info("Agent-fix round %d: review rejected the %s", attempt, _noun(candidate))
+                    what = "diagnosis" if restart else _noun(candidate)
+                    failed = f"A reviewer rejected the {what}: {reasoning}"
+                    logger.info("Agent-fix round %d: review rejected the %s", attempt, what)
+                    if tested and not restart:
+                        draft = f"{NOT_APPROVED}: {reasoning or 'it gave no reason.'}"
                 else:
                     checks.append(f"Review: {reasoning}" if reasoning else f"Review approved the {_noun(candidate)}.")
+                    if unproven:
+                        failed = proof
+                        draft = f"{NOT_PROVEN}: {unproven}" if tested else ""
             if not failed:
-                if attempt > 1:
-                    checks.append(f"Accepted on round {attempt} of {MAX_ROUNDS}.")
+                if attempt - reworded > 1:
+                    checks.append(f"Accepted on round {attempt - reworded} of {MAX_ROUNDS}.")
                 # While the change is still in the tree: a port's cherry-pick
                 # is undone below, and its patch is the one it applied.
-                touches = other_issues_touched(task, reviewed, repo_dir, run_test, deadline, checks, job=job)
+                touches = other_issues_touched(task, reviewed, repo_dir)
             if not failed and tree_patch(repo_dir) != checked_tree:
                 failed = _TREE_CHANGED
                 logger.info("Agent-fix round %d: the tree changed during verification", attempt)
+            if restart:
+                # A diagnosis the review turned down leaves no earlier patch standing either.
+                best = None
+            elif draft and not rejected and task.revision is None and tree_patch(repo_dir) == checked_tree:
+                # The latest one: each round was told what the one before it did not get past. None after a
+                # diagnosis was turned down: a later round may only have written the same one again.
+                best = replace(
+                    candidate, verification="\n".join(checks), draft_why=draft,
+                    also_touches=other_issues_touched(task, reviewed, repo_dir),
+                )
         finally:
-            if candidate.action is CandidateAction.PORT:
+            # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
+            if candidate.action is CandidateAction.PORT or restart:
                 restore(repo_dir)
         if failed:
-            last = failed
-            tree = _RESET_TREE if candidate.action is CandidateAction.PORT else _KEPT_TREE
-            feedback = "\n\n".join(part for part in (failed, _earlier_diagnosis(candidate), tree) if part)
+            last, undiagnosed = failed, restart
+            found = candidate.root_cause or found
+            if restart:
+                rejected = failed
+                told, tree = _rejected_diagnosis(candidate), _RESET_TREE
+            else:
+                told = _earlier_diagnosis(candidate)
+                tree = _RESET_TREE if candidate.action is CandidateAction.PORT else _KEPT_TREE
+            feedback = "\n\n".join(part for part in (failed, told, tree) if part)
             logger.info("Agent-fix round %d: %s", attempt, failed.splitlines()[0])
             continue
         return replace(
             candidate, verification="\n".join(checks), also_touches=touches,
             not_run=(context.reviewed_only or context.only_built) and named is None,
         )
+    if best is not None:
+        # Its tests passed, and what stopped it is said first where it is opened: a round that got
+        # that far was thrown away with the rounds that did not.
+        logger.info("Agent-fix: no round was accepted; the last one that passed its tests is a draft (%s)", best.draft_why)
+        return best
     return _refusal(
-        f"No candidate passed its test and review in {MAX_ROUNDS} rounds. Last: {last}",
-        verification="\n".join(established),
+        (_UNDIAGNOSED if undiagnosed else f"No candidate passed its test and review in {MAX_ROUNDS} rounds.")
+        # Without what was for the agent alone.
+        + f" Last: {last.removesuffix(_ANSWER_EACH)}",
+        verification="\n".join(established), root_cause="" if rejected else found,
     )
 
 
@@ -1011,6 +1388,8 @@ class RoundOutcome:
     # Files the patch changes that the agent did not list: published with
     # the rest, and pointed out to the reviewer and in the report.
     undeclared: tuple[str, ...] = ()
+    # ``feedback`` is only about how the patch is written (``MAX_REWORDINGS``).
+    reworded: bool = False
 
 
 def agent_round(
@@ -1043,7 +1422,7 @@ def agent_round(
         )
     except _Rejected as exc:
         tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
-        return RoundOutcome(candidate, feedback=f"{exc}\n\n{tree}")
+        return RoundOutcome(candidate, feedback=f"{exc}\n\n{tree}", reworded=isinstance(exc, _Reworded))
     if candidate.action is CandidateAction.REFUSE:
         return RoundOutcome(candidate)
     if candidate.action is CandidateAction.PORT:
@@ -1088,10 +1467,73 @@ _PRODUCT_NEEDS_UPSTREAM = (
     "On a release branch, product source changes only by a commit merged upstream, and the patch "
     "changes {paths} without being one: choose `port`, or set `adapts_commit` to the merged "
     "default-branch commit the patch adapts, which it must mostly be. Without one, fix the test or "
-    "the test harness if that is the correct fix; otherwise choose `refuse` and say what the "
-    "default branch needs."
+    "the test harness if that is the correct fix; otherwise choose `refuse` and say in "
+    "`needs_upstream` what the default branch needs."
 )
+_SERVER_IS_RIGHT = (
+    "Your patch leaves the server's code as it is, which says the server is right, and `server_behaviour` "
+    "does not say why. Say there what the server did in the failing run, the file and function under `src/` "
+    "where it does that, and why that is what it promises; or what shows that the failure never reaches the "
+    "server. "
+)
+_SERVER_FIX_HERE = "If the log shows the server breaking what a user could see, the fix is in the server."
+_SERVER_FIX_UPSTREAM = (
+    "If the log shows the server breaking what a user could see, the fix is in the server, which this branch "
+    "takes only from a commit merged upstream: choose `refuse` and say in `needs_upstream` what the default "
+    "branch needs."
+)
+_UNANSWERED = "Every review thread needs a reply, and `replies` has none for {threads}."
+# For the agent, after it: what a reply may be.
+_ANSWER_EACH = (
+    " Answer each: a question with its answer, and a request with what you changed for it, or that you did not "
+    "do it in this revision and why."
+)
+# What a candidate that passed its own tests did not get past, as its draft says first (``FixCandidate.draft_why``).
+NOT_PROVEN = "Not proven"
+NOT_APPROVED = "Not approved by the bot's reviewer"
+_NO_PROOF = "no test here fails every run without the change to {paths} and passes with it."
+
+
+class _NoProof(str):
+    """What ``_verify_product_change`` answers when the patch passed its tests and nothing shows it is the fix.
+
+    Not its answer when a test fails with the patch, or when the only command
+    that fails without the change does not pass with it: those are a patch
+    that does not work, which the same words could begin.
+    """
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
+# A flaky test passes most runs with no fix at all, so its loops cannot show
+# that a change to the server is the fix; and review was the only other check.
+_PRODUCT_NEEDS_TEST = (
+    "A patch that changes product source also needs a test that fails without that change: code takes the "
+    "product change out and runs the tests the patch adds or changes, and the failing test, and one of them "
+    "has to fail every run there."
+)
+_UNTESTED_PRODUCT_CHANGE = (
+    "Your patch changes {paths}, and nothing shows that change is the fix: {seen}. The failing test only meets "
+    "the defect by chance. Add a test that reaches it on purpose, by holding still what the failure depends on, "
+    "so that it fails every run without your change to the product and passes with it. If what you find "
+    "instead is that the server is right and the test is wrong, fix the test and say so in `server_behaviour`."
+)
+_CRASHED_WITHOUT_PRODUCT_CHANGE = (
+    "Your patch changes {paths}. Without that change, `{command}` crashed before any test gave a result, which "
+    "says nothing about a test: the tree may simply not start without the change. A test of the fix has to run "
+    "there and fail on its own result, every run."
+)
+_OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE = (
+    "Your patch changes {paths}. Without that change, `{first}` gave no result for the tests, so `{command}` ran in "
+    "its place, and with the change `{command}` does not pass: no one command fails without the change and passes "
+    "with it. A test of the fix has to do both."
+)
+_NOTHING_INSTEAD = (
+    "You chose `withdraw` but `instead` does not say what should happen in this pull request's place. Name it: "
+    "the merged change to backport and the branch that needs it, say. If nothing should, choose `refuse`."
+)
+
+
+def _listed(tests: Iterable[FailedTest]) -> str:
+    """``tests`` as a check names them: each by its name and file, or by its file when it is the whole of it."""
+    return ", ".join(f"`{test.name}` in `{test.file}`" if test.name else f"`{test.file}`" for test in tests)
 
 
 def _earlier_diagnosis(candidate: FixCandidate) -> str:
@@ -1104,6 +1546,26 @@ def _earlier_diagnosis(candidate: FixCandidate) -> str:
     if not found:
         return ""
     return "\n".join(["Your previous session concluded (the result above may show it wrong):", *found])
+
+
+# What the rounds end on when the last one's diagnosis was rejected: a finding, not a fix that failed.
+_UNDIAGNOSED = "No diagnosis of the failure held up in review, so its cause is not established and no fix was made."
+_START_AGAIN = (
+    "Do not make that patch again in another shape. Start again from the failed job's log, which is still the "
+    "evidence, and read it against what the review found. If that shows the real cause, fix it. If an existing "
+    "change already fixes the failure, choose the action that names it, or `refuse` and say which change it is "
+    "and which branch needs it. If the log and the code establish no cause, `refuse` and say what observation is "
+    "missing. Either is a result, not a failure."
+)
+
+
+def _rejected_diagnosis(candidate: FixCandidate) -> str:
+    """For the next session, when the review rejected the last one's diagnosis and not its patch: what that was."""
+    found = [
+        f"- {label}: {text}" for label, text in (("Root cause", candidate.root_cause), ("Change", candidate.reasoning))
+        if text
+    ]
+    return "\n".join(["Your previous session's diagnosis was rejected, and its patch with it:", *found, "", _START_AGAIN])
 
 
 def tree_patch(repo_dir: str) -> str:
@@ -1173,43 +1635,204 @@ def _established_checks(context: FixContext) -> list[str]:
     return checks
 
 
-def other_issues_touched(
-    task: FixTask,
-    candidate: FixCandidate,
-    repo_dir: str,
-    run_test: TestFunc | None,
-    deadline: float,
-    checks: list[str],
-    *,
-    job: JobCommands | None = None,
-) -> tuple[int, ...]:
+def other_issues_touched(task: FixTask, candidate: FixCandidate, repo_dir: str) -> tuple[int, ...]:
     """The other detector issues whose test this patch changes.
 
     One file often holds several open failures, so a patch for one issue can
-    change another's test. Each such issue's test is run with the patch, the
-    way the target's is verified, and the PR names it as touched.
-    Passing with the patch does not show the patch fixes it, so no other
-    issue is claimed as fixed (and closed by the PR).
+    change another's test. The pull request names each as touched. Its test
+    was run with the patch before the review (:func:`_verify_changed_tests`),
+    and passing there does not show the patch fixes it, so no other issue is
+    claimed as fixed (and closed by the pull request).
     """
     changed = changed_lines(candidate.patch)
-    others = [issue for issue in task.other_issues if _changes_test(repo_dir, changed, issue.test)]
-    touched: list[int] = []
-    for issue in others:
-        # In code, so that GitHub does not link the PR from that issue: it
-        # has not shown that it fixes it.
-        name, ref = f"`{issue.test.name or issue.test.file}`", f"`#{issue.number}`"
-        touched.append(issue.number)
-        plan = plan_for(repo_dir, (issue.test,), scheduled=task.failure.scheduled, job=job)
-        if run_test is None or plan is None or time.monotonic() > deadline:
-            checks.append(f"The patch changes {name}, issue {ref}'s test, which could not be run.")
+    return tuple(issue.number for issue in task.other_issues if _changes_test(repo_dir, changed, issue.test))
+
+
+def _logged_here(repo_dir: str, tests: tuple[FailedTest, ...]) -> tuple[FailedTest, ...]:
+    """Logged tests present in this checkout, including Tcl tests with generated names."""
+    return tuple(test for test in tests if _in_tree(repo_dir, test) or _built_here(repo_dir, test))
+
+
+# A Tcl test's title in double quotes, and what Tcl puts a value in the place of: a variable or a command.
+_QUOTED_TITLE_RE = re.compile(r'^\s*test\s+"((?:[^"\\]|\\.)*)"')
+_SUBSTITUTED_RE = re.compile(r"\$\{\w+\}|\$\w+(?:\([^)]*\))?|\[[^\]]*\]")
+# The least of a built title that has to be its own words, for a name to be read as built from it.
+_TITLE_WORDS = 8
+
+
+def _built_here(repo_dir: str, test: FailedTest) -> bool:
+    """Whether ``test``'s file has a test that builds its name from a variable or a command, and can build this one.
+
+    ``test "Sync with $compression"`` runs as one test for each value, and
+    the log names the one that failed by the value it ran with. That name is
+    nowhere in the file, and the test is still in the checkout: read as
+    missing, it let a test its author named, which passed, stand in for it.
+    """
+    path = Path(repo_dir, test.file)
+    if not _inside_checkout(repo_dir, path) or not path.is_file():
+        return False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        title = _QUOTED_TITLE_RE.match(line)
+        if title is None or not _SUBSTITUTED_RE.search(title.group(1)):
             continue
-        result = run_test(repo_dir, plan.command(plan.loops), _timeout(deadline))
-        checks.append(
-            f"The patch changes {name}, issue {ref}'s test, which passed {plan.loops} loop(s) with it."
-            if result.passed and plan.ran(result) else
-            f"The patch changes {name}, issue {ref}'s test, which did not pass with it."
-        )
-    return tuple(touched)
+        words = _SUBSTITUTED_RE.split(title.group(1))
+        if sum(map(len, words)) >= _TITLE_WORDS and re.fullmatch(".*".join(map(re.escape, words)), test.name):
+            return True
+    return False
+
+
+def _shared_test_code(path: str) -> bool:
+    """Whether ``path`` is test code that other test files use: what a change to it breaks, no one file shows."""
+    return path.startswith(("tests/support/", "tests/helpers/", "tests/assets/")) or (
+        path.startswith("tests/") and path.count("/") == 1
+    )
+
+
+def _own_result(plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float) -> tuple[bool | None, TestRun]:
+    """Whether ``plan``'s tests pass, by their own result in a run of it or of a plan it falls back to; and the last run.
+
+    None when no run gave one: a build that breaks, a worker that dies before
+    the test, a command that never reaches it. None of those is the test
+    failing, and none is the test passing.
+    """
+    run = _run(run_test, repo_dir, plan.build, deadline)
+    if not run.passed:
+        return None, run
+    failed, current = False, plan
+    while True:
+        run = _run(run_test, repo_dir, current.command(1), deadline)
+        if run.passed and current.ran(run):
+            return True, run
+        failed = failed or current.failed(run)
+        if current.fallback is None:
+            return (False if failed else None), run
+        current = current.fallback
+
+
+def _once(plan: VerifyPlan) -> VerifyPlan:
+    """``plan`` and each plan it falls back to, run once and not looped."""
+    return replace(plan, single_run=True, fallback=_once(plan.fallback) if plan.fallback is not None else None)
+
+
+def _beside(repo_dir: str, patch: str) -> tuple[tuple[FailedTest, ...], tuple[str, ...]]:
+    """The tests ``patch`` changes, and the files it changes whose tests cannot be found by that.
+
+    A named test whose own block the patch changes; and its whole file, when
+    the patch also changes lines outside every named test there, a helper
+    proc or the file's setup, which any test of the file may run. Shared test
+    code and a C unit test file are the second: nothing here says which
+    tests a change to them reaches.
+    """
+    changed = changed_lines(patch)
+    tests: list[FailedTest] = []
+    unknown: list[str] = []
+    for path, lines in changed.items():
+        if _shared_test_code(path) or (path.startswith("src/unit/") and path.endswith(".cpp")):
+            unknown.append(path)
+        if not (path.startswith("tests/") and path.endswith(".tcl")) or _shared_test_code(path):
+            continue
+        try:
+            source = Path(repo_dir, path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        named = [test for test in _literal_tests(source, path) if _changes_test(repo_dir, changed, test)]
+        inside = {
+            line for test in _literal_tests(source, path) for start, end in named_blocks(source, test.name)
+            for line in range(start, end + 1)
+        }
+        tests += named if lines <= inside else [*named, FailedTest("", path)]
+    return tuple(dict.fromkeys(tests)), tuple(unknown)
+
+
+def _new_file_failure(path: str, first: TestRun, retry: TestRun, baseline: list[TestRun]) -> str:
+    """Name a test that failed twice with the patch and only passed when observed without it."""
+    for name, file in failed_tests_in_log(first.report):
+        test = FailedTest.from_report(name, file)
+        if test.whole_file or test.file != path or not _failed_on((test,), retry):
+            continue
+        if any(shows_failure_of(run.report, (test,), attributed=True) for run in baseline):
+            continue
+        if any(ran_tests(run.report, (test,)) for run in baseline):
+            return name
+    return ""
+
+
+def _verify_changed_tests(
+    task: FixTask,
+    candidate: FixCandidate,
+    repo_dir: str,
+    plan: VerifyPlan,
+    run_test: TestFunc,
+    deadline: float,
+    checks: list[str],
+    job: JobCommands | None,
+) -> str:
+    """Run once each test the patch changes besides the ones already run; feedback when it broke one.
+
+    A fix for one test can break the test beside it, or another open issue's
+    test in the same file, and a reviewer that is not shown that approves the
+    fix. So they run before the review (:func:`_beside`). A test that does
+    not pass with the patch is run again, and then twice without the patch:
+    one that passes there both times was broken by the patch, which goes back
+    to its author with that test's name. Any other result is reported, and is
+    not the patch's doing. The runs stop where the review's time begins, and
+    the tests left are named as not run: a neighbour is never why an attempt
+    fails for want of time.
+    """
+    changed = changed_lines(candidate.patch)
+    issues = {issue.test: issue.number for issue in task.other_issues if _changes_test(repo_dir, changed, issue.test)}
+    already = {*plan.tests, *added_tests(candidate.patch, limit=None)}
+    beside, unknown = _beside(repo_dir, candidate.patch)
+    for path in unknown:
+        checks.append(f"The patch changes `{path}`, and the other tests that use it were not run with it.")
+    limit = deadline - _REVIEW_RESERVE_S
+    left: list[str] = []
+    for test in dict.fromkeys((*beside, *issues)):
+        if test in already:
+            continue
+        # In code, so that GitHub does not link the pull request from that issue: it has not shown that it fixes it.
+        named = f"`{test.name or test.file}`" + (f", issue `#{issues[test]}`'s test" if test in issues else "")
+        found = plan_for(repo_dir, (test,), scheduled=task.failure.scheduled, job=job)
+        if found is None or time.monotonic() > limit:
+            left.append(named)
+            continue
+        once = _once(to_the_end(found, repo_dir) if test.whole_file else found)
+        try:
+            passed, run = _own_result(once, repo_dir, run_test, limit)
+            if passed:
+                checks.append(f"The patch changes {named}, which passed with it.")
+                continue
+            passed, retry = _own_result(once, repo_dir, run_test, limit)
+            if passed:
+                checks.append(f"The patch changes {named}, which did not pass once and passed once with it.")
+                continue
+            with _taken_out(repo_dir, candidate.patch):
+                baseline = [_own_result(once, repo_dir, run_test, limit) for _ in range(2)]
+        except RuntimeError:
+            left.append(named)
+            continue
+        if test.whole_file:
+            broken = _new_file_failure(test.file, run, retry, [result for _, result in baseline])
+            if broken:
+                return f"`{broken}` in `{test.file}` failed twice with your patch and passed without it.\n\n{run.output}"
+        before = [passed for passed, _ in baseline]
+        if False in before:
+            checks.append(f"The patch changes {named}, which does not pass with it or without it.")
+        elif True in before:
+            # It passed in every run without the patch that gave its result. A run that gave none, a worker
+            # that died before the test, is no sign that the test failed before the patch.
+            return (
+                f"Your patch changes {named}, which passes without your patch and does not pass with it."
+                + (f"\n\nIts output with your patch:\n{run.output}" if run.output else "")
+            )
+        else:
+            checks.append(
+                f"The patch changes {named}, which does not pass with it. Without it no run gave the test's own "
+                "result, so the two were not compared: check that the patch does not break it."
+            )
+    if left:
+        checks.append(f"The patch also changes {', '.join(left)}, which could not be run here.")
+    return ""
 
 
 # A Tcl test the patch adds: ``test "name"`` or ``test {name}`` on an added line. A name built
@@ -1250,7 +1873,7 @@ def _verify_added_tests(
     it does: an upstream test adapted with its fix can need more than this
     branch has.
     """
-    for test in added_tests(candidate.patch):
+    for test in added_tests(candidate.patch, limit=None):
         named = f"`{test.name}` in `{test.file}`"
         plan = plan_for(repo_dir, (test,), scheduled=task.failure.scheduled, job=job)
         if plan is None:
@@ -1260,6 +1883,178 @@ def _verify_added_tests(
         if failed:
             return f"Your patch adds {named}, which does not pass. {failed}"
     return ""
+
+
+def _verify_product_change(
+    task: FixTask,
+    candidate: FixCandidate,
+    repo_dir: str,
+    plan: VerifyPlan,
+    run_test: TestFunc,
+    deadline: float,
+    checks: list[str],
+    job: JobCommands | None,
+) -> str:
+    """Whether a patch that changes product source has a test that fails without that change; feedback when not.
+
+    The failing test usually meets a defect in the product by chance and
+    passes most runs with no fix, so its loops cannot show that a change to
+    the product is the fix. A test that reaches the defect on purpose can.
+    The tests the patch adds or changes, and the failing ones of ``plan``,
+    are run once with the whole patch, where they have to pass, and then, by
+    the command that passed, with its product change taken out, where one of
+    them has to fail every run, as a labelled issue's test has to before its change
+    (:mod:`scripts.agent_fix.change`), and by its own result: a run that
+    crashed before any test gave one shows nothing. A failing test that
+    fails every run is that test already, and the report says which it was.
+    Not asked of a port or an adaptation, whose commit was reviewed where it
+    merged, of a revision, of a labelled issue's change, nor where the check
+    is the job's build.
+    """
+    product = tuple(path for path in candidate.changed_paths if not is_test_path(path))
+    if (
+        not product or plan.build_only or candidate.action is not CandidateAction.PATCH or candidate.adapts
+        or task.revision is not None or task.request is not None
+    ):
+        return ""
+    paths = ", ".join(f"`{path}`" for path in product)
+    added = added_tests(candidate.patch)
+    # A change outside every named test is no test of the defect.
+    brought = (*added, *(test for test in changed_tests(repo_dir, candidate.patch) if test.name))
+    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*brought, *plan.tests)))[:_MAX_TESTS])
+    own = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job) if tests else None
+    if own is None:
+        return _NoProof(_UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes"))
+    reached: list[VerifyPlan] = []
+    own = to_the_end(replace(own, single_run=True), repo_dir)
+    failed = _verify_with_plan(own, repo_dir, run_test, deadline, [], passed=reached)
+    if failed:
+        return f"The tests your patch adds or changes have to pass with it. {failed}"
+    # From the command that passed with the change: one before it (the test alone, where only its
+    # whole file passed) can fail without the change for want of what the tests it skips set up.
+    start = reached[0]
+    own, runs, failing = failing_without(
+        repo_dir, build_approved_patch(repo_dir, product, strict=True), start, run_test, deadline,
+    )
+    command, first = own.quoted(1), runs[0]
+    if not failing:
+        output = "" if first.passed else f"\n\nIts output:\n{first.output}"
+        if first.passed:
+            seen = f"without it, `{command}` passes"
+        elif any(_failed_on(own.tests, run) for run in runs):
+            seen = f"without it, no test failed every one of {EVIDENCE_RUNS} runs of `{command}`"
+        elif first.crashed:
+            return _NoProof(_CRASHED_WITHOUT_PRODUCT_CHANGE.format(paths=paths, command=command) + output)
+        else:
+            seen = (
+                f"without it, `{command}` fails, but not on a test's own assertion, and a build that breaks or a "
+                "server that does not start shows nothing"
+            )
+        return _NoProof(_UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen=seen) + output)
+    if own is not start:
+        # Without the change, that command gave no result for the tests, and a later one ran in its
+        # place: before that one's failures count, it has to pass with the change too.
+        with_change = _run(run_test, repo_dir, own.command(1), deadline)
+        if not (with_change.passed and own.ran(with_change)):
+            return _OTHER_COMMAND_WITHOUT_PRODUCT_CHANGE.format(
+                paths=paths, first=start.quoted(1), command=command,
+            ) + f"\n\nIts output with the change:\n{with_change.output}"
+    # Which test it was: one the patch brings, before the failing test, which the patch left as it is.
+    added_names, brought_names = {test.name for test in added}, {test.name for test in brought}
+    test = min(failing, key=lambda test: (test.name not in added_names, test.name not in brought_names))
+    kind = (
+        "A test the patch adds" if test.name in added_names else
+        "A test the patch changes" if test.name in brought_names else "The failing test"
+    )
+    checks.append(
+        f"{kind}, `{test.name or test.file}`, fails without the change to {paths} "
+        f"({EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs) and passes with it."
+    )
+    return ""
+
+
+def failing_without(
+    repo_dir: str, product: str, plan: VerifyPlan, run_test: TestFunc, deadline: float, *, crashes: bool = False,
+) -> tuple[VerifyPlan, list[TestRun], list[FailedTest]]:
+    """With the product change ``product`` taken out: the command that reached ``plan``'s tests, its runs, and
+    the tests that failed every one of them.
+
+    What shows that a change to the product is what a test checks, for a CI
+    fix and for a labelled issue's change alike. The runs go to the end, not
+    to the first failure: which tests fail every run is what is asked. None
+    failed every run unless ``EVIDENCE_RUNS`` were made, which they are only
+    when the first shows a failure. The rule that picks the command is the
+    one that counts its runs. With ``crashes``, a crash is a failure too, the
+    reading of a labelled issue, whose test may be the report of one; for a CI
+    fix it is not, since a tree may simply not start without the change.
+    """
+    def failed(tests: tuple[FailedTest, ...], run: TestRun) -> bool:
+        return _failed_on(tests, run) or (crashes and run.crashed)
+
+    with _taken_out(repo_dir, product):
+        own, runs = _runs_before(
+            plan, repo_dir, run_test, deadline,
+            shows=_shows_failure if crashes else lambda plan, run: _failed_on(plan.tests, run),
+        )
+    every = len(runs) == EVIDENCE_RUNS and (not crashes or all(_shows_failure(own, run) for run in runs))
+    return own, runs, [test for test in own.tests if every and all(failed((test,), run) for run in runs)]
+
+
+# How many runs in a row a test has to fail on code that should fail it, to
+# be a test of that code's defect and not of chance.
+EVIDENCE_RUNS = 3
+
+
+def _runs_before(
+    plan: VerifyPlan, repo_dir: str, run_test: TestFunc, deadline: float,
+    *, shows: Callable[[VerifyPlan, TestRun], bool] | None = None,
+) -> tuple[VerifyPlan, list[TestRun]]:
+    """Run ``plan``'s tests on code that should fail them: the plan that reached them, and its runs.
+
+    A plan that cannot run a test alone is followed by its fallbacks, as a
+    fix's verification is. One run when it does not show the tests failing,
+    else ``EVIDENCE_RUNS``. ``shows`` is whether a run shows them failing:
+    by default :func:`_shows_failure`, a labelled issue's reading.
+    """
+    if shows is None:
+        shows = _shows_failure
+    while True:
+        first = _run(run_test, repo_dir, plan.command(1), deadline)
+        if shows(plan, first) or (first.passed and plan.ran(first)) or plan.fallback is None:
+            break
+        plan = plan.fallback
+    if not shows(plan, first):
+        return plan, [first]
+    return plan, [first, *(_run(run_test, repo_dir, plan.command(1), deadline) for _ in range(EVIDENCE_RUNS - 1))]
+
+
+def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
+    """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
+
+    A crash is the failure a crash report's test shows. Anywhere else, one on
+    the unchanged code has stopped the run before this is asked
+    (:func:`scripts.agent_fix.change._runners`), and one with the change in the tree is the change's.
+    """
+    return not run.passed and (plan.failed(run) or run.crashed)
+
+
+def _failed_on(tests: tuple[FailedTest, ...], run: TestRun) -> bool:
+    """Whether ``run`` failed, and its output puts the failure on one of ``tests``.
+
+    By the test's own result line, or an exception whose stack names it. For
+    a run without a fix's product change, where a crash alone is no
+    test failing (the tree may simply not start), and a run that passed
+    shows none, whatever lines a retry left in its output.
+    """
+    return not run.passed and shows_failure_of(run.report, tests, attributed=True)
+
+
+def _passing(plan: VerifyPlan, runs: list[TestRun]) -> list[FailedTest]:
+    """The tests of ``plan`` that ``runs``, each of which shows a failure, do not all show failing."""
+    return [
+        test for test in plan.tests
+        if not all(shows_failure_of(run.report, (test,), attributed=True) or run.crashed for run in runs)
+    ]
 
 
 def changed_lines(patch: str) -> dict[str, set[int]]:
@@ -1315,15 +2110,19 @@ def _changes_test(repo_dir: str, changed: dict[str, set[int]], test: FailedTest)
         source = Path(repo_dir, test.file).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return True
-    starts = [number for number, text in enumerate(source, 1) if _TEST_START_RE.match(text)]
-    named = [number for number in starts if _starts_test(source[number - 1], test.name)]
-    if not named:
+    blocks = named_blocks(source, test.name)
+    if not blocks:
         return True
-    for start in named:
-        end = _block_end(source, start, next((later for later in starts if later > start), len(source) + 1))
-        if any(start <= line <= end for line in lines):
-            return True
-    return False
+    return any(start <= line <= end for start, end in blocks for line in lines)
+
+
+def named_blocks(source: list[str], name: str) -> list[tuple[int, int]]:
+    """The first and last lines, counted from 1, of each block in ``source`` of the test ``name``."""
+    starts = [number for number, text in enumerate(source, 1) if _TEST_START_RE.match(text)]
+    return [
+        (start, _block_end(source, start, next((later for later in starts if later > start), len(source) + 1)))
+        for start in starts if _starts_test(source[start - 1], name)
+    ]
 
 
 _BRACE_RE = re.compile(r"\\.|[{}]")
@@ -1350,19 +2149,25 @@ def _verify(
     checks: list[str],
     *,
     min_loops: int = 1,
+    unfixed: dict[str, TestRun] | None = None,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
     The build or an earlier run could leave ignored files the patch does not
     show (a prebuilt server binary that keeps ``make`` from rebuilding), so
     those go first: the build and tests run from source. The plan's notes
-    (a stand-in for the job, a run_solo file) go with what ran.
+    (a stand-in for the job, a run_solo file) go with what ran. With
+    ``unfixed``, the loops the candidate passed are also run without it
+    (:func:`_without_fix`).
     """
     checks.extend(plan.notes)
     _remove_ignored(repo_dir)
     if any(path.startswith("deps/") for path in changed_lines(candidate.patch)):
         _rebuild_dependencies(repo_dir)
-    return _verify_with_plan(plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops))
+    return _verify_with_plan(
+        plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
+        patch=candidate.patch, unfixed=unfixed,
+    )
 
 
 def _rebuild_dependencies(repo_dir: str) -> None:
@@ -1384,6 +2189,9 @@ def _verify_with_plan(
     checks: list[str],
     *,
     min_loops: int = 1,
+    patch: str = "",
+    unfixed: dict[str, TestRun] | None = None,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -1393,7 +2201,9 @@ def _verify_with_plan(
     (integration/replication.tcl, cluster/slave-selection.tcl), so a plan
     whose first run does not pass is followed by its fallbacks, the test's own
     block and then its whole file. The plan that passed once is then looped,
-    as many times as fit, and has to pass every loop.
+    as many times as fit, and has to pass every loop. With ``unfixed``, those
+    loops are then run without ``patch``, the change in the tree. With
+    ``passed``, the plan that passed is added to it.
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
@@ -1401,26 +2211,130 @@ def _verify_with_plan(
     if plan.build_only:
         checks.append(f"With the fix, `{plan.build}` passes.")
         return ""
-    current = plan
+    current = to_the_end(plan, repo_dir) if unfixed is not None else plan
+    # The first plan whose run showed the test itself failing, with that run.
+    own: tuple[VerifyPlan, TestRun] | None = None
     while True:
         first = _run(run_test, repo_dir, current.command(1), deadline)
         if first.passed and current.ran(first):
             break
+        if own is None and current.failed(first):
+            own = (current, first)
         if current.fallback is None:
             return _not_passing(current, current.quoted(1), 1, first)
         current = current.fallback
+    if own is not None and current.single_run:
+        # A test that needs what the tests before it set up fails alone and passes in its file, and so does a
+        # flaky one whose fix does not hold: one pass does not tell them apart, so the file is run again.
+        for _ in range(EVIDENCE_RUNS - 1):
+            again = _run(run_test, repo_dir, current.command(1), deadline)
+            # By the test's own result: another test of the file failing is not this one failing.
+            if current.failed(again) or not current.ran(again):
+                return _not_passing(current, current.quoted(1), 1, again)
+        checks.append(
+            f"Run without the rest of its file, the test failed with the fix, so the whole file was run "
+            f"{EVIDENCE_RUNS} times, and the test passed each. Check that it cannot run without the rest."
+        )
     loops = _loops_that_fit(current, first.seconds, deadline)
-    if loops < min(min_loops, current.loops):
+    if loops < min_loops:
         # Nothing is known about the change: the attempt failed, and is retried.
-        raise RuntimeError(f"Only {loops} loop(s) of `{current.quoted(1)}` fit in the time left, not {min_loops}.")
+        raise RuntimeError(f"Only {loops} loop(s) of `{current.quoted(1)}` can be checked. This fix requires {min_loops}.")
+    seen: int | None = 1
     if loops > 1:
         looped = _run(run_test, repo_dir, current.command(loops), deadline)
         if not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
-    checks.append(f"With the fix, `{current.quoted(loops)}` passed {loops} loop(s).")
+        seen = _loops_seen(current, looped, loops)
+    if seen is None:
+        if min_loops > 1:
+            raise RuntimeError(f"`{current.quoted(loops)}` cannot confirm {min_loops} loops from its output.")
+        checks.append(f"With the fix, `{current.quoted(loops)}` passed, but its output does not count completed loops.")
+    else:
+        if seen < min_loops:
+            raise RuntimeError(f"`{current.quoted(loops)}` shows {seen} of its {loops} loop(s), not {min_loops}.")
+        checks.append(
+            f"With the fix, `{current.quoted(loops)}` passed {seen} loop(s)"
+            + (f": its output shows {seen} of the {loops} asked for." if seen < loops else ".")
+        )
     if loops < current.loops:
-        checks.append(f"One loop takes {first.seconds:.0f}s, so {loops} loop(s) ran, not {current.loops}.")
+        checks.append(f"One loop takes {first.seconds:.0f}s, so the command requested {loops} of {current.loops} loop(s).")
+    if unfixed is not None:
+        # The initial one-loop invocation passed even if the later batch reported no count.
+        checks.append(_without_fix(patch, repo_dir, current, seen or 1, first.seconds, run_test, deadline, unfixed))
+    if passed is not None:
+        passed.append(current)
     return ""
+
+
+def _loops_seen(plan: VerifyPlan, result: TestRun, loops: int) -> int | None:
+    """Completed loops for the least-repeated test. Whole files have no per-loop result line."""
+    if not plan.tests or any(test.whole_file for test in plan.tests):
+        return None
+    return min(loops, *(loop_counts(result.report, test, loops)[1] for test in plan.tests))
+
+
+def _without_fix(
+    patch: str,
+    repo_dir: str,
+    plan: VerifyPlan,
+    passed: int,
+    seconds: float,
+    run_test: TestFunc,
+    deadline: float,
+    unfixed: dict[str, TestRun],
+) -> str:
+    """What the ``passed`` loops of ``plan`` do with ``patch`` taken out of the tree, as a line of the report.
+
+    A test that fails once in hundreds of runs passes its loops without any
+    fix, so passing them does not show that the fix is why. The same command
+    runs once more without the patch, to the end of its loops and not to the
+    first that fails, so that each failing loop is counted. As many loops as
+    the fix passed, when one took ``seconds``, or as many as fit in the time
+    a looped run may take: never the review's, which comes after it. No
+    result sends the fix back, since a flaky test rarely fails on demand: the
+    line says what was seen. ``unfixed`` keeps each run for the later rounds,
+    where the code without the fix is the same.
+    """
+    limit = deadline - _REVIEW_RESERVE_S
+    available = min(_LOOP_BUDGET_S, limit - time.monotonic())
+    if available < max(seconds, 60.0):
+        return "No time was left to run the same loops without the fix."
+    loops = min(passed, _loops_that_fit(plan, seconds, limit))
+    command = plan.command(loops)
+    if command not in unfixed:
+        try:
+            run_git(repo_dir, "apply", "-R", "--check", "--whitespace=nowarn", "-", input=patch)
+        except subprocess.CalledProcessError:
+            # The build or the tests changed the files the fix is in, which the caller sends back.
+            return "The tree no longer holds the fix as it was made, so the loops were not run without it."
+        with _taken_out(repo_dir, patch):
+            unfixed[command] = run_test(repo_dir, command, int(available))
+    result = unfixed[command]
+    if result.timed_out:
+        return f"Without the fix, the same {loops} loop(s) did not finish in the time for them, so nothing was compared."
+    # A run that passed failed no loop, whatever lines a retry left in its output.
+    counts = [] if result.passed else [
+        (test, *loop_counts(result.report, test, loops)) for test in plan.tests if not test.whole_file
+    ]
+    if any(failed for _test, failed, _ran in counts):
+        return "Without the fix, " + " and ".join(
+            f"{f'`{test.name}`' if len(counts) > 1 else 'the test'} failed {failed} of {ran} loop(s)"
+            for test, failed, ran in counts if ran
+        ) + f"; with it, 0 of {passed}."
+    if result.passed and plan.ran(result):
+        seen = _loops_seen(plan, result, loops)
+        if seen is None:
+            return "Without the fix, the command passed once too, so this run does not show that the fix works."
+        return (
+            (f"Without the fix, the same {loops} loop(s) did not fail either"
+             if seen == loops else
+             f"Without the fix, the same command shows {seen} of its {loops} loop(s), and none of them failed")
+            + ", so passing them does not show that the fix works."
+        )
+    if plan.failed(result):
+        # A valgrind or sanitizer report, or an exception that ended the run, is no one loop's.
+        return f"Without the fix, the same {loops} loop(s) did not pass; with it, they did."
+    return "Without the fix, the same command could not run the failing test, so nothing was compared."
 
 
 def _run(run_test: TestFunc, repo_dir: str, command: str, deadline: float) -> TestRun:
@@ -1496,6 +2410,26 @@ def restore(repo_dir: str) -> None:
             logger.warning("Could not run git %s to reset the tree", " ".join(args))
 
 
+@contextmanager
+def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
+    """The working tree without ``patch``, which is put back on the way out.
+
+    A patch under ``deps/`` makes the next build on either side rebuild them:
+    the run without it must not link the library built with it, nor a later
+    run the one built without.
+    """
+    in_deps = any(path.startswith("deps/") for path in changed_lines(patch))
+    run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
+    try:
+        if in_deps:
+            _rebuild_dependencies(repo_dir)
+        yield
+    finally:
+        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
+        if in_deps:
+            _rebuild_dependencies(repo_dir)
+
+
 def _remove_ignored(repo_dir: str) -> None:
     """Remove every ignored file, except a job's own that are still as its setup left them."""
     try:
@@ -1541,12 +2475,24 @@ def _checked_candidate(
         return _refusal(_COMMITTED)
 
     changed_paths = worktree_changed_paths(repo_dir, strict=True)
+    if candidate.withdrawn and not candidate.instead:
+        raise _Rejected(_NOTHING_INSTEAD)
+    if task.revision is not None:
+        # Whatever the answer is, a patch or none: a thread with no reply was posted "does not say how
+        # it answers this comment", after the push. Nothing is pushed past a thread that has none: a
+        # reply may say that the request is not done here, and why, but it has to be there.
+        answered = {reply.node_id for reply in candidate.replies}
+        unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
+        if unanswered:
+            raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)) + _ANSWER_EACH)
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
         return replace(
             candidate, patch="", changed_paths=(), port_commit="", adapts="", validation="",
             open_fix=candidate.open_fix if candidate.open_fix in shown else 0, agent_refused=True,
+            # Only where the author was asked for it: a release branch, which takes no product change of its own.
+            needs_upstream=candidate.needs_upstream if upstream_first and task.policy is FixPolicy.BACKPORT else "",
         )
     if not candidate.failing_check:
         # The job is what failed, whatever else the agent left out.
@@ -1582,6 +2528,20 @@ def _checked_candidate(
     product = tuple(path for path in changed_paths if not is_test_path(path))
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
+    # A reviewer's own words decide a revision, and a merged commit is not written here.
+    sent_back = "" if adapts or task.revision is not None else _test_lint(patch) or _guessed(candidate)
+    # A change that leaves the server's code alone says the server is right: its author says why, for the
+    # reviewer. Asked of the sessions whose prompt has the field, and not of a commit merged upstream.
+    owes_account = not adapts and task.revision is None and task.request is None and not _server_source(product)
+    if owes_account and not candidate.server_behaviour:
+        # With whatever else is sent back, so that one answer can put both right.
+        release = upstream_first and task.policy is FixPolicy.BACKPORT
+        sent_back = "\n\n".join(filter(None, (
+            sent_back, _SERVER_IS_RIGHT + (_SERVER_FIX_UPSTREAM if release else _SERVER_FIX_HERE),
+        )))
+    if sent_back:
+        # A sleep is what the fix does, and costs its round. How a comment or the cause is written does not.
+        raise (_Rejected if sent_back.startswith(_ADDS_SLEEP) else _Reworded)(sent_back)
     patch_limit = capabilities.patch_limit
     if len(patch) > patch_limit:
         raise _Rejected(
@@ -1595,7 +2555,75 @@ def _checked_candidate(
         port_commit="",
         # Only a checked claim is kept, and reported.
         adapts=adapts,
+        # The reviewer reads it for a patch that owes it, and for no other.
+        server_behaviour=candidate.server_behaviour if owes_account else "",
     )
+
+
+def _server_source(product: tuple[str, ...]) -> tuple[str, ...]:
+    """The paths of ``product`` that are the server's code: not documentation, which no test runs."""
+    return tuple(path for path in product if not path.lower().endswith((".md", ".rst")))
+
+
+# What reviewers sent back most often, checked here and not left to the agent's
+# instructions: of the bot's 25 open pull requests, 14 added a comment longer
+# than this to a Tcl test, and 2 a fixed sleep.
+_MAX_COMMENT_LINES = 3
+_LONG_COMMENT = (
+    "Your patch adds a comment of {lines} lines to `{path}`. Say why in at most three lines, or leave it "
+    "out: the diagnosis and the reasoning go in `root_cause` and `reasoning`, which become the commit message."
+)
+# ``after 100`` or ``after $delay`` on its own: with a script after it, it is a timer.
+_SLEEP_RE = re.compile(r"(?:^|[;{\[]\s*)after\s+(?:\d+|\$\{?\w+\}?)\s*(?:$|[;}\]])")
+_ADDS_SLEEP = "Your patch adds a fixed sleep to"
+_FIXED_SLEEP = (
+    _ADDS_SLEEP + " `{path}` (`{line}`). A sleep makes a race rarer, not gone: wait for the "
+    "state the test depends on with a `wait_for_*` helper, or hold the moving part still."
+)
+
+
+# The cause and the summary are published as what the log and the code show. A
+# guess in the author's own voice is not that, and its place is the notes.
+_GUESS_RE = re.compile(r"\bI (?:estimate|assume|guess|think|believe|suspect)\b|\b(?:probably|presumably)\b", re.IGNORECASE)
+# What the author quotes, from a log or the code, is not the author's own voice.
+_QUOTED_RE = re.compile(r"`[^`]*`|\"[^\"]*\"|(?<![A-Za-z])'[^']*'(?![A-Za-z])")
+_GUESSED = (
+    "Your {field} says `{words}`. It is published as what the log and the code show: keep it to that, and put "
+    "what you infer in `validation`, out of the summary and out of the comments in the code."
+)
+
+
+def _guessed(candidate: FixCandidate) -> str:
+    """Where ``candidate`` states a guess as its cause or its summary, for its author; "" when it does not."""
+    for field in ("root_cause", "summary"):
+        guess = _GUESS_RE.search(_QUOTED_RE.sub("", getattr(candidate, field)))
+        if guess:
+            return _GUESSED.format(field=field.replace("_", " "), words=guess.group(0))
+    return ""
+
+
+def _test_lint(patch: str) -> str:
+    """What ``patch`` adds to the Tcl tests that is sent back to its author; "" when nothing.
+
+    A line the patch only moves, one it also removes, is not new. A file the
+    patch adds may open with a comment on what it covers: only its sleeps are
+    looked at.
+    """
+    removed = changed_text(patch, "-")
+    comment, new_file = 0, False
+    for path, line in (*_hunk_lines(patch), ("", "")):
+        if line.startswith("@@"):
+            new_file = line.startswith("@@ -0,0 ")
+        added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
+        if added.startswith("#") and added not in removed and not new_file:
+            comment, commented = comment + 1, path
+            continue
+        if comment > _MAX_COMMENT_LINES:
+            return _LONG_COMMENT.format(lines=comment, path=commented)
+        comment = 0
+        if added and added not in removed and _SLEEP_RE.search(added):
+            return _FIXED_SLEEP.format(path=path, line=added)
+    return ""
 
 
 # How much of an adapting patch must be its upstream commit's change: of the
@@ -1743,9 +2771,13 @@ def _excerpt(output: str) -> str:
     return f"{head}\n[... output trimmed ...]\n{tail}"
 
 
-def _refusal(summary: str, verification: str = "") -> FixCandidate:
-    return FixCandidate(action=CandidateAction.REFUSE, summary=summary, verification=verification)
+def _refusal(summary: str, verification: str = "", root_cause: str = "") -> FixCandidate:
+    return FixCandidate(action=CandidateAction.REFUSE, summary=summary, verification=verification, root_cause=root_cause)
 
 
 class _Rejected(Exception):
     """What the agent handed back cannot be used as it is; it may revise it."""
+
+
+class _Reworded(_Rejected):
+    """Only how the patch or its account is written goes back: what it changes was not looked at yet."""

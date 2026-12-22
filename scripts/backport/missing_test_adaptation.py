@@ -94,8 +94,11 @@ def build_missing_test_context(
                 tofile=f"b/{path}",
             )
         )
-        return "Changed upstream test hunk:\n" + (
-            diff or "(no textual diff)"
+        # The hunk first, then the file it is from: the tests it changes lean
+        # on fixtures and includes that the hunk alone does not show.
+        return (
+            "Changed upstream test hunk:\n" + (diff or "(no textual diff)")
+            + "\n\nThe whole upstream file after the change:\n" + source_content
         )
     return "Full upstream test content for a new missing test file:\n" + source_content
 

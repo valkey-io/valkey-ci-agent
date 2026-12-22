@@ -14,7 +14,7 @@ is the case where the evidence already exists, as the log of a job that
 failed. An issue has no failed job, so the bot makes the evidence first. From
 there on both go through the same engine, the same three jobs and the same
 publisher. What differs is kept apart: how a failed job is told from a test
-bug, and the preference for fixing the test, are for CI fixes only.
+bug is for CI fixes only.
 
 ## Asking for a change
 
@@ -120,6 +120,19 @@ writes down acceptance criteria, from the issue and the committers' comments
 alone. If it would have to guess a reply, an error, a default or a limit, it
 stops there, and the bot posts the questions a committer has to answer.
 
+Before it writes the test, Claude also says what else the fix would end: a
+use that works today and would fail, or reply differently, once the test
+passes. Ending one is a committer's decision, and a fix the issue proposes is
+not one. A committer's comment on the issue decides it, and so does a page of
+documentation or a test that already says the use must not work. On an issue
+a committer labelled, what the issue reports as wrong is decided by the
+label. On a report the bot published and labelled itself, no committer has
+read the issue, and it is not. When Claude names such a use and nothing that
+decides it, there is no test and no change, whatever Claude went on to do:
+the bot asks one question on the issue, whether that use has to keep working.
+Answer it in a comment and apply the label again. A fix whose only change of
+behaviour is the bug is not asked about.
+
 **Code checks that the test is evidence.** Only test files may have changed.
 The bot builds `unstable` and runs the test three times. It has to fail every
 time, on its own assertion: a build that breaks, a missing command or a server
@@ -136,6 +149,17 @@ reports that it could not show the issue.
 the bot's guide for a change, which ends with Valkey's own guidelines. The
 test is frozen: the change may add tests, to the same file too. It may not
 remove a line of what code saw fail, or change anything inside that test.
+
+Claude is also told of the open pull requests, anyone's, that change the code
+the issue is about: a function the issue or a committer's comment names, in a
+file it names, or that file's own lines where git names no function, as in a
+command's JSON. The bot lists them when it picks the issue up, because the job
+that runs Claude has no token to look with. Anyone can open a pull request
+that touches what an issue names, so Claude sees the title and the diff only
+of one a committer or the bot itself opened. Anyone else's is its number and
+the place it changes, in the issue's own words for it. They are context:
+Claude is told not to make again what one it is shown makes, and that none of
+them is a reason to make no change or to refuse.
 
 **Code checks the change.** The change is made in Valkey's own pull request
 job, `test-ubuntu-latest`, replayed on the bot's runner, so it is built the
@@ -164,6 +188,11 @@ Some changes are sent back before they are run:
   with, so code tells it the number once, in the same round, and only a
   change still over the cap after that costs the round.
 - a test that sleeps for a fixed time instead of waiting for a condition
+- an edit to documentation (a `.md` file, or anything under `docs/`) that the
+  issue does not name, in its text or in a committer's comment. Documentation
+  changes where it is wrong, not where it could be more precise, and Claude
+  is told to say in its notes what a person should correct instead. A page
+  the change adds is its own.
 
 **A second session looks for a counterexample.** Its job is not to approve
 the change but to find a case it still gets wrong. If the issue reports a
@@ -186,7 +215,9 @@ what the next one sends the change back for.
 
 A change gets three rounds in all. One that does not pass is reported with
 the failing test and the analysis, so that the next person does not start
-from nothing.
+from nothing. When a round passed its tests and the bot's reviewer did not
+approve it, the last such round is opened as a draft pull request that says
+so first.
 
 **A crash nobody reported stops everything.** A crash report's test may fail
 by the server crashing. An issue is a crash report by its title, `[CRASH]`,
@@ -230,11 +261,22 @@ the unchanged code when the issue's own test did not.
 ## What you get back
 
 The bot pushes a branch named `agent/fix/issue-<issue>-<labelling>` and opens
-a pull request, ready for review, and one comment on the issue names it. The
+a pull request, ready for review unless its last round was not accepted (then
+a draft that says why), and one comment on the issue names it. The
 pull request's description starts with a short summary fit for the squash
 commit and the line that closes the issue. The root cause, the acceptance
 criteria if there were any, the checks and Claude's own notes follow under
-"AI generated details". The commit ends with
+"AI generated details", folded under one line of what the checks showed.
+Those details start with the open pull requests that
+change the same code as this one, when there are any: the same function of
+the same file, by the name git gives a hunk, or the same file where git names
+none. The bot looks for them, among everyone's, right before it pushes. A
+file in common is not enough, and test files are not compared. They are
+named by number and place, never by a title somebody else wrote, and
+nothing more: the pull request is opened all the same, and which
+of two changes to one function is right is a reviewer's to say. Two runs
+that start together do not see each other until one has opened its pull
+request, which the other then names. The commit ends with
 `Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
 signs it before the pull request merges, with the commands its description
 ends with
@@ -292,7 +334,9 @@ after it, one thing an hour:
   a draft a draft. Every green draft is marked ready before the hour's run
   goes to the oldest pull request that needs a change. A draft PR of the
   bot's for a [detector issue](ci-fix.md) is marked ready in the same pass,
-  by the same rule, and those PRs get nothing else from it.
+  by the same rule, and those PRs get nothing else from it. The one draft
+  that is never marked ready this way says in its description what its fix
+  did not get past: a person decides when that one is ready.
 
 Right before it pushes, with the change cloned, applied and committed, the
 bot checks again that no committer has reviewed the pull request or pushed
@@ -319,9 +363,10 @@ fixes a failed CI job, as on any pull request the bot owns, and
 
 addresses the review comments, the way the bot addresses them on its other
 fixes ([Review comments on the bot's own fixes](ci-fix.md#review-comments-on-the-bots-own-fixes)):
-it takes up the inline review threads that wait for an answer, plus anything
-you add after `address`, makes the changes in one commit, and replies in each
-thread. Three things differ on these pull requests:
+it takes up the inline review threads and the review summaries that wait for
+an answer, plus anything you add after `address`, makes the changes in one
+commit, and replies in each thread. Three things differ on these pull
+requests:
 
 - It starts only with this command, never by itself: once a committer has
   reviewed the pull request, the bot acts there only when asked.
@@ -333,9 +378,8 @@ thread. Three things differ on these pull requests:
   test, the tests the pull request adds have to fail again with the product
   change taken out.
 
-A review's summary is not read, only its inline threads: put what a summary
-would say after `address`. The issue's text is not read again either, so an
-issue edited since it was labelled does not stop a review.
+The issue's text is not read again, so an issue edited since it was labelled
+does not stop a review.
 
 ## Keeping the bot contained
 
@@ -455,4 +499,7 @@ The change itself is made by `prepare_change` in `change.py`: the test first
 extra checks (`_change_checks`), the limits (`change_rejection`) and the
 counterexample review (`_counterexample_review`). The prompts for the three
 sessions are in `agent.py`. `publish.py` rechecks the issue and publishes,
-and `comment.py` writes the report.
+and `comment.py` writes the report. The open pull requests that change the
+same code are found in `upstream.py`: `find_named_changes` for the plan, by
+what the issue names, and `find_overlapping_changes` before publishing, by
+the change itself.

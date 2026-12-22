@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -7,7 +8,9 @@ from scripts.agent_fix.models import FailedTest
 from scripts.agent_fix.prior_fixes import (
     failing_test_history,
     find_prior_fixes,
+    function_changes,
     pending_fixes,
+    render_function_changes,
     render_prior_fixes,
     sibling_branch_changes,
     summarize_prior_fixes,
@@ -97,6 +100,13 @@ def test_a_fix_already_cherry_picked_to_the_release_branch_is_not_a_port(tmp_pat
 
     assert [(f.sha, f.on_target, f.ported_as) for f in fixes] == [(fix, True, ported)]
     assert "already ported" in summarize_prior_fixes(fixes)
+
+    # A port the release branch reverted carries nothing.
+    git(upstream, "checkout", "-q", "9.0")
+    git(upstream, "revert", "--no-edit", ported)
+    git(upstream, "checkout", "-q", "unstable")
+    _refresh(clone, "origin/9.0")
+    assert [f.ported_as for f in find_prior_fixes(str(clone), (TEST,))] == [""]
 
 
 def test_a_fix_that_landed_after_the_failing_run_is_reported_as_already_there(tmp_path):
@@ -390,3 +400,86 @@ def test_a_ci_sweep_branch_behind_its_sweep_shows_only_its_fixes(tmp_path):
         str(clone), (TEST_FILE,), own_branch="agent/backport/ci-sweep/9.0", base_branch="9.0",
         compared_with="agent/backport/sweep", skip=("agent/backport/ci-sweep/9.1",),
     ) == ""
+
+
+_CLUSTER = "src/cluster.c"
+_CLUSTER_C = """\
+uint64_t clusterGetMaxEpoch(void);
+int clusterBumpConfigEpochWithoutConsensus(int reason,
+                                           int force);
+
+uint64_t clusterGetMaxEpoch(void) {
+    return max;
+}
+
+int clusterBumpConfigEpochWithoutConsensus(void) {
+    uint64_t maxEpoch = clusterGetMaxEpoch(); /* clusterCron() resolves the rest. */
+    if (myself != maxEpoch) bump();
+    return 0;
+}
+
+void clusterCron(void) {
+    tick();
+}
+"""
+
+
+def test_a_list_of_names_is_read_word_by_word_where_prose_tells_a_name_by_its_shape(monkeypatch):
+    """`call` and `sdsfree` are functions, and in a diagnosis they are words: only a list asked for names them."""
+    from scripts.agent_fix import prior_fixes
+
+    searched: list = []
+    monkeypatch.setattr(prior_fixes, "git_output", lambda _repo, *args, **_kw: searched.append(args) or "")
+
+    assert prior_fixes._functions_named("repo", "call, sdsfree") == [] and searched == []
+    assert prior_fixes._functions_named("repo", "call, sdsfree", listed=True) == []
+    assert len(searched) == 1 and "(call|sdsfree)" in searched[0][4]
+
+
+def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_in_its_history(tmp_path, caplog, monkeypatch):
+    """valkey 5806: 8.0's diagnosis named clusterBumpConfigEpochWithoutConsensus, and unstable's fix was in the
+    clusterGetMaxEpoch it calls, in a commit whose message names no test: no search by the test found it."""
+    upstream, clone, _ = _clone_like_the_engine(tmp_path)
+    # From before the release branch was cut: one commit, not one on each branch, whose hashes match only when
+    # both are made within the same second.
+    commit(upstream, _CLUSTER, _CLUSTER_C, "Add the cluster code")
+    git(upstream, "branch", "-f", "9.0")
+    fix = commit(
+        upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other;"),
+        "Fix CLUSTER BUMPEPOCH getting stuck when a dead node holds a high configEpoch (#4092)",
+    )
+    commit(upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other;").replace("tick();", "tock();"),
+           "Tick the cron less often (#4100)")
+    commit(upstream, _CLUSTER, _CLUSTER_C.replace("return max;", "return max_other; ").replace("tick();", "tock();"),
+           "Fix typos in comments (#4101)")
+    _refresh(clone, "origin/unstable")
+    diagnosis = "clusterBumpConfigEpochWithoutConsensus skips the bump when the node's own epoch is the greatest."
+
+    changes = function_changes(str(clone), ("0" * 40, "origin/9.0"), diagnosis)
+
+    # The function the diagnosis names is unchanged, though a prototype over two lines precedes it; the one it
+    # calls is not. Neither the cron, named only in a comment, nor a commit that only fixes typos is a lead.
+    assert [(change.sha, change.functions) for change in changes] == [(fix, ("clusterGetMaxEpoch",))]
+    assert "+    return max_other;" in changes[0].diff and "tock" not in changes[0].diff
+    rendered = render_function_changes(changes)
+    assert f"- `{fix}`" in rendered and "(#4092): changes `clusterGetMaxEpoch`" in rendered
+    # A release branch that has the fix under another hash lacks nothing, and neither does a diagnosis naming none.
+    git(upstream, "checkout", "-q", "9.0")
+    git(upstream, "cherry-pick", "-x", fix)
+    _refresh(clone, "origin/unstable")
+    assert function_changes(str(clone), ("origin/9.0",), diagnosis) == ()
+    assert function_changes(str(clone), ("origin/9.0",), "The epoch is not bumped.") == ()
+    # Nor one that names a helper of the tests: no C function is found, which is not a search that failed.
+    with caplog.at_level(logging.INFO):
+        assert function_changes(str(clone), ("origin/9.0",), "wait_for_cluster_state never sees ok.") == ()
+    assert "Could not look up" not in caplog.text
+    assert function_changes(str(tmp_path), ("origin/9.0",), diagnosis) == ()
+    # One that took the fix and reverted it has the faulty function again, and lacks the fix.
+    git(upstream, "checkout", "-q", "9.0")
+    git(upstream, "revert", "--no-edit", "HEAD")
+    _refresh(clone, "origin/unstable")
+    assert [change.sha for change in function_changes(str(clone), ("origin/9.0",), diagnosis)] == [fix]
+    # A search out of time stops with what it has, here nothing where there is a fix to find.
+    with monkeypatch.context() as patched:
+        patched.setattr("scripts.agent_fix.prior_fixes._LOOKUP_S", 0)
+        assert function_changes(str(clone), ("origin/9.0",), diagnosis) == ()

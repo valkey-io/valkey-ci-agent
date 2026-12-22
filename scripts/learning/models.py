@@ -62,6 +62,10 @@ class Item:
     feedback: tuple[Feedback, ...]
     others: int = 0
     unread: str = ""
+    # For a pull request the bot opened as a draft because its fix passed its
+    # tests and not its last round: what its description says stopped it,
+    # "Not proven" or "Not approved by the bot's reviewer"; else "".
+    unfinished: str = ""
 
 
 @dataclass(frozen=True)

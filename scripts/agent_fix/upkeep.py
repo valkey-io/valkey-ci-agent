@@ -35,7 +35,7 @@ from itertools import islice
 from typing import Any
 
 from scripts.agent_fix import issues, labelled
-from scripts.agent_fix.comment import render_change
+from scripts.agent_fix.comment import UNFINISHED_RE, render_change
 from scripts.agent_fix.github_runs import (
     FAILED_RUN_CONCLUSIONS,
     failed_jobs_for_run,
@@ -130,6 +130,10 @@ def plan_request(
     # Every green draft is marked ready first: the run goes to one pull request, and a flip needs no run.
     for name, pull in pulls:
         if not pull.draft or pull.mergeable is False:
+            continue
+        if UNFINISHED_RE.search(str(getattr(pull, "body", "") or "")):
+            # A draft because its fix did not get past its last round, not because its CI had yet to run.
+            reasons[name] = "it is a draft that says what its fix did not get past: a person marks it ready"
             continue
         try:
             if _ci_is_green(gh, repo, pull, left_alone=left_alone(), ignored=entry.ci_followup_ignored_jobs):

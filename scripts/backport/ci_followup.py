@@ -34,7 +34,7 @@ from dataclasses import dataclass, replace
 from itertools import islice
 from typing import Any
 
-from scripts.agent_fix.comment import render_ci_sweep_fix, render_result
+from scripts.agent_fix.comment import read_not_run, render_ci_sweep_fix, render_result
 from scripts.agent_fix.github_runs import (
     FailedJob,
     most_actionable_failure,
@@ -432,9 +432,11 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
             "pull request is into." if failure.scheduled else f"Automatic follow-up on this {what}'s CI."
         )
         body = f"{lead}\n\n" + render_result(result)
-        declined = (
-            result.kind is ResultKind.REFUSED
-            and result.candidate is not None and result.candidate.action is CandidateAction.REFUSE
+        # With a fix that passed its tests and not its last round, posted and not pushed: another head
+        # brings another like it, so it counts as the bot having declined.
+        declined = result.candidate is not None and (
+            (result.kind is ResultKind.REFUSED and result.candidate.action is CandidateAction.REFUSE)
+            or (result.kind is ResultKind.SUGGESTED and bool(result.candidate.draft_why) and not result.pr_number)
         )
         # A pull request that fixes it upstream, merged or open: the job waits for its backport.
         backport = bool(
@@ -510,7 +512,8 @@ def _suggest_backport(pull: Any, result: FixResult, body: str, markers: str) -> 
             description=f"suggest backporting #{result.pr_number} on #{pull.number}",
         )
         return
-    also = f"It also fixes `{result.task.failure.job_name}`."
+    job = result.task.failure.job_name
+    also = f"By the same reading, `{job}` does not fail there either." if read_not_run(result) else f"It also fixes `{job}`."
     retry_github_call(
         lambda: earlier.edit(body=f"{earlier.body}\n{also}\n{markers}"),
         retries=3,

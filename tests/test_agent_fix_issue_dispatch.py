@@ -143,6 +143,37 @@ def test_a_newer_occurrence_than_the_one_reported_gets_another_run():
     assert dispatched == [7]
 
 
+def test_a_test_that_keeps_failing_is_answered_twice_until_a_person_says_something():
+    """Each new occurrence made the issue eligible again, and the bot refused, or opened a pull request, each time."""
+    from scripts.agent_fix.models import CandidateAction, FixCandidate
+
+    issue = _detector_issue(7, body=_test_issue_body(run_id=400))
+
+    def answered(run_id, action, newer_run=0):
+        issues._terminal_comment(
+            issue, replace(issues.parse_issue(issue), run_id=run_id), repo_full_name="o/r", action=action,
+            summary="s", pr_number=9, candidate=FixCandidate(action=CandidateAction.REFUSE), newer_run=newer_run,
+        )
+        issue.comments[-1].user = SimpleNamespace(login=_BOT)
+
+    # A fix for a test that failed again while it was made records both runs, and is one answer. A refusal
+    # code gave before any session ran, for a run whose logs have expired say, is no attempt at all.
+    answered(100, "opened", newer_run=150)
+    _reported(issue, run_id=200)
+    assert _dispatch([issue], _workflow())[0] == [7]
+
+    answered(300, "refused")
+    dispatched, skipped = _dispatch([issue], _workflow())
+    assert dispatched == []
+    assert skipped[7] == "the bot answered this issue 2 times since a person last commented on it"
+
+    # Another bot's comment is no new evidence. A person's is what the next attempt can use.
+    issue.comments.append(SimpleNamespace(user=SimpleNamespace(login="github-actions[bot]"), body="Failed again."))
+    assert _dispatch([issue], _workflow())[0] == []
+    issue.comments.append(SimpleNamespace(user=SimpleNamespace(login="a-maintainer"), body="It is the port, not the wait."))
+    assert _dispatch([issue], _workflow())[0] == [7]
+
+
 def _done(issue):
     return issues.fix_reported(issue, issues.parse_issue(issue), repo_full_name="o/r", bot_login=_BOT)
 

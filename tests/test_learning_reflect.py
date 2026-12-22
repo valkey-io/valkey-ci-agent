@@ -142,6 +142,8 @@ def test_a_session_that_leaves_feedback_unplaced_is_asked_again_and_told_which()
     assert "[hidden text]" in first and "  > Not a behavior change, a bug." in first
     assert "- bug-fix-in-any-release: A fix is a bug fix (https://x/1, open)" in first and "stale-comments" not in first
     assert "docs/release-notes.md" in first
+    # A point code can check is for code, and a line of instructions only for what no check can make.
+    assert "anything code\n  can check in what the bot hands back" in first and "which no check in code can make" in first
 
 
 def test_an_answer_with_no_points_is_asked_again_and_the_share_set_aside_is_kept() -> None:

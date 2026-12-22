@@ -84,6 +84,24 @@ def unlinked(text: str) -> str:
     return _REFERENCE_RE.sub(f"#{_BREAK}", text)
 
 
+# ``#1`` to ``#99`` on its own: in a log, the first node or the ninety-ninth client far more often than an issue.
+_COUNT_RE = re.compile(r"(?<![\w/#&%])#(?=(\d{1,2})(?!\w))")
+
+
+def counts_unlinked(text: str, referred: frozenset[int] = frozenset()) -> str:
+    """``text`` with no ``#1`` that links issue 1 where it only counts something, as "node #1" does.
+
+    A test's log numbers its nodes, clients and replicas with a hash sign,
+    and an agent that explains the failure repeats them: published, each
+    links the issue of that number, and tells its readers of a change that
+    has nothing to do with them. A number of one or two digits is left as a
+    link only when it is in ``referred``, the numbers the task itself is
+    about. Larger ones are left as they are: the agent may mean that issue
+    (:func:`defused`).
+    """
+    return _COUNT_RE.sub(lambda match: "#" if int(match[1]) in referred else f"#{_BREAK}", text)
+
+
 def undefused(text: str) -> str:
     """``text`` as it was before :func:`defused`, for where it is shown as code that nothing acts on."""
     return text.replace(_BREAK, "")

@@ -27,7 +27,7 @@ A backport sweep's fix of the bot's own, for a test the default branch has
 too, is made for the default branch before it is published:
 ``plan-upstream`` (:func:`plan_upstream`) resolves the default branch's own
 job of the same name, and a second ``fix`` job, that one (or the bot's
-runner, when it cannot host a fix), makes the same fix there
+runner, when it cannot host a fix), writes the fix there
 (:func:`scripts.agent_fix.engine.prepare_upstream`). Its outcome is the one
 published.
 
@@ -41,6 +41,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -77,6 +78,7 @@ from scripts.ai.runtime import spent_usd
 from scripts.backport import ci_followup
 from scripts.common.git_auth import GitAuth
 from scripts.common.identity import APP_LOGIN
+from scripts.common.text_utils import counts_unlinked
 from scripts.common.workflow_artifacts import ArtifactClient
 
 logger = logging.getLogger(__name__)
@@ -170,7 +172,10 @@ def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dic
         artifact_client.download_job_log(failure.repo_full_name, failure.job_id) or ""
     )
     fix_plan = replace(planned, job_log=job_log)
-    if fix_plan.task.target.upstream_branch:
+    target = fix_plan.task.target
+    # A fix that becomes a pull request of its own, into the default branch for a sweep or into the
+    # branch that failed: one already open may be that fix. A labelled issue has its own lookup.
+    if fix_plan.task.request is None and (target.upstream_branch or target.kind is TargetKind.DRAFT_PR):
         # Read from the log, as the engine reads them: the fix job has no GitHub token.
         open_fixes = upstream.find_open_fixes(gh, fix_plan.task, failed_tests(fix_plan.task, job_log))
         fix_plan = replace(fix_plan, task=replace(fix_plan.task, open_fixes=open_fixes))
@@ -227,7 +232,9 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     branch's fix (``RELEASE_FILE``) and the branch's tip (``SHA_FILE``), and
     ``mode`` is ``job``, or ``local`` when the job cannot host a fix, which
     is then made on the bot's runner. Otherwise the outcome for publish, the
-    release branch's as it is, is in ``result_dir``.
+    release branch's as it is, is in ``result_dir``. A refusal that says the
+    fix is a product change (``FixCandidate.needs_upstream``) is planned the
+    same way: only the default branch takes such a change.
     """
     fix_plan = load(plan_dir / PLAN_FILE, FixPlan)
     source = outcome_dir / OUTCOME_FILE
@@ -243,16 +250,22 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
         return {"mode": ""}
     candidate, task = outcome.candidate, fix_plan.task
     branch = task.target.upstream_branch
-    tests = (candidate.failing_tests or failed_tests(task, fix_plan.job_log)) if candidate else ()
-    if not (
-        candidate and branch and tests and candidate.action is CandidateAction.PATCH
-        and not candidate.adapts and not candidate.not_run
-    ):
+    tests = (*failed_tests(task, fix_plan.job_log), *candidate.failing_tests) if candidate else ()
+    # The bot's own patch, or its refusal because the fix is a product change, which only the default branch takes.
+    own = candidate is not None and (
+        candidate.action is CandidateAction.PATCH and not candidate.adapts and not candidate.not_run
+        # Not one that an open pull request already fixes, nor one whose cause no review took.
+        or candidate.action is CandidateAction.REFUSE and bool(candidate.needs_upstream)
+        and not candidate.open_fix and not candidate.undiagnosed
+    )
+    if not (candidate and branch and tests and own):
         save(result_dir / OUTCOME_FILE, outcome)
         return {"mode": ""}
     repo = gh.get_repo(task.failure.repo_full_name)
     sha = repo.get_branch(branch).commit.sha
-    if not all(_has_file(repo, test.file, sha) for test in tests if test.file):
+    # A Google Test basename or a name without a file needs the checkout.
+    paths = dict.fromkeys(test.file for test in tests)
+    if all("/" in path and not _has_file(repo, path, sha) for path in paths):
         logger.info("%s does not have the failing test: the fix is %s's own", branch, task.failure.base_branch)
         save(result_dir / OUTCOME_FILE, outcome)
         return {"mode": ""}
@@ -318,6 +331,23 @@ def job_for(gh: Any, task: FixTask) -> JobSpec | None:
         return None
 
 
+def _referred(task: FixTask) -> frozenset[int]:
+    """The issues and pull requests a CI fix's ``task`` is about: its own, and each ``#N`` its reviewers wrote.
+
+    What a reviewer whose word the bot takes wrote with a hash sign is a
+    reference the answer may repeat. Nothing else of the pull request is
+    read, nor the job's log: their numbers may count things.
+    """
+    asked = "\n".join(
+        comment.body for thread in (task.revision.threads if task.revision is not None else ())
+        for comment in thread.comments if comment.authorized
+    )
+    return frozenset({
+        *(int(number) for number in re.findall(r"#(\d+)", asked)),
+        task.failure.pr_number, task.failure.issue_number, *(found.number for found in task.open_fixes),
+    })
+
+
 def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
     """Prepare the planned fix, in the failed job's checkout ``repo_dir`` or a clone.
 
@@ -346,6 +376,10 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
         if fix_plan.task.request is not None and fix_plan.task.request.promoted:
             # The issue's ``#12`` is a private report: what the agent wrote about it must not link issue 12.
             candidate = labelled.unlinked_candidate(candidate)
+        if fix_plan.task.request is None:
+            # "Node #1" in a job's log is the first node: published as the agent repeats it, it would link issue 1.
+            referred = _referred(fix_plan.task)
+            candidate = labelled.unlinked_candidate(candidate, lambda text: counts_unlinked(text, referred))
         outcome = FixOutcome(candidate=candidate, started=True)
     except UnexpectedCrash as exc:
         # Ended by a rule, not failed: publish answers the request, and says no more than this.
