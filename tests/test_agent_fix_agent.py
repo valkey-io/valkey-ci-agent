@@ -1031,8 +1031,7 @@ def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_
     )
     prompt = seen["prompt"]
     assert "say what the whole pull\nrequest does with your patch on it, not what the patch alone does" in prompt
-    assert '"title": "for a patch: what the whole pull request does with it' in prompt
-    assert '"opening": "for a patch: the description\'s opening paragraphs written again' in prompt
+    assert "When the opening paragraphs no longer say\nwhat the change does, write them again in `opening`" in prompt
     assert "leaves alone what\nsomeone else has edited" in prompt
 
 
@@ -1052,13 +1051,9 @@ def test_a_revision_that_changes_no_file_may_still_write_the_title_and_descripti
     assert candidate.opening == (
         "Three tests return while their server is exiting.\n\nEach now waits for the process to exit."
     )
-    prompt = seen["prompt"]
-    assert "When a comment asks for another title or\ndescription and no file has to change, a `refuse` writes them" in prompt
-    assert "code puts them on the pull request with nothing pushed" in prompt
-    assert "Say that\nthe title or the description is written again only when you give it here." in prompt
-    # Such a request is in scope, and a refusal is for a revision that changes no file.
-    assert "wants changed in\nthis pull request's fix, its title or its description" in prompt
-    assert "- `refuse`: make no edits, when no comment needs a file changed." in prompt
+    prompt = " ".join(seen["prompt"].split())
+    assert "`refuse`: no file changes. For `title` and `opening`, supply only requested replacements." in prompt
+    assert "Claim a title or description change only when you supply its replacement." in prompt
     # A word that only says there is none writes nothing.
     _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "title": "N/A", "opening": "None"})
     unsaid = agent_mod.write_revision(_revision_task(), str(tmp_path))
@@ -1107,10 +1102,9 @@ def test_a_summary_is_shown_with_what_its_reviews_inline_comments_were_answered_
             {"author": "valkeyrie-ops[bot]", "authorized": False, "body": "Agreed, deleting it is the smaller fix."},
         ],
     }]
-    prompt = seen["prompt"]
-    assert 'A review\'s summary with "inline_threads" was left with\nthose comments in the diff' in prompt
-    assert "the summary asks only for what its own words ask" in prompt
-    assert "say in your reply what their threads\nwere answered with" in prompt
+    prompt = " ".join(seen["prompt"].split())
+    assert "Answer inline requests in their own threads." in prompt
+    assert "If the summary only points to them, report their outcomes without another edit." in prompt
 
 
 def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:

@@ -277,7 +277,7 @@ class ThreadComment:
 
 @dataclass(frozen=True)
 class ReviewThread:
-    """An unresolved review thread on the bot's own pull request, as the agent is shown it."""
+    """A review request or an inline conversation included with a review summary."""
 
     node_id: str
     # The thread's first comment, which a reply answers; 0 for a request
@@ -289,7 +289,7 @@ class ReviewThread:
     # 0 when the line it was left on has since changed.
     line: int
     diff_hunk: str
-    # Oldest first; the last one is the maintainer's comment to address.
+    # Oldest first. In a thread awaiting a reply, the last comment is the request.
     comments: tuple[ThreadComment, ...]
     # When that comment was made (ISO 8601): attempts are counted from it.
     asked_at: str = ""
@@ -297,11 +297,8 @@ class ReviewThread:
     # head: the commits pushed since, oldest first, each as its short SHA and
     # subject. The head may already do what it asks.
     pushed_since: tuple[str, ...] = ()
-    # For a review's summary: the threads its review opened in the diff, each
-    # with its whole conversation. They are answered there, and the summary
-    # may only point to them.
+    # A summary includes the conversations its review participated in.
     inline: tuple["ReviewThread", ...] = ()
-    # For one of those: whether it is resolved, and asks for nothing more.
     resolved: bool = False
 
 
@@ -542,9 +539,7 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # For a revision, pushed or one that changed no file: what became of the
-    # pull request's title and description, as a sentence of its report; ""
-    # when neither had to change.
+    # Publisher's report on changes to the pull request title and description.
     described: str = ""
 
 

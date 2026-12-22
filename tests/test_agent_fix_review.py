@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from scripts.agent_fix import review as review_mod
+from scripts.agent_fix import state
 from scripts.agent_fix.issue_state import DECISION_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.models import (
     MAX_REVIEW_THREADS,
@@ -416,7 +417,6 @@ def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_reques
 
 
 @pytest.mark.parametrize(("other", "waiting"), [
-    # On both #6037 and #5806 the same reviewer pasted the summary on a line later, against the same commit.
     (_review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0)), []),
     (_review(81, "bob", "", at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
     (_review(70, "alice", "", at=(2026, 11, 18, 5, 0, 0)), ["review-77"]),
@@ -438,16 +438,11 @@ def test_summary_stays_when_a_later_review_has_no_comment_in_the_thread_snapshot
     assert [t.node_id for t in review_mod.unanswered_summaries(pr, _members("alice"), ())] == ["review-77"]
 
 
-def test_a_summary_is_shown_with_the_threads_its_review_opened_and_their_answers(monkeypatch) -> None:
-    """Valkey's pull request 5703: the summary was "One question inline.", and the question had its answer and its
-    fix four days before. Shown the summary alone, the bot wrote that the question had not reached it, and asked the
-    reviewer to post it again."""
+def test_summary_includes_threads_its_review_participated_in_and_their_answers(monkeypatch) -> None:
     threads = (
         _thread("T1", _comment(11, "alice", "Why not just delete the `exec kill`?", review_id=77),
                 _comment(12, _BOT, "Agreed, deleting it is the smaller fix.", kind="Bot", review_id=78)),
-        # Another review's thread is not this summary's.
         _thread("T2", _comment(21, "alice", "nit: one call.", at="2026-11-18T05:50:00Z", review_id=79)),
-        # A thread someone else opened, which this review replied in twice, and which was resolved since.
         _thread("T3", _comment(31, "bob", "Is the budget enough?"), _comment(32, "alice", "No.", review_id=77),
                 _comment(33, "alice", "Scale it.", review_id=77), _comment(34, _BOT, "Scaled by four.", kind="Bot"),
                 resolved=True),
@@ -468,10 +463,7 @@ def test_a_summary_is_shown_with_the_threads_its_review_opened_and_their_answers
         ThreadComment("alice", "Why not just delete the `exec kill`?", authorized=True),
         ThreadComment(_BOT, "Agreed, deleting it is the smaller fix.", authorized=False),
     )
-    # Once, however many comments the review left in it, and with what became of it.
     assert (replied.node_id, len(replied.comments), replied.resolved, left.resolved) == ("T3", 4, True, False)
-    # The plan is handed from one job to the next as it is.
-    from scripts.agent_fix import state
     assert state.decode(FixPlan, state.encode(plan)) == plan
 
 
@@ -565,10 +557,7 @@ def test_the_report_of_a_pushed_revision_says_what_became_of_the_title_and_descr
     stale."""
     plan = _planned(monkeypatch)
     candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES, verification="`make` passed.")
-    stale = (
-        "Did not rewrite the pull request's description, which may be out of date now: the bot rewrites only what "
-        "it can tell nobody else has edited."
-    )
+    stale = "Kept the pull request's description to preserve possible human edits."
     result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA,
                        described=stale)
 
@@ -579,7 +568,7 @@ def test_the_report_of_a_pushed_revision_says_what_became_of_the_title_and_descr
         "**What the bot checked**"
     )
     # Nothing is said when neither had to change.
-    assert "rewrite" not in _report(plan, replace(result, described=""))[2]
+    assert "pull request's description" not in _report(plan, replace(result, described=""))[2]
 
 
 def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
@@ -622,21 +611,16 @@ def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_in
 
 
 def test_a_revision_that_only_rewrote_the_description_says_so_and_claims_no_push(monkeypatch) -> None:
-    """Valkey's pull request 6067: "No change was made", then that the description "is written again"."""
     plan = _planned(monkeypatch)
     candidate = FixCandidate(action=CandidateAction.REFUSE, replies=_REPLIES[1:], agent_refused=True)
     result = FixResult(
         kind=ResultKind.REFUSED, summary="The tree needs no change", task=plan.task, candidate=candidate,
-        described="Rewrote the pull request's description for the change as it now is.",
+        described="Updated the pull request's description.",
     )
 
     _summary, _replies, status = _report(plan, result)
 
-    assert status == (
-        "Nothing was pushed for 3 review comments. "
-        "Rewrote the pull request's description for the change as it now is."
-    )
-
+    assert status == "Updated the pull request's description."
 
 
 def test_a_revision_that_was_not_pushed_does_not_say_what_it_changed(monkeypatch) -> None:

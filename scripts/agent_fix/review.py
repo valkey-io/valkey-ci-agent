@@ -157,24 +157,10 @@ def unanswered_threads(
 def unanswered_summaries(
     pr: Any, authorized: Callable[[str], bool], threads: Iterable[release_review.ReviewThread] = (),
 ) -> tuple[ReviewThread, ...]:
-    """The summaries of ``pr``'s reviews that wait for the bot's answer, each as a thread with no place in the diff.
+    """Return unanswered review summaries with their inline conversations and subsequent commits.
 
-    A reviewer says there what is about no one line, such as "fix every
-    test with the same race". It is a request until the bot's comment on the
-    pull request records an answer to it (``_ANSWERED``), whatever commit its
-    review was of: one submitted while a revision is being made is of the
-    old head once that revision is on the branch, and is still to be
-    answered. The agent is shown what was pushed since
-    (``ReviewThread.pushed_since``), and may answer that it is done. Only
-    its author's own later approval takes a summary back: a later summary of
-    theirs is one more request, not a replacement. One that is also the text
-    of an inline comment its author left with it or later on the same
-    commit is that thread's request (``_said_inline``).
-
-    A summary may only point to its review's inline comments ("One question
-    inline."). Each is shown with the threads its review commented in among
-    ``threads``, the pull request's review threads, and what was answered in
-    them (``ReviewThread.inline``).
+    A summary survives a push until the bot records its answer or the reviewer approves.
+    If the reviewer repeated it inline, the reply belongs in that thread.
     """
     head = str(pr.head.sha)
     reviews = retry_github_call(lambda: list(pr.get_reviews()), retries=2, description=f"list PR #{pr.number} reviews")
@@ -220,14 +206,13 @@ def unanswered_summaries(
             commits = retry_github_call(
                 lambda: list(pr.get_commits()), retries=2, description=f"list PR #{pr.number} commits",
             )
+        related = {thread.node_id: thread for thread, _ in inline.get(review.id, ())}
         summaries.append(ReviewThread(
             node_id=f"{SUMMARY_THREAD}{int(review.id)}", comment_id=0, path="", line=0, diff_hunk="",
             comments=(ThreadComment(_login(review), body[:_COMMENT_CHARS], authorized=True),),
             asked_at=utc(review.submitted_at).strftime("%Y-%m-%dT%H:%M:%SZ"),
             pushed_since=_pushed_since(commits, reviewed) if commits is not None and reviewed != head else (),
-            inline=tuple(_shown(thread, authorized) for thread in {
-                thread.node_id: thread for thread, _ in inline.get(review.id, [])
-            }.values())[:MAX_REVIEW_THREADS],
+            inline=tuple(_review_thread(thread, authorized) for thread in list(related.values())[:MAX_REVIEW_THREADS]),
         ))
     return tuple(summaries)
 
@@ -249,15 +234,18 @@ def _said_inline(
     return False
 
 
-def _shown(thread: release_review.ReviewThread, authorized: Callable[[str], bool]) -> ReviewThread:
-    """``thread`` as the agent is shown it beside the summary of a review that commented in it: where it is,
-    whether it is resolved, and its whole conversation."""
+def _review_thread(
+    thread: release_review.ReviewThread, authorized: Callable[[str], bool],
+    request: release_review.ReviewComment | None = None,
+) -> ReviewThread:
+    """Include the diff hunk and the longer comment allowance only for a request being answered."""
     return ReviewThread(
         node_id=thread.node_id, comment_id=thread.root_comment_id, path=thread.path, line=thread.line or 0,
-        diff_hunk="", resolved=thread.resolved,
+        diff_hunk=request.diff_hunk[:_DIFF_CHARS] if request else "", resolved=thread.resolved,
+        asked_at=request.created_at if request else "",
         comments=tuple(
             ThreadComment(
-                comment.author_login, comment.body[:_CONTEXT_CHARS],
+                comment.author_login, comment.body[:_COMMENT_CHARS if comment is request else _CONTEXT_CHARS],
                 authorized=comment.is_human and authorized(comment.author_login),
             )
             for comment in thread.comments
@@ -299,22 +287,7 @@ def select_unanswered(
         last = thread.comments[-1]
         if thread.resolved or not last.is_human or not last.body.strip() or not authorized(last.author_login):
             continue
-        selected.append(ReviewThread(
-            node_id=thread.node_id,
-            comment_id=thread.root_comment_id,
-            path=thread.path,
-            line=thread.line or 0,
-            diff_hunk=last.diff_hunk[:_DIFF_CHARS],
-            comments=tuple(
-                ThreadComment(
-                    comment.author_login,
-                    comment.body[:_COMMENT_CHARS] if comment is last else comment.body[:_CONTEXT_CHARS],
-                    authorized=comment.is_human and authorized(comment.author_login),
-                )
-                for comment in thread.comments
-            ),
-            asked_at=last.created_at,
-        ))
+        selected.append(_review_thread(thread, authorized, request=last))
     selected.sort(key=lambda thread: (thread.asked_at, thread.node_id))
     return tuple(selected[:limit])
 

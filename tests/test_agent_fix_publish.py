@@ -1423,9 +1423,8 @@ _BOT_ACTOR = {"__typename": "Bot", "login": APP_LOGIN}
 _OLD_TITLE = "Wait for replica ack without a deadline in SETSLOT exclusivity test"
 _NEW_TITLE = "Bound the replica ack wait to 30 seconds in SETSLOT exclusivity test"
 _NEW_OPENING = "`SETSLOT` waits two seconds for a replica's ack.\n\nThe test passes a 30 second timeout."
-_NOT = "Did not rewrite the pull request's "
-_LEFT = "which may be out of date now: the bot rewrites only what it can tell nobody else has edited."
-_NEITHER = f"{_NOT}title and description, {_LEFT}"
+_PROTECTED = "Kept the pull request's title and description to preserve possible human edits."
+_UNCONFIRMED = "Could not confirm the update to the pull request's title and description."
 
 
 def _writers(*, renamed=(), edited=(), more=False) -> dict:
@@ -1469,7 +1468,7 @@ def test_a_pushed_revision_retitles_the_pull_request_for_the_change_as_it_now_is
     result, pr, repo = _revised(monkeypatch)
 
     pr.edit.assert_called_once_with(title=_NEW_TITLE)
-    assert result.described == "Rewrote the pull request's title for the change as it now is."
+    assert result.described == "Updated the pull request's title."
     assert repo.requester.graphql_query.call_args.args[1] == {"owner": "valkey-io", "name": "valkey", "number": 7}
 
 
@@ -1499,7 +1498,7 @@ def test_a_description_from_before_it_had_an_opening_gets_one_above_its_details(
         "`SETSLOT` waits two seconds for a replica's ack.\n\nThe test passes a 30 second timeout.\n\n"
         f"## AI generated details\n\n{old}"
     ))
-    assert result.described == "Rewrote the pull request's title and description for the change as it now is."
+    assert result.described == "Updated the pull request's title and description."
 
 
 @pytest.mark.parametrize(("issue", "label"), [("", "run"), ("Fixes #5729\n\n", "See the run")], ids=["6067", "6018"])
@@ -1553,29 +1552,25 @@ def test_only_the_opening_of_a_description_is_written_again(monkeypatch, body, e
 @pytest.mark.parametrize(("writers", "edit", "said"), [
     # Valkey's pull request 6043: a maintainer replaced the description with their own.
     (_writers(edited=[_BOT_ACTOR, {"__typename": "User", "login": "madolson"}]), {"title"},
-     f"Rewrote the pull request's title for the change as it now is. {_NOT}description, {_LEFT}"),
+     "Updated the pull request's title. Kept the pull request's description to preserve possible human edits."),
     # A maintainer renamed it, and the bot edited its own description before.
     (_writers(renamed=[{"__typename": "User", "login": "madolson"}], edited=[_BOT_ACTOR, _BOT_ACTOR]), {"body"},
-     f"Rewrote the pull request's description for the change as it now is. {_NOT}title, {_LEFT}"),
+     "Updated the pull request's description. Kept the pull request's title to preserve possible human edits."),
     # A person who took the App's name, an account that is gone, and more edits than were read are not the bot.
-    (_writers(renamed=[{"__typename": "User", "login": APP_LOGIN}], edited=[None]), set(), _NEITHER),
-    (_writers(more=True), set(), _NEITHER),
+    (_writers(renamed=[{"__typename": "User", "login": APP_LOGIN}], edited=[None]), set(), _PROTECTED),
+    (_writers(more=True), set(), _PROTECTED),
     # Who edited it cannot be read, or the answer is not one: nothing is known, so nothing is overwritten.
-    (RuntimeError("GitHub answered 502"), set(), _NEITHER),
-    ({"data": {"repository": {"pullRequest": None}}}, set(), _NEITHER),
+    (RuntimeError("GitHub answered 502"), set(), _UNCONFIRMED),
+    ({"data": {"repository": {"pullRequest": None}}}, set(), _UNCONFIRMED),
 ], ids=["description edited", "renamed", "not the bot", "too many edits", "unreadable", "no answer"])
-def test_what_someone_else_edited_is_never_overwritten_and_the_report_says_it_may_be_out_of_date(
-    monkeypatch, writers, edit, said,
-) -> None:
+def test_revision_reports_which_fields_it_could_update(monkeypatch, writers, edit, said) -> None:
     result, pr, _repo = _revised(monkeypatch, opening=_NEW_OPENING, writers=writers)
 
     assert {part for call in pr.edit.call_args_list for part in call.kwargs} == edit
     assert result.described == said
 
 
-def test_a_description_that_could_not_be_written_is_said_to_be_out_of_date_and_the_push_stands(
-    monkeypatch, caplog,
-) -> None:
+def test_a_successful_push_reports_an_unconfirmed_metadata_edit(monkeypatch, caplog) -> None:
     def edit(**_kwargs):
         raise GithubException(422, {"message": "Validation Failed"})
 
@@ -1592,7 +1587,7 @@ def test_a_description_that_could_not_be_written_is_said_to_be_out_of_date_and_t
         result = publish_candidate(gh, task, replace(_candidate(), title=_NEW_TITLE), git_env={})
 
     assert (result.kind, result.commit_sha) == (ResultKind.PUSHED, _NEW)
-    assert result.described == f"{_NOT}title, {_LEFT}"
+    assert result.described == "Could not confirm the update to the pull request's title."
     assert "Could not bring the description of PR #7 up to date" in caplog.text
 
 
@@ -1603,8 +1598,7 @@ _NO_CHANGE = replace(
 
 
 def _unpushed(monkeypatch, candidate=_NO_CHANGE, *, body="The first version.", pr=None, taken_over="", writers=None):
-    """Publish a revision that changes no file, of a pull request titled ``_OLD_TITLE`` with ``body``: the result,
-    and the pull request."""
+    """Publish a metadata-only revision and return the result and mock PR."""
     task = _task(TargetKind.UPDATE_PR)
     task = replace(task, revision=Revision(title=_OLD_TITLE, body=body, base_sha=_HEAD, threads=()))
     pr = pr or _pr()
@@ -1618,22 +1612,18 @@ def _unpushed(monkeypatch, candidate=_NO_CHANGE, *, body="The first version.", p
 
 
 def test_a_revision_that_changes_no_file_still_puts_the_description_it_wrote_on_the_pull_request(monkeypatch) -> None:
-    """Valkey's pull request 6067: it carried the write-up of the 9.2 fix, its reviewer asked for one of its own,
-    and the branch already did everything else. The bot's comment said "The title and opening are written again",
-    and both stayed as they were, because only a push rewrote them. Pull request 6018 the same hour."""
     old = "**Verified:** without the fix, the test failed 3 of 40 loops.\n\n**The fix:** x"
     written = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING)
 
     result, pr = _unpushed(monkeypatch, written, body=old)
 
-    # Under the new opening the details are as they were: no commit was pushed that their verdict is not of.
     pr.edit.assert_called_once_with(title=_NEW_TITLE, body=f"{_NEW_OPENING}\n\n## AI generated details\n\n{old}")
-    assert result.described == "Rewrote the pull request's title and description for the change as it now is."
+    assert result.described == "Updated the pull request's title and description."
     assert result.kind is ResultKind.REFUSED and result.summary == result.described
     # With the title it has, only the description is written.
     result, pr = _unpushed(monkeypatch, replace(written, title=_OLD_TITLE))
     pr.edit.assert_called_once_with(body=f"{_NEW_OPENING}\n\n## AI generated details\n\nThe first version.")
-    assert result.described == "Rewrote the pull request's description for the change as it now is."
+    assert result.described == "Updated the pull request's description."
 
 
 @pytest.mark.parametrize("candidate", [
@@ -1678,13 +1668,20 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
 
     pr.edit.assert_called_once_with(title=_NEW_TITLE)
     assert result.summary == result.described == thread_reply(thread, result)
-    assert "Did not rewrite the pull request's description" in result.described
+    assert "Kept the pull request's description" in result.described
     assert "I updated the description" not in result.summary
 
 
+def test_an_already_current_description_needs_no_edit(monkeypatch) -> None:
+    candidate = replace(_NO_CHANGE, title=_OLD_TITLE, opening=_NEW_OPENING)
+    body = f"{_NEW_OPENING}\n\n## AI generated details\n\nOriginal evidence."
+    result, pr = _unpushed(monkeypatch, candidate, body=body)
+
+    pr.edit.assert_not_called()
+    assert result.described == "The pull request already has the requested text."
+
+
 def test_a_rewrite_that_could_not_be_made_fails_the_attempt_so_that_it_is_made_again(monkeypatch) -> None:
-    """The rewrite is all such a revision does. Reported as "no change", the review would be recorded as answered,
-    with the bot's reply saying the description is written again."""
     written = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING)
     task = replace(
         _task(TargetKind.UPDATE_PR), revision=Revision(title=_OLD_TITLE, body="", base_sha=_HEAD, threads=()),
@@ -1705,8 +1702,6 @@ def test_a_rewrite_that_could_not_be_made_fails_the_attempt_so_that_it_is_made_a
 
 
 def test_a_title_that_only_lost_its_links_is_the_title_the_pull_request_has(monkeypatch) -> None:
-    """The title goes through ``unlinked_candidate`` on its way here, which breaks a ``#12`` in it: the session
-    gave no title, and the pull request's own came back looking like another."""
     task = replace(_task(TargetKind.UPDATE_PR), revision=Revision(
         title="Fix crash in XADD (#5703)", body="", base_sha=_HEAD, threads=(),
     ))

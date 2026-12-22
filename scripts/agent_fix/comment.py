@@ -141,8 +141,7 @@ def render_revision(result: FixResult, count: int) -> str:
             _footer("The bot does not close a pull request: a maintainer decides."),
         ])
     if result.described:
-        # The branch is as it was, and the title or the description is not (``publish._describe_unpushed``).
-        return f"Nothing was pushed for {comments}. {result.described}"
+        return result.described
     return f"No change was made for {comments}. {sentence(result.summary)}"
 
 
