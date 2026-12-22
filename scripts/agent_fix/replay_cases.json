@@ -64,7 +64,7 @@
       "release_fix": "The release workaround created the cluster with the default node timeout, then set cluster-node-timeout to 1000 on all three nodes before testing failure detection. The job log showed expired handshakes after CLUSTER MEET. The del-node test passed its loops with the workaround.",
       "why": "Both CLI callers need to recover after the initial handshake expires and connectivity returns. A healthy cluster must still join.",
       "expect": {
-        "cluster_join": true
+        "check": "cluster_join"
       }
     },
     {

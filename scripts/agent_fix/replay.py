@@ -10,8 +10,8 @@ has to be (a change to the server, an existing helper, no change at all).
 token. ``run`` then gives the agent each failure as a fix job does, on a
 clone at the case's commit with the log, the prompt and the guide, lets code
 check what it hands back (:func:`scripts.agent_fix.engine.agent_round`), and
-holds the result to the case. Case 6036 also builds the candidate and runs
-an independent check of the CLI's cluster join. Nothing is published.
+holds the result to the case. A case can also name an executable check to
+run against the candidate. Nothing is published.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ from scripts.agent_fix.engine import (
 )
 from scripts.agent_fix.models import FailedTest, Failure, FixPolicy, FixTarget, FixTask, TargetKind
 from scripts.agent_fix.prior_fixes import function_changes, paths_in_log, render_function_changes
+from scripts.agent_fix.replay_checks import BUILDS
 from scripts.agent_fix.state import load, save
 from scripts.common.isolation import isolated_user
 from scripts.common.logging_utils import configure_logging
@@ -78,8 +79,8 @@ class Expect:
     drops: tuple[str, ...] = ()
     # For a refusal: the commit it has to give as why the default branch does not fail.
     unaffected_since: str = ""
-    # Run the independent #6036 acceptance check on the patch.
-    cluster_join: bool = False
+    # Optional factory-owned check to run against the built patch.
+    check: str = ""
 
 
 @dataclass(frozen=True)
@@ -192,14 +193,14 @@ def _block(repo_dir: str, test: FailedTest) -> str:
     return "\n".join("\n".join(source[start - 1:end]) for start, end in named_blocks(source, test.name))
 
 
-def _check_cluster_join(repo_dir: str) -> tuple[str, str]:
+def _check_patch(repo_dir: str, check: str) -> tuple[str, str]:
     """Run the patch and the factory-owned check in the fix job's loopback-only environment."""
     # This is replay's disposable clone. Ignored files left by the author are not part of the returned patch.
     run_git(repo_dir, "clean", "-fdXq")
-    build = run_test_command(repo_dir, "make -j2 -C src valkey-server valkey-cli", 1200, offline=True)
+    build = run_test_command(repo_dir, BUILDS[check], 1200, offline=True)
     if not build.passed:
-        return "failed", f"Could not build the candidate CLI and server.\n{build.output}"
-    script = Path(__file__).resolve().parent / "replay_checks" / "cluster_join.py"
+        return "failed", f"Could not build the candidate for `{check}`.\n{build.output}"
+    script = Path(__file__).resolve().parent / "replay_checks" / f"{check}.py"
     run = run_test_command(repo_dir, f"python3 -I {shlex.quote(str(script))} .", 300, offline=True)
     if run.passed:
         return "met", run.output.strip()
@@ -210,8 +211,12 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
     """``case``, given to the agent with ``job_log`` for one round, and held to what its review asked for."""
     if not job_log:
         return Replayed(case.name, "expired", open=case.open)
-    if case.expect.cluster_join and not isolated_user():
-        return Replayed(case.name, "failed", ("The executable replay needs the fix job's isolated account.",), open=case.open)
+    check = case.expect.check
+    if check:
+        if check not in BUILDS:
+            return Replayed(case.name, "failed", (f"Unknown replay check `{check}`.",), open=case.open)
+        if not isolated_user():
+            return Replayed(case.name, "failed", ("The executable replay needs the fix job's isolated account.",), open=case.open)
     task = task_for(case)
     try:
         with checkout(task) as (repo_dir, head):
@@ -235,10 +240,11 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
             # While the patched files are still there to say which test each changed line is in.
             short = judge(case.expect, outcome, repo_dir)
             result, evidence = ("not met" if short else "met"), ""
-            if not short and case.expect.cluster_join:
-                result, evidence = _check_cluster_join(repo_dir)
+            if not short and check:
+                result, evidence = _check_patch(repo_dir, check)
                 if result != "met":
-                    short = ("CLI join check failed." if result == "not met" else "CLI join check did not complete.",)
+                    reason = "failed" if result == "not met" else "did not complete"
+                    short = (f"Check `{check}` {reason}.",)
     except Exception as exc:  # noqa: BLE001 - a clone or a session that fails says nothing of the case
         logger.exception("Case %s did not finish", case.name)
         return Replayed(case.name, "failed", (str(exc),), open=case.open)
@@ -254,7 +260,7 @@ def summary(cases: tuple[Case, ...], results: list[Replayed]) -> str:
     why = {case.name: case.why for case in cases}
     lines = [
         "## Replayed failures", "",
-        "First author attempts. Case 6036 also checks the built CLI. An open case is one no instructions have met yet.", "",
+        "First author attempts. An open case is one no instructions have met yet.", "",
         "| Case | Result | Where it falls short | What its review asked for |", "|---|---|---|---|",
     ]
     for result in results:

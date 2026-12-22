@@ -131,8 +131,8 @@ def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None
 
 
 @pytest.mark.parametrize(("code", "grade"), [(0, "met"), (1, "not met"), (2, "failed"), (None, "failed")])
-def test_cluster_join_replay_grades_the_built_patch_and_records_its_output(_clone, monkeypatch, code, grade) -> None:
-    case, = replay_mod._chosen(["6036"])
+def test_a_named_check_grades_the_built_patch_and_records_its_output(_clone, monkeypatch, code, grade) -> None:
+    case = _case(name="another-incident", expect=Expect(check="cluster_join"))
     commands = []
     monkeypatch.setattr(replay_mod, "isolated_user", lambda: "agent-fix")
 
@@ -160,6 +160,13 @@ def test_executable_replay_requires_the_isolated_account_before_starting_the_aut
     monkeypatch.setattr(replay_mod, "isolated_user", lambda: "")
     result = replay_mod.replay(case, "the log", lambda *_a, **_k: pytest.fail("author started"))
     assert result.result == "failed" and "isolated account" in result.short[0]
+
+
+def test_an_unknown_check_fails_before_starting_the_author(monkeypatch) -> None:
+    case = _case(expect=Expect(check="unknown"))
+    monkeypatch.setattr(replay_mod, "checkout", lambda *_: pytest.fail("checkout started"))
+    result = replay_mod.replay(case, "the log", lambda *_a, **_k: pytest.fail("author started"))
+    assert result.result == "failed" and result.short == ("Unknown replay check `unknown`.",)
 
 
 def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path, _clone) -> None:
