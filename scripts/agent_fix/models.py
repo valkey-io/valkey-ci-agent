@@ -457,15 +457,21 @@ class FixCandidate:
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
 
-    def with_pr_edit_result(self, message: str) -> FixCandidate:
+    def with_pr_edit_result(self, message: str, *, complete: bool = False) -> FixCandidate:
         """Say in each reply that relies on a title or description edit what became of it, after the reply's own
-        answer: one reply may answer a question and ask for the edit, and replaced whole it lost the answer."""
+        answer: one reply may answer a question and ask for the edit, and replaced whole it lost the answer.
+
+        Code says it, and not the reply's author, which writes before any
+        edit is made. With ``complete`` every edit asked for was made, and
+        only a reply that says it relies on one is told so; otherwise one
+        that does not say is told too, and none counts as addressed.
+        """
+        relies = (True,) if complete else (True, None)
         return replace(self, replies=tuple(
-            reply if reply.depends_on_pr_edit is False
-            else replace(
-                reply, addressed=False,
+            replace(
+                reply, addressed=reply.addressed and complete,
                 reply=f"{reply.reply.rstrip()}{'' if reply.reply.rstrip().endswith(('.', '!', '?')) else '.'} {message}",
-            )
+            ) if reply.depends_on_pr_edit in relies else reply
             for reply in self.replies
         ))
 

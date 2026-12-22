@@ -314,8 +314,8 @@ def _publish_update(
     except PushFailed as exc:
         return _failed(task, candidate, str(exc))
     described, complete = _describe_again(gh, task, candidate)
-    if not complete:
-        candidate = candidate.with_pr_edit_result(described)
+    if described:
+        candidate = candidate.with_pr_edit_result(described, complete=complete)
     return FixResult(
         kind=ResultKind.PUSHED,
         summary=(
@@ -368,8 +368,7 @@ def _describe_unpushed(
     except Exception as exc:  # noqa: BLE001 - keep the review pending for retry
         return _failed(task, candidate, f"The pull request's title or description could not be rewritten: {exc}")
     summary = described or "The pull request already has the requested text."
-    if not complete:
-        candidate = candidate.with_pr_edit_result(summary)
+    candidate = candidate.with_pr_edit_result(summary, complete=complete)
     return FixResult(kind=ResultKind.REFUSED, task=task, summary=summary, described=summary, candidate=candidate)
 
 
@@ -447,8 +446,20 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
 def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
     """Replace the opening, preserving the evidence for the head it describes."""
     paragraphs = opening(replace(candidate, summary=candidate.opening))
-    if pushed:
-        body = VERDICT_RE.sub("", body, count=1)
+    if not pushed:
+        # No file changed: a reviewer asked for another description, and the new one stands in for the old one
+        # whole. Under a new opening, the old text kept the claim the reviewer wanted gone. What stays is what
+        # is true whatever the text says: the line that closes the issue, what the checks showed of this same
+        # head, and the footer.
+        closes = re.findall(r"^Fixes #\d+$", body, re.MULTILINE)
+        shown = VERDICT_RE.search(body)
+        rule = body.rfind("\n---\n")
+        return "\n".join([
+            *paragraphs, *(line for close in closes for line in (close, "")),
+            *([DETAILS, "", shown.group().strip(), ""] if shown else []),
+            *([body[rule + 1:]] if rule >= 0 else []),
+        ]).rstrip("\n")
+    body = VERDICT_RE.sub("", body, count=1)
     end = _OPENING_END_RE.search(body)
     if end is None:
         return "\n".join([*paragraphs, DETAILS, "", body])

@@ -432,9 +432,10 @@ them, the first what is wrong or missing and how it shows, the second what
 the change does, in the present tense with the code as the subject, and
 nothing of the review or of how the change was made or checked. Code puts
 both on the pull request once the patch is pushed, and leaves alone what
-someone else has edited. Claim a title or description change only when you
-supply its replacement. Set `depends_on_pr_edit` to true if the reply relies
-on that edit succeeding, or false if it stays accurate without the edit.
+someone else has edited. Do not say in a reply or in `summary` that the
+title or the description was changed: code says which of them it changed,
+after the reply. Set `depends_on_pr_edit` to true on a reply whose thread
+asks for that change, and to false on one that stays accurate without it.
 
 Publication:
 {target}

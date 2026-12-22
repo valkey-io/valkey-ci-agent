@@ -1053,7 +1053,8 @@ def test_a_revision_that_changes_no_file_may_still_write_the_title_and_descripti
     )
     prompt = " ".join(seen["prompt"].split())
     assert "`refuse`: no file changes. For `title` and `opening`, supply only requested replacements." in prompt
-    assert "Claim a title or description change only when you supply its replacement." in prompt
+    assert "Do not say in a reply or in `summary` that the title or the description was changed" in prompt
+    assert "code says which of them it changed, after the reply" in prompt
     # A word that only says there is none writes nothing.
     _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "title": "N/A", "opening": "None"})
     unsaid = agent_mod.write_revision(_revision_task(), str(tmp_path))

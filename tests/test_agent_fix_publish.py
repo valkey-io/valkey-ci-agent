@@ -1590,17 +1590,35 @@ def _unpushed(monkeypatch, candidate=_NO_CHANGE, *, body="The first version.", p
 
 
 def test_a_revision_that_changes_no_file_still_puts_the_description_it_wrote_on_the_pull_request(monkeypatch) -> None:
-    old = "**Verified:** without the fix, the test failed 3 of 40 loops.\n\n**The fix:** x"
-    written = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING)
+    """A reviewer asked for the description to be replaced, because it said of this branch what was true of
+    another. Under a new opening the whole old text stayed, that claim with it. The new one stands in for it: the
+    line that closes the issue, what the checks showed of this same head and the footer are what is kept."""
+    footer = f"---\n\n<sub>Prepared by the CI agent, which never merges.</sub>\n\n{SIGN_BEFORE_MERGE}"
+    old = (
+        "A shutdown test failed. No change on `unstable` fixes it.\n\nFixes #9\n\n## AI generated details\n\n"
+        "**Verified:** without the fix, the test failed 3 of 40 loops.\n\n**Root cause:** The helper is missing.\n\n"
+        f"**The fix:** Use a workaround.\n\n{footer}"
+    )
+    written = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING, replies=(
+        ThreadReply("T1", False, "It waits 30 seconds", depends_on_pr_edit=True),
+        ThreadReply("T2", False, "Yes: it never waits.", depends_on_pr_edit=False),
+    ))
 
     result, pr = _unpushed(monkeypatch, written, body=old)
 
-    pr.edit.assert_called_once_with(title=_NEW_TITLE, body=f"{_NEW_OPENING}\n\n## AI generated details\n\n{old}")
+    pr.edit.assert_called_once_with(title=_NEW_TITLE, body=(
+        f"{_NEW_OPENING}\n\nFixes #9\n\n## AI generated details\n\n"
+        f"**Verified:** without the fix, the test failed 3 of 40 loops.\n\n{footer}"
+    ))
     assert result.described == "Updated the pull request's title and description."
     assert result.kind is ResultKind.REFUSED and result.summary == result.described
-    # With the title it has, only the description is written.
+    # Which of them changed is said by code after the reply that asked for it, and in no other.
+    assert [reply.reply for reply in result.candidate.replies] == [
+        "It waits 30 seconds. Updated the pull request's title and description.", "Yes: it never waits.",
+    ]
+    # With the title it has, only the description is written; one with nothing to keep is the new text alone.
     result, pr = _unpushed(monkeypatch, replace(written, title=_OLD_TITLE))
-    pr.edit.assert_called_once_with(body=f"{_NEW_OPENING}\n\n## AI generated details\n\nThe first version.")
+    pr.edit.assert_called_once_with(body=_NEW_OPENING)
     assert result.described == "Updated the pull request's description."
 
 
@@ -1645,7 +1663,7 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
         for node, number in (("T1", 7), ("T2", 8), ("T3", 9))
     )
     replies = (
-        ThreadReply("T1", True, "It waits 30 seconds, and I updated the description.", depends_on_pr_edit=True),
+        ThreadReply("T1", True, "It waits 30 seconds.", depends_on_pr_edit=True),
         ThreadReply("T2", False, "Yes: it never waits", depends_on_pr_edit=False),
         ThreadReply("T3", True, "I updated the description."),
     )
@@ -1659,15 +1677,16 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     pr.edit.assert_called_once_with(title=_NEW_TITLE)
     assert "Kept the pull request's description" in result.described
     assert "I updated the description" not in result.summary
-    # A reply that answers a question and relies on the edit keeps its answer, and says what became of the edit.
-    assert thread_reply(asked, result) == f"It waits 30 seconds, and I updated the description. {result.described}"
+    # A reply that answers a question and relies on the edit keeps its answer, and code says which fields changed.
+    assert thread_reply(asked, result) == f"It waits 30 seconds. {result.described}"
     assert thread_reply(other, result) == "Yes: it never waits."
     assert thread_reply(legacy, result) == f"I updated the description. {result.described}"
 
 
 def test_an_already_current_description_needs_no_edit(monkeypatch) -> None:
     candidate = replace(_NO_CHANGE, title=_OLD_TITLE, opening=_NEW_OPENING)
-    body = f"{_NEW_OPENING}\n\n## AI generated details\n\nOriginal evidence."
+    # As the rewrite leaves it: a second run over the same request finds nothing to change.
+    body = f"{_NEW_OPENING}\n\nFixes #9\n\n---\n\n<sub>Prepared by the CI agent, which never merges.</sub>"
     result, pr = _unpushed(monkeypatch, candidate, body=body)
 
     pr.edit.assert_not_called()
