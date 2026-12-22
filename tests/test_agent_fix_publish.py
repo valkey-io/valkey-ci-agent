@@ -1661,15 +1661,22 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     from scripts.agent_fix.models import ReviewThread
     from scripts.agent_fix.review import thread_reply
 
-    thread = ReviewThread(node_id="T1", comment_id=7, path="", line=0, diff_hunk="", comments=())
-    proposed = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING,
-                       replies=(ThreadReply("T1", True, "I updated the description."),))
+    asked, other = (
+        ReviewThread(node_id=node, comment_id=number, path="", line=0, diff_hunk="", comments=())
+        for node, number in (("T1", 7), ("T2", 8))
+    )
+    proposed = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING, replies=(
+        ThreadReply("T1", True, "I updated the description."), ThreadReply("T2", False, "Yes: it never waits"),
+    ))
     result, pr = _unpushed(monkeypatch, proposed, writers=_writers(edited=[{"__typename": "User", "login": "maintainer"}]))
 
     pr.edit.assert_called_once_with(title=_NEW_TITLE)
-    assert result.summary == result.described == thread_reply(thread, result)
+    assert result.summary == result.described
     assert "Kept the pull request's description" in result.described
     assert "I updated the description" not in result.summary
+    # Each thread keeps its own answer, a question's among them, and is told what became of the edits.
+    assert thread_reply(asked, result) == f"I updated the description. {result.described}"
+    assert thread_reply(other, result) == f"Yes: it never waits. {result.described}"
 
 
 def test_an_already_current_description_needs_no_edit(monkeypatch) -> None:

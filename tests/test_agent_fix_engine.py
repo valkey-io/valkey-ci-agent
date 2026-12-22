@@ -3913,15 +3913,21 @@ def _describing_agent(*rounds, edits=False):
 
     answers = iter(rounds)
 
-    def agent(task, repo_dir, job_log, **_kwargs):
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        agent.feedback.append(feedback)
         action = next(answers)
         if edits:
             (Path(repo_dir) / _REVISED_TEST).write_text("# left behind\n", encoding="utf-8")
+        if "with `title` and `opening` empty" in feedback:
+            # Told that it may write neither: it answers the thread and leaves the text alone.
+            return FixCandidate(action=action, summary="No file has to change.",
+                                replies=(ThreadReply("T1", False, "The branch already does it."),))
         return FixCandidate(
             action=action, **_AGAIN, summary="No file has to change.",
             replies=(ThreadReply("T1", False, "The description is written again."),),
         )
 
+    agent.feedback = []
     return agent
 
 
@@ -3938,22 +3944,21 @@ def test_a_revision_that_changes_no_file_keeps_the_title_and_opening_it_wrote(tm
 
 
 @pytest.mark.parametrize(("rounds", "edits"), [
-    ((CandidateAction.PATCH, CandidateAction.REFUSE), False),
-    ((CandidateAction.REFUSE,), True),
+    ((CandidateAction.PATCH, CandidateAction.REFUSE, CandidateAction.REFUSE), False),
+    ((CandidateAction.REFUSE, CandidateAction.REFUSE), True),
 ], ids=["previous patch", "unpublished edits"])
 def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypatch, rounds, edits):
+    """The refusal goes back to its author, which answers again without them. Its replies are not thrown away:
+    a thread left with "No change was made for this comment" counts as answered, and is never taken up again."""
     task = _reviewed_pr(tmp_path, monkeypatch)
+    agent = _describing_agent(*rounds, edits=edits)
 
-    candidate = engine_mod.prepare_revision(
-        task, agent_func=_describing_agent(*rounds, edits=edits),
-        test_func=lambda *_args: pytest.fail("nothing runs"),
-    )
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
-    assert (candidate.title, candidate.opening) == (task.revision.title, "")
-    assert candidate.patch == ""
-    assert not candidate.replies
-    assert "unpublished patch" in candidate.summary
+    assert (candidate.title, candidate.opening, candidate.patch) == ("", "", "")
+    assert [reply.reply for reply in candidate.replies] == ["The branch already does it."]
+    assert agent.feedback[-1].startswith("A `refuse` may write the title or the description again only when")
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):

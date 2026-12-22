@@ -33,6 +33,7 @@ from scripts.agent_fix.comment import (
     folded,
     opening,
     prose,
+    sentence,
     verdict,
 )
 from scripts.agent_fix.issue_state import (
@@ -366,11 +367,12 @@ def _describe_unpushed(
     except Exception as exc:  # noqa: BLE001 - keep the review pending for retry
         return _failed(task, candidate, f"The pull request's title or description could not be rewritten: {exc}")
     summary = described or "The pull request already has the requested text."
-    return FixResult(
-        kind=ResultKind.REFUSED, task=task, summary=summary, described=summary,
-        # The author's replies assume its requested edits succeeded.
-        candidate=candidate if complete else None,
-    )
+    if not complete:
+        # The author's replies assume its edits were made: each keeps its answer, and says what became of them.
+        candidate = replace(candidate, replies=tuple(
+            replace(reply, reply=f"{sentence(reply.reply)} {described}") for reply in candidate.replies
+        ))
+    return FixResult(kind=ResultKind.REFUSED, task=task, summary=summary, described=summary, candidate=candidate)
 
 
 def _retitled(candidate: FixCandidate, revision: Revision) -> bool:

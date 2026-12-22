@@ -421,9 +421,10 @@ def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_reques
     (_review(81, "bob", "", at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
     (_review(70, "alice", "", at=(2026, 11, 18, 5, 0, 0)), ["review-77"]),
     (_review(70, "alice", ""), ["review-77"]),
-    (_review(81, "alice", "", commit=_BASE, at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
+    # Pull request 6018: the summary on one head, and the same words on a line of the next.
+    (_review(81, "alice", "", commit=_BASE, at=(2026, 11, 18, 5, 41, 0)), []),
     (_review(81, "alice", "", state="PENDING", at=None), ["review-77"]),
-], ids=["same head later", "another author", "summary after line", "same second", "different head", "pending"])
+], ids=["same head later", "another author", "summary after line", "same second", "another head later", "pending"])
 def test_a_summary_its_author_says_again_on_a_line_is_one_request(other, waiting) -> None:
     text = "Can this pass a long but bounded timeout?"
     pr = _pr(reviews=(_review(77, "alice", text + "\n"), other))

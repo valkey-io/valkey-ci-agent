@@ -221,12 +221,16 @@ def _said_inline(
     review: Any, body: str, reviews: list[Any],
     inline: dict[int, list[tuple[release_review.ReviewThread, release_review.ReviewComment]]],
 ) -> bool:
-    """The same request on a line in this review, or repeated later by its author on this commit."""
+    """The same request on a line in this review, or repeated by its author in a later one.
+
+    On whatever commit: pull request 6018 had the summary on one head and
+    the same words on a line of the next. A summary the bot has answered is
+    not asked about here, so a repeat is of one it has not.
+    """
     author, at = _login(review), utc(review.submitted_at)
     for other in reviews:
         if other.id != review.id and not (
-            review.commit_id and other.commit_id == review.commit_id and _login(other) == author
-            and other.submitted_at is not None and utc(other.submitted_at) > at
+            _login(other) == author and other.submitted_at is not None and utc(other.submitted_at) > at
         ):
             continue
         if any(comment.author_login == author and comment.body.strip() == body for _, comment in inline.get(other.id, [])):
@@ -505,8 +509,6 @@ def thread_reply(thread: ReviewThread, result: FixResult) -> str:
             return f"The revision in {result.commit_sha} does not say how it answers this comment."
         answer = sentence(reply.reply)
         return f"{answer} Addressed in {result.commit_sha}." if reply.addressed else answer
-    if result.described and candidate is None:
-        return result.described
     # Nothing was pushed: only an agent that chose to change nothing speaks for the result.
     if reply is not None and candidate is not None and candidate.agent_refused:
         return sentence(reply.reply)
