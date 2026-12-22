@@ -3937,30 +3937,23 @@ def test_a_revision_that_changes_no_file_keeps_the_title_and_opening_it_wrote(tm
     assert (candidate.title, candidate.opening) == (_AGAIN["title"], _AGAIN["opening"])
 
 
-def test_a_refusal_after_a_patch_of_the_same_run_describes_nothing(tmp_path, monkeypatch):
-    """What it wrote may be the title and opening of the patch code turned down, which the branch does not have."""
+@pytest.mark.parametrize(("rounds", "edits"), [
+    ((CandidateAction.PATCH, CandidateAction.REFUSE), False),
+    ((CandidateAction.REFUSE,), True),
+], ids=["previous patch", "unpublished edits"])
+def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypatch, rounds, edits):
     task = _reviewed_pr(tmp_path, monkeypatch)
 
     candidate = engine_mod.prepare_revision(
-        task, agent_func=_describing_agent(CandidateAction.PATCH, CandidateAction.REFUSE),
+        task, agent_func=_describing_agent(*rounds, edits=edits),
         test_func=lambda *_args: pytest.fail("nothing runs"),
     )
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
     assert (candidate.title, candidate.opening) == (task.revision.title, "")
-
-
-def test_a_refusal_that_left_edits_in_the_tree_describes_nothing(tmp_path, monkeypatch):
-    """It was to make no edits: what it wrote may describe the ones it made, which are not pushed."""
-    task = _reviewed_pr(tmp_path, monkeypatch)
-
-    candidate = engine_mod.prepare_revision(
-        task, agent_func=_describing_agent(CandidateAction.REFUSE, edits=True),
-        test_func=lambda *_args: pytest.fail("nothing runs"),
-    )
-
-    assert candidate.action is CandidateAction.REFUSE and candidate.patch == ""
-    assert (candidate.title, candidate.opening) == (task.revision.title, "")
+    assert candidate.patch == ""
+    assert not candidate.replies
+    assert "unpublished patch" in candidate.summary
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):

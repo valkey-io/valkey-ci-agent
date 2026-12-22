@@ -34,10 +34,10 @@ _REQUEST = {"repo": "valkey-io/valkey", "pr": 5440}
 _BRANCH = "agent/fix/upstream/8cc858e40f9bce3d"
 
 
-def _comment(comment_id, login, body, *, at="2026-11-18T05:35:52Z", kind="User") -> ReviewComment:
+def _comment(comment_id, login, body, *, at="2026-11-18T05:35:52Z", kind="User", review_id=None) -> ReviewComment:
     return ReviewComment(
         database_id=comment_id, body=body, created_at=at, diff_hunk="@@ -5 +5 @@", author_login=login,
-        author_type=kind,
+        author_type=kind, review_id=review_id,
     )
 
 
@@ -52,15 +52,10 @@ def _members(*logins):
     return lambda login: login in logins
 
 
-def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026, 11, 18, 5, 35, 52), inline=()):
-    """A submitted review: its summary, and the inline comments made with it, each as its text or as (id, text)."""
+def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026, 11, 18, 5, 35, 52)):
     return SimpleNamespace(
         id=review_id, user=SimpleNamespace(login=login), body=body, state=state, commit_id=commit,
-        submitted_at=datetime(*at, tzinfo=timezone.utc),
-        inline=[
-            SimpleNamespace(id=left[0], body=left[1], pull_request_review_id=review_id)
-            for left in ((0, text) if isinstance(text, str) else text for text in inline)
-        ],
+        submitted_at=datetime(*at, tzinfo=timezone.utc) if at else None,
     )
 
 
@@ -79,7 +74,6 @@ def _pr(
         get_issue_comments=lambda: [
             SimpleNamespace(user=SimpleNamespace(login=login), body=body) for login, body in comments
         ],
-        get_review_comments=lambda: [comment for review in reviews for comment in review.inline],
         get_commits=lambda: [
             SimpleNamespace(sha=sha, commit=SimpleNamespace(message=message)) for sha, message in commits
         ],
@@ -266,10 +260,10 @@ _EVERY_TEST = "Please reuse the helpers the suite already has, and fix every tes
 def test_a_review_summary_on_the_head_is_a_request_about_the_whole_pull_request(monkeypatch) -> None:
     """Valkey's pull request 6067: the summary asked for the most, the inline comments were all the bot read, and the
     maintainer had to say it again on a line."""
-    threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.")),
+    threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.", review_id=77)),
                _thread("T2", _comment(2, "alice", "The first test has the same window.", at="2026-11-18T05:36:10Z")))
     pr = _pr(reviews=(
-        _review(77, "alice", _EVERY_TEST, inline=("`wait_for_process_exit` already does this.",)),
+        _review(77, "alice", _EVERY_TEST),
         # The bot's own replies are reviews too, with nothing in their summary.
         _review(78, _BOT, ""),
     ))
@@ -413,34 +407,35 @@ def test_only_the_bots_own_comment_records_a_summary_as_answered(monkeypatch) ->
 def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_request(monkeypatch) -> None:
     """A reviewer who pastes the same text in both places asked once: the thread carries it, and gets the reply."""
     text = "Can this pass a long but bounded timeout?"
-    threads = (_thread("T1", _comment(1, "alice", text)),)
+    threads = (_thread("T1", _comment(1, "alice", text, review_id=77)),)
 
-    plan, issue = _plan(monkeypatch, _pr(reviews=(_review(77, "alice", f"{text}\n", inline=(text,)),)), threads)
+    plan, issue = _plan(monkeypatch, _pr(reviews=(_review(77, "alice", f"{text}\n"),)), threads)
 
     assert [thread.node_id for thread in plan.task.revision.threads] == ["T1"]
     issue.create_comment.assert_called_once_with("Addressing 1 review comment.")
 
 
-@pytest.mark.parametrize(("later", "waiting"), [
-    # Valkey's pull requests 6037 and 5806: the summary, then the same words on a line five minutes later. The
-    # bot had answered the thread, and four days on answered the summary as well.
-    (_review(81, "alice", "", inline=("Can this pass a long but bounded timeout?",), at=(2026, 11, 18, 5, 41, 0)), []),
-    # Someone else's inline comment with the same words is their request, not this summary's.
-    (_review(81, "bob", "", inline=("Can this pass a long but bounded timeout?",), at=(2026, 11, 18, 5, 41, 0)),
-     ["review-77"]),
-    # The same words in a summary after the inline comment are the request made again.
-    (_review(70, "alice", "", inline=("Can this pass a long but bounded timeout?",), at=(2026, 11, 18, 5, 0, 0)),
-     ["review-77"]),
-    # A review that was never submitted has said nothing yet.
-    (SimpleNamespace(id=81, user=SimpleNamespace(login="alice"), body="", state="PENDING", commit_id=_SHA,
-                     submitted_at=None, inline=_review(81, "alice", "", inline=(
-                         "Can this pass a long but bounded timeout?",)).inline),
-     ["review-77"]),
-], ids=["said again on a line", "another reviewer", "summary after the line", "pending review"])
-def test_a_summary_its_author_says_again_on_a_line_is_one_request(monkeypatch, later, waiting) -> None:
-    pr = _pr(reviews=(_review(77, "alice", "Can this pass a long but bounded timeout?\n"), later))
+@pytest.mark.parametrize(("other", "waiting"), [
+    # On both #6037 and #5806 the same reviewer pasted the summary on a line later, against the same commit.
+    (_review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0)), []),
+    (_review(81, "bob", "", at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
+    (_review(70, "alice", "", at=(2026, 11, 18, 5, 0, 0)), ["review-77"]),
+    (_review(70, "alice", ""), ["review-77"]),
+    (_review(81, "alice", "", commit=_BASE, at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
+    (_review(81, "alice", "", state="PENDING", at=None), ["review-77"]),
+], ids=["same head later", "another author", "summary after line", "same second", "different head", "pending"])
+def test_a_summary_its_author_says_again_on_a_line_is_one_request(other, waiting) -> None:
+    text = "Can this pass a long but bounded timeout?"
+    pr = _pr(reviews=(_review(77, "alice", text + "\n"), other))
+    threads = (_thread("T1", _comment(1, other.user.login, text, review_id=other.id)),)
 
-    assert [thread.node_id for thread in review_mod.unanswered_summaries(pr, _members("alice", "bob"))] == waiting
+    assert [t.node_id for t in review_mod.unanswered_summaries(pr, _members("alice", "bob"), threads)] == waiting
+
+
+def test_summary_stays_when_a_later_review_has_no_comment_in_the_thread_snapshot() -> None:
+    text = "Remove this."
+    pr = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0))))
+    assert [t.node_id for t in review_mod.unanswered_summaries(pr, _members("alice"), ())] == ["review-77"]
 
 
 def test_a_summary_is_shown_with_the_threads_its_review_opened_and_their_answers(monkeypatch) -> None:
@@ -448,19 +443,19 @@ def test_a_summary_is_shown_with_the_threads_its_review_opened_and_their_answers
     fix four days before. Shown the summary alone, the bot wrote that the question had not reached it, and asked the
     reviewer to post it again."""
     threads = (
-        _thread("T1", _comment(11, "alice", "Why not just delete the `exec kill`?"),
-                _comment(12, _BOT, "Agreed, deleting it is the smaller fix.", kind="Bot")),
+        _thread("T1", _comment(11, "alice", "Why not just delete the `exec kill`?", review_id=77),
+                _comment(12, _BOT, "Agreed, deleting it is the smaller fix.", kind="Bot", review_id=78)),
         # Another review's thread is not this summary's.
-        _thread("T2", _comment(21, "alice", "nit: one call.", at="2026-11-18T05:50:00Z")),
+        _thread("T2", _comment(21, "alice", "nit: one call.", at="2026-11-18T05:50:00Z", review_id=79)),
         # A thread someone else opened, which this review replied in twice, and which was resolved since.
-        _thread("T3", _comment(31, "bob", "Is the budget enough?"), _comment(32, "alice", "No."),
-                _comment(33, "alice", "Scale it."), _comment(34, _BOT, "Scaled by four.", kind="Bot"), resolved=True),
+        _thread("T3", _comment(31, "bob", "Is the budget enough?"), _comment(32, "alice", "No.", review_id=77),
+                _comment(33, "alice", "Scale it.", review_id=77), _comment(34, _BOT, "Scaled by four.", kind="Bot"),
+                resolved=True),
     )
     pr = _pr(reviews=(
-        _review(77, "alice", "One question inline.", inline=(
-            (11, "Why not just delete the `exec kill`?"), (32, "No."), (33, "Scale it."))),
-        _review(78, _BOT, "", inline=((12, "Agreed, deleting it is the smaller fix."),)),
-        _review(79, "alice", "", inline=((21, "nit: one call."),), at=(2026, 11, 18, 5, 50, 0)),
+        _review(77, "alice", "One question inline."),
+        _review(78, _BOT, ""),
+        _review(79, "alice", "", at=(2026, 11, 18, 5, 50, 0)),
     ))
 
     plan, _issue = _plan(monkeypatch, pr, threads)
@@ -638,7 +633,7 @@ def test_a_revision_that_only_rewrote_the_description_says_so_and_claims_no_push
     _summary, _replies, status = _report(plan, result)
 
     assert status == (
-        "Nothing was pushed for 3 review comments. The tree needs no change.\n\n"
+        "Nothing was pushed for 3 review comments. "
         "Rewrote the pull request's description for the change as it now is."
     )
 

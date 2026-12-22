@@ -168,8 +168,8 @@ def unanswered_summaries(
     (``ReviewThread.pushed_since``), and may answer that it is done. Only
     its author's own later approval takes a summary back: a later summary of
     theirs is one more request, not a replacement. One that is also the text
-    of an inline comment its author left with it or after it is that
-    thread's request, not a second one (``_said_inline``).
+    of an inline comment its author left with it or later on the same
+    commit is that thread's request (``_said_inline``).
 
     A summary may only point to its review's inline comments ("One question
     inline."). Each is shown with the threads its review commented in among
@@ -204,13 +204,11 @@ def unanswered_summaries(
     asking = [review for review in asking if int(review.id) not in answered]
     if not asking:
         return ()
-    inline: dict[int, list[Any]] = {}
-    for comment in retry_github_call(
-        lambda: list(pr.get_review_comments()), retries=2, description=f"read PR #{pr.number} review comments",
-    ):
-        inline.setdefault(int(getattr(comment, "pull_request_review_id", 0) or 0), []).append(comment)
-    # By each of its comments: a review's inline comment may be a reply in a thread someone else opened.
-    held = {comment.database_id: thread for thread in threads for comment in thread.comments}
+    inline: dict[int, list[tuple[release_review.ReviewThread, release_review.ReviewComment]]] = {}
+    for thread in threads:
+        for comment in thread.comments:
+            if comment.review_id is not None:
+                inline.setdefault(comment.review_id, []).append((thread, comment))
     summaries: list[ReviewThread] = []
     commits: list[Any] | None = None
     for review in asking:
@@ -228,29 +226,27 @@ def unanswered_summaries(
             asked_at=utc(review.submitted_at).strftime("%Y-%m-%dT%H:%M:%SZ"),
             pushed_since=_pushed_since(commits, reviewed) if commits is not None and reviewed != head else (),
             inline=tuple(_shown(thread, authorized) for thread in {
-                held[int(comment.id)].node_id: held[int(comment.id)]
-                for comment in inline.get(int(review.id), []) if int(comment.id) in held
+                thread.node_id: thread for thread, _ in inline.get(review.id, [])
             }.values())[:MAX_REVIEW_THREADS],
         ))
     return tuple(summaries)
 
 
-def _said_inline(review: Any, body: str, reviews: list[Any], inline: dict[int, list[Any]]) -> bool:
-    """Whether ``review``'s summary, ``body``, is also the text of an inline comment its author left with it or in a
-    later review.
-
-    A reviewer who pastes the same words in both places, or says them again
-    on a line, asked once: the thread carries the request and gets the
-    reply. The same words in a summary after the inline comment are the
-    request made again, and wait.
-    """
+def _said_inline(
+    review: Any, body: str, reviews: list[Any],
+    inline: dict[int, list[tuple[release_review.ReviewThread, release_review.ReviewComment]]],
+) -> bool:
+    """The same request on a line in this review, or repeated later by its author on this commit."""
     author, at = _login(review), utc(review.submitted_at)
-    return any(
-        str(getattr(comment, "body", "") or "").strip() == body
-        for other in reviews
-        if _login(other) == author and other.submitted_at is not None and utc(other.submitted_at) >= at
-        for comment in inline.get(int(other.id), [])
-    )
+    for other in reviews:
+        if other.id != review.id and not (
+            review.commit_id and other.commit_id == review.commit_id and _login(other) == author
+            and other.submitted_at is not None and utc(other.submitted_at) > at
+        ):
+            continue
+        if any(comment.author_login == author and comment.body.strip() == body for _, comment in inline.get(other.id, [])):
+            return True
+    return False
 
 
 def _shown(thread: release_review.ReviewThread, authorized: Callable[[str], bool]) -> ReviewThread:
@@ -536,6 +532,8 @@ def thread_reply(thread: ReviewThread, result: FixResult) -> str:
             return f"The revision in {result.commit_sha} does not say how it answers this comment."
         answer = sentence(reply.reply)
         return f"{answer} Addressed in {result.commit_sha}." if reply.addressed else answer
+    if result.described and candidate is None:
+        return result.described
     # Nothing was pushed: only an agent that chose to change nothing speaks for the result.
     if reply is not None and candidate is not None and candidate.agent_refused:
         return sentence(reply.reply)

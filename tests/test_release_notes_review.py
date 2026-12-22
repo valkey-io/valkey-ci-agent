@@ -246,6 +246,7 @@ def test_review_thread_graphql_contract_and_resolution() -> None:
                                     "nodes": [
                                         {
                                             "databaseId": 10,
+                                            "pullRequestReview": {"databaseId": 6405278115},
                                             "body": "Please revise this.",
                                             "createdAt": "2026-08-21T00:00:00Z",
                                             "diffHunk": "@@ -10 +10 @@",
@@ -273,7 +274,9 @@ def test_review_thread_graphql_contract_and_resolution() -> None:
     resolve_review_thread(gql, threads[0].node_id)
 
     assert threads[0].latest_human_comment().database_id == 10
+    assert threads[0].comments[0].review_id == 6405278115
     assert "reviewThreads(first: 100)" in gql.execute.call_args_list[0].args[0]
+    assert "pullRequestReview { databaseId }" in gql.execute.call_args_list[0].args[0]
     assert "resolveReviewThread" in gql.execute.call_args_list[1].args[0]
 
 

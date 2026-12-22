@@ -142,7 +142,7 @@ def render_revision(result: FixResult, count: int) -> str:
         ])
     if result.described:
         # The branch is as it was, and the title or the description is not (``publish._describe_unpushed``).
-        return f"Nothing was pushed for {comments}. {sentence(result.summary)}\n\n{result.described}"
+        return f"Nothing was pushed for {comments}. {result.described}"
     return f"No change was made for {comments}. {sentence(result.summary)}"
 
 

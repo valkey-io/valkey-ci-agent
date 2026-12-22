@@ -167,9 +167,11 @@ def publish_candidate(
                 ).strip(),
             )
         try:
-            described = _describe_unpushed(gh, task, candidate, pre_push_check)
+            revision_result = _describe_unpushed(gh, task, candidate, pre_push_check)
         except Exception as exc:  # noqa: BLE001 - the rewrite is all this result does: it is tried again
             return _failed(task, candidate, f"The pull request's title or description could not be rewritten: {exc}")
+        if revision_result is not None:
+            return revision_result
         # What the fix needs where it can be made is part of why there is none here.
         needs = f"It needs a change to the product source: {candidate.needs_upstream}" if candidate.needs_upstream else ""
         return FixResult(
@@ -177,7 +179,6 @@ def publish_candidate(
             summary=" ".join(filter(None, (candidate.summary or candidate.reasoning or "No safe fix was found.", needs))),
             task=task,
             candidate=candidate,
-            described=described,
         )
 
     target = task.target
@@ -315,6 +316,7 @@ def _publish_update(
         return _refused(task, candidate, str(exc))
     except PushFailed as exc:
         return _failed(task, candidate, str(exc))
+    described, _ = _describe_again(gh, task, candidate)
     return FixResult(
         kind=ResultKind.PUSHED,
         summary=(
@@ -326,7 +328,7 @@ def _publish_update(
         task=task,
         candidate=candidate,
         commit_sha=commit_sha,
-        described=_describe_again(gh, task, candidate),
+        described=described,
     )
 
 
@@ -352,30 +354,24 @@ _PARTS = {"title": "title", "body": "description"}
 
 def _describe_unpushed(
     gh: Any, task: FixTask, candidate: FixCandidate, pre_push_check: Callable[[], str] | None,
-) -> str:
-    """Put on the pull request the title and opening that a revision which changes no file wrote again, and say
-    in a sentence for the report what became of them; "" when it wrote neither.
-
-    Valkey's pull request 6067 carried another branch's write-up. Its
-    reviewer asked for a description of its own, the branch needed no
-    change, and the bot's comment said the description "is written again"
-    while it stayed as it was: only a push rewrote one. Only the agent's own
-    choice to change nothing rewrites it: a patch code turned down describes
-    a change the pull request does not have, and one given up keeps its
-    text. The pull request is checked again as before a push, so a
-    description is not written for a head that has moved on. A check or an
-    edit that fails raises: the rewrite is all such a revision does, and a
-    result that recorded the request as answered would never be tried again.
-    """
+) -> FixResult | None:
+    """Publish a metadata-only revision against the head the reviewer saw."""
     revision = task.revision
     if revision is None or not candidate.agent_refused or candidate.withdrawn:
-        return ""
+        return None
     if not candidate.opening and not _retitled(candidate, revision):
-        return ""
+        return None
     reason = _validate_pr_target(gh, task, require_bot=True) or (pre_push_check() if pre_push_check else "")
     if reason:
-        return f"Did not rewrite the pull request's title or description: {reason.rstrip('.')}."
-    return _describe_again(gh, task, candidate, pushed=False)
+        # Leave the review pending so it can be evaluated against the current head.
+        return _failed(task, candidate, reason)
+    described, complete = _describe_again(gh, task, candidate, pushed=False)
+    summary = described or "The pull request already has the requested text."
+    return FixResult(
+        kind=ResultKind.REFUSED, task=task, summary=summary, described=summary,
+        # The author's replies assume its requested edits succeeded.
+        candidate=candidate if complete else None,
+    )
 
 
 def _retitled(candidate: FixCandidate, revision: Revision) -> bool:
@@ -384,7 +380,7 @@ def _retitled(candidate: FixCandidate, revision: Revision) -> bool:
     return candidate.title.replace("\u200b", "") != revision.title.replace("\u200b", "")
 
 
-def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: bool = True) -> str:
+def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: bool = True) -> tuple[str, bool]:
     """Bring the pull request's title and its description's opening up to date with the revision just pushed to
     it, and say in a sentence for the report what became of them; "" when neither had to change, as for a push
     that is no revision. With ``pushed`` false the revision changed no file, and wrote them again all the same
@@ -405,7 +401,7 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: 
     # Until the pull request is read, what the session wrote again is taken to be out of date there.
     wanted = {part: "" for part, again in (("title", retitled), ("body", bool(candidate.opening))) if again}
     if revision is None or not wanted:
-        return ""
+        return "", True
     written: dict[str, str] = {}
     try:
         repo = gh.get_repo(task.failure.repo_full_name)
@@ -416,9 +412,14 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: 
         else:
             wanted.pop("title", None)
         if candidate.opening:
-            wanted["body"] = _opened_again(str(pull.body or ""), candidate, pushed=pushed)
+            body = str(pull.body or "")
+            updated = _opened_again(body, candidate, pushed=pushed)
+            if updated != body:
+                wanted["body"] = updated
+            else:
+                wanted.pop("body", None)
         if not wanted:
-            return ""
+            return "", True
         own = dict(zip(_PARTS, _own_words(repo, number)))
         mine = {part: text for part, text in wanted.items() if own[part]}
         if mine:
@@ -437,7 +438,7 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: 
             f"Did not rewrite the pull request's {_listed(left)}, which may be out of date now: the bot rewrites "
             "only what it can tell nobody else has edited."
         )
-    return " ".join(said)
+    return " ".join(said), not left
 
 
 def _listed(parts: Iterable[str]) -> str:
@@ -468,15 +469,26 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
     return own(pull["timelineItems"], "actor"), pull["lastEditedAt"] is None or own(pull["userContentEdits"], "editor")
 
 
-def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
-    """``body``, a description the bot wrote, with ``candidate.opening`` in place of the paragraphs it opens with.
+_LEGACY_FOOTER = "\n\n---\n\n<sub>Prepared by the CI agent, which never merges."
+_RUN_LINK_RE = re.compile(r"\[(?:run|See the run)\]\((https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+)\)")
 
-    One from before descriptions had an opening is all details, and goes under their heading.
-    """
+
+def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
+    """Replace the opening, preserving the evidence for the head it describes."""
     paragraphs = opening(replace(candidate, summary=candidate.opening))
     if pushed:
-        # What the checks showed was said of the change as it was first opened, not of the revision.
         body = VERDICT_RE.sub("", body, count=1)
+    narrative, footer, credits = body.partition(_LEGACY_FOOTER)
+    if footer and DETAILS not in narrative and "\n\n**Root cause:**" in narrative and "\n\n**The fix:**" in narrative:
+        run = _RUN_LINK_RE.search(narrative.partition("\n\n**Root cause:**")[0])
+        if run:
+            # Older PRs carry the original diagnosis in the opening, review and notes.
+            # Reusing any of those can restore the very claim the maintainer corrected.
+            kept = re.findall(r"^Fixes #\d+$", narrative, re.MULTILINE)
+            kept.append(DETAILS)
+            kept.extend(match.group().strip() for match in VERDICT_RE.finditer(narrative))
+            kept.append(f"[See the run]({run[1]}).")
+            return "\n".join([*paragraphs, "\n\n".join(kept)]) + footer + credits
     end = _OPENING_END_RE.search(body)
     if end is None:
         return "\n".join([*paragraphs, DETAILS, "", body])

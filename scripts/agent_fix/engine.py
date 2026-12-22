@@ -2781,12 +2781,11 @@ def _excerpt(output: str) -> str:
 
 
 def _as_described(revision: Revision, candidate: FixCandidate) -> FixCandidate:
-    """``candidate``, a revision's refusal, with the pull request's title and no new opening.
-
-    A refusal may write both again (``publish._describe_unpushed``). Not
-    one that follows a patch of the same run, or leaves edits in the tree:
-    what it wrote may describe a change the pull request does not have.
-    """
+    """Discard proposed metadata and claims about it when the session saw an unpublished patch."""
+    if candidate.opening or (candidate.title and candidate.title != revision.title):
+        candidate = replace(candidate, replies=(), summary=(
+            "The proposed title or description may refer to an unpublished patch. The pull request text was kept."
+        ))
     return replace(candidate, title=revision.title, opening="")
 
 
