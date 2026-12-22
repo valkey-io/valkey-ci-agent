@@ -523,9 +523,9 @@ def _check_table(commands: list[tuple[str, str]]) -> list[str]:
             "",
         ]
     if same:
-        lines += ["| Loops | Result |", "|---|---|", *(f"| {loops} | {_cell(result)} |" for _, loops, result in cells)]
+        lines += ["| Loops requested | Result |", "|---|---|", *(f"| {loops} | {_cell(result)} |" for _, loops, result in cells)]
     else:
-        lines += ["| Command | Loops | Result |", "|---|---|---|", *(
+        lines += ["| Command | Loops requested | Result |", "|---|---|---|", *(
             f"| {_cell(f'`{own}`') if own else 'the shared part'} | {loops} | {_cell(result)} |"
             for own, loops, result in cells
         )]

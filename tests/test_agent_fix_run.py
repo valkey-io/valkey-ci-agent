@@ -325,6 +325,30 @@ def test_a_fix_for_a_test_unstable_lacks_is_published_as_it_is(workflows, tmp_pa
     assert load(tmp_path / "result" / run.OUTCOME_FILE, FixOutcome) == FixOutcome(candidate=_RELEASE_FIX, started=True)
 
 
+@pytest.mark.parametrize("present", [_SHARD_TEST.file, "tests/unit/other.tcl"])
+def test_upstream_planning_checks_the_logged_file_before_the_authors_alternative(workflows, tmp_path, present):
+    other = FailedTest("Another test", "tests/unit/other.tcl")
+    plan = replace(_sweep_plan(), job_log=f"[err]: {_SHARD_TEST.name} in {_SHARD_TEST.file}")
+    gh = _unstable_repo(files=(present,))
+
+    result = _plan_upstream(tmp_path, gh, replace(_RELEASE_FIX, failing_tests=(other,)), plan)
+
+    assert result["mode"] == "job"
+    paths = [call.args[0] for call in gh.get_repo.return_value.get_contents.call_args_list]
+    assert paths == ([_SHARD_TEST.file] if present == _SHARD_TEST.file else [_SHARD_TEST.file, other.file])
+
+
+@pytest.mark.parametrize("location", ["src/unit/test_crc64.cpp:29: Failure\n", ""])
+def test_upstream_plans_a_gtest_whose_repo_path_the_log_does_not_establish(workflows, tmp_path, location):
+    log = f"[ RUN      ] Crc64Test.TestCrc64\n{location}[  FAILED  ] Crc64Test.TestCrc64 (0 ms)"
+    gh = _unstable_repo(files=())
+
+    outputs = _plan_upstream(tmp_path, gh, plan=replace(_sweep_plan(), job_log=log))
+
+    assert outputs["mode"] == "job"
+    gh.get_repo.return_value.get_contents.assert_not_called()
+
+
 @pytest.mark.parametrize("candidate", [
     None, replace(_RELEASE_FIX, adapts="c" * 40), replace(_RELEASE_FIX, not_run=True),
     replace(_RELEASE_FIX, action=CandidateAction.PORT), FixCandidate(action=CandidateAction.REFUSE),

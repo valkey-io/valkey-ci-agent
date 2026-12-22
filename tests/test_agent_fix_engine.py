@@ -575,12 +575,12 @@ def _value_agent(*values, failure_type=None):
     return agent
 
 
-def _prepare(tmp_path, monkeypatch, agent, *, kind=TargetKind.UPDATE_PR, review=None, test=None):
+def _prepare(tmp_path, monkeypatch, agent, *, kind=TargetKind.UPDATE_PR, review=None, test=None, log=_LOG):
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     _with_plan(monkeypatch)
     return engine_mod.prepare_fix(
-        _task(head_sha, kind=kind), _LOG, agent_func=agent,
+        _task(head_sha, kind=kind), log, agent_func=agent,
         review_func=review or (lambda *a, **k: (True, "fixes the stale value")),
         test_func=test or engine_mod.run_test_command,
     )
@@ -591,7 +591,7 @@ def test_a_fix_whose_test_passes_with_it_is_accepted(tmp_path, monkeypatch):
     candidate = _prepare(tmp_path, monkeypatch, agent)
     assert candidate.action is CandidateAction.PATCH
     assert agent.feedback == [""]
-    assert "passed 40 loop(s)" in candidate.verification
+    assert "passed, but its output does not count completed loops" in candidate.verification
     assert "Review: fixes the stale value" in candidate.verification
 
 
@@ -1007,7 +1007,9 @@ def test_a_fix_is_run_without_it_too_and_both_counts_are_reported(tmp_path, monk
 def test_a_test_that_does_not_fail_without_the_fix_either_is_said_so_and_the_fix_stands(tmp_path, monkeypatch):
     """A flaky test rarely fails on demand: that is a result, and the fix is still reviewed and published."""
     runs = []
-    candidate = _prepare(tmp_path, monkeypatch, _value_agent("right"), test=_fails_without_the_fix(runs, failed=0))
+    candidate = _prepare(
+        tmp_path, monkeypatch, _value_agent("right"), test=_fails_without_the_fix(runs, failed=0), log=_LOG_WITH_FAILURE,
+    )
 
     assert candidate.action is CandidateAction.PATCH
     assert runs[-1] == ("before", 40)
@@ -1023,7 +1025,7 @@ def test_the_run_without_the_fix_is_made_once_for_all_rounds(tmp_path, monkeypat
     runs = []
     candidate = _prepare(
         tmp_path, monkeypatch, _value_agent("right", "right"), review=lambda *a, **k: next(verdicts),
-        test=_fails_without_the_fix(runs, failed=0),
+        test=_fails_without_the_fix(runs, failed=0), log=_LOG_WITH_FAILURE,
     )
 
     assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
@@ -1309,6 +1311,25 @@ def test_a_command_that_ran_the_tests_only_without_the_product_change_has_to_pas
     assert (Path(repo) / "value.txt").read_text() == "right\n"
 
 
+def test_a_runner_flag_cannot_be_evidence_of_a_product_fix(tmp_path, monkeypatch):
+    repo, candidate = _fixed_checkout(tmp_path)
+    candidate = replace(candidate, changed_paths=("value.txt",))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: _LOOPED)
+    checks = []
+
+    def run(_repo, command, _timeout):
+        if command == "make" or "--fastfail" in command:
+            return TestRun(True, "", "[ok]: t (1 ms)")
+        return TestRun(False, "", "[err]: t in tests/unit/a.tcl")
+
+    feedback = _REAL_VERIFY_PRODUCT_CHANGE(
+        _task("a" * 40), candidate, repo, _LOOPED, run, time.monotonic() + 600, checks, None,
+    )
+
+    assert "make && only --loops 1" in feedback
+    assert not checks
+
+
 def test_a_later_command_is_run_with_the_product_change_only_before_its_failures_count(tmp_path, monkeypatch):
     """Without the change every command crashed before a result: nothing is credited, so nothing more is run with it."""
     repo, candidate = _fixed_checkout(tmp_path)
@@ -1567,7 +1588,7 @@ def test_the_review_reads_what_the_checks_found(tmp_path, monkeypatch):
 
     _prepare(tmp_path, monkeypatch, _value_agent("right"), review=review)
 
-    assert "passed 40 loop(s)" in reviewed[0]
+    assert "passed, but its output does not count completed loops" in reviewed[0]
 
 
 # --- where a change already merged upstream comes first ------------------------
@@ -2018,6 +2039,29 @@ def test_a_failure_no_test_was_named_for_runs_the_test_the_agent_named(tmp_path,
     assert "this fix was reviewed, not run" not in candidate.verification
 
 
+@pytest.mark.parametrize("logged_present", [False, True])
+def test_a_logged_test_without_a_runner_cannot_be_cleared_by_another_suite(tmp_path, monkeypatch, logged_present):
+    source, _ = _valgrind_repo(tmp_path)
+    test = FailedTest("Restart sentinel", "tests/sentinel/tests/restart.tcl")
+    if logged_present:
+        path = source / test.file
+        path.parent.mkdir(parents=True)
+        path.write_text(f'test "{test.name}" {{}}\n', encoding="utf-8")
+        git(source, "add", test.file)
+        git(source, "commit", "-qm", "add sentinel test")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    commands = []
+    named = FailedTest("Save with bgsave", "tests/unit/save.tcl")
+    candidate = engine_mod.prepare_fix(
+        _task(git(source, "rev-parse", "HEAD")), f"[err]: {test.name} in {test.file}", _naming_agent(named),
+        test_func=lambda _repo, cmd, _timeout: commands.append(cmd) or TestRun(True, "", f"[ok]: {named.name} (1 ms)"),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and candidate.not_run == logged_present
+    assert bool(commands) == (not logged_present)
+
+
 @pytest.mark.parametrize("named", [
     ("Not a test in the file", "tests/unit/save.tcl"),
     ("Save with bgsave", "tests/unit/missing.tcl"),
@@ -2430,6 +2474,42 @@ def test_a_change_outside_every_named_test_is_a_change_to_the_whole_file(tmp_pat
     assert engine_mod._beside(repo, shared + unit) == ((), ("tests/support/util.tcl", "src/unit/test_a.cpp"))
 
 
+@pytest.mark.parametrize(("patched", "baseline", "breaks_b"), [
+    (("B", "B"), ("ok", "ok"), True),
+    (("B", "C"), ("ok", "ok"), False),
+    (("B", "B"), ("ok", "err"), False),
+    (("B", "B"), ("unreached", "unreached"), False),
+])
+def test_a_helper_change_that_trades_one_failing_test_for_another(tmp_path, monkeypatch, patched, baseline, breaks_b):
+    source = _TWO + '\ntest "C" {\n    good\n}\n'
+    repo, candidate = _beside_checkout(tmp_path, source, source.replace("slow", "fast"))
+    Path(repo, "tests/test_helper.tcl").write_text("{--fastfail} {--durable}")
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    patched_runs, baseline_runs = iter(patched), iter(baseline)
+
+    def run(repo_dir, command, _timeout):
+        if "./runtest" not in command:
+            return TestRun(True, "")
+        assert "--single unit/t" in command and "--only" not in command
+        if "fast" in Path(repo_dir, _T).read_text():
+            report = f"[ok]: A (1 ms)\n[err]: {next(patched_runs)} in {_T}"
+        else:
+            report = f"[err]: A in {_T}"
+            status = next(baseline_runs)
+            if "--fastfail" not in command and status != "unreached":
+                report += "\n[ok]: B (1 ms)" if status == "ok" else f"\n[err]: B in {_T}"
+        return TestRun(False, report, report)
+
+    feedback = engine_mod._verify_changed_tests(
+        _task("a" * 40), candidate, repo, VerifyPlan("make", "A", tests=(FailedTest("A", _T),)),
+        run, time.monotonic() + 7200, [], None,
+    )
+    if breaks_b:
+        assert feedback.startswith(f"`B` in `{_T}` failed twice with your patch and passed without it.")
+    else:
+        assert feedback == ""
+
+
 def _beside_run(tmp_path, monkeypatch, with_patch, without_patch, *, deadline=7200.0):
     """What the check of the tests beside a fix says of B, whose runs give ``with_patch`` and ``without_patch`` in turn."""
     repo, candidate = _beside_checkout(tmp_path, _TWO, _TWO.replace("bad", "fixed").replace("good", "changed"))
@@ -2638,6 +2718,27 @@ def test_the_loops_a_run_shows_are_the_loops_reported(tmp_path):
         )
 
 
+@pytest.mark.parametrize("also_named", [False, True])
+def test_a_whole_file_run_cannot_confirm_a_repeat_count(tmp_path, also_named):
+    repo, candidate = _fixed_checkout(tmp_path)
+    Path(repo, "runtest").touch()
+    tests = (FailedTest("", "tests/unit/a.tcl"),)
+    if also_named:
+        tests += (FailedTest("t", "tests/unit/b.tcl"),)
+    plan = _REAL_PLAN_FOR(repo, tests, scheduled=False)
+    checks, unfixed = [], {}
+
+    def run(_repo, _command, _timeout):
+        return TestRun(True, "", "[ok]: t (1 ms)\n" * (40 if also_named else 1))
+
+    assert engine_mod._verify(candidate, repo, plan, run, time.monotonic() + 7200, checks, unfixed=unfixed) == ""
+    assert any("passed, but its output does not count completed loops" in check for check in checks)
+    assert checks[-1] == "Without the fix, the command passed once too, so this run does not show that the fix works."
+    assert len(unfixed) == 1 and "--loops 1" in next(iter(unfixed))
+    with pytest.raises(RuntimeError, match="cannot confirm 10 loops"):
+        engine_mod._verify(candidate, repo, plan, run, time.monotonic() + 7200, [], min_loops=10)
+
+
 def test_the_loops_a_test_finished_are_counted_whatever_else_its_command_ran():
     """One result of the test among 1,999 of the tests beside it was reported as 40 loops passed: a report that
     was cut was taken to show every loop, and it was cut by lines, whichever test they were of."""
@@ -2667,10 +2768,11 @@ def test_a_logged_test_whose_name_its_file_builds_is_in_the_checkout(tmp_path):
     )
 
     def here(*names):
-        plan = VerifyPlan(build="make", test="only", tests=tuple(FailedTest(name, "tests/sync.tcl") for name in names))
-        return [test.name for test in engine_mod._logged_here(str(tmp_path), plan)]
+        tests = tuple(FailedTest(name, "tests/sync.tcl") for name in names)
+        return [test.name for test in engine_mod._logged_here(str(tmp_path), tests)]
 
     assert here("Sync with lz4 after master restarts", "Sync with zstd") == ["Sync with lz4 after master restarts"]
+    assert here("") == [""]  # A timeout can name only the file.
     # A title that is all variable can build any name, and braces substitute nothing: neither says the test is here.
     assert here("Anything at all", "Sync with lz4") == []
 
@@ -2697,6 +2799,8 @@ def test_a_test_that_failed_alone_is_not_passed_by_one_run_of_its_whole_file(tmp
         "Run without the rest of its file, the test failed with the fix, so the whole file was run 3 times, and the "
         "test passed each. Check that it cannot run without the rest."
     )
+    with pytest.raises(RuntimeError, match="Only 1 loop"):
+        engine_mod._verify_with_plan(_chain(), str(tmp_path), runner([passed] * 3), time.monotonic() + 600, [], min_loops=10)
     # Another test of the file failing in one of those runs is not this one failing.
     beside = TestRun(False, "", "[ok]: t (1 ms)\n[err]: u in tests/unit/a.tcl")
     assert engine_mod._verify_with_plan(_chain(), str(tmp_path), runner([passed, beside, passed]), time.monotonic() + 600, []) == ""
@@ -2736,7 +2840,7 @@ def test_a_slow_test_gets_the_loops_that_fit(tmp_path):
 
     assert engine_mod._verify_with_plan(plan, str(tmp_path), run, time.monotonic() + 7200, checks) == ""
     assert seen[-1] == "make && only --loops 34"
-    assert "passed 34 loop(s)" in checks[0] and checks[1] == "One loop takes 79s, so 34 loop(s) ran, not 40."
+    assert "passed 34 loop(s)" in checks[0] and checks[1] == "One loop takes 79s, so the command requested 34 of 40 loop(s)."
 
     # With no time for a second run, the one that passed is the check.
     seen.clear(), checks.clear()
@@ -2761,7 +2865,7 @@ _LOOPED = VerifyPlan(
 
 
 def test_the_run_without_the_fix_goes_to_the_end_of_its_loops(tmp_path):
-    """Stopping at the first failure, as the fix's own loops do, would count one failure whatever the rate."""
+    """Use the same runner options on both trees so the failure rates can be compared."""
     repo, candidate = _fixed_checkout(tmp_path)
     seen, checks = [], []
 
@@ -2774,7 +2878,7 @@ def test_the_run_without_the_fix_goes_to_the_end_of_its_loops(tmp_path):
 
     assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, checks, unfixed={}) == ""
 
-    assert seen[-2:] == [("right", "make && only --fastfail --loops 40"), ("before", "make && only --loops 40")]
+    assert seen[-2:] == [("right", "make && only --loops 40"), ("before", "make && only --loops 40")]
     assert checks[-1] == "Without the fix, the test failed 12 of 40 loop(s); with it, 0 of 40."
     assert (Path(repo) / "value.txt").read_text() == "right\n"
     # Several tests are each named with their own count.
@@ -2806,7 +2910,7 @@ def test_the_run_without_the_fix_takes_the_loops_that_fit_and_leaves_the_review_
     # With no time for one loop, none is run, and that is said.
     seen.clear(), checks.clear()
     assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 960, checks, unfixed={}) == ""
-    assert [command for command, _timeout in seen] == ["make", "make && only --fastfail --loops 1", "make && only --fastfail --loops 12"]
+    assert [command for command, _timeout in seen] == ["make", "make && only --loops 1", "make && only --loops 12"]
     assert checks[-1] == "No time was left to run the same loops without the fix."
 
 

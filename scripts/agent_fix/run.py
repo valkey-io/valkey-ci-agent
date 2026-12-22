@@ -247,7 +247,7 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
         return {"mode": ""}
     candidate, task = outcome.candidate, fix_plan.task
     branch = task.target.upstream_branch
-    tests = (candidate.failing_tests or failed_tests(task, fix_plan.job_log)) if candidate else ()
+    tests = (*failed_tests(task, fix_plan.job_log), *candidate.failing_tests) if candidate else ()
     # The bot's own patch, or its refusal because the fix is a product change, which only the default branch takes.
     own = candidate is not None and (
         candidate.action is CandidateAction.PATCH and not candidate.adapts and not candidate.not_run
@@ -260,7 +260,9 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
         return {"mode": ""}
     repo = gh.get_repo(task.failure.repo_full_name)
     sha = repo.get_branch(branch).commit.sha
-    if not all(_has_file(repo, test.file, sha) for test in tests if test.file):
+    # A Google Test basename or a name without a file needs the checkout.
+    paths = dict.fromkeys(test.file for test in tests)
+    if all("/" in path and not _has_file(repo, path, sha) for path in paths):
         logger.info("%s does not have the failing test: the fix is %s's own", branch, task.failure.base_branch)
         save(result_dir / OUTCOME_FILE, outcome)
         return {"mode": ""}

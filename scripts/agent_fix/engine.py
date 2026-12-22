@@ -100,6 +100,7 @@ from scripts.agent_fix.verification import (
     failure_report,
     loop_counts,
     plan_for,
+    ran_tests,
     shows_crash,
     shows_failure_of,
     to_the_end,
@@ -226,7 +227,7 @@ def prepare_fix(
         return _fix_loop(
             task, repo_dir, original_head, job_log, context, plan,
             agent_func=agent_func, review=review_func or review_candidate,
-            run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject,
+            run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject, logged_tests=tests,
         )
 
 
@@ -393,7 +394,7 @@ def _made_upstream(
         task, repo_dir, sha, job_log,
         replace(context, release_fix=shown, function_changes=render_function_changes(changes)), plan,
         agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
-        min_loops=UPSTREAM_MIN_LOOPS,
+        min_loops=UPSTREAM_MIN_LOOPS, logged_tests=tests,
     )
 
 
@@ -1127,6 +1128,7 @@ def _fix_loop(
     reject: RejectFunc | None = None,
     also: Callable[[FixCandidate, list[str]], str] | None = None,
     replan: Callable[[], VerifyPlan | None] | None = None,
+    logged_tests: tuple[FailedTest, ...] = (),
 ) -> FixCandidate:
     """The rounds of one fix: the agent, then the checks and the review, until a candidate passes them all.
 
@@ -1143,6 +1145,8 @@ def _fix_loop(
     cause is not established: either is a result, reported as the agent's.
     """
     established = _established_checks(context)
+    # A logged test can have another name on this branch. Determine which ones exist before the author edits them.
+    logged = _logged_here(repo_dir, logged_tests)
     feedback = ""
     last = "no attempt was made"
     # Whether the round before ended on the review rejecting its diagnosis, not its patch.
@@ -1220,22 +1224,18 @@ def _fix_loop(
                     f"The patch changes the pull request's tests, so code ran the ones it has now: {_listed(round_plan.tests)}."
                 )
         named = _named_plan(task, repo_dir, candidate, context, job) if run_test is not None else None
-        here = _logged_here(repo_dir, round_plan) if named is not None and round_plan is not None else ()
-        if named is not None and round_plan is not None and here:
-            # A test the log shows failing that is in the checkout is run: the author's choice of another does
-            # not stand in for it, or a passing test would clear a failing one. A named test stands in only for
-            # one the checkout lacks.
-            if len(here) == len(round_plan.tests):
-                if set(named[1]) - set(here):
+        if named is not None and logged:
+            if round_plan is not None and set(logged) == set(round_plan.tests):
+                if set(named[1]) - set(logged):
                     checks.append(
                         f"The author named {_listed(named[1])} as the failing test. Code ran the one the log shows "
-                        f"failing, {_listed(here)}, which is in this checkout."
+                        f"failing, {_listed(logged)}."
                     )
                 named = None
             else:
-                both = tuple(dict.fromkeys((*here, *named[1])))
+                both = tuple(dict.fromkeys((*logged, *named[1])))
                 merged = plan_for(repo_dir, both, scheduled=task.failure.scheduled, job=job)
-                named = (merged, merged.tests or both) if merged is not None else named
+                named = (merged, merged.tests) if merged is not None and set(logged) <= set(merged.tests) else None
         if named is not None:
             round_plan, named_tests = named
             # Not the plan code made before the agent ran, which ran nothing.
@@ -1582,11 +1582,9 @@ def other_issues_touched(task: FixTask, candidate: FixCandidate, repo_dir: str) 
     return tuple(issue.number for issue in task.other_issues if _changes_test(repo_dir, changed, issue.test))
 
 
-def _logged_here(repo_dir: str, plan: VerifyPlan) -> tuple[FailedTest, ...]:
-    """The tests ``plan`` runs that the log names and this checkout has by that name, literal or built."""
-    return tuple(
-        test for test in plan.tests if test.name and (_in_tree(repo_dir, test) or _built_here(repo_dir, test))
-    )
+def _logged_here(repo_dir: str, tests: tuple[FailedTest, ...]) -> tuple[FailedTest, ...]:
+    """Logged tests present in this checkout, including Tcl tests with generated names."""
+    return tuple(test for test in tests if _in_tree(repo_dir, test) or _built_here(repo_dir, test))
 
 
 # A Tcl test's title in double quotes, and what Tcl puts a value in the place of: a variable or a command.
@@ -1680,6 +1678,19 @@ def _beside(repo_dir: str, patch: str) -> tuple[tuple[FailedTest, ...], tuple[st
     return tuple(dict.fromkeys(tests)), tuple(unknown)
 
 
+def _new_file_failure(path: str, first: TestRun, retry: TestRun, baseline: list[TestRun]) -> str:
+    """Name a test that failed twice with the patch and only passed when observed without it."""
+    for name, file in failed_tests_in_log(first.report):
+        test = FailedTest.from_report(name, file)
+        if test.whole_file or test.file != path or not _failed_on((test,), retry):
+            continue
+        if any(shows_failure_of(run.report, (test,), attributed=True) for run in baseline):
+            continue
+        if any(ran_tests(run.report, (test,)) for run in baseline):
+            return name
+    return ""
+
+
 def _verify_changed_tests(
     task: FixTask,
     candidate: FixCandidate,
@@ -1719,20 +1730,26 @@ def _verify_changed_tests(
         if found is None or time.monotonic() > limit:
             left.append(named)
             continue
-        once = _once(found)
+        once = _once(to_the_end(found, repo_dir) if test.whole_file else found)
         try:
             passed, run = _own_result(once, repo_dir, run_test, limit)
             if passed:
                 checks.append(f"The patch changes {named}, which passed with it.")
                 continue
-            if _own_result(once, repo_dir, run_test, limit)[0]:
+            passed, retry = _own_result(once, repo_dir, run_test, limit)
+            if passed:
                 checks.append(f"The patch changes {named}, which did not pass once and passed once with it.")
                 continue
             with _taken_out(repo_dir, candidate.patch):
-                before = [_own_result(once, repo_dir, run_test, limit)[0] for _ in range(2)]
+                baseline = [_own_result(once, repo_dir, run_test, limit) for _ in range(2)]
         except RuntimeError:
             left.append(named)
             continue
+        if test.whole_file:
+            broken = _new_file_failure(test.file, run, retry, [result for _, result in baseline])
+            if broken:
+                return f"`{broken}` in `{test.file}` failed twice with your patch and passed without it.\n\n{run.output}"
+        before = [passed for passed, _ in baseline]
         if False in before:
             checks.append(f"The patch changes {named}, which does not pass with it or without it.")
         elif True in before:
@@ -1843,12 +1860,13 @@ def _verify_product_change(
     if own is None:
         return _UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes")
     reached: list[VerifyPlan] = []
-    failed = _verify_with_plan(replace(own, single_run=True), repo_dir, run_test, deadline, [], passed=reached)
+    own = to_the_end(replace(own, single_run=True), repo_dir)
+    failed = _verify_with_plan(own, repo_dir, run_test, deadline, [], passed=reached)
     if failed:
         return f"The tests your patch adds or changes have to pass with it. {failed}"
     # From the command that passed with the change: one before it (the test alone, where only its
     # whole file passed) can fail without the change for want of what the tests it skips set up.
-    start = to_the_end(reached[0], repo_dir)
+    start = reached[0]
     with _taken_out(repo_dir, build_approved_patch(repo_dir, product, strict=True)):
         # To the end, not to the first failure: which test fails every run is what is asked. The
         # rule that picks the command is the one that counts its runs (:func:`_failed_on`).
@@ -2106,7 +2124,7 @@ def _verify_with_plan(
     if plan.build_only:
         checks.append(f"With the fix, `{plan.build}` passes.")
         return ""
-    current = plan
+    current = to_the_end(plan, repo_dir) if unfixed is not None else plan
     # The first plan whose run showed the test itself failing, with that run.
     own: tuple[VerifyPlan, TestRun] | None = None
     while True:
@@ -2131,40 +2149,41 @@ def _verify_with_plan(
             f"{EVIDENCE_RUNS} times, and the test passed each. Check that it cannot run without the rest."
         )
     loops = _loops_that_fit(current, first.seconds, deadline)
-    if loops < min(min_loops, current.loops):
+    if loops < min_loops:
         # Nothing is known about the change: the attempt failed, and is retried.
-        raise RuntimeError(f"Only {loops} loop(s) of `{current.quoted(1)}` fit in the time left, not {min_loops}.")
-    seen = loops
+        raise RuntimeError(f"Only {loops} loop(s) of `{current.quoted(1)}` can be checked. This fix requires {min_loops}.")
+    seen: int | None = 1
     if loops > 1:
         looped = _run(run_test, repo_dir, current.command(loops), deadline)
         if not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
         seen = _loops_seen(current, looped, loops)
-        if seen < min(min_loops, current.loops):
-            # As when too few fit in the time: nothing is known about the change.
+    if seen is None:
+        if min_loops > 1:
+            raise RuntimeError(f"`{current.quoted(loops)}` cannot confirm {min_loops} loops from its output.")
+        checks.append(f"With the fix, `{current.quoted(loops)}` passed, but its output does not count completed loops.")
+    else:
+        if seen < min_loops:
             raise RuntimeError(f"`{current.quoted(loops)}` shows {seen} of its {loops} loop(s), not {min_loops}.")
-    checks.append(
-        f"With the fix, `{current.quoted(loops)}` passed {seen} loop(s)"
-        + (f": its output shows {seen} of the {loops} asked for." if seen < loops else ".")
-    )
+        checks.append(
+            f"With the fix, `{current.quoted(loops)}` passed {seen} loop(s)"
+            + (f": its output shows {seen} of the {loops} asked for." if seen < loops else ".")
+        )
     if loops < current.loops:
-        checks.append(f"One loop takes {first.seconds:.0f}s, so {loops} loop(s) ran, not {current.loops}.")
+        checks.append(f"One loop takes {first.seconds:.0f}s, so the command requested {loops} of {current.loops} loop(s).")
     if unfixed is not None:
-        checks.append(_without_fix(patch, repo_dir, current, seen, first.seconds, run_test, deadline, unfixed))
+        # The initial one-loop invocation passed even if the later batch reported no count.
+        checks.append(_without_fix(patch, repo_dir, current, seen or 1, first.seconds, run_test, deadline, unfixed))
     if passed is not None:
         passed.append(current)
     return ""
 
 
-def _loops_seen(plan: VerifyPlan, result: TestRun, loops: int) -> int:
-    """How many of the ``loops`` asked for ``result`` shows the planned tests finishing: the fewest of any of them.
-
-    A command that ignores its loop count, as an older branch's runner may,
-    exits zero after one. Where the plan names no test, a whole file say, no
-    result line can be counted, and the loops are taken as run.
-    """
-    counted = [loop_counts(result.report, test, loops)[1] for test in plan.tests if not test.whole_file]
-    return min(loops, *counted) if counted else loops
+def _loops_seen(plan: VerifyPlan, result: TestRun, loops: int) -> int | None:
+    """Completed loops for the least-repeated test. Whole files have no per-loop result line."""
+    if not plan.tests or any(test.whole_file for test in plan.tests):
+        return None
+    return min(loops, *(loop_counts(result.report, test, loops)[1] for test in plan.tests))
 
 
 def _without_fix(
@@ -2194,7 +2213,7 @@ def _without_fix(
     if available < max(seconds, 60.0):
         return "No time was left to run the same loops without the fix."
     loops = min(passed, _loops_that_fit(plan, seconds, limit))
-    command = to_the_end(plan, repo_dir).command(loops)
+    command = plan.command(loops)
     if command not in unfixed:
         try:
             run_git(repo_dir, "apply", "-R", "--check", "--whitespace=nowarn", "-", input=patch)
@@ -2217,6 +2236,8 @@ def _without_fix(
         ) + f"; with it, 0 of {passed}."
     if result.passed and plan.ran(result):
         seen = _loops_seen(plan, result, loops)
+        if seen is None:
+            return "Without the fix, the command passed once too, so this run does not show that the fix works."
         return (
             (f"Without the fix, the same {loops} loop(s) did not fail either"
              if seen == loops else
