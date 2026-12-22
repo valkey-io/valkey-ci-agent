@@ -10,10 +10,8 @@ has to be (a change to the server, an existing helper, no change at all).
 token. ``run`` then gives the agent each failure as a fix job does, on a
 clone at the case's commit with the log, the prompt and the guide, lets code
 check what it hands back (:func:`scripts.agent_fix.engine.agent_round`), and
-holds the result to the case. Nothing is built, run or published: what is
-replayed is what the author writes first, which is what the reviews were
-about. One session a case says little about a change that helps some of the
-time, so a case that turns is a reason to look, not a verdict.
+holds the result to the case. A case can also name an executable check to
+run against the candidate. Nothing is published.
 """
 
 from __future__ import annotations
@@ -21,6 +19,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import shlex
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -41,12 +40,16 @@ from scripts.agent_fix.engine import (
     failed_tests,
     locate_unit_tests,
     named_blocks,
+    run_test_command,
     upstream_task,
 )
 from scripts.agent_fix.models import FailedTest, Failure, FixPolicy, FixTarget, FixTask, TargetKind
 from scripts.agent_fix.prior_fixes import function_changes, paths_in_log, render_function_changes
+from scripts.agent_fix.replay_checks import BUILDS
 from scripts.agent_fix.state import load, save
+from scripts.common.isolation import isolated_user
 from scripts.common.logging_utils import configure_logging
+from scripts.common.proc import run_git
 from scripts.common.valkey_ci import Source
 from scripts.common.workflow_artifacts import ArtifactClient
 
@@ -54,7 +57,7 @@ logger = logging.getLogger(__name__)
 
 CASES_FILE = Path(__file__).with_name("replay_cases.json")
 
-# One session a case, with no build or test to wait for.
+# Time for the author session, excluding any subsequent executable check.
 _SESSION_S = 40 * 60
 
 
@@ -76,6 +79,8 @@ class Expect:
     drops: tuple[str, ...] = ()
     # For a refusal: the commit it has to give as why the default branch does not fail.
     unaffected_since: str = ""
+    # Optional factory-owned check to run against the built patch.
+    check: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,7 @@ class Replayed:
     changed_paths: tuple[str, ...] = ()
     patch: str = ""
     open: bool = False
+    evidence: str = ""
 
 
 def task_for(case: Case) -> FixTask:
@@ -187,10 +193,30 @@ def _block(repo_dir: str, test: FailedTest) -> str:
     return "\n".join("\n".join(source[start - 1:end]) for start, end in named_blocks(source, test.name))
 
 
+def _check_patch(repo_dir: str, check: str) -> tuple[str, str]:
+    """Run the patch and the factory-owned check in the fix job's loopback-only environment."""
+    # This is replay's disposable clone. Ignored files left by the author are not part of the returned patch.
+    run_git(repo_dir, "clean", "-fdXq")
+    build = run_test_command(repo_dir, BUILDS[check], 1200, offline=True)
+    if not build.passed:
+        return "failed", f"Could not build the candidate for `{check}`.\n{build.output}"
+    script = Path(__file__).resolve().parent / "replay_checks" / f"{check}.py"
+    run = run_test_command(repo_dir, f"python3 -I {shlex.quote(str(script))} .", 300, offline=True)
+    if run.passed:
+        return "met", run.output.strip()
+    return ("not met" if run.returncode == 1 else "failed"), run.output.strip()
+
+
 def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> Replayed:
     """``case``, given to the agent with ``job_log`` for one round, and held to what its review asked for."""
     if not job_log:
         return Replayed(case.name, "expired", open=case.open)
+    check = case.expect.check
+    if check:
+        if check not in BUILDS:
+            return Replayed(case.name, "failed", (f"Unknown replay check `{check}`.",), open=case.open)
+        if not isolated_user():
+            return Replayed(case.name, "failed", ("The executable replay needs the fix job's isolated account.",), open=case.open)
     task = task_for(case)
     try:
         with checkout(task) as (repo_dir, head):
@@ -213,13 +239,19 @@ def replay(case: Case, job_log: str, agent_func: AgentFunc = run_fix_agent) -> R
                 )
             # While the patched files are still there to say which test each changed line is in.
             short = judge(case.expect, outcome, repo_dir)
+            result, evidence = ("not met" if short else "met"), ""
+            if not short and check:
+                result, evidence = _check_patch(repo_dir, check)
+                if result != "met":
+                    reason = "failed" if result == "not met" else "did not complete"
+                    short = (f"Check `{check}` {reason}.",)
     except Exception as exc:  # noqa: BLE001 - a clone or a session that fails says nothing of the case
         logger.exception("Case %s did not finish", case.name)
         return Replayed(case.name, "failed", (str(exc),), open=case.open)
     candidate = outcome.candidate
     return Replayed(
-        case.name, "not met" if short else "met", short, candidate.title, candidate.changed_paths,
-        outcome.applied or candidate.patch, case.open,
+        case.name, result, short, candidate.title, candidate.changed_paths,
+        outcome.applied or candidate.patch, case.open, evidence,
     )
 
 
@@ -228,7 +260,7 @@ def summary(cases: tuple[Case, ...], results: list[Replayed]) -> str:
     why = {case.name: case.why for case in cases}
     lines = [
         "## Replayed failures", "",
-        "One session a case, with nothing built or run. An open case is one no instructions have met yet.", "",
+        "First author attempts. An open case is one no instructions have met yet.", "",
         "| Case | Result | Where it falls short | What its review asked for |", "|---|---|---|---|",
     ]
     for result in results:

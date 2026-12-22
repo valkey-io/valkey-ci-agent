@@ -2727,6 +2727,7 @@ def run_test_command(
         report=failure_report(output),
         seconds=seconds,
         crashed=result.returncode != 0 and shows_crash(output),
+        returncode=result.returncode,
     )
 
 
