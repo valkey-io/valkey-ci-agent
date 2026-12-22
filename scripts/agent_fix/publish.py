@@ -444,26 +444,11 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
     return own(pull["timelineItems"], "actor"), pull["lastEditedAt"] is None or own(pull["userContentEdits"], "editor")
 
 
-_LEGACY_FOOTER = "\n\n---\n\n<sub>Prepared by the CI agent, which never merges."
-_RUN_LINK_RE = re.compile(r"\[(?:run|See the run)\]\((https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+)\)")
-
-
 def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
     """Replace the opening, preserving the evidence for the head it describes."""
     paragraphs = opening(replace(candidate, summary=candidate.opening))
     if pushed:
         body = VERDICT_RE.sub("", body, count=1)
-    narrative, footer, credits = body.partition(_LEGACY_FOOTER)
-    if footer and DETAILS not in narrative and "\n\n**Root cause:**" in narrative and "\n\n**The fix:**" in narrative:
-        run = _RUN_LINK_RE.search(narrative.partition("\n\n**Root cause:**")[0])
-        if run:
-            # Older PRs carry the original diagnosis in the opening, review and notes.
-            # Reusing any of those can restore the very claim the maintainer corrected.
-            kept = re.findall(r"^Fixes #\d+$", narrative, re.MULTILINE)
-            kept.append(DETAILS)
-            kept.extend(match.group().strip() for match in VERDICT_RE.finditer(narrative))
-            kept.append(f"[See the run]({run[1]}).")
-            return "\n".join([*paragraphs, "\n\n".join(kept)]) + footer + credits
     end = _OPENING_END_RE.search(body)
     if end is None:
         return "\n".join([*paragraphs, DETAILS, "", body])

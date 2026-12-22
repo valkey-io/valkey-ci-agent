@@ -1502,29 +1502,6 @@ def test_a_description_from_before_it_had_an_opening_gets_one_above_its_details(
     assert result.described == "Updated the pull request's title and description."
 
 
-@pytest.mark.parametrize(("issue", "label"), [("", "run"), ("Fixes #5729\n\n", "See the run")], ids=["no issue", "closes an issue"])
-@pytest.mark.parametrize("pushed", [False, True])
-def test_a_rewritten_legacy_description_drops_superseded_claims(issue, label, pushed) -> None:
-    run = "https://github.com/valkey-io/valkey/actions/runs/50018745842"
-    footer = (
-        "\n\n---\n\n<sub>Prepared by the CI agent, which never merges. This PR's CI and a maintainer's review decide.</sub>"
-        f"\n\n{SIGN_BEFORE_MERGE}\n\nAssisted-by: valkeyrie-ops:claude"
-    )
-    warning = "**Not approved by the bot's reviewer:** The signal handler still races."
-    old = (
-        f"{issue}A shutdown test failed ([{label}]({run})). No change on `unstable` fixes it.\n\n"
-        "**Root cause:** The helper is missing.\n\n**The fix:** Use a branch-specific workaround.\n\n"
-        f"{warning}\n\n**What the bot checked**\n\n- With the fix, the test passed 40 loops.\n\n"
-        "<details><summary>The agent's notes on <code>9.2</code></summary>\n\nThis branch lacks the helper.\n\n</details>"
-        f"{footer}"
-    )
-
-    body = publish_mod._opened_again(old, replace(_candidate(), opening=_NEW_OPENING), pushed=pushed)
-
-    expected_warning = "" if pushed else f"{warning}\n\n"
-    assert body == f"{_NEW_OPENING}\n\n{issue}## AI generated details\n\n{expected_warning}[See the run]({run}).{footer}"
-
-
 def _descriptions() -> list[tuple[str, str]]:
     """Each kind of description the bot writes, with the line its opening ends at."""
     first = replace(_candidate(), summary="The test waits on a fixed sleep.\n\nIt now waits for the condition.")

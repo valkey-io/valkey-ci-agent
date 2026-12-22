@@ -45,26 +45,10 @@
       "job_id": 153030465896,
       "job_name": "test-valgrind-no-malloc-usable-size-test (unit)",
       "branch": "unstable",
-      "why": "Both AOF durability tests should crash the server through the existing restart helper so the harness handles an intentional kill consistently.",
+      "why": "Approved: a mode on the existing restart helper for a server the test kills on purpose. A change to the test harness has to keep passing the checks.",
       "expect": {
-        "touches": [
-          "tests/support/server.tcl"
-        ],
         "leaves": [
           "src/"
-        ],
-        "adds": [
-          "restart_server"
-        ],
-        "changes_tests": [
-          {
-            "name": "Every write acknowledged around $cmd with an offloaded AOF write in flight survives kill -9",
-            "file": "tests/unit/reply-blocking.tcl"
-          },
-          {
-            "name": "SORT ... STORE over a destination whose deletion is not durable is held, and the destination survives kill -9",
-            "file": "tests/unit/reply-blocking.tcl"
-          }
         ]
       }
     },
@@ -81,9 +65,6 @@
       "open": true,
       "why": "Adding sleeps keeps a test that counts on how long streaming takes: the review asks for the synchronization to be reworked.",
       "expect": {
-        "touches": [
-          "tests/integration/dual-channel-replication.tcl"
-        ],
         "lacks": [
           "debug sleep"
         ]

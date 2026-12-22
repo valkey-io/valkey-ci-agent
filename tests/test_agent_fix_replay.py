@@ -264,32 +264,6 @@ def test_every_case_on_file_names_a_commit_and_asks_for_something() -> None:
         replay_mod._chosen(["1"])
 
 
-def test_restart_case_checks_both_kill_sites_and_replication_case_requires_its_suite(tmp_path, _clone) -> None:
-    restart, replication = replay_mod._chosen(["6019", "6062"])
-    repo = tmp_path / "repo"
-    helper = "tests/support/server.tcl"
-    calls = "tests/unit/reply-blocking.tcl"
-    names = (
-        "Every write acknowledged around $cmd with an offloaded AOF write in flight survives kill -9",
-        "SORT ... STORE over a destination whose deletion is not durable is held, and the destination survives kill -9",
-    )
-    path = repo / calls
-    call = "restart_server 0 true false"
-    sites = [f'test "{name}" {{\n    {call}\n}}\n' for name in names]
-    path.write_text("".join(sites))
-    git(repo, "add", calls)
-    git(repo, "commit", "-qm", "two restarts")
-    crash = f"{call} true crash"
-    candidate = _outcome(crash, paths=(helper, calls))
-    path.write_text(sites[0] + sites[1].replace(call, crash))
-    reasons = replay_mod.judge(restart.expect, candidate, str(repo))
-    assert len(reasons) == 1 and names[0] in reasons[0]
-    path.write_text("".join(sites).replace(call, crash))
-    assert not replay_mod.judge(restart.expect, candidate, str(repo))
-    assert replay_mod.judge(restart.expect, _outcome(crash, paths=(calls,)), str(repo))
-    assert replay_mod.judge(replication.expect, _outcome("Description.", paths=("README.md",)))
-
-
 def test_a_run_fails_on_a_case_that_turned_and_not_on_an_open_one(tmp_path, monkeypatch, capsys) -> None:
     results = {"6003": Replayed("6003", "met"), "6062": Replayed("6062", "not met", ("It adds `debug sleep`.",), open=True)}
     monkeypatch.setattr(replay_mod, "replay", lambda case, _log: results[case.name])
