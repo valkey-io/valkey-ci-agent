@@ -553,7 +553,7 @@ _SERVER_IS_RIGHT = "`replicationCron` in `src/replication.c` reconnects within a
 
 def _value_agent(*values, failure_type=None):
     """An agent writing each of ``values`` in turn, recording the feedback it got."""
-    from scripts.agent_fix.models import FailureType
+    from scripts.agent_fix.models import FailureType, ThreadReply
 
     rounds = iter(values)
     feedback = []
@@ -567,6 +567,10 @@ def _value_agent(*values, failure_type=None):
             action=CandidateAction.PATCH, failing_check="value check", root_cause="stale value",
             reasoning="set the right value", changed_paths=("value.txt",),
             failure_type=failure_type or FailureType.DETERMINISTIC,
+            # A revision answers every thread it was shown.
+            replies=tuple(
+                ThreadReply(thread.node_id, True, "Done.") for thread in (task.revision.threads if task.revision else ())
+            ),
         )
 
     agent.feedback = feedback
@@ -3331,6 +3335,36 @@ def _revising_agent(seen: dict, *, action=CandidateAction.PATCH):
 
 def _ran(*_args) -> TestRun:
     return TestRun(passed=True, output="", report="[ok]: child is killed (3 ms)\n" * 40)
+
+
+def test_a_revision_answers_every_thread_before_anything_is_pushed(tmp_path):
+    """A thread the session left out was answered "does not say how it answers this comment", after the push."""
+    from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment, ThreadReply
+
+    tmp_path.mkdir(exist_ok=True)
+    repo, head = _blocks_repo(tmp_path, A="bad")
+    (repo / "tests" / "unit" / "t.tcl").write_text('test "A" {\n    good\n}\n\n', encoding="utf-8")
+    threads = tuple(
+        ReviewThread(node_id=name, comment_id=number, path="tests/unit/t.tcl", line=1, diff_hunk="",
+                     comments=(ThreadComment("alice", "Why?"),))
+        for number, name in enumerate(("T1", "T2", "review-9"), 1)
+    )
+    task = replace(_task(head), revision=Revision(title="t", body="", base_sha=head, threads=threads))
+
+    def handed_back(action, *replies):
+        candidate = FixCandidate(action=action, reasoning="r", changed_paths=("tests/unit/t.tcl",), replies=replies)
+        return engine_mod._checked_candidate(task, str(repo), head, candidate)
+
+    one = ThreadReply("T1", True, "Done.")
+    for action in (CandidateAction.PATCH, CandidateAction.REFUSE):
+        with pytest.raises(engine_mod._Reworded, match="has none for `T2`, `review-9`"):
+            handed_back(action, one)
+    every = tuple(ThreadReply(thread.node_id, True, "Done.") for thread in threads)
+    assert handed_back(CandidateAction.PATCH, *every).replies == every
+    # Asked for while asking costs no round. After that the replies it did give are kept, and posted: a
+    # refusal for the one it left out posted none of them.
+    candidate = FixCandidate(action=CandidateAction.PATCH, reasoning="r", changed_paths=("tests/unit/t.tcl",), replies=(one,))
+    assert engine_mod._checked_candidate(task, str(repo), head, candidate, rewordings_left=False).replies == (one,)
 
 
 def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):

@@ -1109,6 +1109,41 @@ def test_the_review_says_when_it_rejects_the_diagnosis_and_not_the_patch(tmp_pat
     assert "grounds" not in seen["prompt"]
 
 
+def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monkeypatch) -> None:
+    """A reply named a change the revision did not make, and nothing read it before it was posted."""
+    from scripts.agent_fix.models import FixCandidate, FixContext, ThreadReply
+
+    seen = {}
+
+    def fake_run_agent(profile, prompt, **kwargs):
+        replies = Path(kwargs["extra_dirs"][0], "replies.json")
+        seen.update(prompt=prompt, replies=json.loads(replies.read_text()) if replies.exists() else None)
+        return _result({"approved": True, "reasoning": "fine"})
+
+    monkeypatch.setattr(agent_mod, "run_agent", fake_run_agent)
+    context = FixContext(revision_diff="diff", revision_threads="[]")
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch="+# why", replies=(
+        ThreadReply("T1", True, "Renamed {it}."), ThreadReply("review-9", False, "Both are done."),
+    ))
+
+    agent_mod.review_candidate(candidate, str(tmp_path), "", context=context)
+
+    assert seen["replies"] == [
+        {"thread": "T1", "addressed": True, "reply": "Renamed {it}."},
+        {"thread": "review-9", "addressed": False, "reply": "Both are done."},
+    ]
+    assert "Reject the revision when a reply says a change was made that the revision does not make" in seen["prompt"]
+    assert "A review's summary may ask for several things, and each of them is one such request" in seen["prompt"]
+    assert "Renamed" not in seen["prompt"]
+    # With no replies there is nothing to hold them to.
+    agent_mod.review_candidate(replace(candidate, replies=()), str(tmp_path), "", context=context)
+    assert seen["replies"] is None and "replies the bot would post" not in seen["prompt"]
+    # A reply long enough to answer each thing a summary asks is kept whole, and the session is asked for that.
+    long = "Done. " * 300
+    (kept,) = agent_mod._replies([{"thread": "review-9", "addressed": True, "reply": long}])
+    assert len(kept.reply) > 1_500
+
+
 def test_a_revisions_review_judges_it_against_the_threads(tmp_path, monkeypatch) -> None:
     from scripts.agent_fix.models import FixCandidate, FixContext
 

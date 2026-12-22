@@ -1178,6 +1178,7 @@ def _fix_loop(
                 lambda feedback, timeout: agent_round(
                     task, repo_dir, original_head, job_log, context, feedback,
                     attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject,
+                    rewordings_left=reworded < MAX_REWORDINGS,
                 ),
                 repo_dir, feedback,
                 lambda: max(60, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
@@ -1357,6 +1358,7 @@ def agent_round(
     timeout: int,
     agent_func: AgentFunc = run_fix_agent,
     reject: RejectFunc | None = None,
+    rewordings_left: bool = True,
 ) -> RoundOutcome:
     """Run the agent once and apply what it chose to the working tree.
 
@@ -1372,6 +1374,7 @@ def agent_round(
         declared = set(candidate.changed_paths)
         candidate = _checked_candidate(
             task, repo_dir, original_head, candidate, upstream_first=context.upstream_first, reject=reject,
+            rewordings_left=rewordings_left,
         )
     except _Rejected as exc:
         tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
@@ -1434,6 +1437,10 @@ _SERVER_FIX_UPSTREAM = (
     "If the log shows the server breaking what a user could see, the fix is in the server, which this branch "
     "takes only from a commit merged upstream: choose `refuse` and say in `needs_upstream` what the default "
     "branch needs."
+)
+_UNANSWERED = (
+    "Every review thread needs a reply, and `replies` has none for {threads}. Answer each: a question with "
+    "its answer, and a request with what you changed for it or why you changed nothing."
 )
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
 # A flaky test passes most runs with no fix at all, so its loops cannot show
@@ -2388,7 +2395,7 @@ def _timeout(deadline: float) -> int:
 
 def _checked_candidate(
     task: FixTask, repo_dir: str, original_head: str, candidate: FixCandidate, *,
-    upstream_first: bool = False, reject: RejectFunc | None = None,
+    upstream_first: bool = False, reject: RejectFunc | None = None, rewordings_left: bool = True,
 ) -> FixCandidate:
     """``candidate`` with its patch built from the checkout, or a refusal.
 
@@ -2411,6 +2418,14 @@ def _checked_candidate(
     changed_paths = worktree_changed_paths(repo_dir, strict=True)
     if candidate.withdrawn and not candidate.instead:
         raise _Rejected(_NOTHING_INSTEAD)
+    if task.revision is not None and rewordings_left:
+        # Whatever the answer is, a patch or none: a thread with no reply was posted "does not say how
+        # it answers this comment", after the push. Asked for while asking costs no round: after that
+        # the replies it did give are worth more than a refusal that posts none of them.
+        answered = {reply.node_id for reply in candidate.replies}
+        unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
+        if unanswered:
+            raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)))
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
