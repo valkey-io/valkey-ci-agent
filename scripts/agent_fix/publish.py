@@ -25,7 +25,16 @@ from typing import Any, Callable, Iterable, Iterator
 from github.GithubException import GithubException
 
 from scripts.agent_fix import upstream
-from scripts.agent_fix.comment import DETAILS, candidate_context, candidate_criteria, opening, prose
+from scripts.agent_fix.comment import (
+    DETAILS,
+    VERDICT_RE,
+    candidate_context,
+    candidate_criteria,
+    folded,
+    opening,
+    prose,
+    verdict,
+)
 from scripts.agent_fix.issue_state import (
     LINKED_PR,
     linked_rejection,
@@ -147,6 +156,15 @@ def publish_candidate(
         if task.target.fix_branch and candidate.backport_commit:
             # No fix could be made here, and the default branch has one merged: that one is named.
             return _suggest_backport(gh, task, candidate)
+        if candidate.open_fix and task.request is None:
+            # One pull request for one defect: the open one is named, and no second is opened.
+            return FixResult(
+                kind=ResultKind.REFUSED, task=task, candidate=candidate, pr_number=candidate.open_fix,
+                summary=(
+                    f"#{candidate.open_fix}, open on {upstream.fix_base(task)}, fixes it. "
+                    f"{candidate.reasoning or candidate.summary}"
+                ).strip(),
+            )
         # What the fix needs where it can be made is part of why there is none here.
         needs = f"It needs a change to the product source: {candidate.needs_upstream}" if candidate.needs_upstream else ""
         return FixResult(
@@ -400,6 +418,8 @@ def _opened_again(body: str, candidate: FixCandidate) -> str:
     One from before descriptions had an opening is all details, and goes under their heading.
     """
     paragraphs = opening(replace(candidate, summary=candidate.opening))
+    # What the checks showed was said of the change as it was first opened, not of the revision.
+    body = VERDICT_RE.sub("", body, count=1)
     end = _OPENING_END_RE.search(body)
     if end is None:
         return "\n".join([*paragraphs, DETAILS, "", body])
@@ -626,6 +646,19 @@ def _publish_draft(
     if task.request is not None:
         # Named in the pull request's description (``_change_body``). None of them keeps it from being opened.
         task = replace(task, open_fixes=upstream.find_overlapping_changes(gh, task, candidate.patch))
+    else:
+        # Looked up again: one may have been opened while the fix was made. Named in the description too.
+        # When they cannot be listed now, the ones the agent was shown are still what is known.
+        tests = candidate.failing_tests or task.failure.failed_tests
+        shown = {fix.number for fix in task.open_fixes}
+        try:
+            found = upstream.open_fixes(gh, task, tests) if tests else task.open_fixes
+        except Exception as exc:  # noqa: BLE001 - the description names the ones known
+            logger.warning("Could not list the open pull requests again: %s", exc)
+            found = task.open_fixes
+        task = replace(task, open_fixes=tuple(
+            replace(fix, where="" if fix.number in shown else _NOT_SHOWN) for fix in found
+        ))
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)
@@ -987,7 +1020,8 @@ def _change_body(
                 f"**Open pull requests that change the same code:** {named}. This change was checked without them.",
                 "",
             ]
-        lines += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True)
+        lines += verdict(candidate)
+        lines += folded(candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True))
     # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
     labelled = (
         "which it published from a report classed a bug in private" if request.promoted
@@ -1005,6 +1039,11 @@ def _change_body(
     return "\n".join(lines)
 
 
+# On an open pull request found when a fix is published that its agent was not shown: opened since, past
+# the number shown, or one the first lookup did not find.
+_NOT_SHOWN = "not shown"
+
+
 def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
     if task.request is not None:
         return _change_body(task.request, candidate, task.open_fixes)
@@ -1020,6 +1059,19 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
         f"`{failure.job_name}` failed in a {_source_label(failure)} run."
     )
     lines += [f"{description} [See the run]({failure.run_url}).", ""]
+    if candidate is not None:
+        lines += verdict(candidate)
+    if candidate is not None and task.open_fixes:
+        # By number: a pull request's title is anyone's text.
+        shown = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where != _NOT_SHOWN)
+        unseen = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where == _NOT_SHOWN)
+        lines += [
+            "**Open pull requests that name the same test:** "
+            + ", ".join(f"#{fix.number}" for fix in task.open_fixes) + "."
+            + (f" The agent was shown {shown} and did not find this failure's fix there." if shown else "")
+            + (f" It was not shown {unseen}." if unseen else ""),
+            "",
+        ]
     if candidate and candidate.also_touches:
         # In code, unlinked: an open PR GitHub links to an issue keeps it
         # from a fix of its own, and this one has not shown it fixes them.
@@ -1033,7 +1085,7 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None) -> str:
     if candidate is not None and candidate.action is CandidateAction.PORT:
         lines += [f"**Upstream fix:** `{candidate.port_commit}`", ""]
     if candidate is not None:
-        lines += candidate_context(candidate, include_reasoning=True)
+        lines += folded(candidate_context(candidate, include_reasoning=True))
     note = ""
     if candidate is None:
         note = " An earlier attempt prepared this branch: review its commit before merging."

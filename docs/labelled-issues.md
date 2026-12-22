@@ -263,7 +263,8 @@ a pull request, ready for review, and one comment on the issue names it. The
 pull request's description starts with a short summary fit for the squash
 commit and the line that closes the issue. The root cause, the acceptance
 criteria if there were any, the checks and Claude's own notes follow under
-"AI generated details". Those details start with the open pull requests that
+"AI generated details", folded under one line of what the checks showed.
+Those details start with the open pull requests that
 change the same code as this one, when there are any: the same function of
 the same file, by the name git gives a hunk, or the same file where git names
 none. The bot looks for them, among everyone's, right before it pushes. A

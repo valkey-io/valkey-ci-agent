@@ -765,6 +765,36 @@ def test_open_pull_requests_naming_the_test_or_closing_its_issue_are_shown(monke
     assert query == 'repo:valkey-io/valkey is:pr is:open base:unstable "Replica keeps its shard_id"'
 
 
+def test_a_fix_into_the_branch_that_failed_is_shown_the_pull_requests_open_there(monkeypatch) -> None:
+    """Only a sweep's fix was shown them: a detector issue's fix opened a second pull request for one defect."""
+    gh, repo = MagicMock(), MagicMock()
+    gh.get_repo.return_value = repo
+    gh.search_issues.return_value = [SimpleNamespace(number=11), SimpleNamespace(number=13)]
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    files = [SimpleNamespace(filename=_TEST.file, patch="@@ -1 +1 @@")]
+
+    def pull(head):
+        return SimpleNamespace(state="open", base=SimpleNamespace(ref="unstable"), head=SimpleNamespace(ref=head),
+                               title="Fix it", get_files=lambda: files)
+
+    # The bot's own branch for this task, left by an earlier attempt, is not another pull request.
+    repo.get_pull.side_effect = {11: pull("someones-fix"), 13: pull("agent/fix/ci-issue-7-100")}.__getitem__
+    task = _task(upstream_branch="")
+    task = replace(
+        task, failure=replace(task.failure, base_branch="unstable"),
+        target=FixTarget(kind=TargetKind.DRAFT_PR, repo_full_name="valkey-io/valkey", branch="agent/fix/ci-issue-7-100"),
+    )
+
+    assert [fix.number for fix in upstream.find_open_fixes(gh, task, (_TEST,))] == [11]
+    assert "base:unstable" in gh.search_issues.call_args.args[0]
+
+    # When the agent finds that one of them is the fix, that pull request is named and no second is opened.
+    refusal = FixCandidate(action=CandidateAction.REFUSE, open_fix=11, reasoning="It waits for the same state.")
+    result = publish_mod.publish_candidate(MagicMock(), task, refusal, git_env={})
+    assert result.kind is ResultKind.REFUSED and result.pr_number == 11
+    assert result.summary == "#11, open on unstable, fixes it. It waits for the same state."
+
+
 def test_open_pull_requests_that_cannot_be_listed_are_not_shown() -> None:
     gh = MagicMock()
     gh.search_issues.side_effect = RuntimeError("down")

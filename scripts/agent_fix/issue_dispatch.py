@@ -18,7 +18,9 @@ issue is skipped while:
 - the bot already reported a fix or a refusal for the occurrence it records
   (``fix_reported``), or ``MAX_FAILED_ATTEMPTS`` of its runs for that
   occurrence failed (``failed_attempts``; a failed attempt is never
-  commented on the issue): a newer occurrence makes it eligible again.
+  commented on the issue): a newer occurrence makes it eligible again,
+  until the bot has answered the issue ``issues.MAX_ANSWERS`` times with no
+  comment from a person since. A test that fails again is the same defect.
 
 At most ``max_runs`` fix runs are active at once, the two queues' together
 and counting the ones already running: ``MAX_RUNS`` unless the workflow's
@@ -161,8 +163,9 @@ def _skip_reason(
     _failure, rejection = validate_issue(issue, bot_login=bot_login)
     if rejection:
         return rejection
-    if fix_reported(issue, failure, repo_full_name=repo_full_name, bot_login=bot_login):
-        return f"the bot is done with run {failure.run_id}"
+    done = fix_reported(issue, failure, repo_full_name=repo_full_name, bot_login=bot_login)
+    if done:
+        return done
     if failed[(failure.number, failure.run_id)] >= MAX_FAILED_ATTEMPTS:
         return f"{MAX_FAILED_ATTEMPTS} attempts at run {failure.run_id} failed"
     return ""

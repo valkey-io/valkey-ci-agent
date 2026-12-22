@@ -172,7 +172,10 @@ def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dic
         artifact_client.download_job_log(failure.repo_full_name, failure.job_id) or ""
     )
     fix_plan = replace(planned, job_log=job_log)
-    if fix_plan.task.target.upstream_branch:
+    target = fix_plan.task.target
+    # A fix that becomes a pull request of its own, into the default branch for a sweep or into the
+    # branch that failed: one already open may be that fix. A labelled issue has its own lookup.
+    if fix_plan.task.request is None and (target.upstream_branch or target.kind is TargetKind.DRAFT_PR):
         # Read from the log, as the engine reads them: the fix job has no GitHub token.
         open_fixes = upstream.find_open_fixes(gh, fix_plan.task, failed_tests(fix_plan.task, job_log))
         fix_plan = replace(fix_plan, task=replace(fix_plan.task, open_fixes=open_fixes))

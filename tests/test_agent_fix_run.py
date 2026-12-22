@@ -275,6 +275,24 @@ _RELEASE_FIX = FixCandidate(
 )
 
 
+def test_a_fix_that_opens_its_own_pull_request_is_shown_the_ones_already_open(front_door, workflows, tmp_path, monkeypatch):
+    """Only a sweep's fix was: a detector issue's fix opened a second pull request for a defect that had one."""
+    from scripts.agent_fix.models import OpenFix
+
+    asked = []
+    monkeypatch.setattr(run.upstream, "find_open_fixes", lambda _gh, task, tests: asked.append(task) or (
+        OpenFix(number=11, title="Fix it"),
+    ))
+    pr = _pr_plan()
+    draft = replace(pr, task=replace(pr.task, target=replace(pr.task.target, kind=TargetKind.DRAFT_PR)))
+
+    for planned, shown in ((_sweep_plan("test-ubuntu-latest"), True), (draft, True), (pr, False)):
+        front_door.planned = planned
+        _plan(tmp_path, planned)
+        saved = load(tmp_path / run.PLAN_FILE, FixPlan)
+        assert [fix.number for fix in saved.task.open_fixes] == ([11] if shown else []), planned.task.target
+
+
 def test_a_sweeps_fix_is_planned_for_unstable_after_its_own(front_door, workflows, tmp_path):
     front_door.planned = _sweep_plan()
 

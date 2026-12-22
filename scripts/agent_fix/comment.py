@@ -333,6 +333,61 @@ def opening(candidate: FixCandidate) -> list[str]:
     return [line for paragraph in candidate.summary.split("\n\n") for line in (prose(paragraph, 2_000), "")]
 
 
+# What the bot's checks showed of a fix, by the line of them that says it (``engine._without_fix``,
+# ``engine._verify_product_change``, ``change._fails_without``): the test failed without the fix and
+# passes with it; it passed either way, which shows nothing; or the two could not be compared.
+_VERDICTS = (
+    ("Verified", re.compile(
+        r"^Without the fix, .*\bfailed \d+ of \d+ loops?\b.*; with it, 0 of \d+\.$"
+        r"|^Without the fix, the same \d+ loops? did not pass; with it, they did\.$"
+        r"|^(?:A test the patch (?:adds|changes)|The failing test), .* fails without the change to .* and passes with it\.$"
+        r"|^Without the product change, .* failed (\d+) of \1 runs\.$"
+        # A labelled issue's test, seen failing before the change it was written for.
+        r"|^Before any change, on .* failed (\d+) of \2 runs\b"
+    )),
+    ("Not proven", re.compile(
+        r"^Without the fix, the same \d+ loops? did not fail either\b"
+        r"|^Without the fix, the same command shows \d+ of its \d+ loops?, and none of them failed\b"
+    )),
+    ("Not compared", re.compile(
+        r"^Without the fix, .*\bso nothing was compared\.$|^No time was left to run the same loops without the fix\.$"
+        r"|^The tree no longer holds the fix as it was made\b"
+    )),
+)
+
+
+def verdict(candidate: FixCandidate) -> list[str]:
+    """What the checks showed of ``candidate``'s fix, as the line a description's details open with; [] when none says.
+
+    A reviewer has to know first whether the fix was shown to work: a fix
+    whose test passed with it and without it was listed among checks that
+    passed. A fix nothing here could run says that instead.
+    """
+    if candidate.not_run:
+        return ["**Not run:** No command here can run the failing check, so this fix was reviewed, not run.", ""]
+    # The bot's own checks: a reviewer's words can read like one of them. And a line that lists several
+    # tests shows nothing of one that failed no loop without the fix.
+    lines = [
+        text for text in (_plural(prose(line, 5_000)) for line in candidate.verification.splitlines() if line.strip())
+        if not text.startswith(_REVIEW) and not _NO_LOOP_FAILED_RE.search(text)
+    ]
+    for name, said in _VERDICTS:
+        shown = next((line for line in lines if said.search(line)), "")
+        if shown:
+            return [f"**{name}:** {shown}", ""]
+    return []
+
+
+_NO_LOOP_FAILED_RE = re.compile(r"\bfailed 0 of \d+ loops?\b")
+# The line ``verdict`` gives, as a description holds it.
+VERDICT_RE = re.compile(r"^\*\*(?:Verified|Not proven|Not compared|Not run):\*\* .*\n\n?", re.MULTILINE)
+
+
+def folded(lines: list[str]) -> list[str]:
+    """``lines``, a description's diagnosis and checks, folded: a reviewer opens them, and a squash commit loses nothing."""
+    return ["<details><summary>Diagnosis and checks</summary>", "", *lines, "</details>", ""] if lines else []
+
+
 # A check of the bot's that ran a command, which it names in backticks: "`...` passed 40 loop(s)", "`...` failed 3 of 3 runs".
 _RAN_RE = re.compile(r"` (?:passed|failed)\b")
 

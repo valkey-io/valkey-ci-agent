@@ -23,7 +23,7 @@ from typing import Any, Callable, Iterable
 
 from github.GithubException import GithubException
 
-from scripts.agent_fix.comment import DETAILS, candidate_context, opening, prose
+from scripts.agent_fix.comment import DETAILS, candidate_context, folded, opening, prose, verdict
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
     FailedTest,
@@ -125,43 +125,58 @@ def bot_pulls(
 # --- the open pull requests a fix is shown ----------------------------------
 
 
-def find_open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[OpenFix, ...]:
-    """Open pull requests into the default branch that name a failing test or close its detector issue.
+def fix_base(task: FixTask) -> str:
+    """The branch ``task``'s fix is to be merged into: the default branch for a sweep's own fix, else the one that failed."""
+    return task.target.upstream_branch or task.failure.base_branch
 
-    One of them may already fix the failure, and then the sweep waits for
-    it. When they cannot be listed, the agent is shown none.
+
+def find_open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[OpenFix, ...]:
+    """Open pull requests into the branch a fix is for that name a failing test or close its detector issue.
+
+    The branch is the default branch for a sweep's failure, and otherwise
+    the branch that failed. One of them may already fix the failure: a sweep
+    then waits for it, and no second pull request is opened for one defect.
+    The bot's own branch for this task is not another pull request. When
+    they cannot be listed, the agent is shown none.
     """
-    repo_full_name, branch = task.failure.repo_full_name, task.target.upstream_branch
     try:
-        numbers: dict[int, None] = {}
-        for test in tests:
-            phrase = test.name or test.unit
-            query = f'repo:{repo_full_name} is:pr is:open base:{branch} "{phrase}"'
-            # A search is at most 256 characters, and a quote would end the phrase.
-            if not phrase or '"' in phrase or len(query) > 256:
-                continue
-            numbers.update(dict.fromkeys(int(item.number) for item in retry_github_call(
-                lambda: list(islice(gh.search_issues(query), _MAX_OPEN_FIXES)),
-                retries=2, description=f"search open PRs naming {phrase}",
-            )))
-        repo = gh.get_repo(repo_full_name)
-        for issue, parsed in _open_detector_issues(repo):
-            if any(test in parsed.failed_tests for test in tests):
-                numbers.update(dict.fromkeys(open_linked_prs(issue)))
-        named = {test.file for test in tests}
-        fixes = []
-        for number in islice(numbers, _MAX_OPEN_FIXES):
-            pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get #{number}")
-            if str(getattr(pull, "state", "") or "") != "open" or str(pull.base.ref) != branch:
-                continue
-            files = retry_github_call(lambda: list(pull.get_files()), retries=2, description=f"list #{number}'s files")
-            chosen = [file for file in files if file.filename in named] or files
-            diff = "\n".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}" for file in chosen)
-            fixes.append(OpenFix(number=number, title=str(pull.title), diff=diff[:_MAX_DIFF_CHARS]))
-        return tuple(fixes)
+        return open_fixes(gh, task, tests)
     except Exception as exc:  # noqa: BLE001 - without them the agent simply is not shown any
-        logger.warning("Could not list the open pull requests into %s: %s", branch, exc)
+        logger.warning("Could not list the open pull requests into %s: %s", fix_base(task), exc)
         return ()
+
+
+def open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[OpenFix, ...]:
+    """``find_open_fixes``, raising when they cannot be listed: for a caller that has an earlier list to keep."""
+    repo_full_name, branch = task.failure.repo_full_name, fix_base(task)
+    numbers: dict[int, None] = {}
+    for test in tests:
+        phrase = test.name or test.unit
+        query = f'repo:{repo_full_name} is:pr is:open base:{branch} "{phrase}"'
+        # A search is at most 256 characters, and a quote would end the phrase.
+        if not phrase or '"' in phrase or len(query) > 256:
+            continue
+        numbers.update(dict.fromkeys(int(item.number) for item in retry_github_call(
+            lambda: list(islice(gh.search_issues(query), _MAX_OPEN_FIXES)),
+            retries=2, description=f"search open PRs naming {phrase}",
+        )))
+    repo = gh.get_repo(repo_full_name)
+    for issue, parsed in _open_detector_issues(repo):
+        if any(test in parsed.failed_tests for test in tests):
+            numbers.update(dict.fromkeys(open_linked_prs(issue)))
+    named = {test.file for test in tests}
+    fixes = []
+    for number in islice(numbers, _MAX_OPEN_FIXES):
+        pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get #{number}")
+        if str(getattr(pull, "state", "") or "") != "open" or str(pull.base.ref) != branch:
+            continue
+        if task.target.branch and str(getattr(getattr(pull, "head", None), "ref", "") or "") == task.target.branch:
+            continue
+        files = retry_github_call(lambda: list(pull.get_files()), retries=2, description=f"list #{number}'s files")
+        chosen = [file for file in files if file.filename in named] or files
+        diff = "\n".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}" for file in chosen)
+        fixes.append(OpenFix(number=number, title=str(pull.title), diff=diff[:_MAX_DIFF_CHARS]))
+    return tuple(fixes)
 
 
 # --- the open pull requests that change what a labelled issue's change does ---
@@ -482,7 +497,8 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
         f"No change on `{branch}` fixes it, so the fix is made here first, and backported to `{release}` once "
         "it merges.",
         "",
-        *candidate_context(made, include_reasoning=True),
+        *verdict(made),
+        *folded(candidate_context(made, include_reasoning=True)),
     ]
     if candidate.patch and run.patch != candidate.patch:
         lines += [f"<details><summary>The fix made on <code>{release}</code></summary>", "",

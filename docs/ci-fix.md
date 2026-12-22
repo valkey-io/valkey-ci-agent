@@ -312,7 +312,11 @@ closes or addresses it (`Fixes #1234`, also as one of a list; a PR that only
 mentions the issue doesn't count),
 and when the bot hasn't already posted a fix, declined, or failed twice for
 the failure it currently records. A newer failure makes the issue
-eligible again. At most ten fix runs are active at once, these and the ones
+eligible again, until two of the bot's sessions have answered it, with a fix
+or a refusal to make one: a test that fails again is the same defect, so
+after that the bot waits for a comment from a person on the issue. A refusal
+code gives before any session runs, for a run whose logs have expired say,
+does not count. At most ten fix runs are active at once, these and the ones
 for [labelled issues](labelled-issues.md) together, since both hold runners
 from the one pool (`MAX_RUNS` in `scripts/agent_fix/issue_dispatch.py`; the
 workflow's `max_runs` input sets another number for one run). Right before
@@ -325,11 +329,22 @@ normally `unstable`, using the original log and commit as evidence. Only the
 issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
+Before Claude starts, the bot looks up the open pull requests into that
+branch that name the failing test or close its issue, and shows Claude each
+with its diff. When Claude finds that one of them fixes the failure, the bot
+names it on the issue and opens no second pull request. It looks them up
+again when it publishes a fix, and the description names them, saying which
+Claude was shown.
+
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short
 paragraphs, what is wrong and what the change does, then says
-`Fixes #<issue>`, with the failed job, the root cause and what it checked
-under "AI generated details".
+`Fixes #<issue>`. Under "AI generated details" come the failed job and one
+line of what the checks showed: **Verified** when the test failed without the
+fix and passes with it, **Not proven** when it passed either way, **Not
+compared** when the run without the fix gave nothing to compare, and **Not
+run** when nothing here could run the check. The root cause and the checks
+are folded below that line.
 The issue isn't tried again until the test fails again. If the test fails
 again while a fix is being prepared, the fix is still published, and it covers
 that newer failure too. A patch the bot could not run here is never pushed: it

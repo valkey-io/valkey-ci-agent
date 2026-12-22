@@ -596,11 +596,12 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
         open_fixes = context_dir / "open-pull-requests.md"
         open_fixes.write_text(context.open_fixes, encoding="utf-8")
         sections.append(
-            "### Open pull requests into the default branch\n"
-            f"{open_fixes} lists the open pull requests into the default branch that name the failing test "
-            "or close its detector issue, each with its diff. When one of them fixes this failure, refuse, "
+            "### Open pull requests that name the failing test\n"
+            f"{open_fixes} lists the open pull requests, into the branch this fix would be merged into (the "
+            "default branch, for a sweep's failure), that name the failing test or close its "
+            "detector issue, each with its diff. When one of them fixes this failure, refuse, "
             "set `open_fix` to its number, and say why in `reasoning`: the fix is made once, there, and "
-            "backported. Otherwise leave `open_fix` at 0."
+            "backported where a release branch needs it. Otherwise leave `open_fix` at 0."
         )
     if context.open_changes:
         open_changes = context_dir / "open-pull-requests.md"

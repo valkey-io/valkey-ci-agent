@@ -687,6 +687,71 @@ def test_a_daily_draft_closes_its_issue():
     assert not any("sign-off" in text for text in (body, port, patch))
 
 
+def test_a_drafts_details_open_with_what_the_checks_showed_and_fold_the_rest():
+    """A fix whose test passed with it and without it listed that among checks that passed."""
+    from scripts.agent_fix.models import OpenFix
+
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    opens = "The test reads the replica before it has synced.\n\nThis waits for the sync."
+    unproven = replace(_candidate(), summary=opens, verification=(
+        "With the fix, `./runtest --only x --loops 40` passed 40 loop(s).\n"
+        "Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works."
+    ))
+
+    body = publish_mod._draft_body(task, unproven)
+
+    # Under the heading, so that the opening stays the squash commit's message; and before the fold.
+    assert body.startswith(f"{opens}\n\nFixes #9\n\n## AI generated details\n\n`unit tests` failed in a ")
+    lead = ("**Not proven:** Without the fix, the same 40 loops did not fail either, so passing them does not "
+            "show that the fix works.\n\n<details><summary>Diagnosis and checks</summary>\n\n**Root cause:** The test waits")
+    assert lead in body and "**What the bot checked**" in body.split("<details><summary>Diagnosis and checks</summary>")[1]
+    assert body.count("</details>") == 1 and body.index("</details>") < body.index("---\n\n<sub>")
+
+    # The open pull requests that name the test, looked up again when the fix is published.
+    open_fixes = (OpenFix(number=11, title="t"), OpenFix(number=14, title="t", where=publish_mod._NOT_SHOWN))
+    named = publish_mod._draft_body(replace(task, open_fixes=open_fixes), unproven)
+    assert ("**Open pull requests that name the same test:** #11, #14. The agent was shown #11 and did not find "
+            "this failure's fix there. It was not shown #14.\n") in named
+
+    # A revision's new opening leaves the details, without what the checks showed of the change as first opened.
+    again = publish_mod._opened_again(body, replace(unproven, opening="It waits another way."))
+    assert again.startswith("It waits another way.\n\nFixes #9\n\n## AI generated details\n\n`unit tests` failed")
+    assert "**Not proven:**" not in again and "<details><summary>Diagnosis and checks</summary>" in again
+
+
+@pytest.mark.parametrize(("line", "verdict"), [
+    ("Without the fix, the test failed 3 of 40 loop(s); with it, 0 of 40.", "Verified"),
+    ("Without the fix, `a` failed 1 of 2 loop(s) and `b` failed 2 of 2 loop(s); with it, 0 of 40.", "Verified"),
+    ("Without the fix, the same 4 loop(s) did not pass; with it, they did.", "Verified"),
+    ("A test the patch adds, `t`, fails without the change to `src/a.c` (3 of 3 runs) and passes with it.", "Verified"),
+    ("Without the product change, `./runtest --only t` failed 3 of 3 runs.", "Verified"),
+    ("Before any change, on `0123456789ab`, `./runtest --only t` failed 3 of 3 runs", "Verified"),
+    ("Without the fix, the same command shows 1 of its 40 loop(s), and none of them failed, so passing them does "
+     "not show that the fix works.", "Not proven"),
+    ("Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works.",
+     "Not proven"),
+    ("Without the fix, the same 40 loop(s) did not finish in the time for them, so nothing was compared.", "Not compared"),
+    ("Without the fix, the same command could not run the failing test, so nothing was compared.", "Not compared"),
+    ("No time was left to run the same loops without the fix.", "Not compared"),
+    ("The tree no longer holds the fix as it was made, so the loops were not run without it.", "Not compared"),
+])
+def test_what_the_checks_showed_is_read_from_the_line_that_says_it(line, verdict):
+    from scripts.agent_fix.comment import verdict as shown
+
+    candidate = replace(_candidate(), verification=f"With the fix, `make` passed 40 loop(s).\n{line}\nReview: fine")
+    (lead, blank) = shown(candidate)
+    assert lead.startswith(f"**{verdict}:** ") and blank == ""
+    # A fix nothing here could run says that, and checks that say nothing of the fix give no line.
+    assert shown(replace(candidate, not_run=True))[0].startswith("**Not run:** ")
+    assert shown(replace(candidate, verification="With the fix, `make` passed 40 loop(s).")) == []
+    # Nor does a reviewer's sentence that reads like a check, or a line that shows nothing of one of its tests.
+    for no_check in (
+        "Review: the test fails without the change to the wait and passes with it.",
+        "Without the fix, `a` failed 0 of 40 loop(s) and `b` failed 2 of 40 loop(s); with it, 0 of 40.",
+    ):
+        assert shown(replace(candidate, verification=no_check)) == []
+
+
 def test_a_draft_closes_only_its_own_issue_and_mentions_the_ones_it_touched():
     from dataclasses import replace
 
