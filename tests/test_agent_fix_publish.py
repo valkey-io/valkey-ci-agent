@@ -1441,6 +1441,7 @@ def _writers(*, renamed=(), edited=(), more=False) -> dict:
 
 def _revised(
     monkeypatch, *, body="The first version.", was=_OLD_TITLE, title=_NEW_TITLE, opening="", writers=None, revision=True,
+    replies=(),
 ):
     """Publish a revision of a pull request titled ``was`` with ``body``: the result, and the pull request."""
     task = _task(TargetKind.UPDATE_PR)
@@ -1457,7 +1458,7 @@ def _revised(
         repo.requester.graphql_query.return_value = ({}, writers or _writers())
     monkeypatch.setattr(publish_mod, "push_candidate", lambda *_args, **_kwargs: _NEW)
     monkeypatch.setattr(publish_mod, "retry_github_call", lambda call, **_kwargs: call())
-    result = publish_candidate(gh, task, replace(_candidate(), title=title, opening=opening), git_env={})
+    result = publish_candidate(gh, task, replace(_candidate(), title=title, opening=opening, replies=replies), git_env={})
     assert result.kind is ResultKind.PUSHED
     return result, pr, repo
 
@@ -1628,7 +1629,7 @@ def test_a_revision_that_changes_no_file_still_puts_the_description_it_wrote_on_
 
 @pytest.mark.parametrize("candidate", [
     # It wrote neither again.
-    replace(_NO_CHANGE, title=_OLD_TITLE),
+    replace(_NO_CHANGE, title=""),
     # A patch that code turned down describes a change the pull request does not have.
     replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING, agent_refused=False),
     # A pull request that is given up keeps its text.
@@ -1657,26 +1658,33 @@ def test_a_description_is_not_written_for_a_pull_request_that_has_moved_on(monke
     assert "a committer has pushed" in result.summary
 
 
-def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch) -> None:
+@pytest.mark.parametrize("pushed", [True, False], ids=["code-pushed", "metadata-only"])
+def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch, pushed) -> None:
     from scripts.agent_fix.models import ReviewThread
     from scripts.agent_fix.review import thread_reply
 
-    asked, other = (
+    asked, other, legacy = (
         ReviewThread(node_id=node, comment_id=number, path="", line=0, diff_hunk="", comments=())
-        for node, number in (("T1", 7), ("T2", 8))
+        for node, number in (("T1", 7), ("T2", 8), ("T3", 9))
     )
-    proposed = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING, replies=(
-        ThreadReply("T1", True, "I updated the description."), ThreadReply("T2", False, "Yes: it never waits"),
-    ))
-    result, pr = _unpushed(monkeypatch, proposed, writers=_writers(edited=[{"__typename": "User", "login": "maintainer"}]))
+    replies = (
+        ThreadReply("T1", True, "I updated the description.", depends_on_pr_edit=True),
+        ThreadReply("T2", False, "Yes: it never waits", depends_on_pr_edit=False),
+        ThreadReply("T3", True, "I updated the description."),
+    )
+    writers = _writers(edited=[{"__typename": "User", "login": "maintainer"}])
+    if pushed:
+        result, pr, _repo = _revised(monkeypatch, opening=_NEW_OPENING, writers=writers, replies=replies)
+    else:
+        proposed = replace(_NO_CHANGE, title=_NEW_TITLE, opening=_NEW_OPENING, replies=replies)
+        result, pr = _unpushed(monkeypatch, proposed, writers=writers)
 
     pr.edit.assert_called_once_with(title=_NEW_TITLE)
-    assert result.summary == result.described
     assert "Kept the pull request's description" in result.described
     assert "I updated the description" not in result.summary
-    # Each thread keeps its own answer, a question's among them, and is told what became of the edits.
-    assert thread_reply(asked, result) == f"I updated the description. {result.described}"
-    assert thread_reply(other, result) == f"Yes: it never waits. {result.described}"
+    assert thread_reply(asked, result) == result.described
+    assert thread_reply(other, result) == "Yes: it never waits."
+    assert thread_reply(legacy, result) == result.described
 
 
 def test_an_already_current_description_needs_no_edit(monkeypatch) -> None:

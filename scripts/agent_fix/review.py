@@ -221,12 +221,7 @@ def _said_inline(
     review: Any, body: str, reviews: list[Any],
     inline: dict[int, list[tuple[release_review.ReviewThread, release_review.ReviewComment]]],
 ) -> bool:
-    """The same request on a line in this review, or repeated by its author in a later one.
-
-    On whatever commit: one pull request had the summary on one head and
-    the same words on a line of the next. A summary the bot has answered is
-    not asked about here, so a repeat is of one it has not.
-    """
+    """Whether the reviewer repeated this unanswered summary inline in this or a later review."""
     author, at = _login(review), utc(review.submitted_at)
     for other in reviews:
         if other.id != review.id and not (

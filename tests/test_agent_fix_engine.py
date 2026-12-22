@@ -3906,59 +3906,47 @@ def test_giving_a_pull_request_up_without_saying_what_instead_goes_back_to_the_a
 _AGAIN = {"title": "Wait for the child in both tests", "opening": "Two tests return early.\n\nBoth now wait."}
 
 
-def _describing_agent(*rounds, edits=False):
-    """A session that answers each round with the next action of ``rounds``, always with a new title and opening.
-    A patch edits nothing unless ``edits``, so code turns it down."""
+@pytest.mark.parametrize("text", [False, True], ids=["answer only", "requested metadata edit"])
+def test_a_clean_metadata_revision_preserves_legacy_replies(tmp_path, monkeypatch, text):
     from scripts.agent_fix.models import ThreadReply
 
-    answers = iter(rounds)
-
-    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
-        agent.feedback.append(feedback)
-        action = next(answers)
-        if edits:
-            (Path(repo_dir) / _REVISED_TEST).write_text("# left behind\n", encoding="utf-8")
-        if "with `title` and `opening` empty" in feedback:
-            # Told that it may write neither: it answers the thread and leaves the text alone.
-            return FixCandidate(action=action, summary="No file has to change.",
-                                replies=(ThreadReply("T1", False, "The branch already does it."),))
-        return FixCandidate(
-            action=action, **_AGAIN, summary="No file has to change.",
-            replies=(ThreadReply("T1", False, "The description is written again."),),
-        )
-
-    agent.feedback = []
-    return agent
-
-
-def test_a_revision_that_changes_no_file_keeps_the_title_and_opening_it_wrote(tmp_path, monkeypatch):
-    """The reviewer asked for another description, and the branch needed no change."""
     task = _reviewed_pr(tmp_path, monkeypatch)
+    reply = ThreadReply("T1", False, "The test already waits.")
+    proposed = FixCandidate(action=CandidateAction.REFUSE, replies=(reply,), **(_AGAIN if text else {}))
 
-    candidate = engine_mod.prepare_revision(
-        task, agent_func=_describing_agent(CandidateAction.REFUSE), test_func=lambda *_args: pytest.fail("nothing runs"),
-    )
+    candidate = engine_mod.prepare_revision(task, agent_func=lambda *_a, **_k: proposed)
 
     assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
-    assert (candidate.title, candidate.opening) == (_AGAIN["title"], _AGAIN["opening"])
+    assert (candidate.title, candidate.opening, candidate.replies) == (proposed.title, proposed.opening, (reply,))
 
 
-@pytest.mark.parametrize(("rounds", "edits"), [
-    ((CandidateAction.PATCH, CandidateAction.REFUSE, CandidateAction.REFUSE), False),
-    ((CandidateAction.REFUSE, CandidateAction.REFUSE), True),
-], ids=["previous patch", "unpublished edits"])
-def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypatch, rounds, edits):
-    """The refusal goes back to its author, which answers again without them. Its replies are not thrown away:
-    a thread left with "No change was made for this comment" counts as answered, and is never taken up again."""
+@pytest.mark.parametrize(("previous_patch", "text"), [
+    (True, True), (False, True), (True, False), (False, False),
+], ids=["previous patch", "dirty tree", "empty fields after patch", "empty fields in dirty tree"])
+def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypatch, previous_patch, text):
+    from scripts.agent_fix.models import ThreadReply
+
     task = _reviewed_pr(tmp_path, monkeypatch)
-    agent = _describing_agent(*rounds, edits=edits)
+    thread = task.revision.threads[0]
+    task = replace(task, revision=replace(task.revision, threads=(thread, replace(thread, node_id="T2"))))
+    stale = ThreadReply("T1", True, "Updated the description.")
+    answer = ThreadReply("T2", False, "The test already waits.", depends_on_pr_edit=False)
+    proposed = FixCandidate(action=CandidateAction.REFUSE, summary=stale.reply, replies=(stale, answer), **(_AGAIN if text else {}))
+    rounds = iter([replace(proposed, action=CandidateAction.PATCH), proposed] if previous_patch else [proposed])
+
+    def agent(task, repo_dir, job_log, **_kwargs):
+        if not previous_patch:
+            (Path(repo_dir) / _REVISED_TEST).write_text("# unpublished\n", encoding="utf-8")
+        return next(rounds)
 
     candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
 
-    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
-    assert (candidate.title, candidate.opening, candidate.patch) == ("", "", "")
-    assert [reply.reply for reply in candidate.replies] == ["The branch already does it."]
-    assert agent.feedback[-1].startswith("A `refuse` may write the title or the description again only when")
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused and not candidate.patch
+    assert (candidate.title, candidate.opening) == (task.revision.title, "")
+    assert "title and description were kept" in candidate.summary
+    replaced, preserved = candidate.replies
+    assert (replaced.node_id, replaced.reply, replaced.addressed) == ("T1", candidate.summary, False)
+    assert preserved == answer
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):

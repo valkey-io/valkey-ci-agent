@@ -1177,6 +1177,23 @@ def test_the_review_says_when_it_rejects_the_diagnosis_and_not_the_patch(tmp_pat
     assert "grounds" not in seen["prompt"]
 
 
+def test_reply_metadata_dependency_survives_the_fix_job(tmp_path, monkeypatch) -> None:
+    from scripts.agent_fix.models import FixOutcome
+    from scripts.agent_fix.state import decode, encode
+
+    independent = {"thread": "T1", "reply": "The command already waits.", "depends_on_pr_edit": False}
+    edited = {"thread": "T2", "reply": "Updated the title.", "depends_on_pr_edit": True}
+    malformed = {"thread": "T3", "reply": "Updated the opening.", "depends_on_pr_edit": "false"}
+    missing = {"thread": "T4", "reply": "Updated the title."}
+    _capture(monkeypatch, {"action": "refuse", "replies": [independent, edited, malformed, missing]})
+    written = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    data = encode(FixOutcome(candidate=written))
+    del data["candidate"]["replies"][3]["depends_on_pr_edit"]  # Older artifacts have no marker.
+    published = decode(FixOutcome, data)
+    assert [reply.depends_on_pr_edit for reply in published.candidate.replies] == [False, True, True, True]
+
+
 def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monkeypatch) -> None:
     """A reply named a change the revision did not make, and nothing read it before it was posted."""
     from scripts.agent_fix.models import FixCandidate, FixContext, ThreadReply
@@ -1191,14 +1208,14 @@ def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monke
     monkeypatch.setattr(agent_mod, "run_agent", fake_run_agent)
     context = FixContext(revision_diff="diff", revision_threads="[]")
     candidate = FixCandidate(action=CandidateAction.PATCH, patch="+# why", replies=(
-        ThreadReply("T1", True, "Renamed {it}."), ThreadReply("review-9", False, "Both are done."),
+        ThreadReply("T1", True, "Renamed {it}.", depends_on_pr_edit=True), ThreadReply("review-9", False, "Both are done."),
     ))
 
     agent_mod.review_candidate(candidate, str(tmp_path), "", context=context)
 
     assert seen["replies"] == [
-        {"thread": "T1", "addressed": True, "reply": "Renamed {it}."},
-        {"thread": "review-9", "addressed": False, "reply": "Both are done."},
+        {"thread": "T1", "addressed": True, "reply": "Renamed {it}.", "depends_on_pr_edit": True},
+        {"thread": "review-9", "addressed": False, "reply": "Both are done.", "depends_on_pr_edit": True},
     ]
     assert "Reject the revision when a reply says a change was made that the revision does not make" in seen["prompt"]
     assert "A review's summary may ask for several things, and each of them is one such request" in seen["prompt"]

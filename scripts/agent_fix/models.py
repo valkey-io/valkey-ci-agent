@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Optional
 
@@ -322,6 +322,8 @@ class ThreadReply:
     # The patch makes the change the thread asks for.
     addressed: bool
     reply: str
+    # Whether the reply relies on a title or description edit succeeding.
+    depends_on_pr_edit: bool = True
 
 
 @dataclass(frozen=True)
@@ -452,6 +454,13 @@ class FixCandidate:
     # The test that code saw fail before any change, as a patch: on a
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
+
+    def with_pr_edit_result(self, message: str) -> FixCandidate:
+        """Keep independent answers when a requested title or description edit did not land."""
+        return replace(self, replies=tuple(
+            replace(reply, reply=message, addressed=False) if reply.depends_on_pr_edit else reply
+            for reply in self.replies
+        ))
 
 
 @dataclass(frozen=True)

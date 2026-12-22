@@ -33,7 +33,6 @@ from scripts.agent_fix.comment import (
     folded,
     opening,
     prose,
-    sentence,
     verdict,
 )
 from scripts.agent_fix.issue_state import (
@@ -314,7 +313,9 @@ def _publish_update(
         return _refused(task, candidate, str(exc))
     except PushFailed as exc:
         return _failed(task, candidate, str(exc))
-    described, _ = _describe_again(gh, task, candidate)
+    described, complete = _describe_again(gh, task, candidate)
+    if not complete:
+        candidate = candidate.with_pr_edit_result(described)
     return FixResult(
         kind=ResultKind.PUSHED,
         summary=(
@@ -368,16 +369,13 @@ def _describe_unpushed(
         return _failed(task, candidate, f"The pull request's title or description could not be rewritten: {exc}")
     summary = described or "The pull request already has the requested text."
     if not complete:
-        # The author's replies assume its edits were made: each keeps its answer, and says what became of them.
-        candidate = replace(candidate, replies=tuple(
-            replace(reply, reply=f"{sentence(reply.reply)} {described}") for reply in candidate.replies
-        ))
+        candidate = candidate.with_pr_edit_result(summary)
     return FixResult(kind=ResultKind.REFUSED, task=task, summary=summary, described=summary, candidate=candidate)
 
 
 def _retitled(candidate: FixCandidate, revision: Revision) -> bool:
     """Ignore zero-width breaks inserted by ``unlinked_candidate`` when comparing titles."""
-    return candidate.title.replace("\u200b", "") != revision.title.replace("\u200b", "")
+    return bool(candidate.title) and candidate.title.replace("\u200b", "") != revision.title.replace("\u200b", "")
 
 
 def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: bool = True) -> tuple[str, bool]:

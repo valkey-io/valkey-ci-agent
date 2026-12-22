@@ -70,6 +70,7 @@ from scripts.agent_fix.models import (
     FixPolicy,
     FixTarget,
     FixTask,
+    Revision,
     TargetKind,
     UpstreamRun,
 )
@@ -1207,10 +1208,6 @@ def _fix_loop(
                 raise
             raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
         candidate = outcome.candidate
-        if patched and not outcome.feedback and _describes(task, candidate):
-            # Its replies may say the text is written again: it answers once more, and no reply is thrown away.
-            tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
-            outcome = replace(outcome, feedback=f"{_NOT_DESCRIBED}\n\n{tree}", reworded=True)
         patched = patched or candidate.action is not CandidateAction.REFUSE
         if outcome.feedback:
             feedback = outcome.feedback
@@ -1222,6 +1219,8 @@ def _fix_loop(
             logger.info("Agent-fix round %d: %s", attempt, last)
             continue
         if candidate.action is CandidateAction.REFUSE:
+            if patched and task.revision is not None and candidate.agent_refused and not candidate.withdrawn:
+                candidate = _keep_pr_text(task.revision, candidate)
             # What the review found is why the agent looked again, and part of what it then concluded.
             return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
                 [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
@@ -2495,8 +2494,8 @@ def _checked_candidate(
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
-        if changed_paths and _describes(task, candidate):
-            raise _Reworded(_NOT_DESCRIBED)
+        if changed_paths and task.revision is not None and not candidate.withdrawn:
+            candidate = _keep_pr_text(task.revision, candidate)
         return replace(
             candidate, patch="", changed_paths=(), port_commit="", adapts="", validation="",
             open_fix=candidate.open_fix if candidate.open_fix in shown else 0, agent_refused=True,
@@ -2781,22 +2780,10 @@ def _excerpt(output: str) -> str:
     return f"{head}\n[... output trimmed ...]\n{tail}"
 
 
-# For a revision's refusal that writes the title or the description again after a patch of the same run, or with
-# edits left in the tree: what it wrote may describe a change the pull request does not have.
-_NOT_DESCRIBED = (
-    "A `refuse` may write the title or the description again only when this run made no patch and the working "
-    "tree holds no edits. Answer again with `title` and `opening` empty, and say in no reply and not in `summary` "
-    "that either is written again."
-)
-
-
-def _describes(task: FixTask, candidate: FixCandidate) -> bool:
-    """Whether ``candidate`` is a revision's refusal that writes the pull request's title or opening again."""
-    revision = task.revision
-    return (
-        revision is not None and candidate.action is CandidateAction.REFUSE
-        and bool(candidate.opening or (candidate.title and candidate.title != revision.title))
-    )
+def _keep_pr_text(revision: Revision, candidate: FixCandidate) -> FixCandidate:
+    """A refusal after unpublished edits can only describe the existing pull request."""
+    message = "The pull request's title and description were kept because no patch was published."
+    return replace(candidate.with_pr_edit_result(message), title=revision.title, opening="", summary=message)
 
 
 def _refusal(summary: str, verification: str = "", root_cause: str = "") -> FixCandidate:
