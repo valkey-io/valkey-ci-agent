@@ -297,6 +297,12 @@ class ReviewThread:
     # head: the commits pushed since, oldest first, each as its short SHA and
     # subject. The head may already do what it asks.
     pushed_since: tuple[str, ...] = ()
+    # For a review's summary: the threads its review opened in the diff, each
+    # with its whole conversation. They are answered there, and the summary
+    # may only point to them.
+    inline: tuple["ReviewThread", ...] = ()
+    # For one of those: whether it is resolved, and asks for nothing more.
+    resolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -536,8 +542,9 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # For a pushed revision: what became of the pull request's title and
-    # description, as a sentence of its report; "" when neither had to change.
+    # For a revision, pushed or one that changed no file: what became of the
+    # pull request's title and description, as a sentence of its report; ""
+    # when neither had to change.
     described: str = ""
 
 

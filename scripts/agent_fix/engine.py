@@ -70,6 +70,7 @@ from scripts.agent_fix.models import (
     FixPolicy,
     FixTarget,
     FixTask,
+    Revision,
     TargetKind,
     UpstreamRun,
 )
@@ -1164,6 +1165,8 @@ def _fix_loop(
     # before it was made.
     unfixed: dict[str, TestRun] | None = {} if task.revision is None and task.request is None else None
     attempt = reworded = 0
+    # Whether a round of this run answered with a patch: a refusal after one keeps the pull request's text.
+    patched = False
     # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
     best: FixCandidate | None = None
     while attempt - reworded < MAX_ROUNDS:
@@ -1205,6 +1208,9 @@ def _fix_loop(
                 raise
             raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
         candidate = outcome.candidate
+        if task.revision is not None and candidate.action is CandidateAction.REFUSE and patched:
+            candidate = _as_described(task.revision, candidate)
+        patched = patched or candidate.action is not CandidateAction.REFUSE
         if outcome.feedback:
             feedback = outcome.feedback
             # Without the line on what the tree holds, which is for the next session alone.
@@ -2488,6 +2494,8 @@ def _checked_candidate(
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
+        if task.revision is not None and changed_paths:
+            candidate = _as_described(task.revision, candidate)
         return replace(
             candidate, patch="", changed_paths=(), port_commit="", adapts="", validation="",
             open_fix=candidate.open_fix if candidate.open_fix in shown else 0, agent_refused=True,
@@ -2770,6 +2778,16 @@ def _excerpt(output: str) -> str:
     start = max(0, output.rfind("\n", 0, max(0, at - 500)) + 1)
     head = output[start:start + _TEST_OUTPUT_CHARS // 2]
     return f"{head}\n[... output trimmed ...]\n{tail}"
+
+
+def _as_described(revision: Revision, candidate: FixCandidate) -> FixCandidate:
+    """``candidate``, a revision's refusal, with the pull request's title and no new opening.
+
+    A refusal may write both again (``publish._describe_unpushed``). Not
+    one that follows a patch of the same run, or leaves edits in the tree:
+    what it wrote may describe a change the pull request does not have.
+    """
+    return replace(candidate, title=revision.title, opening="")
 
 
 def _refusal(summary: str, verification: str = "", root_cause: str = "") -> FixCandidate:

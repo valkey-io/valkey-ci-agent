@@ -3903,6 +3903,66 @@ def test_giving_a_pull_request_up_without_saying_what_instead_goes_back_to_the_a
     assert agent.feedback[1].startswith("You chose `withdraw` but `instead` does not say what should happen")
 
 
+_AGAIN = {"title": "Wait for the child in both tests", "opening": "Two tests return early.\n\nBoth now wait."}
+
+
+def _describing_agent(*rounds, edits=False):
+    """A session that answers each round with the next action of ``rounds``, always with a new title and opening.
+    A patch edits nothing unless ``edits``, so code turns it down."""
+    from scripts.agent_fix.models import ThreadReply
+
+    answers = iter(rounds)
+
+    def agent(task, repo_dir, job_log, **_kwargs):
+        action = next(answers)
+        if edits:
+            (Path(repo_dir) / _REVISED_TEST).write_text("# left behind\n", encoding="utf-8")
+        return FixCandidate(
+            action=action, **_AGAIN, summary="No file has to change.",
+            replies=(ThreadReply("T1", False, "The description is written again."),),
+        )
+
+    return agent
+
+
+def test_a_revision_that_changes_no_file_keeps_the_title_and_opening_it_wrote(tmp_path, monkeypatch):
+    """Valkey's pull request 6067: the reviewer asked for another description, and the branch needed no change."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_describing_agent(CandidateAction.REFUSE), test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert (candidate.title, candidate.opening) == (_AGAIN["title"], _AGAIN["opening"])
+
+
+def test_a_refusal_after_a_patch_of_the_same_run_describes_nothing(tmp_path, monkeypatch):
+    """What it wrote may be the title and opening of the patch code turned down, which the branch does not have."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_describing_agent(CandidateAction.PATCH, CandidateAction.REFUSE),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.agent_refused
+    assert (candidate.title, candidate.opening) == (task.revision.title, "")
+
+
+def test_a_refusal_that_left_edits_in_the_tree_describes_nothing(tmp_path, monkeypatch):
+    """It was to make no edits: what it wrote may describe the ones it made, which are not pushed."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_describing_agent(CandidateAction.REFUSE, edits=True),
+        test_func=lambda *_args: pytest.fail("nothing runs"),
+    )
+
+    assert candidate.action is CandidateAction.REFUSE and candidate.patch == ""
+    assert (candidate.title, candidate.opening) == (task.revision.title, "")
+
+
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):
     """A labelled issue's test may be a C unit test: its pull request is revised like any other."""
     source, base = _source_repo(tmp_path)

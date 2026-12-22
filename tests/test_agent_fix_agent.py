@@ -1034,9 +1034,83 @@ def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_
     assert '"title": "for a patch: what the whole pull request does with it' in prompt
     assert '"opening": "for a patch: the description\'s opening paragraphs written again' in prompt
     assert "leaves alone what\nsomeone else has edited" in prompt
-    # Only a patch changes what the pull request does: a refusal rewrites nothing.
-    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "opening": "Another opening."})
-    assert agent_mod.write_revision(_revision_task(), str(tmp_path)).opening == ""
+
+
+def test_a_revision_that_changes_no_file_may_still_write_the_title_and_description_again(tmp_path, monkeypatch) -> None:
+    """Valkey's pull request 6067: the description was another branch's write-up, the reviewer asked for one of its
+    own, and the branch needed no change. The answer was a refusal, whose opening was dropped."""
+    seen = _capture(monkeypatch, {
+        "action": "refuse", "summary": "The tree needs no change. The title and opening are written again.",
+        "title": "Wait for the server to exit in the shutdown tests",
+        "opening": "Three tests return while their server is exiting.\n\nEach now waits for the process to exit.",
+    })
+
+    candidate = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert candidate.title == "Wait for the server to exit in the shutdown tests"
+    assert candidate.opening == (
+        "Three tests return while their server is exiting.\n\nEach now waits for the process to exit."
+    )
+    prompt = seen["prompt"]
+    assert "When a comment asks for another title or\ndescription and no file has to change, a `refuse` writes them" in prompt
+    assert "code puts them on the pull request with nothing pushed" in prompt
+    assert "Say that\nthe title or the description is written again only when you give it here." in prompt
+    # Such a request is in scope, and a refusal is for a revision that changes no file.
+    assert "wants changed in\nthis pull request's fix, its title or its description" in prompt
+    assert "- `refuse`: make no edits, when no comment needs a file changed." in prompt
+    # A word that only says there is none writes nothing.
+    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "title": "N/A", "opening": "None"})
+    unsaid = agent_mod.write_revision(_revision_task(), str(tmp_path))
+    assert (unsaid.title, unsaid.opening) == ("Wait for the child", "")
+    # With neither given, both stand.
+    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change."})
+    kept = agent_mod.write_revision(_revision_task(), str(tmp_path))
+    assert (kept.title, kept.opening) == ("Wait for the child", "")
+    # A pull request that is given up keeps its text, whatever the answer holds.
+    _capture(monkeypatch, {"action": "withdraw", "summary": "Not needed.", "instead": "Backport #4092 to 8.0.",
+                           "title": "Another title", "opening": "Another opening."})
+    given_up = agent_mod.write_revision(_revision_task(), str(tmp_path))
+    assert (given_up.title, given_up.opening) == ("Wait for the child", "")
+
+
+def test_a_summary_is_shown_with_what_its_reviews_inline_comments_were_answered_with(tmp_path, monkeypatch) -> None:
+    """Valkey's pull request 5703: "One question inline." came alone, and the bot answered that the question had not
+    reached it. It had answered it, and fixed it, four days before."""
+    from dataclasses import replace
+
+    from scripts.agent_fix.models import ReviewThread, ThreadComment
+
+    task = _revision_task()
+    left = ReviewThread(
+        node_id="T9", comment_id=11, path="tests/unit/introspection.tcl", line=0, diff_hunk="", resolved=True,
+        comments=(ThreadComment("alice", "Why not just delete the `exec kill`?", authorized=True),
+                  ThreadComment("valkeyrie-ops[bot]", "Agreed, deleting it is the smaller fix.")),
+    )
+    summary = ReviewThread(
+        node_id="review-77", comment_id=0, path="", line=0, diff_hunk="",
+        comments=(ThreadComment("alice", "One question inline.", authorized=True),), inline=(left,),
+    )
+    task = replace(task, revision=replace(task.revision, threads=(*task.revision.threads, summary)))
+    seen = _capture(monkeypatch, {"action": "refuse", "summary": "The question was answered in its thread."})
+
+    agent_mod.write_revision(task, str(tmp_path), context=FixContext(
+        revision_threads=agent_mod.review_threads_json(task.revision),
+    ))
+
+    inline, alone = json.loads(seen["files"]["review-threads.json"])
+    assert "inline_threads" not in inline
+    assert alone["inline_threads"] == [{
+        "path": "tests/unit/introspection.tcl", "line": None, "resolved": True,
+        "conversation": [
+            {"author": "alice", "authorized": True, "body": "Why not just delete the `exec kill`?"},
+            {"author": "valkeyrie-ops[bot]", "authorized": False, "body": "Agreed, deleting it is the smaller fix."},
+        ],
+    }]
+    prompt = seen["prompt"]
+    assert 'A review\'s summary with "inline_threads" was left with\nthose comments in the diff' in prompt
+    assert "the summary asks only for what its own words ask" in prompt
+    assert "say in your reply what their threads\nwere answered with" in prompt
 
 
 def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:
