@@ -148,14 +148,15 @@ def unanswered_threads(
 ) -> tuple[ReviewThread, ...]:
     """What waits for the bot's answer on ``pr``, oldest first, at most ``limit``: its review threads, and its
     reviews' summaries."""
-    threads = select_unanswered(
-        release_review.list_review_threads(gql, repo_full_name, int(pr.number)), authorized, limit=limit,
-    )
-    summaries = unanswered_summaries(pr, authorized)
+    listed = release_review.list_review_threads(gql, repo_full_name, int(pr.number))
+    threads = select_unanswered(listed, authorized, limit=limit)
+    summaries = unanswered_summaries(pr, authorized, listed)
     return tuple(sorted((*threads, *summaries), key=lambda thread: (thread.asked_at, thread.node_id))[:limit])
 
 
-def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[ReviewThread, ...]:
+def unanswered_summaries(
+    pr: Any, authorized: Callable[[str], bool], threads: Iterable[release_review.ReviewThread] = (),
+) -> tuple[ReviewThread, ...]:
     """The summaries of ``pr``'s reviews that wait for the bot's answer, each as a thread with no place in the diff.
 
     A reviewer says there what is about no one line, such as "fix every
@@ -167,8 +168,13 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
     (``ReviewThread.pushed_since``), and may answer that it is done. Only
     its author's own later approval takes a summary back: a later summary of
     theirs is one more request, not a replacement. One that is also the text
-    of one of its review's inline comments is that thread's request, not a
-    second one.
+    of an inline comment its author left with it or after it is that
+    thread's request, not a second one (``_said_inline``).
+
+    A summary may only point to its review's inline comments ("One question
+    inline."). Each is shown with the threads its review commented in among
+    ``threads``, the pull request's review threads, and what was answered in
+    them (``ReviewThread.inline``).
     """
     head = str(pr.head.sha)
     reviews = retry_github_call(lambda: list(pr.get_reviews()), retries=2, description=f"list PR #{pr.number} reviews")
@@ -195,17 +201,21 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
         for match in _ANSWERED_RE.finditer(str(getattr(comment, "body", "") or ""))
         for number in match.group("reviews").split(",")
     }
+    asking = [review for review in asking if int(review.id) not in answered]
+    if not asking:
+        return ()
+    inline: dict[int, list[Any]] = {}
+    for comment in retry_github_call(
+        lambda: list(pr.get_review_comments()), retries=2, description=f"read PR #{pr.number} review comments",
+    ):
+        inline.setdefault(int(getattr(comment, "pull_request_review_id", 0) or 0), []).append(comment)
+    # By each of its comments: a review's inline comment may be a reply in a thread someone else opened.
+    held = {comment.database_id: thread for thread in threads for comment in thread.comments}
     summaries: list[ReviewThread] = []
     commits: list[Any] | None = None
     for review in asking:
         body = str(review.body).strip()
-        if int(review.id) in answered:
-            continue
-        inline = retry_github_call(
-            lambda: list(pr.get_single_review_comments(int(review.id))), retries=2,
-            description=f"read the comments of review {review.id}",
-        )
-        if any(str(getattr(comment, "body", "") or "").strip() == body for comment in inline):
+        if _said_inline(review, body, reviews, inline):
             continue
         reviewed = str(getattr(review, "commit_id", "") or "")
         if reviewed != head and commits is None:
@@ -217,8 +227,46 @@ def unanswered_summaries(pr: Any, authorized: Callable[[str], bool]) -> tuple[Re
             comments=(ThreadComment(_login(review), body[:_COMMENT_CHARS], authorized=True),),
             asked_at=utc(review.submitted_at).strftime("%Y-%m-%dT%H:%M:%SZ"),
             pushed_since=_pushed_since(commits, reviewed) if commits is not None and reviewed != head else (),
+            inline=tuple(_shown(thread, authorized) for thread in {
+                held[int(comment.id)].node_id: held[int(comment.id)]
+                for comment in inline.get(int(review.id), []) if int(comment.id) in held
+            }.values())[:MAX_REVIEW_THREADS],
         ))
     return tuple(summaries)
+
+
+def _said_inline(review: Any, body: str, reviews: list[Any], inline: dict[int, list[Any]]) -> bool:
+    """Whether ``review``'s summary, ``body``, is also the text of an inline comment its author left with it or in a
+    later review.
+
+    A reviewer who pastes the same words in both places, or says them again
+    on a line, asked once: the thread carries the request and gets the
+    reply. The same words in a summary after the inline comment are the
+    request made again, and wait.
+    """
+    author, at = _login(review), utc(review.submitted_at)
+    return any(
+        str(getattr(comment, "body", "") or "").strip() == body
+        for other in reviews
+        if _login(other) == author and other.submitted_at is not None and utc(other.submitted_at) >= at
+        for comment in inline.get(int(other.id), [])
+    )
+
+
+def _shown(thread: release_review.ReviewThread, authorized: Callable[[str], bool]) -> ReviewThread:
+    """``thread`` as the agent is shown it beside the summary of a review that commented in it: where it is,
+    whether it is resolved, and its whole conversation."""
+    return ReviewThread(
+        node_id=thread.node_id, comment_id=thread.root_comment_id, path=thread.path, line=thread.line or 0,
+        diff_hunk="", resolved=thread.resolved,
+        comments=tuple(
+            ThreadComment(
+                comment.author_login, comment.body[:_CONTEXT_CHARS],
+                authorized=comment.is_human and authorized(comment.author_login),
+            )
+            for comment in thread.comments
+        ),
+    )
 
 
 def _login(written: Any) -> str:

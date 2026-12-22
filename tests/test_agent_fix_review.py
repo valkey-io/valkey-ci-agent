@@ -53,10 +53,14 @@ def _members(*logins):
 
 
 def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026, 11, 18, 5, 35, 52), inline=()):
-    """A submitted review: its summary, and the texts of the inline comments made with it."""
+    """A submitted review: its summary, and the inline comments made with it, each as its text or as (id, text)."""
     return SimpleNamespace(
         id=review_id, user=SimpleNamespace(login=login), body=body, state=state, commit_id=commit,
-        submitted_at=datetime(*at, tzinfo=timezone.utc), inline=[SimpleNamespace(body=text) for text in inline],
+        submitted_at=datetime(*at, tzinfo=timezone.utc),
+        inline=[
+            SimpleNamespace(id=left[0], body=left[1], pull_request_review_id=review_id)
+            for left in ((0, text) if isinstance(text, str) else text for text in inline)
+        ],
     )
 
 
@@ -75,7 +79,7 @@ def _pr(
         get_issue_comments=lambda: [
             SimpleNamespace(user=SimpleNamespace(login=login), body=body) for login, body in comments
         ],
-        get_single_review_comments=lambda number: next(review.inline for review in reviews if review.id == number),
+        get_review_comments=lambda: [comment for review in reviews for comment in review.inline],
         get_commits=lambda: [
             SimpleNamespace(sha=sha, commit=SimpleNamespace(message=message)) for sha, message in commits
         ],
@@ -415,10 +419,65 @@ def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_reques
 
     assert [thread.node_id for thread in plan.task.revision.threads] == ["T1"]
     issue.create_comment.assert_called_once_with("Addressing 1 review comment.")
-    # Another review's inline comment with the same words does not make this summary a duplicate.
-    other = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", inline=(text,))))
-    plan, _issue = _plan(monkeypatch, other, threads)
-    assert [thread.node_id for thread in plan.task.revision.threads] == ["T1", "review-77"]
+
+
+@pytest.mark.parametrize(("later", "waiting"), [
+    # Valkey's pull requests 6037 and 5806: the summary, then the same words on a line five minutes later. The
+    # bot had answered the thread, and four days on answered the summary as well.
+    (_review(81, "alice", "", inline=("Can this pass a long but bounded timeout?",), at=(2026, 11, 18, 5, 41, 0)), []),
+    # Someone else's inline comment with the same words is their request, not this summary's.
+    (_review(81, "bob", "", inline=("Can this pass a long but bounded timeout?",), at=(2026, 11, 18, 5, 41, 0)),
+     ["review-77"]),
+    # The same words in a summary after the inline comment are the request made again.
+    (_review(70, "alice", "", inline=("Can this pass a long but bounded timeout?",), at=(2026, 11, 18, 5, 0, 0)),
+     ["review-77"]),
+    # A review that was never submitted has said nothing yet.
+    (SimpleNamespace(id=81, user=SimpleNamespace(login="alice"), body="", state="PENDING", commit_id=_SHA,
+                     submitted_at=None, inline=_review(81, "alice", "", inline=(
+                         "Can this pass a long but bounded timeout?",)).inline),
+     ["review-77"]),
+], ids=["said again on a line", "another reviewer", "summary after the line", "pending review"])
+def test_a_summary_its_author_says_again_on_a_line_is_one_request(monkeypatch, later, waiting) -> None:
+    pr = _pr(reviews=(_review(77, "alice", "Can this pass a long but bounded timeout?\n"), later))
+
+    assert [thread.node_id for thread in review_mod.unanswered_summaries(pr, _members("alice", "bob"))] == waiting
+
+
+def test_a_summary_is_shown_with_the_threads_its_review_opened_and_their_answers(monkeypatch) -> None:
+    """Valkey's pull request 5703: the summary was "One question inline.", and the question had its answer and its
+    fix four days before. Shown the summary alone, the bot wrote that the question had not reached it, and asked the
+    reviewer to post it again."""
+    threads = (
+        _thread("T1", _comment(11, "alice", "Why not just delete the `exec kill`?"),
+                _comment(12, _BOT, "Agreed, deleting it is the smaller fix.", kind="Bot")),
+        # Another review's thread is not this summary's.
+        _thread("T2", _comment(21, "alice", "nit: one call.", at="2026-11-18T05:50:00Z")),
+        # A thread someone else opened, which this review replied in twice, and which was resolved since.
+        _thread("T3", _comment(31, "bob", "Is the budget enough?"), _comment(32, "alice", "No."),
+                _comment(33, "alice", "Scale it."), _comment(34, _BOT, "Scaled by four.", kind="Bot"), resolved=True),
+    )
+    pr = _pr(reviews=(
+        _review(77, "alice", "One question inline.", inline=(
+            (11, "Why not just delete the `exec kill`?"), (32, "No."), (33, "Scale it."))),
+        _review(78, _BOT, "", inline=((12, "Agreed, deleting it is the smaller fix."),)),
+        _review(79, "alice", "", inline=((21, "nit: one call."),), at=(2026, 11, 18, 5, 50, 0)),
+    ))
+
+    plan, _issue = _plan(monkeypatch, pr, threads)
+
+    summary, asked = plan.task.revision.threads
+    assert (summary.node_id, asked.node_id, asked.inline) == ("review-77", "T2", ())
+    left, replied = summary.inline
+    assert (left.node_id, left.comment_id, left.path, left.line) == ("T1", 11, "tests/unit/moduleapi/rdbloadsave.tcl", 6)
+    assert left.comments == (
+        ThreadComment("alice", "Why not just delete the `exec kill`?", authorized=True),
+        ThreadComment(_BOT, "Agreed, deleting it is the smaller fix.", authorized=False),
+    )
+    # Once, however many comments the review left in it, and with what became of it.
+    assert (replied.node_id, len(replied.comments), replied.resolved, left.resolved) == ("T3", 4, True, False)
+    # The plan is handed from one job to the next as it is.
+    from scripts.agent_fix import state
+    assert state.decode(FixPlan, state.encode(plan)) == plan
 
 
 def test_a_summary_is_answered_in_the_pull_requests_own_comment_which_records_it(monkeypatch) -> None:
@@ -565,6 +624,24 @@ def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_in
     pr.edit.assert_not_called()
     # It answered the review: a result, not an attempt to make again.
     assert summary["action"] == "refused"
+
+
+def test_a_revision_that_only_rewrote_the_description_says_so_and_claims_no_push(monkeypatch) -> None:
+    """Valkey's pull request 6067: "No change was made", then that the description "is written again"."""
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.REFUSE, replies=_REPLIES[1:], agent_refused=True)
+    result = FixResult(
+        kind=ResultKind.REFUSED, summary="The tree needs no change", task=plan.task, candidate=candidate,
+        described="Rewrote the pull request's description for the change as it now is.",
+    )
+
+    _summary, _replies, status = _report(plan, result)
+
+    assert status == (
+        "Nothing was pushed for 3 review comments. The tree needs no change.\n\n"
+        "Rewrote the pull request's description for the change as it now is."
+    )
+
 
 
 def test_a_revision_that_was_not_pushed_does_not_say_what_it_changed(monkeypatch) -> None:

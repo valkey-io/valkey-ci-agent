@@ -51,6 +51,7 @@ from scripts.agent_fix.models import (
     IssueRequest,
     OpenFix,
     ResultKind,
+    Revision,
     TargetKind,
 )
 from scripts.agent_fix.policy import (
@@ -165,6 +166,10 @@ def publish_candidate(
                     f"{candidate.reasoning or candidate.summary}"
                 ).strip(),
             )
+        try:
+            described = _describe_unpushed(gh, task, candidate, pre_push_check)
+        except Exception as exc:  # noqa: BLE001 - the rewrite is all this result does: it is tried again
+            return _failed(task, candidate, f"The pull request's title or description could not be rewritten: {exc}")
         # What the fix needs where it can be made is part of why there is none here.
         needs = f"It needs a change to the product source: {candidate.needs_upstream}" if candidate.needs_upstream else ""
         return FixResult(
@@ -172,6 +177,7 @@ def publish_candidate(
             summary=" ".join(filter(None, (candidate.summary or candidate.reasoning or "No safe fix was found.", needs))),
             task=task,
             candidate=candidate,
+            described=described,
         )
 
     target = task.target
@@ -344,10 +350,45 @@ _OPENING_END_RE = re.compile(rf"^(?:Fixes #\d+|{re.escape(DETAILS)})$", re.MULTI
 _PARTS = {"title": "title", "body": "description"}
 
 
-def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate) -> str:
+def _describe_unpushed(
+    gh: Any, task: FixTask, candidate: FixCandidate, pre_push_check: Callable[[], str] | None,
+) -> str:
+    """Put on the pull request the title and opening that a revision which changes no file wrote again, and say
+    in a sentence for the report what became of them; "" when it wrote neither.
+
+    Valkey's pull request 6067 carried another branch's write-up. Its
+    reviewer asked for a description of its own, the branch needed no
+    change, and the bot's comment said the description "is written again"
+    while it stayed as it was: only a push rewrote one. Only the agent's own
+    choice to change nothing rewrites it: a patch code turned down describes
+    a change the pull request does not have, and one given up keeps its
+    text. The pull request is checked again as before a push, so a
+    description is not written for a head that has moved on. A check or an
+    edit that fails raises: the rewrite is all such a revision does, and a
+    result that recorded the request as answered would never be tried again.
+    """
+    revision = task.revision
+    if revision is None or not candidate.agent_refused or candidate.withdrawn:
+        return ""
+    if not candidate.opening and not _retitled(candidate, revision):
+        return ""
+    reason = _validate_pr_target(gh, task, require_bot=True) or (pre_push_check() if pre_push_check else "")
+    if reason:
+        return f"Did not rewrite the pull request's title or description: {reason.rstrip('.')}."
+    return _describe_again(gh, task, candidate, pushed=False)
+
+
+def _retitled(candidate: FixCandidate, revision: Revision) -> bool:
+    """Whether ``candidate``'s title is another than the pull request's. Not for the breaks that keep a ``#12`` in
+    it from linking (``labelled.unlinked_candidate``): with those the title it has reads the same."""
+    return candidate.title.replace("\u200b", "") != revision.title.replace("\u200b", "")
+
+
+def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: bool = True) -> str:
     """Bring the pull request's title and its description's opening up to date with the revision just pushed to
     it, and say in a sentence for the report what became of them; "" when neither had to change, as for a push
-    that is no revision.
+    that is no revision. With ``pushed`` false the revision changed no file, and wrote them again all the same
+    (:func:`_describe_unpushed`).
 
     Both are the squash commit's message, and were written for the change
     before the revision: valkey's pull request 6064 still said its wait has
@@ -360,7 +401,7 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate) -> str:
     """
     revision, number = task.revision, task.failure.pr_number
     # With no title from the session the candidate's is the pull request's own, however a person wrote it.
-    retitled = revision is not None and candidate.title != revision.title
+    retitled = revision is not None and _retitled(candidate, revision)
     # Until the pull request is read, what the session wrote again is taken to be out of date there.
     wanted = {part: "" for part, again in (("title", retitled), ("body", bool(candidate.opening))) if again}
     if revision is None or not wanted:
@@ -375,7 +416,7 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate) -> str:
         else:
             wanted.pop("title", None)
         if candidate.opening:
-            wanted["body"] = _opened_again(str(pull.body or ""), candidate)
+            wanted["body"] = _opened_again(str(pull.body or ""), candidate, pushed=pushed)
         if not wanted:
             return ""
         own = dict(zip(_PARTS, _own_words(repo, number)))
@@ -384,6 +425,8 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate) -> str:
             retry_github_call(lambda: pull.edit(**mine), retries=2, description=f"describe PR #{number} again")
             written = mine
     except Exception as exc:  # noqa: BLE001 - the revision is pushed either way
+        if not pushed:
+            raise
         logger.warning("Could not bring the description of PR #%s up to date: %s", number, exc)
     said = []
     if written:
@@ -425,14 +468,15 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
     return own(pull["timelineItems"], "actor"), pull["lastEditedAt"] is None or own(pull["userContentEdits"], "editor")
 
 
-def _opened_again(body: str, candidate: FixCandidate) -> str:
+def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
     """``body``, a description the bot wrote, with ``candidate.opening`` in place of the paragraphs it opens with.
 
     One from before descriptions had an opening is all details, and goes under their heading.
     """
     paragraphs = opening(replace(candidate, summary=candidate.opening))
-    # What the checks showed was said of the change as it was first opened, not of the revision.
-    body = VERDICT_RE.sub("", body, count=1)
+    if pushed:
+        # What the checks showed was said of the change as it was first opened, not of the revision.
+        body = VERDICT_RE.sub("", body, count=1)
     end = _OPENING_END_RE.search(body)
     if end is None:
         return "\n".join([*paragraphs, DETAILS, "", body])
