@@ -114,7 +114,7 @@ def test_a_thread_waits_while_it_is_unresolved_and_ends_on_a_members_comment() -
 
     # Oldest request first. A thread whose line has since changed still waits: the bot's
     # own revision may be what changed it.
-    assert [thread.node_id for thread in selected] == ["outdated", "asked", "asked-again"]
+    assert [thread.node_id for thread in selected] == ["outdated", "asked", "asked-again", "stranger"]
     assert selected[0].line == 0 and selected[1].line == 6
     # A reply answers the thread's first comment, and the agent is shown the whole conversation, each comment marked
     # as a request (a member's) or not.
@@ -124,6 +124,28 @@ def test_a_thread_waits_while_it_is_unresolved_and_ends_on_a_members_comment() -
         ThreadComment("alice", "Then say so.", authorized=True),
     )
     assert selected[2].asked_at == "2026-11-18T05:35:52Z"
+
+
+def test_a_members_request_waits_whoever_comments_after_it() -> None:
+    """A maintainer said a summary again on a line, someone else replied "same question", and the bot took up
+    neither: the thread did not end on the maintainer's comment, and the summary was the thread's request."""
+    text = "Can this pass a long but bounded timeout?"
+    asked = _comment(1, "alice", text, at="2026-11-18T05:41:00Z", review_id=81)
+    after = _comment(2, "mallory", "Same question.", at="2026-11-18T06:00:00Z")
+    threads = (_thread("T1", asked, after),)
+    pr = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0))))
+
+    assert review_mod.unanswered_summaries(pr, _members("alice"), threads) == ()
+    (waiting,) = review_mod.select_unanswered(threads, _members("alice"))
+
+    # One copy of the request, and it is the maintainer's comment that is answered, from when it was made.
+    assert (waiting.node_id, waiting.asked_at) == ("T1", "2026-11-18T05:41:00Z")
+    assert waiting.comments == (
+        ThreadComment("alice", text, authorized=True), ThreadComment("mallory", "Same question.", authorized=False),
+    )
+    # The bot's reply after it answers it, whatever anyone adds later.
+    answered = (_thread("T1", asked, _comment(3, _BOT, "Yes: 30 seconds.", kind="Bot"), after),)
+    assert review_mod.select_unanswered(answered, _members("alice")) == ()
 
 
 def test_a_strangers_comment_in_a_members_thread_is_context_and_no_request() -> None:

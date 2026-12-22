@@ -1191,7 +1191,8 @@ def test_reply_metadata_dependency_survives_the_fix_job(tmp_path, monkeypatch) -
     data = encode(FixOutcome(candidate=written))
     del data["candidate"]["replies"][3]["depends_on_pr_edit"]  # Older artifacts have no marker.
     published = decode(FixOutcome, data)
-    assert [reply.depends_on_pr_edit for reply in published.candidate.replies] == [False, True, True, True]
+    # Not said, or not said as true or false, is not known: neither a claim of an edit nor a reply that needs none.
+    assert [reply.depends_on_pr_edit for reply in published.candidate.replies] == [False, True, None, None]
 
 
 def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monkeypatch) -> None:
@@ -1215,7 +1216,7 @@ def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monke
 
     assert seen["replies"] == [
         {"thread": "T1", "addressed": True, "reply": "Renamed {it}.", "depends_on_pr_edit": True},
-        {"thread": "review-9", "addressed": False, "reply": "Both are done.", "depends_on_pr_edit": True},
+        {"thread": "review-9", "addressed": False, "reply": "Both are done.", "depends_on_pr_edit": None},
     ]
     assert "Reject the revision when a reply says a change was made that the revision does not make" in seen["prompt"]
     assert "A review's summary may ask for several things, and each of them is one such request" in seen["prompt"]

@@ -275,18 +275,25 @@ def _pushed_since(commits: list[Any], reviewed: str) -> tuple[str, ...]:
 def select_unanswered(
     threads: Iterable[release_review.ReviewThread], authorized: Callable[[str], bool], *, limit: int = MAX_REVIEW_THREADS,
 ) -> tuple[ReviewThread, ...]:
-    """``threads`` that are unresolved and end on an authorized person's comment, oldest request first, at most ``limit``.
+    """``threads`` that are unresolved and hold an authorized person's comment the bot has not replied after, oldest
+    request first, at most ``limit``.
 
     Every comment of a thread goes to the agent, and anyone can open a
     thread or reply in one: each is marked as a request, an authorized
-    person's, or as context that asks for nothing.
+    person's, or as context that asks for nothing. The request is the last
+    authorized comment, whoever commented after it: taken from the thread's
+    last comment alone, anyone's reply after a maintainer's hid what the
+    maintainer asked.
     """
     selected: list[ReviewThread] = []
     for thread in threads:
-        last = thread.comments[-1]
-        if thread.resolved or not last.is_human or not last.body.strip() or not authorized(last.author_login):
+        asked = [
+            at for at, comment in enumerate(thread.comments)
+            if comment.is_human and comment.body.strip() and authorized(comment.author_login)
+        ]
+        if thread.resolved or not asked or any(is_bot_author(comment.author_login) for comment in thread.comments[asked[-1]:]):
             continue
-        selected.append(_review_thread(thread, authorized, request=last))
+        selected.append(_review_thread(thread, authorized, request=thread.comments[asked[-1]]))
     selected.sort(key=lambda thread: (thread.asked_at, thread.node_id))
     return tuple(selected[:limit])
 

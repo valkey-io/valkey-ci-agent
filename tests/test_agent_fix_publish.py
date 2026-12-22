@@ -1645,7 +1645,7 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
         for node, number in (("T1", 7), ("T2", 8), ("T3", 9))
     )
     replies = (
-        ThreadReply("T1", True, "I updated the description.", depends_on_pr_edit=True),
+        ThreadReply("T1", True, "It waits 30 seconds, and I updated the description.", depends_on_pr_edit=True),
         ThreadReply("T2", False, "Yes: it never waits", depends_on_pr_edit=False),
         ThreadReply("T3", True, "I updated the description."),
     )
@@ -1659,9 +1659,10 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     pr.edit.assert_called_once_with(title=_NEW_TITLE)
     assert "Kept the pull request's description" in result.described
     assert "I updated the description" not in result.summary
-    assert thread_reply(asked, result) == result.described
+    # A reply that answers a question and relies on the edit keeps its answer, and says what became of the edit.
+    assert thread_reply(asked, result) == f"It waits 30 seconds, and I updated the description. {result.described}"
     assert thread_reply(other, result) == "Yes: it never waits."
-    assert thread_reply(legacy, result) == result.described
+    assert thread_reply(legacy, result) == f"I updated the description. {result.described}"
 
 
 def test_an_already_current_description_needs_no_edit(monkeypatch) -> None:

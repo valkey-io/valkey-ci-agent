@@ -3945,8 +3945,32 @@ def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypa
     assert (candidate.title, candidate.opening) == (task.revision.title, "")
     assert "title and description were kept" in candidate.summary
     replaced, preserved = candidate.replies
-    assert (replaced.node_id, replaced.reply, replaced.addressed) == ("T1", candidate.summary, False)
+    # Its own words stay, with what became of the edit after them.
+    assert (replaced.node_id, replaced.reply, replaced.addressed) == (
+        "T1", f"Updated the description. {candidate.summary}", False,
+    )
     assert preserved == answer
+
+
+def test_a_reply_that_relies_on_an_edit_the_answer_does_not_give_goes_back_to_its_author(tmp_path, monkeypatch):
+    """With no new title or opening no edit is made, and the reply was posted as it was: "I updated the description"."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        seen.append(feedback)
+        claims = not feedback
+        return FixCandidate(action=CandidateAction.REFUSE, summary="No file has to change.", replies=(
+            ThreadReply("T1", False, "I updated the description." if claims else "It waits 30 seconds.",
+                        depends_on_pr_edit=claims),
+        ))
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert [reply.reply for reply in candidate.replies] == ["It waits 30 seconds."]
+    assert seen[1].startswith("The reply for `T1` sets `depends_on_pr_edit`, and `title` and `opening` give no new title")
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):

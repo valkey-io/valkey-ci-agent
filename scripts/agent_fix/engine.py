@@ -1489,6 +1489,12 @@ _SERVER_FIX_UPSTREAM = (
     "branch needs."
 )
 _UNANSWERED = "Every review thread needs a reply, and `replies` has none for {threads}."
+# For the agent: a reply that relies on a title or description edit, in an answer that gives neither.
+_NO_EDIT = (
+    "The reply for {threads} sets `depends_on_pr_edit`, and `title` and `opening` give no new title or description. "
+    "Give the text in `title` or `opening`, or set `depends_on_pr_edit` to false and do not say that either was "
+    "written again."
+)
 # For the agent, after it: what a reply may be.
 _ANSWER_EACH = (
     " Answer each: a question with its answer, and a request with what you changed for it, or that you did not "
@@ -2491,6 +2497,11 @@ def _checked_candidate(
         unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
         if unanswered:
             raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)) + _ANSWER_EACH)
+        edits = bool(candidate.opening) or bool(candidate.title and candidate.title != task.revision.title)
+        claimed = [reply.node_id for reply in candidate.replies if reply.depends_on_pr_edit]
+        if claimed and not edits and not candidate.withdrawn:
+            # Posted as it is, the reply would say the title or the description was written again, with no edit made.
+            raise _Reworded(_NO_EDIT.format(threads=", ".join(f"`{thread}`" for thread in claimed)))
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}

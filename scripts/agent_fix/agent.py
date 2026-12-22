@@ -375,7 +375,7 @@ Pull request:
 
 The review threads to address are in {threads_path}: each with its file and
 line, the diff hunk it was left on, and its conversation, oldest comment
-first. The last comment of each is the one to answer. A thread with no file
+first. The last authorized comment of each is the one to answer. A thread with no file
 is a request about the pull request as a whole. A thread with "pushed_since"
 was left on an earlier commit of the pull request, and lists the commits
 pushed since: the working commit may already do what it asks. Check that
@@ -1137,7 +1137,8 @@ def _replies(value: Any) -> tuple[ThreadReply, ...]:
         thread, reply = _text(item.get("thread"), 200), _text(item.get("reply"), 2_000)
         if thread and reply:
             replies.setdefault(thread, ThreadReply(
-                thread, item.get("addressed") is True, reply, depends_on_pr_edit=item.get("depends_on_pr_edit") is not False,
+                thread, item.get("addressed") is True, reply,
+                depends_on_pr_edit=flag if isinstance(flag := item.get("depends_on_pr_edit"), bool) else None,
             ))
     return tuple(replies.values())
 

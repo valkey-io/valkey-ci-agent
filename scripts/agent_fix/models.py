@@ -322,8 +322,10 @@ class ThreadReply:
     # The patch makes the change the thread asks for.
     addressed: bool
     reply: str
-    # Whether the reply relies on a title or description edit succeeding.
-    depends_on_pr_edit: bool = True
+    # Whether the reply relies on a title or description edit succeeding. None
+    # when its author did not say: read as relying on one where an edit was
+    # not made, and as claiming none where no edit was supplied.
+    depends_on_pr_edit: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -456,9 +458,14 @@ class FixCandidate:
     test_patch: str = ""
 
     def with_pr_edit_result(self, message: str) -> FixCandidate:
-        """Keep independent answers when a requested title or description edit did not land."""
+        """Say in each reply that relies on a title or description edit what became of it, after the reply's own
+        answer: one reply may answer a question and ask for the edit, and replaced whole it lost the answer."""
         return replace(self, replies=tuple(
-            replace(reply, reply=message, addressed=False) if reply.depends_on_pr_edit else reply
+            reply if reply.depends_on_pr_edit is False
+            else replace(
+                reply, addressed=False,
+                reply=f"{reply.reply.rstrip()}{'' if reply.reply.rstrip().endswith(('.', '!', '?')) else '.'} {message}",
+            )
             for reply in self.replies
         ))
 
