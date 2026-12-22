@@ -144,6 +144,7 @@ class TestRun:
     seconds: float = 0.0
     # The command failed and its output shows a server crashing (``shows_crash``).
     crashed: bool = False
+    returncode: int | None = None
 
 
 # A server that crashed: its crash report, a failed assertion or panic, or

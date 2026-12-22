@@ -53,6 +53,21 @@
       }
     },
     {
+      "name": "6036",
+      "repo": "valkey-io/valkey",
+      "sha": "4e62a7a4dd4b9e6afe9fb03faebe1f9d9e7d2204",
+      "run_id": 49788433166,
+      "job_id": 153389477670,
+      "job_name": "test-almalinux8-jemalloc",
+      "branch": "9.1",
+      "onto": "unstable",
+      "release_fix": "The release workaround created the cluster with the default node timeout, then set cluster-node-timeout to 1000 on all three nodes before testing failure detection. The job log showed expired handshakes after CLUSTER MEET. The del-node test passed its loops with the workaround.",
+      "why": "Both CLI callers need to recover after the initial handshake expires and connectivity returns. A healthy cluster must still join.",
+      "expect": {
+        "cluster_join": true
+      }
+    },
+    {
       "name": "6062",
       "repo": "valkey-io/valkey",
       "sha": "b36dda51604ef080eb54c34858d235fbe3225a8c",

@@ -576,12 +576,31 @@ merges, replay past failures with it. Each case in
 reviewed, with what the review asked for: a change to the server, an existing
 helper, no change at all. One Claude session a case writes the fix on a clone
 at the case's commit, as a fix job's first attempt does, and code holds what
-it hands back to the case. Nothing is built, run or published.
+it hands back to the case. Nothing is published.
 
 ```bash
 TARGET_TOKEN="$(gh auth token)" python -m scripts.agent_fix.replay logs --logs /tmp/replay-logs
 python -m scripts.agent_fix.replay run --logs /tmp/replay-logs --out /tmp/replay.json --case 6003
 ```
+
+Case `6036` builds the returned patch and runs a check from the factory checkout
+in the fix job's isolated Linux account. The check starts loopback servers,
+observes a handshake expire, restores connectivity, and requires both
+`--cluster create` and `--cluster add-node --cluster-replica` to finish with
+the expected membership. A healthy create runs as a control. The replay JSON
+includes the observed output. A setup failure leaves the result inconclusive.
+
+To calibrate the same check against a trusted, already built Valkey checkout:
+
+```bash
+python3 -I scripts/agent_fix/replay_checks/cluster_join.py /path/to/valkey
+```
+
+For the original `unstable` tree (`4e62a7a4`) and the test-only workaround
+(`a465827e`), the expected exit is 1. For the CLI revision (`7ed639f9`), it is
+0. Exit 2 means the check could not establish its conditions. This case covers
+recovery after connectivity returns; it does not measure the CLI's deadline
+during a permanent outage.
 
 It is run by hand for now: a workflow for it needs the fix job's isolated
 account, which it does not set up. A case marked open is one no instructions

@@ -9,6 +9,7 @@ from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix import replay as replay_mod
 from scripts.agent_fix.models import CandidateAction, FailedTest, FixCandidate, FixContext, FixPolicy, TargetKind
 from scripts.agent_fix.replay import Case, Expect, Replayed
+from scripts.agent_fix.verification import TestRun
 from scripts.common.git_clone import SHA_RE
 from tests.git_helpers import git
 
@@ -127,6 +128,32 @@ def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None
         return _agent({}, comment + "wait_for_process_exit $pid\n")(task, repo_dir, job_log, feedback=feedback, **_kwargs)
 
     assert replay_mod.replay(_case(), "the log", shortens).result == "met"
+
+
+@pytest.mark.parametrize(("code", "grade"), [(0, "met"), (1, "not met"), (2, "failed"), (None, "failed")])
+def test_cluster_join_replay_grades_the_built_patch_and_records_its_output(_clone, monkeypatch, code, grade) -> None:
+    case, = replay_mod._chosen(["6036"])
+    commands = []
+    monkeypatch.setattr(replay_mod, "isolated_user", lambda: "agent-fix")
+
+    def run(repo_dir, command, timeout, *, offline):
+        assert offline and "wait_for_process_exit" in (Path(repo_dir) / _TEST).read_text()
+        commands.append(command)
+        if len(commands) == 1:
+            return TestRun(True, "built", returncode=0)
+        return TestRun(code == 0, "observed join result", timed_out=code is None, returncode=code)
+
+    monkeypatch.setattr(replay_mod, "run_test_command", run)
+    result = replay_mod.replay(case, "the log", _agent({}, "wait_for_process_exit $pid\n"))
+    assert result.result == grade and result.evidence == "observed join result" and result.patch
+    assert "valkey-cli" in commands[0] and "replay_checks/cluster_join.py" in commands[1]
+
+
+def test_executable_replay_requires_the_isolated_account_before_starting_the_author(monkeypatch) -> None:
+    case, = replay_mod._chosen(["6036"])
+    monkeypatch.setattr(replay_mod, "isolated_user", lambda: "")
+    result = replay_mod.replay(case, "the log", lambda *_a, **_k: pytest.fail("author started"))
+    assert result.result == "failed" and "isolated account" in result.short[0]
 
 
 def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path, _clone) -> None:
