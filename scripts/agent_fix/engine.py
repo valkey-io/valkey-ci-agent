@@ -1489,6 +1489,18 @@ _SERVER_FIX_UPSTREAM = (
     "branch needs."
 )
 _UNANSWERED = "Every review thread needs a reply, and `replies` has none for {threads}."
+# A reply or a summary that says the pull request's title or description was changed. Its author writes before
+# any edit is made, and the edit may not be: a description a person edited is left alone.
+_SAYS_EDITED_RE = re.compile(
+    # Within one clause: "the helper was renamed in the suite, so the title names it" says nothing of the kind.
+    r"\b(?:updated|rewrote|rewritten|replaced|renamed|retitled|edited|written again)\b[^.,;:\n]{0,30}\b(?:title|description|opening)\b"
+    r"|\b(?:title|description|opening)\b[^.,;:\n]{0,30}\b(?:updated|rewritten|replaced|renamed|retitled|edited|written again)\b",
+    re.IGNORECASE,
+)
+_SAYS_EDITED = (
+    "{where} says that the title or the description was changed. Code changes them after you answer, and says "
+    "which it changed after your reply: say what you answer or what the patch does, and leave that out."
+)
 # For the agent: a reply that relies on a title or description edit, in an answer that gives neither.
 _NO_EDIT = (
     "The reply for {threads} sets `depends_on_pr_edit`, and `title` and `opening` give no new title or description. "
@@ -2497,6 +2509,12 @@ def _checked_candidate(
         unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
         if unanswered:
             raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)) + _ANSWER_EACH)
+        said = [
+            reply.node_id for reply in candidate.replies if _SAYS_EDITED_RE.search(reply.reply)
+        ] + (["summary"] if _SAYS_EDITED_RE.search(candidate.summary) else [])
+        if said:
+            # Written before any edit is made: code says which of them it changed, after the reply.
+            raise _Reworded(_SAYS_EDITED.format(where=", ".join(f"`{name}`" for name in said)))
         edits = bool(candidate.opening) or bool(candidate.title and candidate.title != task.revision.title)
         claimed = [reply.node_id for reply in candidate.replies if reply.depends_on_pr_edit]
         if claimed and not edits and not candidate.withdrawn:

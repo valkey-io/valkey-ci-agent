@@ -346,8 +346,8 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 """
-# Where a description's opening ends: at the line that closes its issue, or at the details.
-_OPENING_END_RE = re.compile(rf"^(?:Fixes #\d+|{re.escape(DETAILS)})$", re.MULTILINE)
+# The workflow run a description gives for the failure it fixes.
+_RUN_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+(?:/attempts/\d+)?")
 _PARTS = {"title": "title", "body": "description"}
 
 
@@ -444,26 +444,29 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
 
 
 def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
-    """Replace the opening, preserving the evidence for the head it describes."""
+    """``body``, a description the bot wrote, written again as ``candidate.opening``.
+
+    The new text stands in for the old one whole. Kept under a new
+    opening, the old text still made the claim its reviewer wanted gone, or
+    described the change as it was before the revision. What stays is true
+    whatever the text says: the line that closes the issue, the run the
+    failure was seen in, and the footer. What the checks showed stays too
+    when nothing was pushed: it was said of this same head.
+    """
     paragraphs = opening(replace(candidate, summary=candidate.opening))
-    if not pushed:
-        # No file changed: a reviewer asked for another description, and the new one stands in for the old one
-        # whole. Under a new opening, the old text kept the claim the reviewer wanted gone. What stays is what
-        # is true whatever the text says: the line that closes the issue, what the checks showed of this same
-        # head, and the footer.
-        closes = re.findall(r"^Fixes #\d+$", body, re.MULTILINE)
-        shown = VERDICT_RE.search(body)
-        rule = body.rfind("\n---\n")
-        return "\n".join([
-            *paragraphs, *(line for close in closes for line in (close, "")),
-            *([DETAILS, "", shown.group().strip(), ""] if shown else []),
-            *([body[rule + 1:]] if rule >= 0 else []),
-        ]).rstrip("\n")
-    body = VERDICT_RE.sub("", body, count=1)
-    end = _OPENING_END_RE.search(body)
-    if end is None:
-        return "\n".join([*paragraphs, DETAILS, "", body])
-    return "\n".join([*paragraphs, body[end.start():]])
+    closes = re.findall(r"^Fixes #\d+$", body, re.MULTILINE)
+    shown = None if pushed else VERDICT_RE.search(body)
+    run = _RUN_URL_RE.search(body)
+    rule = body.rfind("\n---\n")
+    details = [
+        *([shown.group().strip(), ""] if shown else []),
+        *([f"[See the run]({run.group()}).", ""] if run else []),
+    ]
+    return "\n".join([
+        *paragraphs, *(line for close in closes for line in (close, "")),
+        *([DETAILS, "", *details] if details else []),
+        *([body[rule + 1:]] if rule >= 0 else []),
+    ]).rstrip("\n")
 
 
 def _suggest_backport(gh: Any, task: FixTask, candidate: FixCandidate) -> FixResult:

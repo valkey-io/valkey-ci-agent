@@ -767,10 +767,11 @@ def test_a_drafts_details_open_with_what_the_checks_showed_and_fold_the_rest():
     held = publish_mod._draft_body(task, stopped)
     assert "**Not approved by the bot's reviewer:** It waits on the log" in held
     assert "Not approved" not in publish_mod._opened_again(held, replace(unproven, opening="It waits another way."))
-    # A revision's new opening leaves the details, without what the checks showed of the change as first opened.
+    # A revision's new opening stands in for the description: what the checks showed of the change as first opened
+    # goes, with the diagnosis it was opened on.
     again = publish_mod._opened_again(body, replace(unproven, opening="It waits another way."))
-    assert again.startswith("It waits another way.\n\nFixes #9\n\n## AI generated details\n\n`unit tests` failed")
-    assert "**Not proven:**" not in again and "<details><summary>Diagnosis and checks</summary>" in again
+    assert again.startswith("It waits another way.\n\nFixes #9\n\n## AI generated details\n\n[See the run](")
+    assert "**Not proven:**" not in again and "Diagnosis and checks" not in again
 
 
 @pytest.mark.parametrize(("line", "verdict"), [
@@ -1489,16 +1490,13 @@ def test_a_revision_that_leaves_the_pull_request_doing_the_same_rewrites_nothing
     assert result.described == ""
 
 
-def test_a_description_from_before_it_had_an_opening_gets_one_above_its_details(monkeypatch) -> None:
-    """Keep an unrecognized body rather than deleting its details."""
+def test_a_description_written_again_stands_in_for_the_old_one(monkeypatch) -> None:
+    """Kept under the new opening, another branch's write-up still said of this one what was true of that one."""
     old = "`Temp rdb will be deleted in signal handle` failed in `test-sanitizer-address` on `9.2`.\n\n**The fix:** x"
 
     result, pr, _repo = _revised(monkeypatch, body=old, opening=_NEW_OPENING, writers=_writers(edited=[_BOT_ACTOR]))
 
-    pr.edit.assert_called_once_with(title=_NEW_TITLE, body=(
-        "`SETSLOT` waits two seconds for a replica's ack.\n\nThe test passes a 30 second timeout.\n\n"
-        f"## AI generated details\n\n{old}"
-    ))
+    pr.edit.assert_called_once_with(title=_NEW_TITLE, body=_NEW_OPENING)
     assert result.described == "Updated the pull request's title and description."
 
 
@@ -1516,15 +1514,21 @@ def _descriptions() -> list[tuple[str, str]]:
 
 
 @pytest.mark.parametrize(("body", "end"), _descriptions(), ids=["detector issue", "labelled issue", "default branch"])
-def test_only_the_opening_of_a_description_is_written_again(monkeypatch, body, end) -> None:
-    """A detector issue's fix, a labelled issue's change and a release branch's fix made on the default branch: what
-    is below the opening, the line that closes the issue among it, stays as it was."""
-    opened, kept = body.split(end, 1)
+def test_a_description_written_again_keeps_the_issue_the_run_and_the_footer(monkeypatch, body, end) -> None:
+    """A detector issue's fix, a labelled issue's change and a release branch's fix made on the default branch: the
+    line that closes the issue, the run the failure was seen in and the footer are true whatever the text says.
+    The diagnosis and the checks below the old opening were of the change before the revision."""
+    opened, _kept = body.split(end, 1)
     assert opened == "The test waits on a fixed sleep.\n\nIt now waits for the condition.\n\n"
+    closes = f"{end}\n" if end.startswith("Fixes") else ""
+    run = publish_mod._RUN_URL_RE.search(body)
+    seen = f"## AI generated details\n\n[See the run]({run.group()}).\n\n" if run else ""
+    footer = body[body.rfind("\n---\n") + 1:]
 
     _result, pr, _repo = _revised(monkeypatch, body=body, title=_OLD_TITLE, opening=_NEW_OPENING)
 
-    pr.edit.assert_called_once_with(body=f"{_NEW_OPENING}\n\n{end}{kept}")
+    pr.edit.assert_called_once_with(body=f"{_NEW_OPENING}\n\n{closes}{seen}{footer}")
+    assert footer.startswith("---\n\n<sub>") and "Root cause" not in pr.edit.call_args.kwargs["body"]
 
 
 @pytest.mark.parametrize(("writers", "edit", "said"), [
@@ -1739,7 +1743,7 @@ def test_the_new_title_and_opening_are_published_like_the_first_ones(monkeypatch
 
     assert pr.edit.call_args.kwargs["title"] == "Thanks @\u200bsomeone"
     body = pr.edit.call_args.kwargs["body"]
-    assert body.startswith("Fixes #\u200b1 for @\u200bsomeone.\n\n## AI generated details\n")
+    assert body == "Fixes #\u200b1 for @\u200bsomeone."
     leaked = replace(_candidate(), opening="The key is AKIAABCDEFGHIJKLMNOP.")
     assert publish_mod.leaked_secret(leaked) == "an AWS access key"
     assert unlinked_candidate(replace(_candidate(), opening="Same as #12.")).opening == "Same as #\u200b12."

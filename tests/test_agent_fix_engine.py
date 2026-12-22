@@ -3929,7 +3929,7 @@ def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypa
     task = _reviewed_pr(tmp_path, monkeypatch)
     thread = task.revision.threads[0]
     task = replace(task, revision=replace(task.revision, threads=(thread, replace(thread, node_id="T2"))))
-    stale = ThreadReply("T1", True, "Updated the description.")
+    stale = ThreadReply("T1", True, "A description for this branch.")
     answer = ThreadReply("T2", False, "The test already waits.", depends_on_pr_edit=False)
     proposed = FixCandidate(action=CandidateAction.REFUSE, summary=stale.reply, replies=(stale, answer), **(_AGAIN if text else {}))
     rounds = iter([replace(proposed, action=CandidateAction.PATCH), proposed] if previous_patch else [proposed])
@@ -3947,7 +3947,7 @@ def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypa
     replaced, preserved = candidate.replies
     # Its own words stay, with what became of the edit after them.
     assert (replaced.node_id, replaced.reply, replaced.addressed) == (
-        "T1", f"Updated the description. {candidate.summary}", False,
+        "T1", f"A description for this branch. {candidate.summary}", False,
     )
     assert preserved == answer
 
@@ -3963,7 +3963,7 @@ def test_a_reply_that_relies_on_an_edit_the_answer_does_not_give_goes_back_to_it
         seen.append(feedback)
         claims = not feedback
         return FixCandidate(action=CandidateAction.REFUSE, summary="No file has to change.", replies=(
-            ThreadReply("T1", False, "I updated the description." if claims else "It waits 30 seconds.",
+            ThreadReply("T1", False, "The description is for this branch." if claims else "It waits 30 seconds.",
                         depends_on_pr_edit=claims),
         ))
 
@@ -3971,6 +3971,34 @@ def test_a_reply_that_relies_on_an_edit_the_answer_does_not_give_goes_back_to_it
 
     assert [reply.reply for reply in candidate.replies] == ["It waits 30 seconds."]
     assert seen[1].startswith("The reply for `T1` sets `depends_on_pr_edit`, and `title` and `opening` give no new title")
+
+
+@pytest.mark.parametrize("claim", [
+    "I updated the description.", "The title and opening are written again for this pull request.",
+    "It waits 30 seconds, and I rewrote the description to say so.", "Renamed the title as asked.",
+])
+def test_a_reply_does_not_say_that_the_title_or_the_description_was_changed(tmp_path, monkeypatch, claim):
+    """Its author writes it before any edit is made, and a description a person edited is then left alone: "I
+    updated the description" was posted beside the line that it was kept. Code says which of them it changed."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        seen.append(feedback)
+        return FixCandidate(action=CandidateAction.REFUSE, summary="No file has to change.", **_AGAIN, replies=(
+            ThreadReply("T1", False, "It waits 30 seconds." if feedback else claim, depends_on_pr_edit=True),
+        ))
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert [reply.reply for reply in candidate.replies] == ["It waits 30 seconds."]
+    assert seen[1].startswith("`T1` says that the title or the description was changed.")
+    # What a reply says of the code, or of what the description is about, is no such claim.
+    for fine in ("Updated the test to wait for the exit.", "The description covers all three tests.",
+                 "The helper was renamed in the suite, so the title names it."):
+        assert not engine_mod._SAYS_EDITED_RE.search(fine)
 
 
 def test_a_c_unit_test_the_pull_request_adds_is_one_of_the_tests_a_revision_runs(tmp_path, monkeypatch):
