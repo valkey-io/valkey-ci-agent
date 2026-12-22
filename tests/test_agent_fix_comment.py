@@ -496,6 +496,14 @@ def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:
 
     assert body.startswith("Opened PR [#44](https://example/pr/44) for this issue.")
     assert "<details><summary>What the bot checked</summary>" in body and "- It passed 40 loops." in body
+    # A draft is said to be one, with what its change did not get past.
+    draft = render_result(_change(ResultKind.OPENED, candidate=_candidate(
+        draft_why="Not approved by the bot's reviewer: It waits on the log.",
+    )))
+    assert draft.startswith(
+        "Opened PR [#44](https://example/pr/44) for this issue as a draft, with a change that passed its tests. "
+        "Not approved by the bot's reviewer: It waits on the log."
+    )
 
 
 def test_a_push_to_the_bots_own_pull_request_says_why() -> None:

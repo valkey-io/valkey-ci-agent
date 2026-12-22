@@ -254,6 +254,8 @@ class UpstreamRun:
     summary: str = ""
     root_cause: str = ""
     reasoning: str = ""
+    # ``FixCandidate.draft_why`` of the fix made there.
+    draft_why: str = ""
     validation: str = ""
 
 
@@ -382,6 +384,12 @@ class FixCandidate:
     # A patch like that is posted for a person to apply, never pushed. Never
     # written by the agent.
     not_run: bool = False
+    # Why a patch that passed its own tests is opened as a draft and not for
+    # review: what its last round did not get past, a label and then the
+    # reason (``engine.NOT_PROVEN``, ``engine.NOT_APPROVED``). Where no pull
+    # request of its own can be opened, it is posted and not pushed. Never
+    # written by the agent.
+    draft_why: str = ""
     # An open pull request into the default branch (one of
     # ``FixTask.open_fixes``) that the agent says fixes the failure, on a
     # refusal; checked by code.

@@ -415,7 +415,7 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
             lambda: create_pull_from_push_repo(
                 repo, base_repo=failure.repo_full_name, push_repo=target.repo_full_name,
                 title=commit_message(on_upstream(candidate)).splitlines()[0], body=_body(task, candidate),
-                head_branch=head, base_branch=branch, draft=False,
+                head_branch=head, base_branch=branch, draft=bool(run.draft_why),
             ),
             retries=2, description=f"open the PR from {head}",
         )
@@ -423,7 +423,11 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
         return FixResult(kind=ResultKind.FAILED, task=task, candidate=candidate, commit_sha=commit_sha,
                          summary=f"The fix is on {head} ({commit_sha[:12]}), but its PR could not be opened: {exc}")
     return FixResult(
-        kind=ResultKind.OPENED, summary=f"Opened #{int(pull.number)} into {branch} with the fix.",
+        kind=ResultKind.OPENED,
+        summary=(
+            f"Opened #{int(pull.number)} into {branch} as a draft. {run.draft_why}" if run.draft_why
+            else f"Opened #{int(pull.number)} into {branch} with the fix."
+        ),
         task=task, candidate=candidate, commit_sha=commit_sha, pr_number=int(pull.number),
         pr_url=str(getattr(pull, "html_url", "") or ""), open_upstream=True,
     )
@@ -439,8 +443,10 @@ def _earlier(task: FixTask, candidate: FixCandidate, pull: Any) -> FixResult:
         return FixResult(kind=ResultKind.REFUSED, task=task, candidate=candidate, summary=(
             f"#{number}, the bot's fix for this test on {branch}, was closed without merging."
         ))
+    # A draft is the bot's pull request for the test all the same: one for a defect.
+    what = "a draft open" if getattr(pull, "draft", False) is True else "open"
     return FixResult(kind=ResultKind.SUGGESTED, task=task, candidate=candidate, pr_number=number,
-                     summary=f"#{number}, open on {branch}, fixes it.", open_upstream=True)
+                     summary=f"#{number}, {what} on {branch}, fixes it.", open_upstream=True)
 
 
 def _pull_from(repo: Any, head: str) -> Any | None:
@@ -479,7 +485,7 @@ def on_upstream(candidate: FixCandidate) -> FixCandidate:
     return replace(
         candidate, patch=run.patch, changed_paths=run.changed_paths, title=run.title or candidate.title,
         summary=run.summary, root_cause=run.root_cause, reasoning=run.reasoning,
-        verification=run.verification, validation=run.validation,
+        verification=run.verification, validation=run.validation, draft_why=run.draft_why,
     )
 
 
@@ -501,6 +507,9 @@ def _body(task: FixTask, candidate: FixCandidate) -> str:
         *folded(candidate_context(made, include_reasoning=True)),
     ]
     if candidate.patch and run.patch != candidate.patch:
+        if candidate.draft_why:
+            # It passed its tests there and not its last round: said where it is shown.
+            lines += [f"The fix made on `{release}` is below. {prose(candidate.draft_why, 600)}", ""]
         lines += [f"<details><summary>The fix made on <code>{release}</code></summary>", "",
                   "```diff", candidate.patch.rstrip("\n"), "```", "", "</details>", ""]
     lines += [

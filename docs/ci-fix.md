@@ -286,8 +286,16 @@ this" and "the log does not establish the cause" are results: the bot reports
 them as what Claude found, with what the review said, and not as a fix that
 failed.
 
-A fix that doesn't pass within three rounds is declined. When the last round
-ended on a rejected diagnosis, the report says that the cause was not
+A fix that doesn't pass within three rounds is declined, unless one of them
+passed its own tests. The last round that did is then opened as a draft pull
+request, whose details say first what it did not get past: **Not approved by
+the bot's reviewer**, with the reviewer's objection, or **Not proven**, for a
+change to the server with no test that fails without it. That last case is
+still reviewed on its last round, so no draft is unreviewed. No draft is kept
+once the review has turned a diagnosis down. Where the fix would go onto a
+pull request that is already in review, a CI-sweep's or a contributor's, it
+is posted there as a patch with the same line and not pushed. When the last
+round ended on a rejected diagnosis, the report says that the cause was not
 established, not that no fix passed. A Claude session
 that ends on a model API error judged nothing, so it is run once more, on a
 clean tree. If the bot runs out

@@ -211,6 +211,17 @@ def publish_candidate(
                 f"patch is more than a comment holds ({limit:,}).",
             )
         return _publish_suggestion(gh, task, candidate, pre_push_check=pre_push_check)
+    if candidate.draft_why and target.kind is TargetKind.UPDATE_PR:
+        # Nothing that did not pass its last round is pushed onto a pull request that is in review,
+        # a CI-sweep's or a contributor's: it is posted there with why, for a person to apply.
+        limit = target_capabilities(TargetKind.SUGGEST).patch_limit
+        if len(candidate.patch) > limit:
+            return _refused(
+                task, candidate,
+                f"{candidate.draft_why} So the fix was not pushed, and its {len(candidate.patch):,}-character "
+                f"patch is more than a comment holds ({limit:,}).",
+            )
+        return _publish_suggestion(gh, task, candidate, pre_push_check=pre_push_check)
     if target.kind is TargetKind.UPDATE_PR:
         return _publish_update(gh, task, candidate, git_env=git_env, pre_push_check=pre_push_check)
     return _publish_draft(gh, task, candidate, git_env=git_env)
@@ -262,7 +273,9 @@ def _publish_suggestion(
         kind=ResultKind.SUGGESTED,
         summary=(
             "Prepared a patch that could not be run here, so it was not pushed."
-            if candidate.not_run else "Prepared a patch for the PR author."
+            if candidate.not_run else
+            f"Prepared a patch that was not pushed. {candidate.draft_why}" if candidate.draft_why
+            else "Prepared a patch for the PR author."
         ),
         task=task,
         candidate=candidate,
@@ -819,7 +832,8 @@ def reconcile_draft_pr(
                 ),
                 head_branch=target.branch,
                 base_branch=task.failure.base_branch,
-                draft=False,
+                # A fix that passed its tests and not its last round is opened for a look, not for review.
+                draft=bool(candidate is not None and candidate.draft_why),
             ),
             retries=2,
             description=f"open CI-fix PR for issue #{task.failure.issue_number}",

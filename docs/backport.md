@@ -217,7 +217,10 @@ reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
 and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
 committer signs its commit before it merges. The sweep PR is told to backport it once
-it merges, and the job is left alone until then. When the agent shows from
+it merges, and the job is left alone until then. When no round of that fix is
+accepted and one passed its tests there, it is opened as a draft that says
+what stopped it, with the release branch's fix folded in it: the sweep PR is
+told of the draft, and the job waits for it as for any open fix. When the agent shows from
 unstable's code that it needs no fix, the fix is the release branch's own
 and goes to the CI-sweep PR, which says why. A refusal that leaves open
 whether unstable has the fault is not that. When no fix for
@@ -298,7 +301,9 @@ failure, such as a test that is flaky on `unstable` too, it writes the fix on
 the backport branch, and its comment says that `unstable` does not have it.
 Such a fix may change tests and the test harness only: server code changes on
 a backport branch only by a commit merged on `unstable`. A fix the bot could
-not run is posted as a patch in a comment, never pushed.
+not run is posted as a patch in a comment, never pushed, and so is one that
+passed its tests and not its last round: nothing the bot's own checks did not
+pass goes onto the CI-sweep PR.
 
 ## Suggesting backports
 

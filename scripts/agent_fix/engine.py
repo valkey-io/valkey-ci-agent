@@ -351,7 +351,7 @@ def prepare_upstream(
     return replace(release, upstream=UpstreamRun(
         sha=sha, tests=tests, verification=made.verification, patch=made.patch, changed_paths=made.changed_paths,
         title=made.title or release.title, summary=made.summary, root_cause=made.root_cause,
-        reasoning=made.reasoning, validation=made.validation,
+        reasoning=made.reasoning, validation=made.validation, draft_why=made.draft_why,
     ))
 
 
@@ -379,7 +379,8 @@ def _made_upstream(
     if refusal is not None:
         return refusal
     shown = "\n\n".join(part for part in (
-        f"The fix made on `{release_branch}`, which passed there:",
+        f"The fix made on `{release_branch}`, which passed its tests there, and no more than that: {candidate.draft_why}"
+        if candidate.draft_why else f"The fix made on `{release_branch}`, which passed there:",
         f"Root cause: {candidate.root_cause}" if candidate.root_cause else "",
         f"The fix: {candidate.reasoning}" if candidate.reasoning else "",
         f"```diff\n{candidate.patch}\n```",
@@ -1163,12 +1164,16 @@ def _fix_loop(
     # before it was made.
     unfixed: dict[str, TestRun] | None = {} if task.revision is None and task.request is None else None
     attempt = reworded = 0
+    # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
+    best: FixCandidate | None = None
     while attempt - reworded < MAX_ROUNDS:
         attempt += 1
         remaining = int(deadline - time.monotonic())
         # Running out of time, or an agent crash, says nothing about the
         # failure: it is a failed attempt, which may be retried, not a refusal.
         if attempt > 1 and remaining < _MIN_ROUND_S:
+            if best is not None:
+                return best
             raise RuntimeError(f"Ran out of time after {attempt - 1} round(s). Last: {last}")
         # What comes after the agent: verification and review, or review
         # alone. In a short budget, at most half of what is left.
@@ -1189,6 +1194,8 @@ def _fix_loop(
             # evidence-backed fix; a fresh one repeats the same reading.
             # Report that as a refusal, which ends this occurrence.
             logger.info("Agent-fix round %d: the agent found no fix within its session", attempt)
+            if best is not None:
+                return best
             return _refusal(
                 "The fix agent investigated for its whole session without finding an "
                 "evidence-backed fix. No change was made.",
@@ -1262,6 +1269,8 @@ def _fix_loop(
         checked_tree = tree_patch(repo_dir)
         touches: tuple[int, ...] = ()
         restart = False
+        # Why this round's candidate, which passed its own tests, is worth a draft though the round failed.
+        draft = unproven = ""
         try:
             failed = ""
             if replan is not None and round_plan is None:
@@ -1276,7 +1285,19 @@ def _fix_loop(
                     # A caller with checks of its own runs the changed test files whole itself.
                     failed = _verify_changed_tests(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
                 if not failed:
-                    failed = _verify_product_change(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
+                    proof = _verify_product_change(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
+                    if (
+                        proof.startswith(_NO_PROOF_OF) and attempt - reworded >= MAX_ROUNDS and task.revision is None
+                    ):
+                        # The last round has no next one to bring the test in. The reviewer still reads the
+                        # change, told what is missing, so that what is opened as not proven is not also
+                        # unreviewed. Tests that do not pass with the patch are no such case.
+                        unproven = _NO_PROOF.format(paths=", ".join(
+                            f"`{path}`" for path in reviewed.changed_paths if not is_test_path(path)
+                        ))
+                        checks.append(f"Not shown: {unproven}")
+                    else:
+                        failed = proof
                 if not failed and also is not None:
                     failed = also(reviewed, checks)
             if not failed:
@@ -1286,12 +1307,24 @@ def _fix_loop(
                     context=context, timeout=_timeout(deadline),
                 )
                 restart = not approved and grounds == [WRONG_DIAGNOSIS]
+                # A patch written here that its own tests were run on: not one only built or only read, which
+                # is posted when it is approved and is nothing when it is not; nor a merged commit adapted.
+                tested = (
+                    run_test is not None and round_plan is not None and not round_plan.build_only
+                    and candidate.action is CandidateAction.PATCH and not candidate.adapts
+                    and not ((context.reviewed_only or context.only_built) and named is None)
+                )
                 if not approved:
                     what = "diagnosis" if restart else _noun(candidate)
                     failed = f"A reviewer rejected the {what}: {reasoning}"
                     logger.info("Agent-fix round %d: review rejected the %s", attempt, what)
+                    if tested and not restart:
+                        draft = f"{NOT_APPROVED}: {reasoning or 'it gave no reason.'}"
                 else:
                     checks.append(f"Review: {reasoning}" if reasoning else f"Review approved the {_noun(candidate)}.")
+                    if unproven:
+                        failed = proof
+                        draft = f"{NOT_PROVEN}: {unproven}" if tested else ""
             if not failed:
                 if attempt - reworded > 1:
                     checks.append(f"Accepted on round {attempt - reworded} of {MAX_ROUNDS}.")
@@ -1301,6 +1334,16 @@ def _fix_loop(
             if not failed and tree_patch(repo_dir) != checked_tree:
                 failed = _TREE_CHANGED
                 logger.info("Agent-fix round %d: the tree changed during verification", attempt)
+            if restart:
+                # A diagnosis the review turned down leaves no earlier patch standing either.
+                best = None
+            elif draft and not rejected and task.revision is None and tree_patch(repo_dir) == checked_tree:
+                # The latest one: each round was told what the one before it did not get past. None after a
+                # diagnosis was turned down: a later round may only have written the same one again.
+                best = replace(
+                    candidate, verification="\n".join(checks), draft_why=draft,
+                    also_touches=other_issues_touched(task, reviewed, repo_dir),
+                )
         finally:
             # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
             if candidate.action is CandidateAction.PORT or restart:
@@ -1321,6 +1364,11 @@ def _fix_loop(
             candidate, verification="\n".join(checks), also_touches=touches,
             not_run=(context.reviewed_only or context.only_built) and named is None,
         )
+    if best is not None:
+        # Its tests passed, and what stopped it is said first where it is opened: a round that got
+        # that far was thrown away with the rounds that did not.
+        logger.info("Agent-fix: no round was accepted; the last one that passed its tests is a draft (%s)", best.draft_why)
+        return best
     return _refusal(
         (_UNDIAGNOSED if undiagnosed else f"No candidate passed its test and review in {MAX_ROUNDS} rounds.")
         + f" Last: {last}",
@@ -1442,6 +1490,12 @@ _UNANSWERED = (
     "Every review thread needs a reply, and `replies` has none for {threads}. Answer each: a question with "
     "its answer, and a request with what you changed for it or why you changed nothing."
 )
+# What a candidate that passed its own tests did not get past, as its draft says first (``FixCandidate.draft_why``).
+NOT_PROVEN = "Not proven"
+NOT_APPROVED = "Not approved by the bot's reviewer"
+_NO_PROOF = "no test here fails every run without the change to {paths} and passes with it."
+# How each of ``_verify_product_change``'s answers that a proof is missing begins.
+_NO_PROOF_OF = "Your patch changes "
 _NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
 # A flaky test passes most runs with no fix at all, so its loops cannot show
 # that a change to the server is the fix; and review was the only other check.

@@ -743,6 +743,34 @@ def test_an_opened_pull_request_is_a_line_on_the_sweep_pr() -> None:
 # --- the open pull requests a fix is shown ------------------------------------
 
 
+def test_a_default_branch_fix_that_did_not_pass_its_last_round_is_opened_as_a_draft(monkeypatch) -> None:
+    """The release branch's fix waited for one on the default branch, and when none was accepted there both
+    were lost. The one that passed its tests there is a draft, with the release branch's fix folded in it."""
+    gh, _repo = _gh()
+    monkeypatch.setattr(upstream, "push_candidate", lambda *_a, **_k: "d" * 40)
+    create = MagicMock(return_value=SimpleNamespace(number=9, html_url="https://example/pull/9"))
+    monkeypatch.setattr(upstream, "create_pull_from_push_repo", create)
+    held = _candidate(patch="diff --git a/y b/y\n")
+    why = "Not approved by the bot's reviewer: It waits on the log."
+    held = replace(held, upstream=replace(held.upstream, draft_why=why))
+
+    result = publish_mod.publish_candidate(gh, _task(), held, git_env={})
+
+    kwargs = create.call_args.kwargs
+    assert result.kind is ResultKind.OPENED and kwargs["draft"] is True and kwargs["base_branch"] == "unstable"
+    assert "**Not approved by the bot's reviewer:** It waits on the log.\n" in kwargs["body"]
+    assert "<details><summary>The fix made on <code>8.0</code></summary>" in kwargs["body"]
+    # A release branch's fix that did not pass its own last round is folded with that said.
+    stopped = replace(held, draft_why="Not proven: no test here fails every run.")
+    publish_mod.publish_candidate(gh, _task(), stopped, git_env={})
+    assert ("The fix made on `8.0` is below. Not proven: no test here fails every run.\n\n"
+            "<details><summary>The fix made on <code>8.0</code></summary>") in create.call_args.kwargs["body"]
+    line = render_result(result)
+    assert line.startswith("Opened #9 into `unstable` as a draft, with a fix for `test-ubuntu-jemalloc` ([run](")
+    assert line.endswith("that passed its tests there. Not approved by the bot's reviewer: It waits on the log.")
+    assert "Backport it" not in line
+
+
 def test_open_pull_requests_naming_the_test_or_closing_its_issue_are_shown(monkeypatch) -> None:
     gh, repo = MagicMock(), MagicMock()
     gh.get_repo.return_value = repo

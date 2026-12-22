@@ -32,6 +32,13 @@ def render_result(result: FixResult) -> str:
         # A sweep PR is told in a line where its fix went, or why there is
         # none: the fix is explained on the CI-sweep PR, where it is reviewed.
         upstream, base = result.task.target.upstream_branch, failure.base_branch
+        made = result.candidate.upstream if result.candidate is not None else None
+        if result.open_upstream and result.kind is ResultKind.OPENED and made is not None and made.draft_why:
+            # A draft is not yet a fix to backport: what it did not get past is said with it.
+            return (
+                f"Opened #{result.pr_number} into `{upstream}` as a draft, with a fix for {job} that passed its "
+                f"tests there. {sentence(prose(made.draft_why, 600))}"
+            )
         if result.open_upstream and result.kind is ResultKind.OPENED:
             return f"Opened #{result.pr_number} into `{upstream}` with a fix for {job}. Backport it to `{base}` once it merges."
         if result.open_upstream:
@@ -52,7 +59,9 @@ def render_result(result: FixResult) -> str:
         if result.kind is ResultKind.SUGGESTED and result.pr_number:
             return f"#{result.pr_number} fixes {job}. Backport it to `{failure.base_branch}`."
         if result.kind is ResultKind.SUGGESTED and result.candidate is not None:
+            unpushed = result.candidate.draft_why
             return "\n".join([
+                f"A fix for {job} passed its tests and was not pushed. {sentence(prose(unpushed, 600))}" if unpushed else
                 f"A fix for {job} could not be run here, so it was not pushed.",
                 "",
                 "<details><summary>Proposed patch</summary>",
@@ -75,6 +84,7 @@ def render_result(result: FixResult) -> str:
                if result.candidate is not None and result.candidate.not_run
                else "Nothing was pushed to this branch."),
             "",
+            *(verdict(result.candidate) if result.candidate is not None and result.candidate.draft_why else []),
         ]
         body += _context(result)
         body += candidate_patch(result.candidate)
@@ -175,7 +185,12 @@ def render_change(result: FixResult) -> str:
     base = task.failure.base_branch
     if result.kind is ResultKind.OPENED:
         link = f"[#{result.pr_number}]({result.pr_url})" if result.pr_url else f"#{result.pr_number}"
-        body = [f"Opened PR {link} for this issue. Its CI and a committer's review decide whether it merges."]
+        body = [
+            f"Opened PR {link} for this issue as a draft, with a change that passed its tests. "
+            f"{sentence(prose(candidate.draft_why, 600))}"
+            if candidate is not None and candidate.draft_why else
+            f"Opened PR {link} for this issue. Its CI and a committer's review decide whether it merges."
+        ]
         checks = check_items(candidate.verification) if candidate is not None else []
         if checks:
             # The PR shows them too; here they are for whoever looks at the issue.
@@ -196,8 +211,11 @@ def render_change(result: FixResult) -> str:
             # A change made again for a conflicting pull request that could not be run here is posted on that pull
             # request, as a pushed one is; a change for the issue, on the issue.
             f"This pull request conflicted with `{base}`, so the change was made again on "
-            f"`{task.target.expected_sha[:12]}`. It could not be run here, so nothing was pushed: a committer applies "
-            "it on this branch, or not."
+            f"`{task.target.expected_sha[:12]}`. "
+            + (f"It passed its tests and was not pushed. {sentence(prose(candidate.draft_why, 600))} A committer "
+               "applies it on this branch, or not."
+               if candidate is not None and candidate.draft_why else
+               "It could not be run here, so nothing was pushed: a committer applies it on this branch, or not.")
             if task.target.replaces else
             f"A change for this issue, prepared and checked on `{base}` at `{task.target.expected_sha[:12]}`. "
             "Nothing was pushed and no PR was opened: a committer applies it, or not.",
@@ -348,6 +366,7 @@ _VERDICTS = (
     ("Not proven", re.compile(
         r"^Without the fix, the same \d+ loops? did not fail either\b"
         r"|^Without the fix, the same command shows \d+ of its \d+ loops?, and none of them failed\b"
+        r"|^Without the fix, the command passed once too\b"
     )),
     ("Not compared", re.compile(
         r"^Without the fix, .*\bso nothing was compared\.$|^No time was left to run the same loops without the fix\.$"
@@ -363,6 +382,10 @@ def verdict(candidate: FixCandidate) -> list[str]:
     whose test passed with it and without it was listed among checks that
     passed. A fix nothing here could run says that instead.
     """
+    if candidate.draft_why:
+        # A round that passed its tests and failed after them: its label, then what it did not get past.
+        label, _, why = candidate.draft_why.partition(": ")
+        return [f"**{label}:** {prose(why, 600)}", ""]
     if candidate.not_run:
         return ["**Not run:** No command here can run the failing check, so this fix was reviewed, not run.", ""]
     # The bot's own checks: a reviewer's words can read like one of them. And a line that lists several
@@ -380,7 +403,15 @@ def verdict(candidate: FixCandidate) -> list[str]:
 
 _NO_LOOP_FAILED_RE = re.compile(r"\bfailed 0 of \d+ loops?\b")
 # The line ``verdict`` gives, as a description holds it.
-VERDICT_RE = re.compile(r"^\*\*(?:Verified|Not proven|Not compared|Not run):\*\* .*\n\n?", re.MULTILINE)
+VERDICT_RE = re.compile(
+    r"^\*\*(?:Verified|Not proven|Not compared|Not run|Not approved by the bot's reviewer):\*\* .*\n\n?", re.MULTILINE,
+)
+# The line of a draft opened because its fix passed its tests and not its last round (``FixCandidate.draft_why``).
+# "Not proven" alone is also what the checks showed of a fix that was accepted.
+UNFINISHED_RE = re.compile(
+    r"^\*\*(Not approved by the bot's reviewer):\*\* |^\*\*(Not proven):\*\* no test here fails every run\b",
+    re.MULTILINE,
+)
 
 
 def folded(lines: list[str]) -> list[str]:

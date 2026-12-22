@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 from github.GithubException import GithubException
 
-from scripts.agent_fix.comment import candidate_context, candidate_patch, check_items, sentence
+from scripts.agent_fix.comment import candidate_context, candidate_patch, check_items, prose, sentence
 from scripts.agent_fix.github_runs import (
     FailedJob,
     failed_jobs,
@@ -475,7 +475,11 @@ def _terminal_comment(
         return
     if action == ResultKind.OPENED.value:
         link = f"[#{pr_number}]({pr_url})" if pr_url else f"#{pr_number}"
-        message = f"Opened PR {link} with a fix. Its CI and a maintainer's review decide whether it merges."
+        message = (
+            f"Opened PR {link} as a draft, with a fix that passed its tests. {sentence(prose(candidate.draft_why, 600))}"
+            if candidate is not None and candidate.draft_why else
+            f"Opened PR {link} with a fix. Its CI and a maintainer's review decide whether it merges."
+        )
     else:
         message = f"No fix was opened. {sentence(summary)}"
     body = f"{message}\n\n{source}."

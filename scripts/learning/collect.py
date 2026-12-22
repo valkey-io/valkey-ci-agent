@@ -431,6 +431,7 @@ def read_items(
             feedback=tuple(sorted(feedback[workflow], key=lambda item: (item.created_at, item.url))),
             others=others[workflow],
             unread="; ".join(unread),
+            unfinished=_unfinished(str(node.get("body") or "")) if is_pull_request else "",
         )
         for workflow in workflows
     )
@@ -489,6 +490,20 @@ def _feedback(kind: str, node: dict[str, Any], created_at: Any, *, state: str = 
 def _hidden(body: str) -> bool:
     """Whether ``body`` holds text its page does not show: an HTML comment."""
     return "<!--" in body
+
+
+# The line a description's details open with when the fix was opened as a draft (``agent_fix.comment.verdict``).
+# "Not proven" alone is also what the checks showed of a fix that was accepted: a draft's says which test is missing.
+_UNFINISHED_RE = re.compile(
+    r"^\*\*(Not approved by the bot's reviewer):\*\* |^\*\*(Not proven):\*\* no test here fails every run\b",
+    re.MULTILINE,
+)
+
+
+def _unfinished(body: str) -> str:
+    """What ``body``, a pull request's description, says its fix did not get past; "" for one opened for review."""
+    said = _UNFINISHED_RE.search(body)
+    return (said.group(1) or said.group(2)) if said else ""
 
 
 def _outcome(node: dict[str, Any], is_pull_request: bool) -> str:

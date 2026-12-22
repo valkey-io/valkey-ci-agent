@@ -432,9 +432,11 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
             "pull request is into." if failure.scheduled else f"Automatic follow-up on this {what}'s CI."
         )
         body = f"{lead}\n\n" + render_result(result)
-        declined = (
-            result.kind is ResultKind.REFUSED
-            and result.candidate is not None and result.candidate.action is CandidateAction.REFUSE
+        # With a fix that passed its tests and not its last round, posted and not pushed: another head
+        # brings another like it, so it counts as the bot having declined.
+        declined = result.candidate is not None and (
+            (result.kind is ResultKind.REFUSED and result.candidate.action is CandidateAction.REFUSE)
+            or (result.kind is ResultKind.SUGGESTED and bool(result.candidate.draft_why) and not result.pr_number)
         )
         # A pull request that fixes it upstream, merged or open: the job waits for its backport.
         backport = bool(

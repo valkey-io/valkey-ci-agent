@@ -234,16 +234,18 @@ def _outcomes(collection: Collection) -> list[str]:
                 )
             for counts in (weeks.setdefault(monday, Counter()), total):
                 counts["opened"] += 1
+                counts["unfinished"] += bool(item.unfinished)
                 counts[ended] += 1
                 counts["review comments"] += sum(feedback.kind == "review comment" for feedback in item.feedback)
         lines += [
             "", f"### {workflow[0].upper()}{workflow[1:]}", "",
-            "| Week of | Opened | Merged as submitted | Merged after changes | Merged, not all read | Closed unmerged | "
-            "Still open | Review comments |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Week of | Opened | Of those, as an unfinished draft | Merged as submitted | Merged after changes | "
+            "Merged, not all read | Closed unmerged | Still open | Review comments |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         lines += [
-            f"| {week} | {counts['opened']} | {counts['merged as submitted']} | {counts['merged after changes']} | "
+            f"| {week} | {counts['opened']} | {counts['unfinished']} | {counts['merged as submitted']} | "
+            f"{counts['merged after changes']} | "
             f"{counts['merged, not all read']} | {counts['closed']} | {counts['open']} | {counts['review comments']} |"
             for week, counts in [*sorted(weeks.items(), reverse=True), ("Total", total)]
         ]
@@ -254,7 +256,9 @@ def _outcomes(collection: Collection) -> list[str]:
         f"The pull requests the bot opened since {collection.since} and the review comments committers left on them, "
         "by the week each was opened in, a week named by its Monday: merged as submitted means merged with no commit, "
         "review comment or request for changes from a committer, merged, not all read means one of those may be in "
-        "what could not be read (under Not read), and a pull request still open may yet merge.",
+        "what could not be read (under Not read), and a pull request still open may yet merge. An unfinished draft "
+        "is one whose fix passed its tests and not its last round: its description says first that it is not proven, "
+        "or not approved by the bot's reviewer.",
     ] + lines
 
 

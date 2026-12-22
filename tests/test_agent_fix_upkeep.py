@@ -383,6 +383,24 @@ def test_a_pull_request_whose_branch_the_run_cannot_push_to_is_left_alone(monkey
         assert _plan(_gh(pull, runs=[_run()]))["reason"] == "#77: its branch is not where the bot pushes now"
 
 
+def test_a_draft_that_says_what_its_fix_did_not_get_past_is_not_marked_ready(monkeypatch):
+    """Every green draft of the bot's was marked ready, whyever it was a draft."""
+    _jobs(monkeypatch, {
+        10: [FailedJob("test-ubuntu-latest", id=3)], 20: [FailedJob("test-ubuntu-latest", id=9)],
+    })
+    for lead in ("**Not approved by the bot's reviewer:** It waits on the log.",
+                 "**Not proven:** no test here fails every run without the change to `src/a.c` and passes with it."):
+        pull = _pull()
+        pull.body = f"It waits.\n\nFixes #9\n\n## AI generated details\n\n{lead}\n"
+        result = _plan(_gh(pull, runs=[_run(), _run(20, sha=_TIP, branch="unstable")]))
+        assert pull.ready == [] and "a person marks it ready" in result["reason"]
+    # What the checks showed of a fix that was accepted is no such line.
+    pull = _pull()
+    pull.body = "## AI generated details\n\n**Not proven:** Without the fix, the same 40 loops did not fail either.\n"
+    _plan(_gh(pull, runs=[_run(), _run(20, sha=_TIP, branch="unstable")]))
+    assert pull.ready == [True]
+
+
 def test_a_failure_the_base_branch_has_too_is_not_the_pull_requests_to_fix(monkeypatch):
     _jobs(monkeypatch, {
         10: [FailedJob("test-ubuntu-latest", id=3)], 20: [FailedJob("test-ubuntu-latest", id=9)],

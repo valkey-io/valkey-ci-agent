@@ -729,18 +729,20 @@ def test_rounds_that_end_on_a_rejected_diagnosis_say_the_cause_was_not_establish
         "No diagnosis of the failure held up in review, so its cause is not established and no fix was made. "
         f"Last: A reviewer rejected the diagnosis: {_UNNEEDED}"
     )
-    # A patch a reviewer kept sending back for its lines is still a fix that did not pass.
+    # A patch a reviewer kept sending back for its lines passed its tests: it is kept, as a draft that says so.
     (tmp_path / "again").mkdir()
     sent_back = _prepare(tmp_path / "again", monkeypatch, _value_agent("right", "right", "right"),
                          review=lambda *a, **k: (False, "skips the assertion"))
-    assert sent_back.summary.startswith("No candidate passed its test and review in 3 rounds. Last: ")
-    # What the last patch was written for is kept for the report; a diagnosis the review rejected is not.
+    assert sent_back.action is CandidateAction.PATCH
+    assert sent_back.draft_why == "Not approved by the bot's reviewer: skips the assertion"
+    # What the patch was written for is kept with it; a diagnosis the review rejected is not.
     assert sent_back.root_cause == "stale value" and candidate.root_cause == ""
     # Nor is one that a review rejected in an earlier round and the later rounds only repeated.
     (tmp_path / "once").mkdir()
     reviews = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (False, "skips the assertion"), (False, "skips the assertion")])
     repeated = _prepare(tmp_path / "once", monkeypatch, _value_agent("right", "right", "right"),
                         review=lambda *a, **k: next(reviews))
+    assert repeated.action is CandidateAction.REFUSE and repeated.draft_why == ""
     assert repeated.summary.startswith("No candidate passed its test and review in 3 rounds.") and repeated.root_cause == ""
 
 
@@ -2422,6 +2424,123 @@ def test_a_patch_that_leaves_the_servers_code_alone_owes_an_account_of_it(tmp_pa
     assert _handed_back(tmp_path / "said", tests, server_behaviour=_SERVER_IS_RIGHT).server_behaviour == _SERVER_IS_RIGHT
     server = _handed_back(tmp_path / "server", {"src/a.c": "int a;\n"}, server_behaviour=_SERVER_IS_RIGHT)
     assert server.action is CandidateAction.PATCH and server.server_behaviour == ""
+
+
+def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof=""):
+    """A fix for test A that passes its test every round, reviewed as ``verdicts`` say in turn: the candidate and the reviews made."""
+    tmp_path.mkdir(exist_ok=True)
+    source, head_sha = _blocks_repo(tmp_path, A="bad")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: proof)
+    task = _task(head_sha, kind=TargetKind.DRAFT_PR)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
+    rounds, reviews, answers = [], [], iter(verdicts)
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        rounds.append(feedback)
+        (Path(repo_dir) / "tests" / "unit" / "t.tcl").write_text(
+            f'test "A" {{\n    good\n}}\n\n# round {len(rounds)}\n', encoding="utf-8",
+        )
+        return FixCandidate(action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
+                            changed_paths=("tests/unit/t.tcl",), server_behaviour=_SERVER_IS_RIGHT)
+
+    def review(candidate, *_args, **_kwargs):
+        reviews.append(candidate.patch)
+        return next(answers)
+
+    return engine_mod.prepare_fix(task, _LOG, agent_func=agent, test_func=_blocks_pass, review_func=review), reviews
+
+
+def test_a_fix_that_passed_its_tests_is_a_draft_when_its_rounds_run_out(tmp_path, monkeypatch):
+    """Three rounds that each passed the test and not the review ended in nothing: the last one was thrown away
+    with what it had passed."""
+    rejected = (False, "It waits on the log, not on the state.")
+    candidate, reviews = _rounds_of_a_fix(tmp_path, monkeypatch, [rejected] * 3)
+
+    assert candidate.action is CandidateAction.PATCH and len(reviews) == 3
+    assert candidate.draft_why == "Not approved by the bot's reviewer: It waits on the log, not on the state."
+    # The last round's patch, with what its tests showed.
+    assert "+# round 3" in candidate.patch and "passed 40 loop(s)" in candidate.verification
+
+    # A reviewer that gives no reason still names what stopped it.
+    silent, _ = _rounds_of_a_fix(tmp_path / "silent", monkeypatch, [(False, "")] * 3)
+    assert silent.draft_why == "Not approved by the bot's reviewer: it gave no reason."
+    # A diagnosis the review turned down leaves no earlier patch standing, and a round that is accepted is no draft.
+    wrong = (False, "The log shows another cause.", WRONG_DIAGNOSIS)
+    refused, _ = _rounds_of_a_fix(tmp_path / "wrong", monkeypatch, [rejected, wrong, wrong])
+    assert refused.action is CandidateAction.REFUSE and refused.draft_why == ""
+    accepted, _ = _rounds_of_a_fix(tmp_path / "accepted", monkeypatch, [rejected, (True, "fine")])
+    assert accepted.action is CandidateAction.PATCH and accepted.draft_why == ""
+
+
+def test_the_draft_is_the_last_round_that_passed_its_tests_whatever_the_later_ones_did(tmp_path, monkeypatch):
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    _with_plan(monkeypatch)
+
+    def prepared(agent, **kwargs):
+        return engine_mod.prepare_fix(
+            _task(head_sha), _LOG, agent_func=agent, review_func=lambda *a, **k: (False, "skips the assertion"),
+            test_func=engine_mod.run_test_command, **kwargs,
+        )
+
+    # Rounds two and three fail their own test: the first, which passed it, is the draft, with its own patch.
+    kept = prepared(_value_agent("right", "wrong", "wrong"))
+    assert kept.draft_why.startswith("Not approved by the bot's reviewer") and "+right" in kept.patch
+    assert "wrong" not in kept.patch
+
+    # A later session that runs out of time loses nothing an earlier round passed.
+    rounds = iter(["right"])
+    first = _value_agent("right")
+
+    def timed_out(task, repo_dir, job_log, **kwargs):
+        if next(rounds, None) is None:
+            raise AgentTimeout("the session ran out of time")
+        return first(task, repo_dir, job_log, **kwargs)
+
+    late = prepared(timed_out)
+    assert late.action is CandidateAction.PATCH and late.draft_why.startswith("Not approved")
+
+
+def test_a_patch_that_was_only_built_or_adapts_a_merged_commit_is_no_draft_when_it_is_rejected(tmp_path, monkeypatch):
+    """Nothing ran such a patch's test, so "passed its tests" would be false of it; and a merged commit adapted
+    is named to backport, which a rejected one is not."""
+    source, head_sha = _source_repo(tmp_path)
+    commit = _upstream_commit(source, head_sha)
+    _install_clone(monkeypatch, source)
+    rejected = dict(review_func=lambda *a, **k: (False, "not the change the failure needs"))
+
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: None)
+    built = engine_mod.prepare_fix(_task(head_sha), _LOG, agent_func=_adapting_agent(""),
+                                   test_func=lambda *_args: TestRun(True, ""), **rejected)
+    assert built.action is CandidateAction.REFUSE and built.draft_why == ""
+
+    _with_plan(monkeypatch)
+    adapted = engine_mod.prepare_fix(_backport(_task(head_sha)), _LOG, agent_func=_adapting_agent(commit),
+                                     test_func=lambda *_args: TestRun(True, "", "[ok]: t (1 ms)\n" * 40), **rejected)
+    assert adapted.action is CandidateAction.REFUSE and adapted.draft_why == ""
+
+
+def test_a_server_fix_with_no_test_of_it_is_reviewed_on_its_last_round_and_opened_as_not_proven(tmp_path, monkeypatch):
+    """A session cannot run anything, and a test that fails every run without the fix took it more than three
+    rounds: the fix itself, which passed, was then lost."""
+    candidate, reviews = _rounds_of_a_fix(
+        tmp_path, monkeypatch, [(True, "fine")], proof="Your patch changes `src/a.c`, and nothing shows that change is the fix.",
+    )
+
+    # The first two rounds go back for the test. The last has no next one, so it is reviewed, and said to be unproven.
+    assert len(reviews) == 1 and "+# round 3" in reviews[0]
+    assert candidate.action is CandidateAction.PATCH and candidate.draft_why.startswith("Not proven: no test here fails every run")
+    # The reviewer was told what is missing, and approved knowing it.
+    assert "Not shown: no test here fails every run" in candidate.verification
+    assert candidate.verification.index("Not shown:") < candidate.verification.index("Review: fine")
+
+    # Tests that do not pass with the patch are no missing proof: that round fails like any other.
+    failing, reviews = _rounds_of_a_fix(
+        tmp_path / "failing", monkeypatch, [(True, "fine")], proof="The tests your patch adds or changes have to pass with it.",
+    )
+    assert failing.action is CandidateAction.REFUSE and reviews == []
 
 
 def test_a_test_beside_the_fix_that_failed_already_is_not_the_fixs_doing(tmp_path, monkeypatch):

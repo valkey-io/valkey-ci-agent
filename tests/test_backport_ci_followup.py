@@ -596,6 +596,12 @@ def test_a_refusal_says_whether_the_fixer_declined_or_a_prepared_fix_went_unpubl
 
     assert " outcome=refused reason=declined -->" in declined.posted[0]
     assert " outcome=refused -->" in unpublished.posted[0]
+    # A fix that passed its tests and not its last round, posted and not pushed, counts as declined too:
+    # another head would only bring another like it.
+    _report_, posted = _report(monkeypatch, ResultKind.SUGGESTED, candidate=FixCandidate(
+        CandidateAction.PATCH, draft_why="Not approved by the bot's reviewer: It waits on the log.",
+    ))
+    assert " outcome=suggested reason=declined -->" in posted.posted[0]
     assert ci_followup._MARKER_RE.search(declined.posted[0]).group("reason") == "declined"
 
 

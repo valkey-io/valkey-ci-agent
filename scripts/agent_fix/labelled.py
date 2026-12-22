@@ -193,9 +193,11 @@ def unlinked_candidate(candidate: FixCandidate, unlink: Callable[[str], str] = u
         instead=unlink(candidate.instead), unaffected=unlink(candidate.unaffected),
         failing_check=unlink(candidate.failing_check),
         needs_upstream=unlink(candidate.needs_upstream), upstream_refusal=unlink(candidate.upstream_refusal),
+        draft_why=unlink(candidate.draft_why),
         upstream=made and replace(
             made, title=unlink(made.title), summary=unlink(made.summary), root_cause=unlink(made.root_cause),
             reasoning=unlink(made.reasoning), validation=unlink(made.validation), verification=unlink(made.verification),
+            draft_why=unlink(made.draft_why),
         ),
     )
 

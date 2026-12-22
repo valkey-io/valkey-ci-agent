@@ -179,8 +179,10 @@ The report goes to the run's summary. Before the points, it counts how the
 pull requests the bot opened ended, so that a reader can tell whether they
 are getting better or worse: a table for each workflow, with a row for each
 week any were opened in, named by its Monday, and a total. Each row counts
-those opened, merged as submitted, merged after changes, closed unmerged and
-still open, and the review comments committers left on them. One merged as
+those opened, how many of those were opened as an unfinished draft (a fix that
+passed its tests and not its last round), merged as submitted, merged after
+changes, closed unmerged and still open, and the review comments committers
+left on them. One merged as
 submitted had no commit, review comment or request for changes from a
 committer; one still open may yet merge. Issues are not counted, nor is a
 pull request opened before the twelve weeks: of those, only the ones that

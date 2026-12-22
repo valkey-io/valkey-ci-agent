@@ -215,7 +215,9 @@ what the next one sends the change back for.
 
 A change gets three rounds in all. One that does not pass is reported with
 the failing test and the analysis, so that the next person does not start
-from nothing.
+from nothing. When a round passed its tests and the bot's reviewer did not
+approve it, the last such round is opened as a draft pull request that says
+so first.
 
 **A crash nobody reported stops everything.** A crash report's test may fail
 by the server crashing. An issue is a crash report by its title, `[CRASH]`,
@@ -259,7 +261,8 @@ the unchanged code when the issue's own test did not.
 ## What you get back
 
 The bot pushes a branch named `agent/fix/issue-<issue>-<labelling>` and opens
-a pull request, ready for review, and one comment on the issue names it. The
+a pull request, ready for review unless its last round was not accepted (then
+a draft that says why), and one comment on the issue names it. The
 pull request's description starts with a short summary fit for the squash
 commit and the line that closes the issue. The root cause, the acceptance
 criteria if there were any, the checks and Claude's own notes follow under
@@ -331,7 +334,9 @@ after it, one thing an hour:
   a draft a draft. Every green draft is marked ready before the hour's run
   goes to the oldest pull request that needs a change. A draft PR of the
   bot's for a [detector issue](ci-fix.md) is marked ready in the same pass,
-  by the same rule, and those PRs get nothing else from it.
+  by the same rule, and those PRs get nothing else from it. The one draft
+  that is never marked ready this way says in its description what its fix
+  did not get past: a person decides when that one is ready.
 
 Right before it pushes, with the change cloned, applied and committed, the
 bot checks again that no committer has reviewed the pull request or pushed

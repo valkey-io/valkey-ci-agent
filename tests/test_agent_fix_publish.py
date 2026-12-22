@@ -379,6 +379,16 @@ def test_ready_issue_fix_opens_a_pr_ready_for_review(
     assert create.call_args.kwargs["draft"] is False
     assert create.call_args.kwargs["base_branch"] == "unstable"
     assert "Fixes #9" in create.call_args.kwargs["body"]
+
+    # A fix that passed its tests and not its last round is opened as a draft, which says first what stopped it.
+    unapproved = replace(
+        _candidate(), summary="The test races.\n\nIt waits.",
+        draft_why="Not approved by the bot's reviewer: It waits on the log, not on the state.",
+    )
+    publish_candidate(gh, task, unapproved, git_env={})
+    assert create.call_args.kwargs["draft"] is True
+    assert ("**Not approved by the bot's reviewer:** It waits on the log, not on the state.\n\n"
+            "<details><summary>Diagnosis and checks</summary>") in create.call_args.kwargs["body"]
     assert "This PR's CI and a maintainer's review decide." in create.call_args.kwargs["body"]
 
 
@@ -713,6 +723,15 @@ def test_a_drafts_details_open_with_what_the_checks_showed_and_fold_the_rest():
     assert ("**Open pull requests that name the same test:** #11, #14. The agent was shown #11 and did not find "
             "this failure's fix there. It was not shown #14.\n") in named
 
+    # A draft's own line goes the same way, and what stood in a reviewer's words is not a link to an issue.
+    from scripts.agent_fix.labelled import unlinked_candidate as unlinked
+
+    why = "Not approved by the bot's reviewer: It waits on the log, like #12."
+    stopped = unlinked(replace(unproven, draft_why=why))
+    assert stopped.draft_why == why.replace("#12", "#\u200b12")
+    held = publish_mod._draft_body(task, stopped)
+    assert "**Not approved by the bot's reviewer:** It waits on the log" in held
+    assert "Not approved" not in publish_mod._opened_again(held, replace(unproven, opening="It waits another way."))
     # A revision's new opening leaves the details, without what the checks showed of the change as first opened.
     again = publish_mod._opened_again(body, replace(unproven, opening="It waits another way."))
     assert again.startswith("It waits another way.\n\nFixes #9\n\n## AI generated details\n\n`unit tests` failed")
@@ -728,6 +747,7 @@ def test_a_drafts_details_open_with_what_the_checks_showed_and_fold_the_rest():
     ("Before any change, on `0123456789ab`, `./runtest --only t` failed 3 of 3 runs", "Verified"),
     ("Without the fix, the same command shows 1 of its 40 loop(s), and none of them failed, so passing them does "
      "not show that the fix works.", "Not proven"),
+    ("Without the fix, the command passed once too, so this run does not show that the fix works.", "Not proven"),
     ("Without the fix, the same 40 loop(s) did not fail either, so passing them does not show that the fix works.",
      "Not proven"),
     ("Without the fix, the same 40 loop(s) did not finish in the time for them, so nothing was compared.", "Not compared"),
@@ -862,6 +882,24 @@ def test_a_sweep_fix_opens_the_ci_sweep_pr_into_the_sweep_branch(monkeypatch: py
     # And the sweep PR says where its CI fixes are, above its footer.
     told = sweep.edit.call_args.kwargs["body"]
     assert "# Backport sweep for 9.0\n\nCI fixes for this sweep are in #61.\n\n## Applied" in told
+
+
+def test_a_sweep_fix_that_did_not_pass_its_last_round_is_posted_and_not_pushed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CI-sweep pull request is in review: what the bot's own checks did not pass is not pushed onto it."""
+    from scripts.agent_fix.comment import render_result
+
+    gh, _repo, _sweep = _ci_sweep_gh()
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("nothing is pushed"))
+    monkeypatch.setattr(publish_mod, "_validate_pr_target", lambda *_a, **_k: "")
+    unproven = replace(_candidate(), draft_why="Not proven: no test here fails every run without the change to `src/a.c`.")
+
+    result = publish_candidate(gh, _sweep_task(), unproven, git_env={})
+
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 0
+    comment = render_result(result)
+    assert comment.startswith("A fix for `unit tests` ([run](")
+    assert "passed its tests and was not pushed. Not proven: no test here fails every run without" in comment
+    assert "<details><summary>Proposed patch</summary>" in comment
 
 
 def test_a_later_sweep_fix_is_added_to_the_open_ci_sweep_pr(monkeypatch: pytest.MonkeyPatch) -> None:

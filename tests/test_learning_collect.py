@@ -425,3 +425,16 @@ def test_the_points_earlier_weeks_filed_are_read_back_with_the_feedback_they_cit
     ]
     # The review's pull request is the last one the bot opened, open and on its branch here.
     assert pull == LearningPull(number=12, url=f"{agent}/12", open=True, head="a" * 40)
+
+
+def test_a_draft_that_says_what_stopped_its_fix_is_read_as_unfinished() -> None:
+    from scripts.learning import collect
+
+    lead = "**Not proven:** no test here fails every run without the change to `src/a.c` and passes with it."
+    body = f"It waits.\n\nFixes #9\n\n## AI generated details\n\n`job` failed. [See the run](u).\n\n{lead}\n"
+    assert collect._unfinished(body) == "Not proven"
+    assert collect._unfinished(body.replace(lead, "**Not approved by the bot's reviewer:** It waits.")).startswith("Not approved")
+    # What the checks showed of a fix opened for review is no such line, though it may say the same two words.
+    assert collect._unfinished(body.replace(lead, "**Not proven:** Without the fix, the same 40 loops did not fail either.")) == ""
+    assert collect._unfinished(body.replace(lead, "**Verified:** it failed 3 of 40 loops.")) == ""
+    assert collect._unfinished("The fix is **Not proven:** no test here fails every run.") == ""
