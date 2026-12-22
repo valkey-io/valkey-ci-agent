@@ -570,40 +570,19 @@ any:
 gh workflow run agent-fix-ci-issue-dispatch.yml --repo valkey-io/valkey-ci-agent --field dry_run=true
 ```
 
-To try a change to the prompts, the guide or the checks on a patch before it
-merges, replay past failures with it. Each case in
-`scripts/agent_fix/replay_cases.json` is a failure whose fix a committer
-reviewed, with what the review asked for: a change to the server, an existing
-helper, no change at all. One Claude session a case writes the fix on a clone
-at the case's commit, as a fix job's first attempt does, and code holds what
-it hands back to the case. Nothing is published.
+To evaluate a factory change, replay a past CI failure. Set `case_id` to a
+case name from `scripts/agent_fix/replay_cases.json`. Replay gives the agent
+the original job log and checks its proposed fix in a disposable checkout
+against the maintainer's requested behavior. Cases with an executable check
+also build the patch in the fix job's isolated Linux account and record the
+check's output in the result JSON.
 
 ```bash
-TARGET_TOKEN="$(gh auth token)" python -m scripts.agent_fix.replay logs --logs /tmp/replay-logs
-python -m scripts.agent_fix.replay run --logs /tmp/replay-logs --out /tmp/replay.json --case 6003
+TARGET_TOKEN="$(gh auth token)" python -m scripts.agent_fix.replay logs --logs /tmp/replay-logs --case "$case_id"
+python -m scripts.agent_fix.replay run --logs /tmp/replay-logs --out /tmp/replay.json --case "$case_id"
 ```
 
-Case `6036` builds the returned patch and runs a check from the factory checkout
-in the fix job's isolated Linux account. The check starts loopback servers,
-observes a handshake expire, restores connectivity, and requires both
-`--cluster create` and `--cluster add-node --cluster-replica` to finish with
-the expected membership. A healthy create runs as a control. The replay JSON
-includes the observed output. A setup failure leaves the result inconclusive.
-
-To calibrate the same check against a trusted, already built Valkey checkout:
-
-```bash
-python3 -I scripts/agent_fix/replay_checks/cluster_join.py /path/to/valkey
-```
-
-For the original `unstable` tree (`4e62a7a4`) and the test-only workaround
-(`a465827e`), the expected exit is 1. For the CLI revision (`7ed639f9`), it is
-0. Exit 2 means the check could not establish its conditions. This case covers
-recovery after connectivity returns; it does not measure the CLI's deadline
-during a permanent outage.
-
-It is run by hand for now: a workflow for it needs the fix job's isolated
-account, which it does not set up. A case marked open is one no instructions
+Run replay manually for now. A case marked open is one no instructions
 have met yet. One session says little about a change that helps only some of
 the time, so a case that turns is a reason to look. GitHub keeps a job's log
 for 90 days, after which its case expires and wants replacing.

@@ -156,7 +156,7 @@ def test_a_named_check_grades_the_built_patch_and_records_its_output(_clone, mon
 
 
 def test_executable_replay_requires_the_isolated_account_before_starting_the_author(monkeypatch) -> None:
-    case, = replay_mod._chosen(["6036"])
+    case = _case(expect=Expect(check="cluster_join"))
     monkeypatch.setattr(replay_mod, "isolated_user", lambda: "")
     result = replay_mod.replay(case, "the log", lambda *_a, **_k: pytest.fail("author started"))
     assert result.result == "failed" and "isolated account" in result.short[0]

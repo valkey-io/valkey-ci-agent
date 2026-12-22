@@ -1,4 +1,4 @@
-"""Check Valkey #6036 against a built checkout using disposable loopback servers.
+"""Check whether cluster creation and replica addition recover after a handshake expires.
 
 Exit 0 when both callers recover, 1 for a behavior failure, or 2 when setup or fault injection is inconclusive.
 """
