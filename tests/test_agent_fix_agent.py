@@ -670,7 +670,7 @@ _WROTE_A_TEST = {
 
 
 @pytest.mark.parametrize("ends", [
-    # valkey 6026: the issue's own proposed fix refused a redirect that works today, and no committer had said so.
+    # The issue's own proposed fix refused a redirect that works today, and no committer had said so.
     "CLIENT TRACKING REDIRECT to a client of another user is accepted today and would be refused.",
     # Another shape of the same: a default nobody decided to change.
     "A server started without `maxclients` accepts 10000 clients today and would accept 1000.",
@@ -686,7 +686,7 @@ def test_a_test_whose_fix_ends_a_use_that_works_and_nobody_decided_is_a_question
     assert "Then, before you write the test, say what else the fix would end" in seen["prompt"]
     assert "a fix the issue proposes is one candidate, not a\ndecision" in seen["prompt"]
     assert '"ends": ' in seen["prompt"] and '"decided": ' in seen["prompt"]
-    # valkey 6027: two sessions asked whether the input the issue reports, a command name no client sends,
+    # Two sessions asked whether the input the issue reports, a command name no client sends,
     # had to keep working. A use is what a client has a reason to do, and one the narrowest fix still ends.
     assert "Nor is input that does nothing but what the issue reports" in seen["prompt"]
     assert "find the narrowest fix that ends what the issue\nreports: a use is one only that fix still ends" in seen["prompt"]
@@ -727,7 +727,7 @@ def test_a_word_that_says_nothing_decided_it_is_not_a_decision(tmp_path, monkeyp
 
 
 def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> None:
-    """All six of valkey's pull requests 6026 to 6059 came from reports the bot published and labelled itself."""
+    """Six pull requests in a row came from reports the bot published and labelled itself."""
     seen = _capture(monkeypatch, {"action": "refuse", "summary": "Not settled.", "questions": ["Which redirects stay?"]})
 
     refusal = agent_mod.write_failing_test(_issue_task(), str(tmp_path))
@@ -745,7 +745,7 @@ def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> N
 
 
 def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
-    """valkey 6026: the summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
+    """The summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
     paragraph = " ".join(["The redirection is refused for a client of another user."] * 14)
     summary = f"{paragraph}\n\n  This patch refuses\nit. \n"
     seen = _capture(monkeypatch, {"action": "patch", "summary": summary, "changed_paths": ["src/t_string.c"]})
@@ -1016,7 +1016,7 @@ def test_a_labelled_issues_pull_request_is_revised_from_its_threads_not_from_the
 def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_description(
     tmp_path, monkeypatch,
 ) -> None:
-    """Valkey's pull request 6064: titled "Wait for replica ack without a deadline", then revised to wait 30 seconds."""
+    """Titled "Wait for replica ack without a deadline", then revised to wait 30 seconds."""
     seen = _capture(monkeypatch, {
         "action": "patch", "summary": "Bounded the wait.", "changed_paths": ["tests/unit/wait.tcl"],
         "title": "Bound the replica ack wait to 30 seconds in SETSLOT exclusivity test",
@@ -1031,12 +1031,81 @@ def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_
     )
     prompt = seen["prompt"]
     assert "say what the whole pull\nrequest does with your patch on it, not what the patch alone does" in prompt
-    assert '"title": "for a patch: what the whole pull request does with it' in prompt
-    assert '"opening": "for a patch: the description\'s opening paragraphs written again' in prompt
+    assert "When the opening paragraphs no longer say\nwhat the change does, write them again in `opening`" in prompt
     assert "leaves alone what\nsomeone else has edited" in prompt
-    # Only a patch changes what the pull request does: a refusal rewrites nothing.
-    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "opening": "Another opening."})
-    assert agent_mod.write_revision(_revision_task(), str(tmp_path)).opening == ""
+
+
+def test_a_revision_that_changes_no_file_may_still_write_the_title_and_description_again(tmp_path, monkeypatch) -> None:
+    """The description was another branch's write-up, the reviewer asked for one of its
+    own, and the branch needed no change. The answer was a refusal, whose opening was dropped."""
+    seen = _capture(monkeypatch, {
+        "action": "refuse", "summary": "The tree needs no change. The title and opening are written again.",
+        "title": "Wait for the server to exit in the shutdown tests",
+        "opening": "Three tests return while their server is exiting.\n\nEach now waits for the process to exit.",
+    })
+
+    candidate = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert candidate.title == "Wait for the server to exit in the shutdown tests"
+    assert candidate.opening == (
+        "Three tests return while their server is exiting.\n\nEach now waits for the process to exit."
+    )
+    prompt = " ".join(seen["prompt"].split())
+    assert "`refuse`: no file changes. For `title` and `opening`, supply only requested replacements." in prompt
+    assert "Do not say in a reply or in `summary` that the title or the description was changed" in prompt
+    assert "code says which of them it changed, after the reply" in prompt
+    # A word that only says there is none writes nothing.
+    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change.", "title": "N/A", "opening": "None"})
+    unsaid = agent_mod.write_revision(_revision_task(), str(tmp_path))
+    assert (unsaid.title, unsaid.opening) == ("Wait for the child", "")
+    # With neither given, both stand.
+    _capture(monkeypatch, {"action": "refuse", "summary": "No comment needs a change."})
+    kept = agent_mod.write_revision(_revision_task(), str(tmp_path))
+    assert (kept.title, kept.opening) == ("Wait for the child", "")
+    # A pull request that is given up keeps its text, whatever the answer holds.
+    _capture(monkeypatch, {"action": "withdraw", "summary": "Not needed.", "instead": "Backport #4092 to 8.0.",
+                           "title": "Another title", "opening": "Another opening."})
+    given_up = agent_mod.write_revision(_revision_task(), str(tmp_path))
+    assert (given_up.title, given_up.opening) == ("Wait for the child", "")
+
+
+def test_a_summary_is_shown_with_what_its_reviews_inline_comments_were_answered_with(tmp_path, monkeypatch) -> None:
+    """A summary of "One question inline." came alone, and the bot answered that the question had not
+    reached it. It had answered it, and fixed it, four days before."""
+    from dataclasses import replace
+
+    from scripts.agent_fix.models import ReviewThread, ThreadComment
+
+    task = _revision_task()
+    left = ReviewThread(
+        node_id="T9", comment_id=11, path="tests/unit/introspection.tcl", line=0, diff_hunk="", resolved=True,
+        comments=(ThreadComment("alice", "Why not just delete the `exec kill`?", authorized=True),
+                  ThreadComment("valkeyrie-ops[bot]", "Agreed, deleting it is the smaller fix.")),
+    )
+    summary = ReviewThread(
+        node_id="review-77", comment_id=0, path="", line=0, diff_hunk="",
+        comments=(ThreadComment("alice", "One question inline.", authorized=True),), inline=(left,),
+    )
+    task = replace(task, revision=replace(task.revision, threads=(*task.revision.threads, summary)))
+    seen = _capture(monkeypatch, {"action": "refuse", "summary": "The question was answered in its thread."})
+
+    agent_mod.write_revision(task, str(tmp_path), context=FixContext(
+        revision_threads=agent_mod.review_threads_json(task.revision),
+    ))
+
+    inline, alone = json.loads(seen["files"]["review-threads.json"])
+    assert "inline_threads" not in inline
+    assert alone["inline_threads"] == [{
+        "path": "tests/unit/introspection.tcl", "line": None, "resolved": True,
+        "conversation": [
+            {"author": "alice", "authorized": True, "body": "Why not just delete the `exec kill`?"},
+            {"author": "valkeyrie-ops[bot]", "authorized": False, "body": "Agreed, deleting it is the smaller fix."},
+        ],
+    }]
+    prompt = " ".join(seen["prompt"].split())
+    assert "Answer inline requests in their own threads." in prompt
+    assert "If the summary only points to them, report their outcomes without another edit." in prompt
 
 
 def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:
@@ -1047,7 +1116,7 @@ def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:
 
 
 def test_a_revision_may_give_the_pull_request_up(tmp_path, monkeypatch) -> None:
-    """Valkey #5806: told to keep the fix, the bot agreed it was redundant and could say only that it may not undo it."""
+    """Told to keep the fix, the bot agreed it was redundant and could say only that it may not undo it."""
     seen = _capture(monkeypatch, {
         "action": "withdraw", "summary": "The default branch already prevents the failure.",
         "instead": "Backport #4092 to  8.0.",
@@ -1109,6 +1178,24 @@ def test_the_review_says_when_it_rejects_the_diagnosis_and_not_the_patch(tmp_pat
     assert "grounds" not in seen["prompt"]
 
 
+def test_reply_metadata_dependency_survives_the_fix_job(tmp_path, monkeypatch) -> None:
+    from scripts.agent_fix.models import FixOutcome
+    from scripts.agent_fix.state import decode, encode
+
+    independent = {"thread": "T1", "reply": "The command already waits.", "depends_on_pr_edit": False}
+    edited = {"thread": "T2", "reply": "Updated the title.", "depends_on_pr_edit": True}
+    malformed = {"thread": "T3", "reply": "Updated the opening.", "depends_on_pr_edit": "false"}
+    missing = {"thread": "T4", "reply": "Updated the title."}
+    _capture(monkeypatch, {"action": "refuse", "replies": [independent, edited, malformed, missing]})
+    written = agent_mod.write_revision(_revision_task(), str(tmp_path))
+
+    data = encode(FixOutcome(candidate=written))
+    del data["candidate"]["replies"][3]["depends_on_pr_edit"]  # Older artifacts have no marker.
+    published = decode(FixOutcome, data)
+    # Not said, or not said as true or false, is not known: neither a claim of an edit nor a reply that needs none.
+    assert [reply.depends_on_pr_edit for reply in published.candidate.replies] == [False, True, None, None]
+
+
 def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monkeypatch) -> None:
     """A reply named a change the revision did not make, and nothing read it before it was posted."""
     from scripts.agent_fix.models import FixCandidate, FixContext, ThreadReply
@@ -1123,14 +1210,14 @@ def test_a_revisions_review_reads_the_replies_the_bot_would_post(tmp_path, monke
     monkeypatch.setattr(agent_mod, "run_agent", fake_run_agent)
     context = FixContext(revision_diff="diff", revision_threads="[]")
     candidate = FixCandidate(action=CandidateAction.PATCH, patch="+# why", replies=(
-        ThreadReply("T1", True, "Renamed {it}."), ThreadReply("review-9", False, "Both are done."),
+        ThreadReply("T1", True, "Renamed {it}.", depends_on_pr_edit=True), ThreadReply("review-9", False, "Both are done."),
     ))
 
     agent_mod.review_candidate(candidate, str(tmp_path), "", context=context)
 
     assert seen["replies"] == [
-        {"thread": "T1", "addressed": True, "reply": "Renamed {it}."},
-        {"thread": "review-9", "addressed": False, "reply": "Both are done."},
+        {"thread": "T1", "addressed": True, "reply": "Renamed {it}.", "depends_on_pr_edit": True},
+        {"thread": "review-9", "addressed": False, "reply": "Both are done.", "depends_on_pr_edit": None},
     ]
     assert "Reject the revision when a reply says a change was made that the revision does not make" in seen["prompt"]
     assert "A review's summary may ask for several things, and each of them is one such request" in seen["prompt"]

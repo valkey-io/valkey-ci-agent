@@ -256,7 +256,7 @@ class TestTestOnlyGuardrailExemption:
 
     def test_tests_only_pr_exempt(self) -> None:
         from scripts.release_notes.triage import release_impact_reason
-        # The #3764/#4115 shape: an "assertion" deflake touching only tests.
+        # An "assertion" deflake touching only tests.
         pr = MergedPR(
             number=4115, title="Fix racy remaining_repl_size assertion in slot migration test",
             author="a", url="u",

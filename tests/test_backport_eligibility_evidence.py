@@ -255,7 +255,7 @@ def picked(tmp_path: Path) -> dict[str, str]:
 
 
 def test_the_merged_changes_an_adapted_pick_leans_on_are_read_from_history(picked):
-    """Valkey's pull request 5866: tests were rewritten by hand where one merged change had the helper they use,
+    """Tests were rewritten by hand where one merged change had the helper they use,
     put in another file where the branch lacked theirs, and repaired where upstream had since fixed them."""
     notes = missing_prerequisites(picked["clone"], picked["fix"], _is_test, applied=True)
 

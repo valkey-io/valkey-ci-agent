@@ -70,6 +70,7 @@ from scripts.agent_fix.models import (
     FixPolicy,
     FixTarget,
     FixTask,
+    Revision,
     TargetKind,
     UpstreamRun,
 )
@@ -1164,6 +1165,8 @@ def _fix_loop(
     # before it was made.
     unfixed: dict[str, TestRun] | None = {} if task.revision is None and task.request is None else None
     attempt = reworded = 0
+    # Whether a round of this run answered with a patch: a refusal after one keeps the pull request's text.
+    patched = False
     # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
     best: FixCandidate | None = None
     while attempt - reworded < MAX_ROUNDS:
@@ -1205,6 +1208,7 @@ def _fix_loop(
                 raise
             raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
         candidate = outcome.candidate
+        patched = patched or candidate.action is not CandidateAction.REFUSE
         if outcome.feedback:
             feedback = outcome.feedback
             # Without the line on what the tree holds, which is for the next session alone.
@@ -1215,6 +1219,8 @@ def _fix_loop(
             logger.info("Agent-fix round %d: %s", attempt, last)
             continue
         if candidate.action is CandidateAction.REFUSE:
+            if patched and task.revision is not None and candidate.agent_refused and not candidate.withdrawn:
+                candidate = _keep_pr_text(task.revision, candidate)
             # What the review found is why the agent looked again, and part of what it then concluded.
             return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
                 [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
@@ -1483,6 +1489,26 @@ _SERVER_FIX_UPSTREAM = (
     "branch needs."
 )
 _UNANSWERED = "Every review thread needs a reply, and `replies` has none for {threads}."
+# A reply or a summary that says the pull request's title or description was changed. Its author writes before
+# any edit is made, and the edit may not be: a description a person edited is left alone.
+_SAYS_EDITED_RE = re.compile(
+    # Within one clause: "the helper was renamed in the suite, so the title names it" says nothing of the kind.
+    # A first line only: a paraphrase gets past it, and the publisher says what was changed whatever the reply says
+    # (``FixCandidate.with_pr_edit_result``).
+    r"\b(?:updated|changed|rewrote|rewritten|replaced|renamed|retitled|edited|written again)\b[^.,;:\n]{0,30}\b(?:title|description|opening)\b"
+    r"|\b(?:title|description|opening)\b[^.,;:\n]{0,30}\b(?:updated|changed|rewritten|replaced|renamed|retitled|edited|written again)\b",
+    re.IGNORECASE,
+)
+_SAYS_EDITED = (
+    "{where} says that the title or the description was changed. Code changes them after you answer, and says "
+    "which it changed after your reply: say what you answer or what the patch does, and leave that out."
+)
+# For the agent: a reply that relies on a title or description edit, in an answer that gives neither.
+_NO_EDIT = (
+    "The reply for {threads} sets `depends_on_pr_edit`, and `title` and `opening` give no new title or description. "
+    "Give the text in `title` or `opening`, or set `depends_on_pr_edit` to false and do not say that either was "
+    "written again."
+)
 # For the agent, after it: what a reply may be.
 _ANSWER_EACH = (
     " Answer each: a question with its answer, and a request with what you changed for it, or that you did not "
@@ -2485,9 +2511,22 @@ def _checked_candidate(
         unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
         if unanswered:
             raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)) + _ANSWER_EACH)
+        said = [
+            reply.node_id for reply in candidate.replies if _SAYS_EDITED_RE.search(reply.reply)
+        ] + (["summary"] if _SAYS_EDITED_RE.search(candidate.summary) else [])
+        if said:
+            # Written before any edit is made: code says which of them it changed, after the reply.
+            raise _Reworded(_SAYS_EDITED.format(where=", ".join(f"`{name}`" for name in said)))
+        edits = bool(candidate.opening) or bool(candidate.title and candidate.title != task.revision.title)
+        claimed = [reply.node_id for reply in candidate.replies if reply.depends_on_pr_edit]
+        if claimed and not edits and not candidate.withdrawn:
+            # Posted as it is, the reply would say the title or the description was written again, with no edit made.
+            raise _Reworded(_NO_EDIT.format(threads=", ".join(f"`{thread}`" for thread in claimed)))
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
+        if changed_paths and task.revision is not None and not candidate.withdrawn:
+            candidate = _keep_pr_text(task.revision, candidate)
         return replace(
             candidate, patch="", changed_paths=(), port_commit="", adapts="", validation="",
             open_fix=candidate.open_fix if candidate.open_fix in shown else 0, agent_refused=True,
@@ -2769,6 +2808,12 @@ def _excerpt(output: str) -> str:
     start = max(0, output.rfind("\n", 0, max(0, at - 500)) + 1)
     head = output[start:start + _TEST_OUTPUT_CHARS // 2]
     return f"{head}\n[... output trimmed ...]\n{tail}"
+
+
+def _keep_pr_text(revision: Revision, candidate: FixCandidate) -> FixCandidate:
+    """A refusal after unpublished edits can only describe the existing pull request."""
+    message = "The pull request's title and description were kept because no patch was published."
+    return replace(candidate.with_pr_edit_result(message), title=revision.title, opening="", summary=message)
 
 
 def _refusal(summary: str, verification: str = "", root_cause: str = "") -> FixCandidate:

@@ -80,6 +80,7 @@ class ReviewComment:
     diff_hunk: str
     author_login: str
     author_type: str
+    review_id: int | None = None
 
     @property
     def is_human(self) -> bool:
@@ -370,6 +371,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             pageInfo { hasNextPage }
             nodes {
               databaseId body createdAt diffHunk
+              pullRequestReview { databaseId }
               author { login __typename }
             }
           }
@@ -456,6 +458,7 @@ def _parse_comment(raw: dict[str, Any]) -> ReviewComment:
         diff_hunk=str(raw.get("diffHunk", "")),
         author_login=str(author.get("login", "")),
         author_type=str(author.get("__typename", "")),
+        review_id=(raw.get("pullRequestReview") or {}).get("databaseId"),
     )
 
 

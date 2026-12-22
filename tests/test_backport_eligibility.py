@@ -238,7 +238,7 @@ class TestTraceOrigins:
         }
 
     def _squash_after_syncing_the_base(self, tmp_path: Path, subject: str) -> tuple[str, MergedSourcePR]:
-        """#4644's shape: the PR branch merges the base in, then the base moves
+        """The PR branch merges the base in, then the base moves
         over a line the PR also changes before the PR is squashed."""
         repo = tmp_path / "upstream"
         repo.mkdir()
@@ -1109,7 +1109,7 @@ def test_run_does_not_comment_when_the_failure_site_is_missing(wired):
 
 
 def test_run_pr_maintainers_queued_on_a_ga_branch_is_triaged(wired, monkeypatch):
-    # #4880's shape: queued for every GA branch but one (here 9.0). The branch
+    # Queued for every GA branch but one (here 9.0). The branch
     # maintainers left out (9.1) is their decision too, so the PR is settled
     # before the model and never sent to it.
     wired.nodes[0]["projectItems"] = {"nodes": [{"project": {"number": 10, "owner": {"login": "org"}}}]}
@@ -1177,7 +1177,7 @@ def test_prompt_asks_for_failure_sites_on_the_named_branches():
 
 
 def test_run_merge_commit_not_on_the_development_branch_is_not_on_base(wired, upstream, monkeypatch):
-    # #4850's shape: GitHub says merged, but unstable was reset past the commit.
+    # GitHub says merged, but unstable was reset past the commit.
     repo = upstream["path"]
     _git(repo, "checkout", "-q", "-b", "abandoned")
     orphan = _commit(repo, "old.c", "int a;\nint b;\nint x;\n", "lost change (#106)")

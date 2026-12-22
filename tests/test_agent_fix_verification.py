@@ -413,7 +413,7 @@ start_server {tags {"repl"}} {
 
 @pytest.mark.skipif(shutil.which("tclsh") is None, reason="needs tclsh")
 def test_a_test_that_only_cannot_reach_runs_alone_in_its_own_block(checkout):
-    """--only skips the earlier test but still runs wait_for_sync, which then never syncs (#5301)."""
+    """--only skips the earlier test but still runs wait_for_sync, which then never syncs."""
     path = Path(checkout) / "tests" / "integration" / "replication.tcl"
     path.parent.mkdir()
     path.write_text(_FILE_WITH_SETUP_BETWEEN_TESTS, encoding="utf-8")
@@ -476,7 +476,7 @@ def test_a_plan_that_already_runs_whole_files_has_no_fallback(checkout):
 
 @pytest.mark.skipif(shutil.which("tclsh") is None, reason="needs tclsh")
 def test_top_level_setup_in_an_if_or_foreach_is_kept_in_the_copy(checkout):
-    """Review of #147: dropping setup made the copy fail where the file passes."""
+    """Dropping setup made the copy fail where the file passes."""
     from scripts.agent_fix.verification import _ISOLATE_TCL
 
     path = Path(checkout) / "tests" / "unit" / "setup.tcl"
@@ -496,7 +496,7 @@ def test_top_level_setup_in_an_if_or_foreach_is_kept_in_the_copy(checkout):
 
 
 def test_a_fallback_counts_only_the_named_tests_own_failure(checkout):
-    """Review of #147: a sibling's valgrind report is not the target failing."""
+    """A sibling's valgrind report is not the target failing."""
     (Path(checkout) / "tests" / "unit").mkdir(exist_ok=True)
     (Path(checkout) / "tests" / "unit" / "a.tcl").write_text("", encoding="utf-8")
     target = FailedTest("first named test", "tests/unit/a.tcl")

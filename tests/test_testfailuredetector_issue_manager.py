@@ -372,9 +372,9 @@ class TestRecurrenceNoteOnTheOpenFix:
         assert result == {"created": 0, "updated": 1, "skipped": 0, "skipped_closed": 0, "errors": 0}
 
 
-# Two errors of valkey's tests/integration/logging.tcl. Issues 4227, 4289, 4358
-# and 4435 were four of its tests failing with the first, a symbolizer that
-# timed out, and were closed by hand as one; issue 4436 was the second, a
+# Two errors of valkey's tests/integration/logging.tcl. Four issues were four
+# of its tests failing with the first, a symbolizer that timed out, and were
+# closed by hand as one; a fifth was the second, a
 # signal mask misread on 32-bit, which a different change fixed.
 _LOGGING = "tests/integration/logging.tcl"
 _SYMBOLIZER = (
@@ -533,7 +533,7 @@ class TestANewIssueNamesWhatMayBeTheSameFault:
     """One fault often fails several tests of a file. Each keeps its issue; a new one names the others."""
 
     def test_two_new_tests_of_one_run_with_one_error_are_two_issues_and_the_second_names_the_first(self) -> None:
-        # valkey's issues 4435 and 4436, filed two seconds apart from one run.
+        # Two issues filed two seconds apart from one run.
         first = _make_failure("Server is able to generate a stack trace on selected systems", _LOGGING, _SIGNAL_MASK)
         second = _make_failure("Crash report generated on SIGABRT", _LOGGING, _SIGNAL_MASK)
 
@@ -641,7 +641,7 @@ class TestANewIssueNamesWhatMayHaveFixedIt:
     """A run tests one commit; by the time it is read the branch may hold the fix. The issue is filed all the same."""
 
     @pytest.mark.parametrize("path, message", [
-        # valkey's issue 4786, filed two days after pull request 4673 had deflaked its test.
+        # An issue filed two days after a merged change had deflaked its test.
         (_RDB, "Deflake the TTL-expiration and eviction tests for forkless bgsave (#4673)\n\nHarden the tests."),
         # A fix to another test of the file: only a reader can tell it from the one above.
         (_RDB, "Fix an unrelated snapshot test"),
@@ -665,11 +665,11 @@ class TestANewIssueNamesWhatMayHaveFixedIt:
         assert f"- {fix[:12]} `{message.splitlines()[0]}`" in created[0].body
 
     @pytest.mark.parametrize("path, message", [
-        # A change to the test's file that fixes nothing: it adds tests, as pull request 4941 did to rdb.tcl.
+        # A change to the test's file that fixes nothing: it adds tests to rdb.tcl.
         (_RDB, "Skip post-snapshot keys when expediting for MOVE and COPY in forkless BGSAVE (#4941)"),
         # A fix to something else.
         ("tests/unit/slowlog.tcl", "Fix flaky EXEC command log tests (#4423)"),
-        # A fix that says nothing of the test: pull request 4415 fixed issue 4436's test from src/debug.c.
+        # A fix that says nothing of the test: it fixed the issue's test from src/debug.c.
         ("src/debug.c", "Fix signal mask parsing on 32-bit systems (#4415)"),
     ])
     def test_a_later_commit_that_does_not_say_it_fixes_the_test_is_not_named(self, tmp_path, path, message) -> None:

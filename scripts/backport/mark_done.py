@@ -97,7 +97,7 @@ def verify_prs_on_branch(
 
     A matching commit must be at least as new as that source PR's merge time.
     Imported histories can contain commit subjects from another repository with
-    the same PR number (for example, Valkey inherited Redis ``#4607``); those
+    the same PR number (Valkey inherited Redis's history); those
     older collisions must not make a current PR appear backported.
 
     ``token`` authenticates the clone for private/auth-required repos.

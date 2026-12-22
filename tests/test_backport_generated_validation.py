@@ -1028,7 +1028,7 @@ def test_validation_repair_retains_commit_when_only_unmapped_test_remains(
 
 
 def _init_whitespace_candidate(repo: Path) -> Path:
-    """Mirror #4673 on 9.2: a whitespace-only diff failure after a LOG_REQ_RES build."""
+    """A whitespace-only diff failure after a LOG_REQ_RES build."""
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Test")
     _git(repo, "config", "user.email", "test@example.com")
@@ -1187,7 +1187,7 @@ def _picked_fix(repo: Path, *, replies: str, fix: dict[str, str], branch: dict[s
 
 
 def test_a_fix_whose_new_test_runs_and_passes_on_the_branch_without_it_is_seen(tmp_path: Path) -> None:
-    """Valkey's pull request 5864: a fix resolved onto 8.0 brought a test that passed on unpatched 8.0."""
+    """A fix resolved onto 8.0 brought a test that passed on unpatched 8.0."""
     base = _picked_fix(
         tmp_path,
         # The branch already answers PING, so it never had the fault.

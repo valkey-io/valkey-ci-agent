@@ -253,7 +253,7 @@ def test_a_committers_labelling_is_planned_on_the_default_branchs_tip(monkeypatc
 
 
 def test_the_plan_carries_the_open_pull_requests_that_change_what_the_issue_names(monkeypatch):
-    """valkey 6058 made part of a person's open pull request again: the job that makes the change has no token to
+    """A change once made part of a person's open pull request again: the job that makes the change has no token to
     look with, so the plan looks for it."""
     shown = (OpenFix(number=5778, title="Fix MIGRATE", diff="+x\n", where="`migrateCommand` in `src/cluster.c`"),)
     asked, vouched = [], []
@@ -291,7 +291,7 @@ def test_a_crash_report_is_planned_as_one(monkeypatch):
 
 @pytest.mark.parametrize(("actor", "approved"), [("committer", True), ("admin", True), ("triager", False), ("stranger", False)])
 def test_a_decision_the_project_approved_is_a_committers_label(monkeypatch, actor, approved):
-    """Fork issue 672: a feature the project had decided was refused as a new command. The label lifts that rule,
+    """A feature the project had decided was refused as a new command. The label lifts that rule,
     when someone with write access applied it, as the bot's own label has to be."""
     issue = _issue(labels=(AGENT_LABEL, DECISION_LABEL), events=[_event(), _event(501, actor=actor, label=DECISION_LABEL)])
 

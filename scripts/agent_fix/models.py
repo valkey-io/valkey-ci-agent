@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Optional
 
@@ -277,7 +277,7 @@ class ThreadComment:
 
 @dataclass(frozen=True)
 class ReviewThread:
-    """An unresolved review thread on the bot's own pull request, as the agent is shown it."""
+    """A review request or an inline conversation included with a review summary."""
 
     node_id: str
     # The thread's first comment, which a reply answers; 0 for a request
@@ -289,7 +289,7 @@ class ReviewThread:
     # 0 when the line it was left on has since changed.
     line: int
     diff_hunk: str
-    # Oldest first; the last one is the maintainer's comment to address.
+    # Oldest first. In a thread awaiting a reply, the last comment is the request.
     comments: tuple[ThreadComment, ...]
     # When that comment was made (ISO 8601): attempts are counted from it.
     asked_at: str = ""
@@ -297,6 +297,9 @@ class ReviewThread:
     # head: the commits pushed since, oldest first, each as its short SHA and
     # subject. The head may already do what it asks.
     pushed_since: tuple[str, ...] = ()
+    # A summary includes the conversations its review participated in.
+    inline: tuple["ReviewThread", ...] = ()
+    resolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -311,6 +314,10 @@ class Revision:
     threads: tuple[ReviewThread, ...]
 
 
+# Before a reply that took a title or description edit for made, when it was not, or not all of it.
+WRITTEN_BEFORE = "Written before the edit was tried:"
+
+
 @dataclass(frozen=True)
 class ThreadReply:
     """The agent's answer to one review thread."""
@@ -319,6 +326,10 @@ class ThreadReply:
     # The patch makes the change the thread asks for.
     addressed: bool
     reply: str
+    # Whether the reply relies on a title or description edit succeeding. None
+    # when its author did not say: read as relying on one where an edit was
+    # not made, and as claiming none where no edit was supplied.
+    depends_on_pr_edit: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -450,6 +461,29 @@ class FixCandidate:
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
 
+    def with_pr_edit_result(self, message: str, *, complete: bool = False) -> FixCandidate:
+        """Say in each reply that relies on a title or description edit what became of it, beside the reply's own
+        answer: one reply may answer a question and ask for the edit, and replaced whole it lost the answer.
+
+        Code says it, and not the reply's author, which writes before any
+        edit is made. With ``complete`` every edit asked for was made: what
+        was changed follows the reply that says it relies on one. Otherwise
+        the outcome comes first and the reply is given as written before
+        it, in one that does not say what it relies on too, and none counts
+        as addressed. However the reply words what it took to be done, the
+        reader is told first what was.
+        """
+        def told(reply: ThreadReply) -> ThreadReply:
+            said = reply.reply.rstrip()
+            if complete:
+                return replace(reply, reply=f"{said}{'' if said.endswith(('.', '!', '?')) else '.'} {message}")
+            return replace(reply, addressed=False, reply=f"{message} {WRITTEN_BEFORE} {said}")
+
+        relies = (True,) if complete else (True, None)
+        return replace(self, replies=tuple(
+            told(reply) if reply.depends_on_pr_edit in relies else reply for reply in self.replies
+        ))
+
 
 @dataclass(frozen=True)
 class FixContext:
@@ -536,8 +570,7 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # For a pushed revision: what became of the pull request's title and
-    # description, as a sentence of its report; "" when neither had to change.
+    # Publisher's report on changes to the pull request title and description.
     described: str = ""
 
 

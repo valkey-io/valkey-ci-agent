@@ -2506,7 +2506,7 @@ def test_process_branch_keeps_a_pick_when_its_tests_could_not_be_run_without_its
 
 
 def test_process_branch_keeps_an_adapted_pick_whose_tests_pass_without_its_source_change_and_says_so(monkeypatch):
-    """Valkey's pull request 5864: a fix was resolved onto 8.0 although its new test passed on unpatched 8.0.
+    """A fix was resolved onto 8.0 although its new test passed on unpatched 8.0.
 
     One passing run does not show the branch has no fault, so the pick is never left out for it:
     its line says what was seen, and whether to drop it is the reviewer's to decide.
@@ -2570,7 +2570,7 @@ def test_process_branch_asks_a_pick_repaired_in_validation_but_never_a_clean_one
 
 
 def test_process_branch_names_the_upstream_changes_a_pick_that_did_not_apply_leans_on(monkeypatch):
-    """Valkey's pull request 5866: three tests were rewritten by hand for want of a helper one merged change adds."""
+    """Three tests were rewritten by hand for want of a helper one merged change adds."""
     note = "to take its tests as they are, backport first: #4871 (brings test_defer)"
     looked: list[tuple[str, bool, list[int]]] = []
 
@@ -3625,7 +3625,7 @@ def test_list_applied_prs_on_branch_reads_backport_commit_subjects(tmp_path):
 
 
 def test_a_change_reverted_on_the_sweep_branch_is_not_listed_as_applied(tmp_path):
-    """valkey-search#1190 listed #1031 as applied after a maintainer reverted it on the sweep branch."""
+    """A sweep listed a change as applied after a maintainer reverted it on the sweep branch."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "1.2")

@@ -157,7 +157,7 @@ def test_a_labelled_issue_gets_its_test_first_and_then_the_change(tmp_path, monk
 
 
 def test_an_open_pull_request_to_the_same_code_is_shown_to_the_change_and_never_stops_it(tmp_path, monkeypatch):
-    """valkey 6058: a person's pull request to the same function was open, and the session was not shown it."""
+    """A person's pull request to the same function was open, and the session was not shown it."""
     seen = {}
     author = _value_agent("right")
 
@@ -282,7 +282,7 @@ def _session_writing_the_test(monkeypatch, **stated):
 
 
 def test_a_fix_that_would_end_a_use_nobody_decided_is_one_question_and_no_change(tmp_path, monkeypatch):
-    """valkey 6026: the test fixed in place a rule the issue proposed, that a redirect which works today is refused."""
+    """The test fixed in place a rule the issue proposed, that a redirect which works today is refused."""
     writer = _session_writing_the_test(monkeypatch, ends="A redirect to another user's client works today.", decided="")
     author = _value_agent("right")
 
@@ -366,7 +366,7 @@ def test_a_crash_reports_test_may_fail_by_the_server_crashing(tmp_path, monkeypa
 
 def test_a_crash_the_issues_text_reports_is_the_evidence_and_the_run_goes_on_as_a_crash_reports(tmp_path, monkeypatch):
     """A [BUG] issue whose text says the server crashes has disclosed it: the test that crashes the unchanged code
-    shows what it reports, and from there the change is made as for a [CRASH] title (fork trial issues 648, 656)."""
+    shows what it reports, and from there the change is made as for a [CRASH] title."""
     author = _value_agent("right")
     seen = []
 
@@ -772,7 +772,7 @@ def test_without_a_test_a_case_is_a_note_and_a_rejection_stands(tmp_path):
 
 @pytest.mark.parametrize("grounds", ["style", "changes_more_than_needed", ""])
 def test_a_rejection_on_any_other_grounds_is_a_note(tmp_path, grounds):
-    """Issue 573's third round: a reviewer that ran nothing rejected a correct change for its style."""
+    """In a third round, a reviewer that ran nothing rejected a correct change for its style."""
     approved, reasoning = _review(tmp_path, _counterexample("reject", grounds=grounds))[1]
 
     assert approved
@@ -804,7 +804,7 @@ def test_a_rejection_on_style_with_a_test_that_passes_is_a_note(tmp_path):
 
 
 def test_each_rounds_reviewer_is_shown_the_earlier_verdicts(tmp_path):
-    """Fork issue 677: reviewer 2 named the shape it would approve, the author made it, and reviewer 3 rejected it."""
+    """Reviewer 2 named the shape it would approve, the author made it, and reviewer 3 rejected it."""
     source, task, candidate = _reviewed_tree(tmp_path)
     reviewers = iter([
         _counterexample("reject", grounds="symptom_not_cause"), _counterexample("approve"), _counterexample("approve"),
@@ -1089,7 +1089,7 @@ _DROPPED_REPLICA_RUN = (Path(__file__).parent / "fixtures" / "agent_fix" / "drop
 
 
 def test_a_test_whose_client_the_server_dropped_failed_on_the_drop_not_on_the_issue(tmp_path, monkeypatch):
-    """Fork issue 655's test asserted an error reply to REPLCONF over a replica link. It failed every run, and the
+    """A test asserted an error reply to REPLCONF over a replica link. It failed every run, and the
     server log in the same output says why: the reply guard dropped the replica before any reply was read."""
     # The run's output as it was; its report names this test's name and file, as the plan reads them.
     dropped = TestRun(False, _DROPPED_REPLICA_RUN, f"[err]: {_TEST_NAME} in {_TEST_FILE}")
@@ -1112,7 +1112,7 @@ def test_a_test_whose_client_the_server_dropped_failed_on_the_drop_not_on_the_is
 
 def test_a_test_about_the_drop_itself_asserts_on_the_server_log_and_the_drop_is_its_evidence(tmp_path, monkeypatch):
     """An issue about a wrongful disconnect: the test waits for the log line, or for its absence, and the drop in
-    the output is what it shows. Fork issue 655's shape, an asserted reply, is still sent back."""
+    the output is what it shows. The other shape, an asserted reply, is still sent back."""
     dropped = TestRun(False, _DROPPED_REPLICA_RUN, f"[err]: {_TEST_NAME} in {_TEST_FILE}")
     runs = iter([dropped] * change_mod.EVIDENCE_RUNS)
     value = _value_test()
@@ -1199,7 +1199,7 @@ def test_a_review_rounds_tests_have_to_pass_by_the_command_they_fail_by_without_
 
 
 def test_the_agent_is_told_how_a_fallback_ran_its_test(tmp_path, monkeypatch):
-    """Fork issue 661: with --only the file failed before the test, the test ran in its own block and passed, and
+    """With --only the file failed before the test, the test ran in its own block and passed, and
     the agent read a command it did not write. The fallback's own note says what ran."""
     whole = VerifyPlan(
         build="true", test="whole", tests=(FailedTest(_TEST_NAME, _TEST_FILE),), single_run=True, attributed=True,
@@ -1250,7 +1250,7 @@ def test_three_hundred_lines_of_product_source_added_and_removed_is_the_most(tmp
 
 
 def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch):
-    """Fork issue 674: the author has no git to count with, and lost two of three rounds to the cap. Code counts,
+    """The author has no git to count with, and lost two of three rounds to the cap. Code counts,
     in the same round; a second change still over it goes back as before, and that one costs the round."""
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
     agent = _value_agent(large, large, "right")
@@ -1361,7 +1361,7 @@ def _documented_repo(tmp_path):
 
 
 @pytest.mark.parametrize(("path", "issue", "sent_back"), [
-    # valkey 6026: two pages reworded for a change the issue asked of the server. They were not wrong.
+    # Two pages reworded for a change the issue asked of the server. They were not wrong.
     ("docs/commands/client-tracking.md", {}, True),
     # Documentation wherever the repository keeps it, not one repository's layout.
     ("README.md", {}, True),
@@ -1742,7 +1742,7 @@ def test_every_test_of_the_pull_request_has_to_fail_without_its_product_change(t
 
 
 def test_a_review_round_may_take_out_a_test_of_what_a_committer_wants_kept(tmp_path, monkeypatch):
-    """valkey 6026: a committer answered that a use the fix ended has to keep working. The round that took out
+    """A committer answered that a use the fix ended has to keep working. The round that took out
     the test asserting its ending was still run by that test, and every round failed as not having run it."""
     other = "a redirect to another user is refused"
     source, base = _source_repo(tmp_path)
@@ -1910,7 +1910,7 @@ def test_a_review_round_that_takes_out_every_test_the_pull_request_adds_goes_bac
 
 
 def test_a_review_round_may_take_the_tests_out_when_a_reviewer_asks_for_only_that(tmp_path, monkeypatch):
-    """valkey 6056: the reviewer wanted the key spec change alone, and both new tests dropped. Code sent back any
+    """The reviewer wanted the key spec change alone, and both new tests dropped. Code sent back any
     patch that left the pull request no test, so three revisions kept the tests and argued for them."""
     task = _reviewed_pull_request(tmp_path, monkeypatch)
 

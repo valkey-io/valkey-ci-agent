@@ -56,7 +56,7 @@ def test_the_linked_pull_requests_can_be_read_for_one_author_alone():
         (_event(body="Fixes #7"), True),
         (_event(body="This closes: valkey-io/valkey#7."), True),
         (_event(title="Resolve https://github.com/o/r/issues/7"), True),
-        # One keyword, several issues: valkey #5333 says "Fixes #5301 #5305", #5271 "Addresses #5224".
+        # One keyword, several issues: "Fixes #5301 #5305", or "Addresses #5224".
         (_event(body="Fixes #5301 #7"), True),
         (_event(body="Fixes #1, #2 and #7."), True),
         (_event(body="Addresses #7. A regression test covers it."), True),

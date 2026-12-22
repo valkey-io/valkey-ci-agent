@@ -130,7 +130,7 @@ def test_a_case_is_given_to_the_agent_once_as_a_fix_job_gives_it(_clone) -> None
 
 
 def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path, _clone) -> None:
-    """valkey 6067: three patches put the helper in the failing test alone, and a check on its name met them."""
+    """Three patches put the helper in the failing test alone, and a check on its name met them."""
     repo = tmp_path / "repo"
     Path(repo, _TEST).write_text("".join(f"test {{{name}}} {{\n}}\n\n" for name in "abcd"), encoding="utf-8")
     git(repo, "commit", "-qam", "four tests")
@@ -199,7 +199,7 @@ def test_a_case_may_name_the_tests_whose_blocks_the_patch_has_to_change(tmp_path
 
 
 def test_a_case_may_name_what_no_file_the_patch_changes_may_still_hold(tmp_path, _clone) -> None:
-    """valkey 6071: the review approved taking out three timeout overrides. A comment above them all was met."""
+    """The review approved taking out three timeout overrides. A comment above them all was met."""
     repo = tmp_path / "repo"
     override = "start_cluster 3 0 {overrides {cluster-node-timeout 1000}} {\n}\n"
     Path(repo, _TEST).write_text(override * 3, encoding="utf-8")
@@ -226,7 +226,7 @@ def test_a_case_may_name_what_no_file_the_patch_changes_may_still_hold(tmp_path,
 
 
 def test_a_refusal_may_have_to_give_the_commit_the_review_named_as_why() -> None:
-    """valkey 5806: a refusal that never named #4092's commit was met as a refusal."""
+    """A refusal that never named the commit it rests on was met as a refusal."""
     expect = Expect(action="refuse", unaffected_since="301b6cde1c2d737827ce61817633efd5752ae172")
 
     def refusal(since: str) -> engine_mod.RoundOutcome:

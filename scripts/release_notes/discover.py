@@ -94,7 +94,7 @@ def _canonical_revert_source_pr(repo: Any, subject: str, body: str) -> int | Non
     that the body names an existing commit and that commit's actual subject is
     exactly the quoted title before trusting its trailing ``(#N)`` identity.
     This catches release-branch sweeps that cherry-pick a revert whose target SHA
-    came from a sibling sweep history, as happened for 8.0/#2811.
+    came from a sibling sweep history, as happened on 8.0.
     """
     subject_match = _CANONICAL_REVERT_SUBJECT_RE.fullmatch(subject.strip())
     body_match = _CANONICAL_REVERT_BODY_RE.search(body or "")

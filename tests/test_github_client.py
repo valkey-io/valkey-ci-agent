@@ -28,7 +28,7 @@ def test_retry_github_call_retries_retryable_errors(monkeypatch) -> None:
 
 
 def test_retry_github_call_retries_a_connection_that_timed_out(monkeypatch) -> None:
-    """Fork issue 659's plan job died on a connect timeout PyGithub's own ten retries gave up on: once more here."""
+    """A plan job died on a connect timeout PyGithub's own ten retries gave up on: once more here."""
     calls = {"count": 0}
 
     def operation() -> str:

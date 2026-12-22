@@ -279,7 +279,7 @@ def test_the_new_backports_given_to_the_review_are_capped(tmp_path, monkeypatch)
 
 
 def test_the_branches_whose_ci_sweep_pr_was_closed_are_found_by_their_head(monkeypatch) -> None:
-    """8.0's #5382 was closed and its branch kept; 9.0's PR is open; 9.1's never opened."""
+    """8.0's pull request was closed and its branch kept; 9.0's PR is open; 9.1's never opened."""
     def ref(branch: str, sha: str) -> SimpleNamespace:
         return SimpleNamespace(ref=f"refs/heads/{ci_sweep.BRANCH_PREFIX}/{branch}", object=SimpleNamespace(sha=sha))
 

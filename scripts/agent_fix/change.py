@@ -679,7 +679,7 @@ def _how_it_ran(plan: VerifyPlan) -> str:
 
 # What the server logs when it drops a client: a replica that replied (the
 # reply guard in networking.c), a protocol error, a client over a buffer
-# limit, a replica that timed out. Fork issue 655's test asserted an error
+# limit, a replica that timed out. A test once asserted an error
 # reply over a replica link, which the guard drops before any reply is read:
 # it failed every run, and showed nothing about the issue.
 _DROPPED_CLIENT_RE = re.compile(
@@ -877,7 +877,7 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
             checked = tree_patch(repo_dir)
             too_large = _too_large(checked)
             if too_large:
-                # The author has no shell to count with (fork issue 674's tallied by hand, and lost two rounds to the
+                # The author has no shell to count with (one tallied by hand, and lost two rounds to the
                 # cap): code tells it the number once, in the same round, before change_rejection costs it the round.
                 logger.info("Agent-fix correction: %s", too_large.splitlines()[0])
                 try:
@@ -1035,7 +1035,7 @@ def _counterexample_review(
             return True, found.reasoning + note
         if found.verdict == "reject" and found.grounds in REJECT_GROUNDS:
             return False, found.reasoning + note
-        # Issue 573's third round: a correct change sent back on style, by a reviewer that ran nothing.
+        # A third round once sent a correct change back on style, by a reviewer that ran nothing.
         logger.info("Counterexample review: a %s with no test that fails, kept as a note", found.verdict)
         return True, f"A reviewer named a case and no test that fails on the change, so it is a note: {found.reasoning}{note}"
 

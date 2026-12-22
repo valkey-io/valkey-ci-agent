@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from scripts.agent_fix import review as review_mod
+from scripts.agent_fix import state
 from scripts.agent_fix.issue_state import DECISION_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.models import (
     MAX_REVIEW_THREADS,
@@ -34,10 +35,10 @@ _REQUEST = {"repo": "valkey-io/valkey", "pr": 5440}
 _BRANCH = "agent/fix/upstream/8cc858e40f9bce3d"
 
 
-def _comment(comment_id, login, body, *, at="2026-11-18T05:35:52Z", kind="User") -> ReviewComment:
+def _comment(comment_id, login, body, *, at="2026-11-18T05:35:52Z", kind="User", review_id=None) -> ReviewComment:
     return ReviewComment(
         database_id=comment_id, body=body, created_at=at, diff_hunk="@@ -5 +5 @@", author_login=login,
-        author_type=kind,
+        author_type=kind, review_id=review_id,
     )
 
 
@@ -52,11 +53,10 @@ def _members(*logins):
     return lambda login: login in logins
 
 
-def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026, 11, 18, 5, 35, 52), inline=()):
-    """A submitted review: its summary, and the texts of the inline comments made with it."""
+def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026, 11, 18, 5, 35, 52)):
     return SimpleNamespace(
         id=review_id, user=SimpleNamespace(login=login), body=body, state=state, commit_id=commit,
-        submitted_at=datetime(*at, tzinfo=timezone.utc), inline=[SimpleNamespace(body=text) for text in inline],
+        submitted_at=datetime(*at, tzinfo=timezone.utc) if at else None,
     )
 
 
@@ -75,7 +75,6 @@ def _pr(
         get_issue_comments=lambda: [
             SimpleNamespace(user=SimpleNamespace(login=login), body=body) for login, body in comments
         ],
-        get_single_review_comments=lambda number: next(review.inline for review in reviews if review.id == number),
         get_commits=lambda: [
             SimpleNamespace(sha=sha, commit=SimpleNamespace(message=message)) for sha, message in commits
         ],
@@ -115,7 +114,7 @@ def test_a_thread_waits_while_it_is_unresolved_and_ends_on_a_members_comment() -
 
     # Oldest request first. A thread whose line has since changed still waits: the bot's
     # own revision may be what changed it.
-    assert [thread.node_id for thread in selected] == ["outdated", "asked", "asked-again"]
+    assert [thread.node_id for thread in selected] == ["outdated", "asked", "asked-again", "stranger"]
     assert selected[0].line == 0 and selected[1].line == 6
     # A reply answers the thread's first comment, and the agent is shown the whole conversation, each comment marked
     # as a request (a member's) or not.
@@ -125,6 +124,28 @@ def test_a_thread_waits_while_it_is_unresolved_and_ends_on_a_members_comment() -
         ThreadComment("alice", "Then say so.", authorized=True),
     )
     assert selected[2].asked_at == "2026-11-18T05:35:52Z"
+
+
+def test_a_members_request_waits_whoever_comments_after_it() -> None:
+    """A maintainer said a summary again on a line, someone else replied "same question", and the bot took up
+    neither: the thread did not end on the maintainer's comment, and the summary was the thread's request."""
+    text = "Can this pass a long but bounded timeout?"
+    asked = _comment(1, "alice", text, at="2026-11-18T05:41:00Z", review_id=81)
+    after = _comment(2, "mallory", "Same question.", at="2026-11-18T06:00:00Z")
+    threads = (_thread("T1", asked, after),)
+    pr = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0))))
+
+    assert review_mod.unanswered_summaries(pr, _members("alice"), threads) == ()
+    (waiting,) = review_mod.select_unanswered(threads, _members("alice"))
+
+    # One copy of the request, and it is the maintainer's comment that is answered, from when it was made.
+    assert (waiting.node_id, waiting.asked_at) == ("T1", "2026-11-18T05:41:00Z")
+    assert waiting.comments == (
+        ThreadComment("alice", text, authorized=True), ThreadComment("mallory", "Same question.", authorized=False),
+    )
+    # The bot's reply after it answers it, whatever anyone adds later.
+    answered = (_thread("T1", asked, _comment(3, _BOT, "Yes: 30 seconds.", kind="Bot"), after),)
+    assert review_mod.select_unanswered(answered, _members("alice")) == ()
 
 
 def test_a_strangers_comment_in_a_members_thread_is_context_and_no_request() -> None:
@@ -260,12 +281,12 @@ _EVERY_TEST = "Please reuse the helpers the suite already has, and fix every tes
 
 
 def test_a_review_summary_on_the_head_is_a_request_about_the_whole_pull_request(monkeypatch) -> None:
-    """Valkey's pull request 6067: the summary asked for the most, the inline comments were all the bot read, and the
+    """The summary asked for the most, the inline comments were all the bot read, and the
     maintainer had to say it again on a line."""
-    threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.")),
+    threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.", review_id=77)),
                _thread("T2", _comment(2, "alice", "The first test has the same window.", at="2026-11-18T05:36:10Z")))
     pr = _pr(reviews=(
-        _review(77, "alice", _EVERY_TEST, inline=("`wait_for_process_exit` already does this.",)),
+        _review(77, "alice", _EVERY_TEST),
         # The bot's own replies are reviews too, with nothing in their summary.
         _review(78, _BOT, ""),
     ))
@@ -409,16 +430,64 @@ def test_only_the_bots_own_comment_records_a_summary_as_answered(monkeypatch) ->
 def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_request(monkeypatch) -> None:
     """A reviewer who pastes the same text in both places asked once: the thread carries it, and gets the reply."""
     text = "Can this pass a long but bounded timeout?"
-    threads = (_thread("T1", _comment(1, "alice", text)),)
+    threads = (_thread("T1", _comment(1, "alice", text, review_id=77)),)
 
-    plan, issue = _plan(monkeypatch, _pr(reviews=(_review(77, "alice", f"{text}\n", inline=(text,)),)), threads)
+    plan, issue = _plan(monkeypatch, _pr(reviews=(_review(77, "alice", f"{text}\n"),)), threads)
 
     assert [thread.node_id for thread in plan.task.revision.threads] == ["T1"]
     issue.create_comment.assert_called_once_with("Addressing 1 review comment.")
-    # Another review's inline comment with the same words does not make this summary a duplicate.
-    other = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", inline=(text,))))
-    plan, _issue = _plan(monkeypatch, other, threads)
-    assert [thread.node_id for thread in plan.task.revision.threads] == ["T1", "review-77"]
+
+
+@pytest.mark.parametrize(("other", "waiting"), [
+    (_review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0)), []),
+    (_review(81, "bob", "", at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
+    (_review(70, "alice", "", at=(2026, 11, 18, 5, 0, 0)), ["review-77"]),
+    (_review(70, "alice", ""), ["review-77"]),
+    # The summary on one head, and the same words on a line of the next.
+    (_review(81, "alice", "", commit=_BASE, at=(2026, 11, 18, 5, 41, 0)), []),
+    (_review(81, "alice", "", state="PENDING", at=None), ["review-77"]),
+], ids=["same head later", "another author", "summary after line", "same second", "another head later", "pending"])
+def test_a_summary_its_author_says_again_on_a_line_is_one_request(other, waiting) -> None:
+    text = "Can this pass a long but bounded timeout?"
+    pr = _pr(reviews=(_review(77, "alice", text + "\n"), other))
+    threads = (_thread("T1", _comment(1, other.user.login, text, review_id=other.id)),)
+
+    assert [t.node_id for t in review_mod.unanswered_summaries(pr, _members("alice", "bob"), threads)] == waiting
+
+
+def test_summary_stays_when_a_later_review_has_no_comment_in_the_thread_snapshot() -> None:
+    text = "Remove this."
+    pr = _pr(reviews=(_review(77, "alice", text), _review(81, "alice", "", at=(2026, 11, 18, 5, 41, 0))))
+    assert [t.node_id for t in review_mod.unanswered_summaries(pr, _members("alice"), ())] == ["review-77"]
+
+
+def test_summary_includes_threads_its_review_participated_in_and_their_answers(monkeypatch) -> None:
+    threads = (
+        _thread("T1", _comment(11, "alice", "Why not just delete the `exec kill`?", review_id=77),
+                _comment(12, _BOT, "Agreed, deleting it is the smaller fix.", kind="Bot", review_id=78)),
+        _thread("T2", _comment(21, "alice", "nit: one call.", at="2026-11-18T05:50:00Z", review_id=79)),
+        _thread("T3", _comment(31, "bob", "Is the budget enough?"), _comment(32, "alice", "No.", review_id=77),
+                _comment(33, "alice", "Scale it.", review_id=77), _comment(34, _BOT, "Scaled by four.", kind="Bot"),
+                resolved=True),
+    )
+    pr = _pr(reviews=(
+        _review(77, "alice", "One question inline."),
+        _review(78, _BOT, ""),
+        _review(79, "alice", "", at=(2026, 11, 18, 5, 50, 0)),
+    ))
+
+    plan, _issue = _plan(monkeypatch, pr, threads)
+
+    summary, asked = plan.task.revision.threads
+    assert (summary.node_id, asked.node_id, asked.inline) == ("review-77", "T2", ())
+    left, replied = summary.inline
+    assert (left.node_id, left.comment_id, left.path, left.line) == ("T1", 11, "tests/unit/moduleapi/rdbloadsave.tcl", 6)
+    assert left.comments == (
+        ThreadComment("alice", "Why not just delete the `exec kill`?", authorized=True),
+        ThreadComment(_BOT, "Agreed, deleting it is the smaller fix.", authorized=False),
+    )
+    assert (replied.node_id, len(replied.comments), replied.resolved, left.resolved) == ("T3", 4, True, False)
+    assert state.decode(FixPlan, state.encode(plan)) == plan
 
 
 def test_a_summary_is_answered_in_the_pull_requests_own_comment_which_records_it(monkeypatch) -> None:
@@ -511,10 +580,7 @@ def test_the_report_of_a_pushed_revision_says_what_became_of_the_title_and_descr
     stale."""
     plan = _planned(monkeypatch)
     candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES, verification="`make` passed.")
-    stale = (
-        "Did not rewrite the pull request's description, which may be out of date now: the bot rewrites only what "
-        "it can tell nobody else has edited."
-    )
+    stale = "Kept the pull request's description to preserve possible human edits."
     result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA,
                        described=stale)
 
@@ -525,7 +591,7 @@ def test_the_report_of_a_pushed_revision_says_what_became_of_the_title_and_descr
         "**What the bot checked**"
     )
     # Nothing is said when neither had to change.
-    assert "rewrite" not in _report(plan, replace(result, described=""))[2]
+    assert "pull request's description" not in _report(plan, replace(result, described=""))[2]
 
 
 def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
@@ -541,7 +607,7 @@ def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
 
 
 def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_instead(monkeypatch) -> None:
-    """Valkey #5806. The bot recommends and a maintainer closes: nothing on the pull request is changed but comments."""
+    """The bot recommends and a maintainer closes: nothing on the pull request is changed but comments."""
     plan = _planned(monkeypatch)
     candidate = FixCandidate(
         action=CandidateAction.REFUSE, agent_refused=True, withdrawn=True, instead="backport #4092 to 8.0",
@@ -565,6 +631,19 @@ def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_in
     pr.edit.assert_not_called()
     # It answered the review: a result, not an attempt to make again.
     assert summary["action"] == "refused"
+
+
+def test_a_revision_that_only_rewrote_the_description_says_so_and_claims_no_push(monkeypatch) -> None:
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.REFUSE, replies=_REPLIES[1:], agent_refused=True)
+    result = FixResult(
+        kind=ResultKind.REFUSED, summary="The tree needs no change", task=plan.task, candidate=candidate,
+        described="Updated the pull request's description.",
+    )
+
+    _summary, _replies, status = _report(plan, result)
+
+    assert status == "Updated the pull request's description."
 
 
 def test_a_revision_that_was_not_pushed_does_not_say_what_it_changed(monkeypatch) -> None:

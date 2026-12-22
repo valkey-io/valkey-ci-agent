@@ -51,6 +51,7 @@ from scripts.agent_fix.models import (
     IssueRequest,
     OpenFix,
     ResultKind,
+    Revision,
     TargetKind,
 )
 from scripts.agent_fix.policy import (
@@ -165,6 +166,9 @@ def publish_candidate(
                     f"{candidate.reasoning or candidate.summary}"
                 ).strip(),
             )
+        revision_result = _describe_unpushed(gh, task, candidate, pre_push_check)
+        if revision_result is not None:
+            return revision_result
         # What the fix needs where it can be made is part of why there is none here.
         needs = f"It needs a change to the product source: {candidate.needs_upstream}" if candidate.needs_upstream else ""
         return FixResult(
@@ -309,6 +313,9 @@ def _publish_update(
         return _refused(task, candidate, str(exc))
     except PushFailed as exc:
         return _failed(task, candidate, str(exc))
+    described, complete = _describe_again(gh, task, candidate)
+    if described:
+        candidate = candidate.with_pr_edit_result(described, complete=complete)
     return FixResult(
         kind=ResultKind.PUSHED,
         summary=(
@@ -320,7 +327,7 @@ def _publish_update(
         task=task,
         candidate=candidate,
         commit_sha=commit_sha,
-        described=_describe_again(gh, task, candidate),
+        described=described,
     )
 
 
@@ -339,62 +346,73 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 """
-# Where a description's opening ends: at the line that closes its issue, or at the details.
-_OPENING_END_RE = re.compile(rf"^(?:Fixes #\d+|{re.escape(DETAILS)})$", re.MULTILINE)
+# The workflow run a description gives for the failure it fixes.
+_RUN_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+(?:/attempts/\d+)?")
 _PARTS = {"title": "title", "body": "description"}
 
 
-def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate) -> str:
-    """Bring the pull request's title and its description's opening up to date with the revision just pushed to
-    it, and say in a sentence for the report what became of them; "" when neither had to change, as for a push
-    that is no revision.
+def _describe_unpushed(
+    gh: Any, task: FixTask, candidate: FixCandidate, pre_push_check: Callable[[], str] | None,
+) -> FixResult | None:
+    """Publish a metadata-only revision against the head the reviewer saw."""
+    revision = task.revision
+    if revision is None or not candidate.agent_refused or candidate.withdrawn:
+        return None
+    if not candidate.opening and not _retitled(candidate, revision):
+        return None
+    try:
+        reason = _validate_pr_target(gh, task, require_bot=True) or (pre_push_check() if pre_push_check else "")
+        if reason:
+            return _failed(task, candidate, reason)
+        described, complete = _describe_again(gh, task, candidate, pushed=False)
+    except Exception as exc:  # noqa: BLE001 - keep the review pending for retry
+        return _failed(task, candidate, f"The pull request's title or description could not be rewritten: {exc}")
+    summary = described or "The pull request already has the requested text."
+    candidate = candidate.with_pr_edit_result(summary, complete=complete)
+    return FixResult(kind=ResultKind.REFUSED, task=task, summary=summary, described=summary, candidate=candidate)
 
-    Both are the squash commit's message, and were written for the change
-    before the revision: valkey's pull request 6064 still said its wait has
-    no deadline once a revision had given it one. The title is the
-    revision's, and the opening is replaced when the session wrote it again
-    (``agent.write_revision``). What someone else edited is theirs, and
-    stays. GitHub records who edited the description and who renamed the
-    pull request: where that is not the bot alone, or cannot be read,
-    nothing is changed and the report says the text may be out of date.
-    """
+
+def _retitled(candidate: FixCandidate, revision: Revision) -> bool:
+    """Ignore zero-width breaks inserted by ``unlinked_candidate`` when comparing titles."""
+    return bool(candidate.title) and candidate.title.replace("\u200b", "") != revision.title.replace("\u200b", "")
+
+
+def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: bool = True) -> tuple[str, bool]:
+    """Update bot-owned PR text. Return the report and whether every requested field is current."""
     revision, number = task.revision, task.failure.pr_number
-    # With no title from the session the candidate's is the pull request's own, however a person wrote it.
-    retitled = revision is not None and candidate.title != revision.title
-    # Until the pull request is read, what the session wrote again is taken to be out of date there.
-    wanted = {part: "" for part, again in (("title", retitled), ("body", bool(candidate.opening))) if again}
-    if revision is None or not wanted:
-        return ""
-    written: dict[str, str] = {}
+    if revision is None:
+        return "", True
+    wanted: dict[str, str] = {}
+    if _retitled(candidate, revision):
+        wanted["title"] = fit_subject(prose(candidate.title, 120))
+    if candidate.opening:
+        wanted["body"] = candidate.opening
+    if not wanted:
+        return "", True
     try:
         repo = gh.get_repo(task.failure.repo_full_name)
         pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get PR #{number}")
-        title = fit_subject(prose(candidate.title, 120))
-        if retitled and title != str(pull.title or ""):
-            wanted["title"] = title
-        else:
-            wanted.pop("title", None)
-        if candidate.opening:
-            wanted["body"] = _opened_again(str(pull.body or ""), candidate)
+        if "body" in wanted:
+            wanted["body"] = _opened_again(str(pull.body or ""), candidate, pushed=pushed)
+        wanted = {part: value for part, value in wanted.items() if value != (getattr(pull, part) or "")}
         if not wanted:
-            return ""
+            return "", True
         own = dict(zip(_PARTS, _own_words(repo, number)))
-        mine = {part: text for part, text in wanted.items() if own[part]}
-        if mine:
-            retry_github_call(lambda: pull.edit(**mine), retries=2, description=f"describe PR #{number} again")
-            written = mine
-    except Exception as exc:  # noqa: BLE001 - the revision is pushed either way
+        written = {part: text for part, text in wanted.items() if own[part]}
+        if written:
+            retry_github_call(lambda: pull.edit(**written), retries=2, description=f"describe PR #{number} again")
+    except Exception as exc:  # noqa: BLE001 - a metadata failure cannot undo a successful push
+        if not pushed:
+            raise
         logger.warning("Could not bring the description of PR #%s up to date: %s", number, exc)
+        return f"Could not confirm the update to the pull request's {_listed(wanted)}.", False
     said = []
     if written:
-        said.append(f"Rewrote the pull request's {_listed(written)} for the change as it now is.")
-    left = [part for part in wanted if part not in written]
+        said.append(f"Updated the pull request's {_listed(written)}.")
+    left = wanted.keys() - written.keys()
     if left:
-        said.append(
-            f"Did not rewrite the pull request's {_listed(left)}, which may be out of date now: the bot rewrites "
-            "only what it can tell nobody else has edited."
-        )
-    return " ".join(said)
+        said.append(f"Kept the pull request's {_listed(left)} to preserve possible human edits.")
+    return " ".join(said), not left
 
 
 def _listed(parts: Iterable[str]) -> str:
@@ -425,18 +443,30 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
     return own(pull["timelineItems"], "actor"), pull["lastEditedAt"] is None or own(pull["userContentEdits"], "editor")
 
 
-def _opened_again(body: str, candidate: FixCandidate) -> str:
-    """``body``, a description the bot wrote, with ``candidate.opening`` in place of the paragraphs it opens with.
+def _opened_again(body: str, candidate: FixCandidate, *, pushed: bool = True) -> str:
+    """``body``, a description the bot wrote, written again as ``candidate.opening``.
 
-    One from before descriptions had an opening is all details, and goes under their heading.
+    The new text stands in for the old one whole. Kept under a new
+    opening, the old text still made the claim its reviewer wanted gone, or
+    described the change as it was before the revision. What stays is true
+    whatever the text says: the line that closes the issue, the run the
+    failure was seen in, and the footer. What the checks showed stays too
+    when nothing was pushed: it was said of this same head.
     """
     paragraphs = opening(replace(candidate, summary=candidate.opening))
-    # What the checks showed was said of the change as it was first opened, not of the revision.
-    body = VERDICT_RE.sub("", body, count=1)
-    end = _OPENING_END_RE.search(body)
-    if end is None:
-        return "\n".join([*paragraphs, DETAILS, "", body])
-    return "\n".join([*paragraphs, body[end.start():]])
+    closes = re.findall(r"^Fixes #\d+$", body, re.MULTILINE)
+    shown = None if pushed else VERDICT_RE.search(body)
+    run = _RUN_URL_RE.search(body)
+    rule = body.rfind("\n---\n")
+    details = [
+        *([shown.group().strip(), ""] if shown else []),
+        *([f"[See the run]({run.group()}).", ""] if run else []),
+    ]
+    return "\n".join([
+        *paragraphs, *(line for close in closes for line in (close, "")),
+        *([DETAILS, "", *details] if details else []),
+        *([body[rule + 1:]] if rule >= 0 else []),
+    ]).rstrip("\n")
 
 
 def _suggest_backport(gh: Any, task: FixTask, candidate: FixCandidate) -> FixResult:

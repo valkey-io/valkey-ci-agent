@@ -250,7 +250,7 @@ def test_no_history_outside_a_repository_or_the_checkout(tmp_path):
 
 
 def test_a_typo_commit_is_not_ranked_as_a_fix(tmp_path):
-    """"Fix typos" touches many files and fixes no failure (refusals on #5075 listed two as port candidates)."""
+    """"Fix typos" touches many files and fixes no failure (refusals listed two as port candidates)."""
     upstream, clone, _ = _clone_like_the_engine(tmp_path)
     commit(upstream, TEST_FILE, "test v2\n", "Fix various typos around otherwise with a comma")
     fix = commit(upstream, TEST_FILE, "test v3\n", "Fix the replication test's wait")
@@ -260,7 +260,7 @@ def test_a_typo_commit_is_not_ranked_as_a_fix(tmp_path):
 
 
 def test_the_upstream_commits_a_branch_lacks_are_listed_by_file(tmp_path):
-    """Its subject says what a fix is, even when its message names no test the search can match (#5274)."""
+    """Its subject says what a fix is, even when its message names no test the search can match."""
     upstream, clone, _ = _clone_like_the_engine(tmp_path)
     commit(upstream, "src/valkey-cli.c", "v1\n", "Add a hint test mode")
     git(upstream, "branch", "-f", "9.0")
@@ -437,7 +437,7 @@ def test_a_list_of_names_is_read_word_by_word_where_prose_tells_a_name_by_its_sh
 
 
 def test_a_change_to_a_function_the_diagnosis_names_or_to_one_it_calls_is_found_in_its_history(tmp_path, caplog, monkeypatch):
-    """valkey 5806: 8.0's diagnosis named clusterBumpConfigEpochWithoutConsensus, and unstable's fix was in the
+    """8.0's diagnosis named clusterBumpConfigEpochWithoutConsensus, and unstable's fix was in the
     clusterGetMaxEpoch it calls, in a commit whose message names no test: no search by the test found it."""
     upstream, clone, _ = _clone_like_the_engine(tmp_path)
     # From before the release branch was cut: one commit, not one on each branch, whose hashes match only when

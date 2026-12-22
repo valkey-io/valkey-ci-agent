@@ -318,8 +318,8 @@ def give_up(issue: Any, applied: Labelling, attempts: int) -> None:
     """Answer ``issue``'s labelling with the attempts at it that failed, and take the label off.
 
     The dispatcher's, for a labelling it stops dispatching: a run that died
-    before it could answer (a connect timeout at its first request, as fork
-    trial issue 659's did) would otherwise leave the label on with no answer
+    before it could answer (a connect timeout at its first request, as one
+    run's did) would otherwise leave the label on with no answer
     under it. The run's own last attempt reports the same way when it gets
     as far as publishing (:func:`report_result`).
     """
