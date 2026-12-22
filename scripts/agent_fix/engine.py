@@ -1493,8 +1493,10 @@ _UNANSWERED = "Every review thread needs a reply, and `replies` has none for {th
 # any edit is made, and the edit may not be: a description a person edited is left alone.
 _SAYS_EDITED_RE = re.compile(
     # Within one clause: "the helper was renamed in the suite, so the title names it" says nothing of the kind.
-    r"\b(?:updated|rewrote|rewritten|replaced|renamed|retitled|edited|written again)\b[^.,;:\n]{0,30}\b(?:title|description|opening)\b"
-    r"|\b(?:title|description|opening)\b[^.,;:\n]{0,30}\b(?:updated|rewritten|replaced|renamed|retitled|edited|written again)\b",
+    # A first line only: a paraphrase gets past it, and the publisher says what was changed whatever the reply says
+    # (``FixCandidate.with_pr_edit_result``).
+    r"\b(?:updated|changed|rewrote|rewritten|replaced|renamed|retitled|edited|written again)\b[^.,;:\n]{0,30}\b(?:title|description|opening)\b"
+    r"|\b(?:title|description|opening)\b[^.,;:\n]{0,30}\b(?:updated|changed|rewritten|replaced|renamed|retitled|edited|written again)\b",
     re.IGNORECASE,
 )
 _SAYS_EDITED = (

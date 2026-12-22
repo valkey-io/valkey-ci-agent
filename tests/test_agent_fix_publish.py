@@ -1669,7 +1669,7 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     replies = (
         ThreadReply("T1", True, "It waits 30 seconds.", depends_on_pr_edit=True),
         ThreadReply("T2", False, "Yes: it never waits", depends_on_pr_edit=False),
-        ThreadReply("T3", True, "I updated the description."),
+        ThreadReply("T3", True, "I altered the description as asked."),
     )
     writers = _writers(edited=[{"__typename": "User", "login": "maintainer"}])
     if pushed:
@@ -1682,9 +1682,13 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     assert "Kept the pull request's description" in result.described
     assert "I updated the description" not in result.summary
     # A reply that answers a question and relies on the edit keeps its answer, and code says which fields changed.
-    assert thread_reply(asked, result) == f"It waits 30 seconds. {result.described}"
+    assert thread_reply(asked, result) == f"{result.described} Written before the edit was tried: It waits 30 seconds."
     assert thread_reply(other, result) == "Yes: it never waits."
-    assert thread_reply(legacy, result) == f"I updated the description. {result.described}"
+    # However a reply words what it took to be done, a paraphrase no check knows included, the reader is told first
+    # what was done, and that the reply was written before it.
+    assert thread_reply(legacy, result) == (
+        f"{result.described} Written before the edit was tried: I altered the description as asked."
+    )
 
 
 def test_an_already_current_description_needs_no_edit(monkeypatch) -> None:

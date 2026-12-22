@@ -3947,7 +3947,7 @@ def test_unpublished_changes_cannot_supply_the_pr_description(tmp_path, monkeypa
     replaced, preserved = candidate.replies
     # Its own words stay, with what became of the edit after them.
     assert (replaced.node_id, replaced.reply, replaced.addressed) == (
-        "T1", f"A description for this branch. {candidate.summary}", False,
+        "T1", f"{candidate.summary} Written before the edit was tried: A description for this branch.", False,
     )
     assert preserved == answer
 
@@ -3974,7 +3974,8 @@ def test_a_reply_that_relies_on_an_edit_the_answer_does_not_give_goes_back_to_it
 
 
 @pytest.mark.parametrize("claim", [
-    "I updated the description.", "The title and opening are written again for this pull request.",
+    "I updated the description.", "I changed the description.",
+    "The title and opening are written again for this pull request.",
     "It waits 30 seconds, and I rewrote the description to say so.", "Renamed the title as asked.",
 ])
 def test_a_reply_does_not_say_that_the_title_or_the_description_was_changed(tmp_path, monkeypatch, claim):
