@@ -172,7 +172,7 @@ def taken_over(repo: Any, pull: Any) -> bool:
     commits = retry_github_call(lambda: list(pull.get_commits()), retries=2, description=f"list #{pull.number}'s commits")
     for commit in commits:
         # The bot is the committer of everything it pushes, its port of somebody else's commit included, under
-        # the App's identity or, before #180, the bot's own. A commit of its own that somebody amended or
+        # the App's identity or, before it had one, the bot's own. A commit of its own that somebody amended or
         # rebased has that person as its committer.
         committer = getattr(getattr(commit, "commit", None), "committer", None)
         if str(getattr(committer, "email", "") or "") not in (COMMIT_EMAIL, LEGACY_COMMIT_EMAIL):

@@ -624,7 +624,7 @@ class TestCrashCategoryExemption:
     """A crash/memory-safety fix stays in Bug Fixes even for operator output."""
 
     def test_crash_in_info_path_stays_bug_fixes(self) -> None:
-        # The #3787 shape: a startup crash whose surface is INFO formatting.
+        # A startup crash whose surface is INFO formatting.
         pr = _pr(3787, title="Fix time_t typedef on 32-bit systems",
                  body="Fixes a startup crash and INFO output format mismatch")
         run = _fake_run({"bullets": [
@@ -636,7 +636,7 @@ class TestCrashCategoryExemption:
         assert not bullet.uncertain
 
     def test_non_crash_operator_output_still_normalized(self) -> None:
-        # The #3811 shape: wrong INFO reporting, no crash -> Observability.
+        # Wrong INFO reporting, no crash -> Observability.
         pr = _pr(3811, title="Fix off_t truncation in repl transfer size reporting",
                  body="INFO replication reported negative sync sizes")
         run = _fake_run({"bullets": [

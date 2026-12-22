@@ -110,7 +110,7 @@ def test_an_unlinked_reference_reads_the_same_and_links_nothing():
 
 
 def test_a_small_number_after_a_hash_sign_is_a_count_unless_the_task_is_about_it():
-    """Valkey 5806: "Node #1 (1d1c70ab, primary)" from the job's log, in 16 commit messages and 35 comments."""
+    """"Node #1 (1d1c70ab, primary)" from the job's log, in 16 commit messages and 35 comments."""
     text = "Node #1 lost its epoch to replica #5, as #4092 and #12 show; see o/r#3 and &#39;."
 
     assert counts_unlinked(text, frozenset({12})) == (

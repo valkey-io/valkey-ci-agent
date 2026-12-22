@@ -259,7 +259,7 @@ _EVERY_TEST = "Please reuse the helpers the suite already has, and fix every tes
 
 
 def test_a_review_summary_on_the_head_is_a_request_about_the_whole_pull_request(monkeypatch) -> None:
-    """Valkey's pull request 6067: the summary asked for the most, the inline comments were all the bot read, and the
+    """The summary asked for the most, the inline comments were all the bot read, and the
     maintainer had to say it again on a line."""
     threads = (_thread("T1", _comment(1, "alice", "`wait_for_process_exit` already does this.", review_id=77)),
                _thread("T2", _comment(2, "alice", "The first test has the same window.", at="2026-11-18T05:36:10Z")))
@@ -421,7 +421,7 @@ def test_a_summary_that_is_also_one_of_its_reviews_inline_comments_is_one_reques
     (_review(81, "bob", "", at=(2026, 11, 18, 5, 41, 0)), ["review-77"]),
     (_review(70, "alice", "", at=(2026, 11, 18, 5, 0, 0)), ["review-77"]),
     (_review(70, "alice", ""), ["review-77"]),
-    # Pull request 6018: the summary on one head, and the same words on a line of the next.
+    # The summary on one head, and the same words on a line of the next.
     (_review(81, "alice", "", commit=_BASE, at=(2026, 11, 18, 5, 41, 0)), []),
     (_review(81, "alice", "", state="PENDING", at=None), ["review-77"]),
 ], ids=["same head later", "another author", "summary after line", "same second", "another head later", "pending"])
@@ -585,7 +585,7 @@ def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
 
 
 def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_instead(monkeypatch) -> None:
-    """Valkey #5806. The bot recommends and a maintainer closes: nothing on the pull request is changed but comments."""
+    """The bot recommends and a maintainer closes: nothing on the pull request is changed but comments."""
     plan = _planned(monkeypatch)
     candidate = FixCandidate(
         action=CandidateAction.REFUSE, agent_refused=True, withdrawn=True, instead="backport #4092 to 8.0",

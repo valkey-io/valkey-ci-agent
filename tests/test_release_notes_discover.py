@@ -494,7 +494,7 @@ class TestListRangeCommits:
 
 class TestResolveCommitPrs:
     def test_canonical_revert_removes_earlier_source_attribution(self) -> None:
-        # The 8.0/#2811 shape: a sweep carried the source change under one SHA,
+        # A sweep carried the source change under one SHA,
         # then a later canonical revert named an equivalent sibling-history SHA.
         # Verify the target's real subject before removing the positive note.
         title = "Enhance stale packet detection (#2811)"
@@ -599,7 +599,7 @@ class TestResolveCommitPrs:
         repo.get_commit.assert_not_called()  # subject parse never hit the API
 
     def test_reused_subject_ref_on_distinct_change_is_collided(self, tmp_path) -> None:
-        # The #3380 shape: a feature commit and an unrelated follow-up (a comment
+        # A feature commit and an unrelated follow-up (a comment
         # fixup) both end (#3380) via the ambiguous subject tier. The first wins the
         # credit; the second is a *distinct* change and must be surfaced as collided,
         # not silently dropped (it resolved to a number, so it would otherwise vanish
@@ -1434,7 +1434,7 @@ class TestHydratePrsBackportRecovery:
         assert prs[0].author == "alice"
 
     def test_expands_corroborated_multi_source_container_and_dedups(self) -> None:
-        # The #4205 shape: a manually assembled container names three sources in
+        # A manually assembled container names three sources in
         # its leading body line and its actual commit subjects corroborate all
         # three. Expand to the real PRs and never emit a fourth container bullet.
         container = _pull(
@@ -1538,7 +1538,7 @@ class TestHydratePrsBackportRecovery:
         backport.get_commits.assert_not_called()
 
     def test_recovers_manual_backport_of_url_without_label_or_prefix(self) -> None:
-        # PR #3957 used this free-form shape: no backport label/prefix/branch
+        # A manual backport used this free-form shape: no backport label/prefix/branch
         # identity, only a first-line URL. Credit the original #3950 after the
         # distinctive title cross-check, and use the original's labels.
         backport = _pull(

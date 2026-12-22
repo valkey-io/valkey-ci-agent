@@ -448,7 +448,7 @@ def test_a_refusal_lists_the_open_questions_and_keeps_the_failing_test() -> None
 
 
 def test_a_refusal_after_rounds_says_why_in_short_and_folds_what_the_last_round_was_told(monkeypatch) -> None:
-    """Fork trial issues 643 and 572: the reviewer's whole text and the build's log were the comment's first paragraph."""
+    """The reviewer's whole text and the build's log were the comment's first paragraph."""
     monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/agent")
     monkeypatch.setenv("GITHUB_RUN_ID", "46769716486")

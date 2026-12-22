@@ -15,7 +15,7 @@ _CHERRY_PICK_TRAILER_RE = re.compile(
 )
 
 # Matches explicit "[Backport <branch>] ..." and release-line shorthand such as
-# "[9.0] ...". Valkey uses the latter for manual per-line backports (#4182).
+# "[9.0] ...". Valkey uses the latter for manual per-line backports.
 _BACKPORT_TITLE_RE = re.compile(
     r"^\s*\[(?:Backport\b[^\]]*|\d+\.\d+)\]\s*", re.IGNORECASE
 )

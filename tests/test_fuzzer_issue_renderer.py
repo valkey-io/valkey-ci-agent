@@ -46,7 +46,7 @@ def test_build_title_for_analyzer_failure():
 
 def test_build_title_does_not_claim_failure_on_completed_triage_verdict():
     """A completed analysis whose verdict is "needs-human-triage" must NOT be
-    mislabeled as an analyzer failure. This is the #104 conflation guard."""
+    mislabeled as an analyzer failure. This is the conflation guard."""
     analysis = _analysis(
         overall_status="warning", triage_verdict="needs-human-triage",
         summary="Cluster recovered but consensus was slow; a human should look.",

@@ -198,7 +198,7 @@ def test_a_fix_the_agent_finds_unstable_does_not_need_is_the_release_branchs_own
 def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_branchs_fix_for_it(
     tmp_path, _no_isolation, _adapted, monkeypatch,
 ) -> None:
-    """valkey 5806: 8.0's diagnosis named a function whose fix unstable already had, in a commit naming no test.
+    """8.0's diagnosis named a function whose fix unstable already had, in a commit naming no test.
     The bot found unstable unaffected and published 8.0's own test change; the reviewer asked for the backport."""
     from scripts.agent_fix.prior_fixes import FunctionChange
 
@@ -269,7 +269,7 @@ def test_a_change_unstable_has_and_the_release_branch_lacks_holds_the_release_br
 
 
 def test_a_fix_the_release_branch_cannot_take_is_made_on_unstable(tmp_path, monkeypatch, _no_isolation, _adapted) -> None:
-    """valkey 6003: the fix was a server change, which 9.2 takes only from a merged commit. Its refusal ended the
+    """The fix was a server change, which 9.2 takes only from a merged commit. Its refusal ended the
     run, and nothing was tried on unstable, where the change can be made."""
     repo, _patch = _repo(tmp_path, "before\n")
     needs = "clusterProcessPacket in src/cluster_legacy.c has to drop the packet of a node it forgot."
@@ -674,7 +674,7 @@ def test_a_fix_branch_names_its_test_among_the_tests_a_checkout_has() -> None:
     tests = (FailedTest("Another test", _TEST.file), _TEST, whole_file)
 
     assert upstream.fixed_tests(upstream.branch_for((_TEST,)), iter(tests)) == (_TEST,)
-    # Valkey's pull request 6012, made for a suite that timed out, and a branch under the earlier name.
+    # A pull request made for a suite that timed out, and a branch under the earlier name.
     assert upstream.fixed_tests("agent/fix/upstream/741f1522e006f682", tests) == (whole_file,)
     assert upstream.fixed_tests("agent/ci-fix/upstream/741f1522e006f682", tests) == (whole_file,)
     # A test the checkout no longer names, and a branch that is named for no test.
@@ -915,7 +915,7 @@ def test_a_change_is_placed_in_the_function_its_lines_are_in_not_the_one_git_nam
 
 
 def test_an_open_pull_request_that_changes_the_same_function_is_found_whoever_wrote_it() -> None:
-    """valkey 6058 changed ``migrateCommand`` while a person's pull request 5778 for the same command was open."""
+    """A change was made to ``migrateCommand`` while a person's pull request for the same command was open."""
     gh, repo = _open_pulls(
         (5778, "fix-migrate-auth", {"src/cluster.c": _MIGRATE, "tests/unit/dump.tcl": "@@ -1 +1,2 @@ start_server {\n+x\n"}),
         # The same file and another function, another file, and the change's own pull request: none is the same code.
@@ -944,7 +944,7 @@ def test_an_open_pull_request_that_changes_the_same_function_is_found_whoever_wr
 
 
 def test_two_changes_to_the_same_lines_of_a_file_without_functions_are_the_same_code() -> None:
-    """valkey 6056 and 6057 changed one command's key specification in opposite ways, from two issues."""
+    """Two pull requests changed one command's key specification in opposite ways, from two issues."""
     gh, _repo = _open_pulls((6056, "agent/fix/issue-6054-9", {"src/commands/xreadgroup.json": _KEY_SPEC}))
     change = _patch(("src/commands/xreadgroup.json", '@@ -21,7 +21,8 @@\n+                    "INCOMPLETE",\n'))
 

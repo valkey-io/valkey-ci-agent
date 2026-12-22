@@ -190,7 +190,7 @@ def _plan(gh, prior_plans=()):
 @pytest.mark.parametrize("commits", [
     # What the bot pushed it committed: a commit of its own, and its port of somebody else's.
     (COMMIT_NAME, ("committer", COMMIT_NAME)),
-    # A pull request from before #180: the bot's own commits, under its old identity.
+    # A pull request from before the bot had the App's identity: its own commits, under the old one.
     ((BOT_NAME, BOT_NAME), ("committer", BOT_NAME)),
 ])
 def test_a_pull_request_only_the_bot_has_touched_is_still_the_bots(commits):

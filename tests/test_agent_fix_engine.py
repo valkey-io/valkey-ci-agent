@@ -68,7 +68,7 @@ def test_a_c_unit_tests_file_is_located_in_the_checkout(tmp_path):
 
 
 def test_a_sentinel_test_is_searched_for_by_name_though_nothing_runs_it(tmp_path):
-    """Its name finds the upstream fix (#5274); with no file, no plan runs it and no history is read."""
+    """Its name finds the upstream fix; with no file, no plan runs it and no history is read."""
     log = "09:24:21> SENTINEL SIMULATE-FAILURE valkey-cli hint: FAILED: caught an error in the test\n"
     tests = engine_mod.failed_tests(_task("a" * 40), log)
 
@@ -633,7 +633,7 @@ _UNNEEDED = "the default branch already bumps the epoch since #4092"
 
 
 def test_a_rejected_diagnosis_starts_the_next_round_from_the_working_commit(tmp_path, monkeypatch):
-    """Valkey #5806: a patch whose premise is wrong is not refined; the log is read again."""
+    """A patch whose premise is wrong is not refined; the log is read again."""
     verdicts = iter([(False, _UNNEEDED, WRONG_DIAGNOSIS), (True, "fixes the cause")])
     agent = _value_agent("right", "right")
     candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: next(verdicts))
@@ -793,7 +793,7 @@ def _with_plan(monkeypatch, seen=None):
 
 
 def test_a_failure_nothing_can_run_gets_a_fix_that_is_reviewed_and_said_not_to_be_run(tmp_path, monkeypatch):
-    """A job that failed outside any test, with nothing upstream to port (#5285, #5306, #5217).
+    """A job that failed outside any test, with nothing upstream to port.
 
     People fixed each with a few lines read from the log. The bot may propose
     one, but never as tested: it is reviewed, and published as not run.
@@ -1109,7 +1109,7 @@ def _product_fix_agent(*, with_test: bool):
 
 
 def test_a_product_fix_brings_a_test_that_fails_without_it_and_passes_with_it(tmp_path, monkeypatch):
-    """Valkey's pull request 6003: the server fix, with a test built to fail without it."""
+    """The server fix, with a test built to fail without it."""
     monkeypatch.setattr(engine_mod, "_verify_product_change", _REAL_VERIFY_PRODUCT_CHANGE)
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
@@ -1647,7 +1647,7 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
     assert "no correct test could pass without it" not in guide
     assert "a comment says why in one to three lines" in guide
     assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
-    # valkey 6067: three fixes put the wait in other files and missed the two tests beside the failing one.
+    # Three fixes put the wait in other files and missed the two tests beside the failing one.
     assert "Find those tests from the failing one, starting in its own file" in guide
     assert "one that expects otherwise, such as a server that must stay up, does not" in guide
     assert "Wait on what a client can see through the server's own commands first" in guide
@@ -1746,7 +1746,7 @@ def test_a_sweep_fix_is_shown_the_ci_sweep_prs_fixes_and_their_siblings(tmp_path
 
 
 def test_a_closed_ci_sweep_prs_fixes_are_neither_pending_nor_siblings(tmp_path, monkeypatch):
-    """8.0's #5382 was closed, yet its fix was read as pending and every 8.0 failure after it was refused."""
+    """8.0's CI-sweep pull request was closed, yet its fix was read as pending and every 8.0 failure after it was refused."""
     source, head_sha = _source_repo(tmp_path)
     _upstream_commit(source, head_sha)
     _install_clone(monkeypatch, source)
@@ -1886,7 +1886,7 @@ def test_a_test_fix_that_adapts_nothing_is_published_as_the_branchs_own(tmp_path
 
 
 def test_a_backport_that_broke_the_build_may_be_repaired_by_hand(tmp_path, monkeypatch):
-    """#5128's backport used bool without <stdbool.h>: the fix adapts the backport, and no upstream commit is it."""
+    """A backport used bool without <stdbool.h>: the fix adapts the backport, and no upstream commit is it."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
@@ -1902,7 +1902,7 @@ def test_a_backport_that_broke_the_build_may_be_repaired_by_hand(tmp_path, monke
 
 
 def test_a_failure_no_command_can_run_takes_an_upstream_change_first_and_is_only_built(tmp_path, monkeypatch):
-    """A sanitizer leak or a sentinel test: nothing here runs it, but its fix may be upstream (#5274)."""
+    """A sanitizer leak or a sentinel test: nothing here runs it, but its fix may be upstream."""
     source, head_sha = _source_repo(tmp_path)
     commit = _upstream_commit(source, head_sha)
     _install_clone(monkeypatch, source)
@@ -2113,7 +2113,7 @@ def test_a_later_round_whose_agent_fails_is_a_failed_attempt_not_a_refusal(tmp_p
 
 @pytest.mark.parametrize("rounds", [1, 2])
 def test_an_agent_that_runs_out_its_session_refuses_without_a_retry(tmp_path, monkeypatch, rounds):
-    """A second session reads what the first read and times out the same way (#5224)."""
+    """A second session reads what the first read and times out the same way."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     _with_plan(monkeypatch)
@@ -2757,7 +2757,7 @@ def test_in_a_jobs_checkout_only_what_the_agent_left_is_removed_before_verificat
 
 
 def test_a_build_break_no_test_names_is_fixed_and_verified_by_the_jobs_build(tmp_path, monkeypatch):
-    """#5077: the job failed in make. The job's build, from the step it failed in, is the check."""
+    """The job failed in make. The job's build, from the step it failed in, is the check."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
@@ -2781,7 +2781,7 @@ def test_a_build_break_no_test_names_is_fixed_and_verified_by_the_jobs_build(tmp
 
 
 def test_a_job_that_did_not_fail_in_its_setup_gets_no_build_plan(tmp_path, monkeypatch):
-    """A reply-schema validator failure names no test either, but its build passed (#5306)."""
+    """A reply-schema validator failure names no test either, but its build passed."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
@@ -2811,7 +2811,7 @@ def _chain():
 
 
 def test_a_test_that_fails_under_only_is_verified_in_its_own_block(tmp_path):
-    """#5073: with --only the setup is skipped and the test always fails; in its block it passes."""
+    """With --only the setup is skipped and the test always fails; in its block it passes."""
     seen, checks = [], []
     results = {"make": TestRun(True, ""),
                "only": TestRun(False, "", "[err]: t in tests/unit/a.tcl"),
@@ -3113,7 +3113,7 @@ def test_a_change_that_does_not_build_is_told_so(tmp_path):
 
 
 def test_a_fix_under_deps_makes_the_build_rebuild_them(tmp_path):
-    """#5330: a fix in deps/libvalkey was verified against the library built without it."""
+    """A fix in deps/libvalkey was verified against the library built without it."""
     (tmp_path / "src").mkdir()
     settings = tmp_path / "src" / ".make-settings"
     git(tmp_path, "init")
@@ -3251,7 +3251,7 @@ def test_a_fallback_copy_a_killed_run_left_never_reaches_the_patch(tmp_path):
 
 
 def test_verification_may_use_the_rest_of_the_deadline_not_one_commands_default():
-    """#5301 and 9.2's 40-loop checks died at 1800s with hours of the session left."""
+    """Two 40-loop checks died at 1800s with hours of the session left."""
     assert engine_mod._timeout(time.monotonic() + 3 * 3600) > engine_mod.TEST_TIMEOUT_S
     assert engine_mod._timeout(time.monotonic() - 5) == 60
 
@@ -3280,7 +3280,7 @@ def test_the_tests_a_patch_adds_are_found_by_name_and_file():
 
 
 def test_a_test_the_patch_adds_is_run_once_and_its_failure_goes_back_to_the_agent(tmp_path, monkeypatch):
-    """#5382 added a test it never ran, and it failed on the sweep PR."""
+    """A fix added a test it never ran, and it failed on the sweep PR."""
     seen, checks = [], []
 
     def run(_repo, command, _timeout):
@@ -3879,7 +3879,7 @@ def _withdrawing_agent(*instead: str):
 
 
 def test_a_revision_may_give_the_pull_request_up_and_say_what_should_happen_instead(tmp_path, monkeypatch):
-    """Valkey #5806: the reviewer showed the fix is not needed, and the bot agreed and could only keep it."""
+    """The reviewer showed the fix is not needed, and the bot agreed and could only keep it."""
     task = _reviewed_pr(tmp_path, monkeypatch)
     agent = _withdrawing_agent("Backport #4092 to 8.0.")
 
@@ -3932,7 +3932,7 @@ def _describing_agent(*rounds, edits=False):
 
 
 def test_a_revision_that_changes_no_file_keeps_the_title_and_opening_it_wrote(tmp_path, monkeypatch):
-    """Valkey's pull request 6067: the reviewer asked for another description, and the branch needed no change."""
+    """The reviewer asked for another description, and the branch needed no change."""
     task = _reviewed_pr(tmp_path, monkeypatch)
 
     candidate = engine_mod.prepare_revision(
@@ -4070,8 +4070,8 @@ def _harness_pr(tmp_path: Path, monkeypatch, *, changed: str, tests: dict[str, s
 def test_a_fix_that_changes_only_the_test_harness_is_revised_with_the_test_its_branch_is_named_for(
     tmp_path, monkeypatch,
 ):
-    """Valkey's pull request 6012 changes tests/support/cluster_util.tcl alone, which no command runs, and its
-    revision was declined for want of a test. Its branch is named for the suite it was made for."""
+    """A pull request that changes tests/support/cluster_util.tcl alone, which no command runs, had its
+    revision declined for want of a test. Its branch is named for the suite it was made for."""
     suite = "tests/unit/cluster/replica-migration.tcl"
     task = _harness_pr(
         tmp_path, monkeypatch, changed="tests/support/cluster_util.tcl", branch="agent/fix/upstream/741f1522e006f682",

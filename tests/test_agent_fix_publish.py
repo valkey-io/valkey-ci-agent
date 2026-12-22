@@ -701,7 +701,7 @@ def test_a_detector_issues_pr_is_titled_by_what_the_change_does():
 
 
 def test_a_detector_issues_pr_opens_with_the_agents_two_paragraphs():
-    """valkey 6018: the description, the squash commit's message, opened with the failed job and its run."""
+    """The description, the squash commit's message, opened with the failed job and its run."""
     task = _task(TargetKind.DRAFT_PR, issue=9)
     summary = "The test reads the replica before it has synced.\n\nThis waits for the sync."
 
@@ -1052,7 +1052,7 @@ def test_an_upstream_fix_for_a_sweep_is_to_be_backported_not_cherry_picked(monke
 def test_a_release_fix_held_for_a_default_branch_commit_names_that_commits_pull_request_to_backport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """valkey 5806: unstable has the fix in #4092. Held as a plain refusal, the next failing head took the job up again."""
+    """Unstable has the fix, merged. Held as a plain refusal, the next failing head took the job up again."""
     gh, repo, _sweep = _ci_sweep_gh()
     repo.get_commit.return_value.get_pulls.return_value = [SimpleNamespace(number=4092, merged_at="2026-07-09")]
     monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("pushed"))
@@ -1101,7 +1101,7 @@ def test_a_refusal_for_which_unstable_has_a_merged_fix_names_its_pull_request_to
 def test_a_sweep_fix_not_run_here_that_adapts_an_upstream_fix_is_that_fix_to_backport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """9.1's clang-format job: upstream #3913 fixes it, and a patch nothing here could run was posted instead."""
+    """9.1's clang-format job: a merged upstream change fixes it, and a patch nothing here could run was posted instead."""
     gh, repo, _sweep = _ci_sweep_gh()
     repo.get_commit.return_value.get_pulls.return_value = [SimpleNamespace(number=3913, merged_at="2026-11-01")]
     monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("pushed"))
@@ -1116,7 +1116,7 @@ def test_a_sweep_fix_not_run_here_that_adapts_an_upstream_fix_is_that_fix_to_bac
 def test_a_sweep_fix_that_ran_here_and_adapts_an_upstream_fix_is_that_fix_to_backport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """8.0's #5400: a run adaptation of upstream #2283 was pushed to the CI-sweep PR instead of named."""
+    """On 8.0, a run adaptation of a merged upstream change was pushed to the CI-sweep PR instead of named."""
     gh, repo, _sweep = _ci_sweep_gh()
     repo.get_commit.return_value.get_pulls.return_value = [SimpleNamespace(number=2283, merged_at="2025-07-03")]
     monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("pushed"))
@@ -1304,7 +1304,7 @@ def test_a_labelled_issues_draft_pr_leads_with_its_summary_and_closes_the_issue(
 def test_a_labelled_issues_pull_request_names_the_open_ones_that_change_the_same_code_and_is_opened_all_the_same(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """valkey 6058 changed ``migrateCommand`` while 5778, a person's, did; 6056 and 6057 changed one key spec two ways."""
+    """One change was to ``migrateCommand`` while a person's was; two others changed one key spec two ways."""
     gh, repo = _gh(issue=_labelled_issue())
     lookups = iter([None, None])
     monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: next(lookups, None))
@@ -1463,7 +1463,7 @@ def _revised(
 
 
 def test_a_pushed_revision_retitles_the_pull_request_for_the_change_as_it_now_is(monkeypatch) -> None:
-    """Valkey's pull request 6064 was titled for a wait without a deadline, and revised to pass a 30 second timeout:
+    """A pull request was titled for a wait without a deadline, and revised to pass a 30 second timeout:
     the title is the squash commit's subject."""
     result, pr, repo = _revised(monkeypatch)
 
@@ -1501,7 +1501,7 @@ def test_a_description_from_before_it_had_an_opening_gets_one_above_its_details(
     assert result.described == "Updated the pull request's title and description."
 
 
-@pytest.mark.parametrize(("issue", "label"), [("", "run"), ("Fixes #5729\n\n", "See the run")], ids=["6067", "6018"])
+@pytest.mark.parametrize(("issue", "label"), [("", "run"), ("Fixes #5729\n\n", "See the run")], ids=["no issue", "closes an issue"])
 @pytest.mark.parametrize("pushed", [False, True])
 def test_a_rewritten_legacy_description_drops_superseded_claims(issue, label, pushed) -> None:
     run = "https://github.com/valkey-io/valkey/actions/runs/50018745842"
@@ -1550,7 +1550,7 @@ def test_only_the_opening_of_a_description_is_written_again(monkeypatch, body, e
 
 
 @pytest.mark.parametrize(("writers", "edit", "said"), [
-    # Valkey's pull request 6043: a maintainer replaced the description with their own.
+    # A maintainer replaced the description with their own.
     (_writers(edited=[_BOT_ACTOR, {"__typename": "User", "login": "madolson"}]), {"title"},
      "Updated the pull request's title. Kept the pull request's description to preserve possible human edits."),
     # A maintainer renamed it, and the bot edited its own description before.

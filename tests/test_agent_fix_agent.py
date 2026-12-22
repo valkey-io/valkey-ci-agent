@@ -670,7 +670,7 @@ _WROTE_A_TEST = {
 
 
 @pytest.mark.parametrize("ends", [
-    # valkey 6026: the issue's own proposed fix refused a redirect that works today, and no committer had said so.
+    # The issue's own proposed fix refused a redirect that works today, and no committer had said so.
     "CLIENT TRACKING REDIRECT to a client of another user is accepted today and would be refused.",
     # Another shape of the same: a default nobody decided to change.
     "A server started without `maxclients` accepts 10000 clients today and would accept 1000.",
@@ -686,7 +686,7 @@ def test_a_test_whose_fix_ends_a_use_that_works_and_nobody_decided_is_a_question
     assert "Then, before you write the test, say what else the fix would end" in seen["prompt"]
     assert "a fix the issue proposes is one candidate, not a\ndecision" in seen["prompt"]
     assert '"ends": ' in seen["prompt"] and '"decided": ' in seen["prompt"]
-    # valkey 6027: two sessions asked whether the input the issue reports, a command name no client sends,
+    # Two sessions asked whether the input the issue reports, a command name no client sends,
     # had to keep working. A use is what a client has a reason to do, and one the narrowest fix still ends.
     assert "Nor is input that does nothing but what the issue reports" in seen["prompt"]
     assert "find the narrowest fix that ends what the issue\nreports: a use is one only that fix still ends" in seen["prompt"]
@@ -727,7 +727,7 @@ def test_a_word_that_says_nothing_decided_it_is_not_a_decision(tmp_path, monkeyp
 
 
 def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> None:
-    """All six of valkey's pull requests 6026 to 6059 came from reports the bot published and labelled itself."""
+    """Six pull requests in a row came from reports the bot published and labelled itself."""
     seen = _capture(monkeypatch, {"action": "refuse", "summary": "Not settled.", "questions": ["Which redirects stay?"]})
 
     refusal = agent_mod.write_failing_test(_issue_task(), str(tmp_path))
@@ -745,7 +745,7 @@ def test_the_session_is_told_whose_word_the_issue_is(tmp_path, monkeypatch) -> N
 
 
 def test_a_changes_summary_is_kept_whole(tmp_path, monkeypatch) -> None:
-    """valkey 6026: the summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
+    """The summary, the squash commit's first paragraph, was cut at 500 characters, inside a word."""
     paragraph = " ".join(["The redirection is refused for a client of another user."] * 14)
     summary = f"{paragraph}\n\n  This patch refuses\nit. \n"
     seen = _capture(monkeypatch, {"action": "patch", "summary": summary, "changed_paths": ["src/t_string.c"]})
@@ -1016,7 +1016,7 @@ def test_a_labelled_issues_pull_request_is_revised_from_its_threads_not_from_the
 def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_description(
     tmp_path, monkeypatch,
 ) -> None:
-    """Valkey's pull request 6064: titled "Wait for replica ack without a deadline", then revised to wait 30 seconds."""
+    """Titled "Wait for replica ack without a deadline", then revised to wait 30 seconds."""
     seen = _capture(monkeypatch, {
         "action": "patch", "summary": "Bounded the wait.", "changed_paths": ["tests/unit/wait.tcl"],
         "title": "Bound the replica ack wait to 30 seconds in SETSLOT exclusivity test",
@@ -1036,7 +1036,7 @@ def test_a_revision_says_what_the_whole_pull_request_now_does_for_its_title_and_
 
 
 def test_a_revision_that_changes_no_file_may_still_write_the_title_and_description_again(tmp_path, monkeypatch) -> None:
-    """Valkey's pull request 6067: the description was another branch's write-up, the reviewer asked for one of its
+    """The description was another branch's write-up, the reviewer asked for one of its
     own, and the branch needed no change. The answer was a refusal, whose opening was dropped."""
     seen = _capture(monkeypatch, {
         "action": "refuse", "summary": "The tree needs no change. The title and opening are written again.",
@@ -1070,7 +1070,7 @@ def test_a_revision_that_changes_no_file_may_still_write_the_title_and_descripti
 
 
 def test_a_summary_is_shown_with_what_its_reviews_inline_comments_were_answered_with(tmp_path, monkeypatch) -> None:
-    """Valkey's pull request 5703: "One question inline." came alone, and the bot answered that the question had not
+    """A summary of "One question inline." came alone, and the bot answered that the question had not
     reached it. It had answered it, and fixed it, four days before."""
     from dataclasses import replace
 
@@ -1115,7 +1115,7 @@ def test_a_revision_is_never_a_port(tmp_path, monkeypatch) -> None:
 
 
 def test_a_revision_may_give_the_pull_request_up(tmp_path, monkeypatch) -> None:
-    """Valkey #5806: told to keep the fix, the bot agreed it was redundant and could say only that it may not undo it."""
+    """Told to keep the fix, the bot agreed it was redundant and could say only that it may not undo it."""
     seen = _capture(monkeypatch, {
         "action": "withdraw", "summary": "The default branch already prevents the failure.",
         "instead": "Backport #4092 to  8.0.",

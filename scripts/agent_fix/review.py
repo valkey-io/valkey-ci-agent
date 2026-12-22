@@ -223,7 +223,7 @@ def _said_inline(
 ) -> bool:
     """The same request on a line in this review, or repeated by its author in a later one.
 
-    On whatever commit: pull request 6018 had the summary on one head and
+    On whatever commit: one pull request had the summary on one head and
     the same words on a line of the next. A summary the bot has answered is
     not asked about here, so a repeat is of one it has not.
     """

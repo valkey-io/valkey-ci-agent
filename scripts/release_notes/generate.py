@@ -40,8 +40,8 @@ _OBSERVABILITY_EVIDENCE_RE = re.compile(
 )
 # A crash or memory-safety fix stays in Bug Fixes even when the crash surface is
 # operator output (e.g. a segfault while generating INFO): the severity is the
-# story, not the surface. Without this, #3787 (32-bit time_t startup crash in
-# INFO formatting) was normalized into Observability on every cut.
+# story, not the surface. Without this, a 32-bit time_t startup crash in
+# INFO formatting was normalized into Observability on every cut.
 _CRASH_EVIDENCE_RE = re.compile(
     r"\b(?:crash(?:es|ed|ing)?|segfault|sig(?:abrt|segv)|use[- ]after[- ]free|"
     r"double[- ]free|out[- ]of[- ]bounds|memory corruption|"

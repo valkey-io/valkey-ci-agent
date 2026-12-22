@@ -265,7 +265,7 @@ def _gave_up(candidate: FixCandidate) -> bool:
 def refusal_lines(opening: str, summary: str, found: str = "") -> list[str]:
     """Why there is no change: short, up top, and what the last round was told folded below it.
 
-    Fork trial issues 643 and 572 got the reviewer's whole text and the
+    Two issues got the reviewer's whole text and the
     build's log run together in one paragraph. The reason (``summary`` up to
     ``_LAST``) and the last round's first sentence stay in view; the rest of
     that round's feedback and the end of its output go in a collapsed
