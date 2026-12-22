@@ -48,6 +48,7 @@ from scripts.agent_fix.prior_fixes import function_changes, paths_in_log, render
 from scripts.agent_fix.state import load, save
 from scripts.common.isolation import isolated_user
 from scripts.common.logging_utils import configure_logging
+from scripts.common.proc import run_git
 from scripts.common.valkey_ci import Source
 from scripts.common.workflow_artifacts import ArtifactClient
 
@@ -193,6 +194,8 @@ def _block(repo_dir: str, test: FailedTest) -> str:
 
 def _check_cluster_join(repo_dir: str) -> tuple[str, str]:
     """Run the patch and the factory-owned check in the fix job's loopback-only environment."""
+    # This is replay's disposable clone. Ignored files left by the author are not part of the returned patch.
+    run_git(repo_dir, "clean", "-fdXq")
     build = run_test_command(repo_dir, "make -j2 -C src valkey-server valkey-cli", 1200, offline=True)
     if not build.passed:
         return "failed", f"Could not build the candidate CLI and server.\n{build.output}"

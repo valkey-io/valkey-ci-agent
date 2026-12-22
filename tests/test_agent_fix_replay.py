@@ -138,13 +138,19 @@ def test_cluster_join_replay_grades_the_built_patch_and_records_its_output(_clon
 
     def run(repo_dir, command, timeout, *, offline):
         assert offline and "wait_for_process_exit" in (Path(repo_dir) / _TEST).read_text()
+        assert not (Path(repo_dir) / "stale-build.o").exists()
         commands.append(command)
         if len(commands) == 1:
             return TestRun(True, "built", returncode=0)
         return TestRun(code == 0, "observed join result", timed_out=code is None, returncode=code)
 
     monkeypatch.setattr(replay_mod, "run_test_command", run)
-    result = replay_mod.replay(case, "the log", _agent({}, "wait_for_process_exit $pid\n"))
+    def author(task, repo_dir, log, **kwargs):
+        (Path(repo_dir) / ".gitignore").write_text("*.o\n")
+        (Path(repo_dir) / "stale-build.o").touch()
+        return _agent({}, "wait_for_process_exit $pid\n")(task, repo_dir, log, **kwargs)
+
+    result = replay_mod.replay(case, "the log", author)
     assert result.result == grade and result.evidence == "observed join result" and result.patch
     assert "valkey-cli" in commands[0] and "replay_checks/cluster_join.py" in commands[1]
 
