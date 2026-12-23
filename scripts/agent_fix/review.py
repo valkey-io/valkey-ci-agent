@@ -67,6 +67,7 @@ from scripts.agent_fix.policy import (
 )
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
+from scripts.common.identity import APP_LOGIN
 from scripts.common.logging_utils import log_outcome
 from scripts.release_notes import review as release_review
 
@@ -291,11 +292,23 @@ def select_unanswered(
             at for at, comment in enumerate(thread.comments)
             if comment.is_human and comment.body.strip() and authorized(comment.author_login)
         ]
-        if thread.resolved or not asked or any(is_bot_author(comment.author_login) for comment in thread.comments[asked[-1]:]):
+        if thread.resolved or not asked or any(_is_the_bots(comment) for comment in thread.comments[asked[-1]:]):
             continue
         selected.append(_review_thread(thread, authorized, request=thread.comments[asked[-1]]))
     selected.sort(key=lambda thread: (thread.asked_at, thread.node_id))
     return tuple(selected[:limit])
+
+
+def _is_the_bots(comment: release_review.ReviewComment) -> bool:
+    """Whether a review thread's ``comment`` is the bot's own reply.
+
+    The threads are read with GraphQL, which names the App ``valkeyrie-ops``
+    and types it a Bot; REST names it ``valkeyrie-ops[bot]``. Told by the
+    REST name alone, no reply was ever the bot's: every thread a maintainer
+    had commented in waited again, on every pull request, each hour. The
+    type keeps a person who took the App's name from answering for it.
+    """
+    return comment.author_type == "Bot" and comment.author_login.removesuffix("[bot]") == APP_LOGIN
 
 
 def revision_task(
