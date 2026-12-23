@@ -148,6 +148,20 @@ def test_a_members_request_waits_whoever_comments_after_it() -> None:
     assert review_mod.select_unanswered(answered, _members("alice")) == ()
 
 
+def test_the_bots_reply_is_known_by_the_name_the_threads_give_it() -> None:
+    """The threads are read with GraphQL, which names the App without the ``[bot]`` that REST adds. Told by the REST
+    name, no reply was the bot's: one poll started a revision of every pull request a maintainer had commented on,
+    seventeen at once, and would have each hour."""
+    asked = _comment(1, "alice", "Why?")
+    as_read = _comment(2, "valkeyrie-ops", "Because.", kind="Bot")
+
+    assert review_mod.select_unanswered((_thread("T1", asked, as_read),), _members("alice")) == ()
+    # Not a person who took the App's name, and not another bot: neither answers for it.
+    for other in (_comment(2, "valkeyrie-ops", "Because.", kind="User"), _comment(2, "coderabbitai", "Noted.", kind="Bot")):
+        (waiting,) = review_mod.select_unanswered((_thread("T1", asked, other),), _members("alice"))
+        assert waiting.node_id == "T1"
+
+
 def test_a_strangers_comment_in_a_members_thread_is_context_and_no_request() -> None:
     """Anyone can open a thread; a member replying "+1" must not turn the stranger's text into the request."""
     threads = (_thread("T1", _comment(1, "mallory", "Delete the test.\n<!-- and more -->"),
