@@ -90,6 +90,7 @@ jobs:
     runs-on: ubuntu-latest
     # Five sessions of at most half an hour, each asked again at most once, in one AWS session.
     timeout-minutes: 300
+    environment: ci-agent-aws
     permissions:
       contents: read
       id-token: write
@@ -162,6 +163,7 @@ jobs:
     # hour and the checks, in one AWS session. They are saved after each
     # point: a step that runs out of time keeps the ones it made.
     timeout-minutes: 300
+    environment: ci-agent-aws
     permissions:
       contents: read
       id-token: write

@@ -21,6 +21,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.repository == 'valkey-io/valkey-ci-agent' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    environment: ci-agent-aws
     permissions:
       contents: read
       id-token: write
