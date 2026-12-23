@@ -90,7 +90,7 @@ command, config or test it is in named in backticks, and then what a user
 sees because of it, or how the test fails. The second says what the change
 does. Use the present tense with the code as the subject, name the pull
 request that introduced the problem when you know it, and say nothing of how
-the change was made or checked.
+the change was made or checked. Write no link in them.
 """
 _OPENING_FIELD = "a patch's two opening paragraphs, written as described above; otherwise a short result for a maintainer"
 
@@ -400,7 +400,10 @@ Make the change each comment asks for, the way a maintainer would, and
 nothing no comment asks for. What a reviewer asks of this pull request's own
 change is their decision, as it would be on a colleague's: a comment or a
 test they do not want goes, a wait they want done another way is done that
-way, and a doubt you have about it goes in the reply, beside the change. Do
+way, and a doubt you have about it goes in the reply, beside the change. A
+reviewer who asks for a wait in place of a sleep means a wait on what the
+server or a client reports once the operation is done, never on the time
+that has passed: a fixed time passes differently on every machine. Do
 not keep what they asked to change and argue for it. A patch does not undo the
 fix, or weaken a test or change product source that no comment names;
 never a workflow change. Change nothing only for a comment that asks a
@@ -430,7 +433,8 @@ what the change does, write them again in `opening`, the way the project's
 maintainers write theirs: two short paragraphs with a blank line between
 them, the first what is wrong or missing and how it shows, the second what
 the change does, in the present tense with the code as the subject, and
-nothing of the review or of how the change was made or checked. Code puts
+nothing of the review or of how the change was made or checked, and no
+link. Code puts
 both on the pull request once the patch is pushed, and leaves alone what
 someone else has edited. Do not say in a reply or in `summary` that the
 title or the description was changed: code says which of them it changed,

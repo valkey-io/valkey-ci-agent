@@ -152,6 +152,9 @@ _MAX_AGENT_ROUND_S = 2 * 60 * 60
 # What the looped run of a verification may take. A slow test gets as many
 # loops as fit (a 79s test cannot loop 40 times in the time kept back).
 _LOOP_BUDGET_S = 45 * 60
+# What the loops of all the tests a patch adds may take together. They come after the failing test's
+# own loops and before the review, and are not what a fix is for: a little of the round, never its rest.
+_ADDED_LOOPS_S = 10 * 60
 _TEST_OUTPUT_CHARS = 40_000
 # At most this many of a job's failing tests are searched for and verified.
 _MAX_TESTS = 3
@@ -1285,7 +1288,9 @@ def _fix_loop(
                     reviewed, repo_dir, round_plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed,
                 )
                 if not failed:
-                    failed = _verify_added_tests(task, reviewed, repo_dir, run_test, deadline, checks, job)
+                    failed = _verify_added_tests(
+                        task, reviewed, repo_dir, run_test, deadline, checks, job, round_plan.tests,
+                    )
                 if not failed and also is None:
                     # A caller with checks of its own runs the changed test files whole itself.
                     failed = _verify_changed_tests(task, reviewed, repo_dir, round_plan, run_test, deadline, checks, job)
@@ -1892,20 +1897,32 @@ def _verify_added_tests(
     deadline: float,
     checks: list[str],
     job: JobCommands | None,
+    planned: tuple[FailedTest, ...] = (),
 ) -> str:
-    """Run each test the patch adds once; "" when they pass, else feedback for the agent.
+    """Run each test the patch adds, and loop it in the little time set aside for that; "" when they pass, else
+    feedback for the agent.
 
     The failing test passing does not show that a test the patch brings with
     it does: an upstream test adapted with its fix can need more than this
-    branch has.
+    branch has. And one pass does not show that a new test holds: a test the
+    bot wrote and ran once failed in the pull request's first CI run. The
+    loops share ``_ADDED_LOOPS_S`` between all the added tests and never
+    reach into the review's time, so that they cannot cost a fix its round:
+    with none of it left a test is run once, as before. A test of
+    ``planned``, the round's own plan, was looped with it already.
     """
+    # A looped run that stalls is cut off one more ``_ADDED_LOOPS_S`` after the loops were to end
+    # (``_verify_with_plan``): that too stays out of the review's time, so the loops end that much before it.
+    loop_until = min(time.monotonic() + _ADDED_LOOPS_S, deadline - _REVIEW_RESERVE_S - _ADDED_LOOPS_S)
     for test in added_tests(candidate.patch, limit=None):
+        if test in planned:
+            continue
         named = f"`{test.name}` in `{test.file}`"
         plan = plan_for(repo_dir, (test,), scheduled=task.failure.scheduled, job=job)
         if plan is None:
             checks.append(f"The patch adds {named}, which no command here can run.")
             continue
-        failed = _verify_with_plan(replace(plan, single_run=True), repo_dir, run_test, deadline, checks)
+        failed = _verify_with_plan(plan, repo_dir, run_test, deadline, checks, loop_until=loop_until)
         if failed:
             return f"Your patch adds {named}, which does not pass. {failed}"
     return ""
@@ -2218,6 +2235,7 @@ def _verify_with_plan(
     patch: str = "",
     unfixed: dict[str, TestRun] | None = None,
     passed: list[VerifyPlan] | None = None,
+    loop_until: float | None = None,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -2229,7 +2247,10 @@ def _verify_with_plan(
     block and then its whole file. The plan that passed once is then looped,
     as many times as fit, and has to pass every loop. With ``unfixed``, those
     loops are then run without ``patch``, the change in the tree. With
-    ``passed``, the plan that passed is added to it.
+    ``passed``, the plan that passed is added to it. With ``loop_until``, for
+    a test the patch adds, the loops are those that fit before it, and only
+    the test's own failure in them sends the patch back: a run of them that
+    the harness or the clock ended says nothing of the test.
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
@@ -2261,13 +2282,23 @@ def _verify_with_plan(
             f"Run without the rest of its file, the test failed with the fix, so the whole file was run "
             f"{EVIDENCE_RUNS} times, and the test passed each. Check that it cannot run without the rest."
         )
-    loops = _loops_that_fit(current, first.seconds, deadline)
+    loops = _loops_that_fit(current, first.seconds, deadline if loop_until is None else min(deadline, loop_until))
     if loops < min_loops:
         # Nothing is known about the change: the attempt failed, and is retried.
         raise RuntimeError(f"Only {loops} loop(s) of `{current.quoted(1)}` can be checked. This fix requires {min_loops}.")
     seen: int | None = 1
     if loops > 1:
-        looped = _run(run_test, repo_dir, current.command(loops), deadline)
+        try:
+            # Loops slower than the first run are cut off, not left to run to the round's own deadline.
+            until = deadline if loop_until is None else min(deadline, loop_until + _ADDED_LOOPS_S)
+            looped = _run(run_test, repo_dir, current.command(loops), until)
+        except RuntimeError:
+            if loop_until is None:
+                raise
+            looped = None
+        if looped is None or (loop_until is not None and not looped.passed and not current.failed(looped)):
+            checks.append(f"`{current.quoted(loops)}` passed once, and its loops did not finish: they show nothing of it.")
+            return ""
         if not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
         seen = _loops_seen(current, looped, loops)
@@ -2501,6 +2532,7 @@ def _checked_candidate(
         return _refusal(_COMMITTED)
 
     changed_paths = worktree_changed_paths(repo_dir, strict=True)
+    linked = ""
     if candidate.withdrawn and not candidate.instead:
         raise _Rejected(_NOTHING_INSTEAD)
     if task.revision is not None:
@@ -2517,6 +2549,10 @@ def _checked_candidate(
         if said:
             # Written before any edit is made: code says which of them it changed, after the reply.
             raise _Reworded(_SAYS_EDITED.format(where=", ".join(f"`{name}`" for name in said)))
+        linked = _linked(candidate, "opening")
+        if linked and candidate.action is CandidateAction.REFUSE:
+            # A patch's is sent back with what else is wrong with the patch, below.
+            raise _Reworded(linked)
         edits = bool(candidate.opening) or bool(candidate.title and candidate.title != task.revision.title)
         claimed = [reply.node_id for reply in candidate.replies if reply.depends_on_pr_edit]
         if claimed and not edits and not candidate.withdrawn:
@@ -2567,8 +2603,20 @@ def _checked_candidate(
     product = tuple(path for path in changed_paths if not is_test_path(path))
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
-    # A reviewer's own words decide a revision, and a merged commit is not written here.
-    sent_back = "" if adapts or task.revision is not None else _test_lint(patch) or _guessed(candidate)
+    # A reviewer's own words decide a revision, and a merged commit is not written here. A wait on the clock
+    # is the one thing a revision is held to as well: asked for a wait in place of a sleep, it is the same
+    # sleep. Not a plain sleep: a reviewer who asks for a test to go back to what the base branch has gets
+    # the sleep that test had. The summary opens the description of a pull request the fix opens
+    # (``agent._OPENING``), whoever wrote its change. Sent back together, so that one answer can put all of
+    # it right.
+    opens = task.target.kind is TargetKind.DRAFT_PR
+    if task.revision is not None:
+        found: tuple[str, ...] = (_clock_wait(patch), linked)
+    elif adapts:
+        found = (_linked(candidate, "summary", opens),)
+    else:
+        found = (_test_lint(patch), _guessed(candidate), _linked(candidate, "summary", opens))
+    sent_back = "\n\n".join(filter(None, found))
     # A change that leaves the server's code alone says the server is right: its author says why, for the
     # reviewer. Asked of the sessions whose prompt has the field, and not of a commit merged upstream.
     owes_account = not adapts and task.revision is None and task.request is None and not _server_source(product)
@@ -2662,7 +2710,74 @@ def _test_lint(patch: str) -> str:
         comment = 0
         if added and added not in removed and _SLEEP_RE.search(added):
             return _FIXED_SLEEP.format(path=path, line=added)
+    return _clock_wait(patch)
+
+
+# A wait, and what its condition reads from the clock: a condition that reads nothing else waits on time alone.
+_WAIT_RE = re.compile(r"\bwait_for_condition\s+\S+\s+\S+\s*\{")
+_CLOCK_RE = re.compile(r"\[clock\b[^\]]*\]")
+_CLOCK_WAIT = (
+    _ADDS_SLEEP + " `{path}`, written as a `wait_for_condition` whose condition reads only the clock. A number "
+    "of milliseconds passes differently on every machine: wait for what the server or a client reports once "
+    "the operation is done (an `INFO` field, a reply, a log line, a blocked client count). When nothing reports "
+    "it, do not poll the clock or sleep: leave the test's timing as it is, and say in your answer which state is "
+    "missing."
+)
+
+
+def _braced(text: str, start: int) -> str:
+    """What ``text`` holds from ``start``, just past an opening brace, to the brace that closes it."""
+    depth = 1
+    for at in range(start, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[at], 0)
+        if not depth:
+            return text[start:at]
+    return text[start:]
+
+
+def _clock_wait(patch: str) -> str:
+    """Where ``patch`` adds a ``wait_for_condition`` to a Tcl test that waits on the clock alone, for its author.
+
+    Asked for a wait in place of a fixed sleep, a revision polled the clock
+    until the same half second had passed: the request's letter, and the
+    same sleep. A wait is asked for because a fixed time passes differently
+    on each machine, so it has to be on a state. The condition is read for
+    what it calls: one that calls nothing but the clock, however the
+    comparison is written, depends on no state. One that also asks the
+    server or a client is a wait. A wait the patch only moves is not new.
+    """
+    removed = changed_text(patch, "-")
+    added: dict[str, list[str]] = {}
+    for path, line in _hunk_lines(patch):
+        new = line.startswith("+") and line[1:].strip() not in removed
+        if new and path.startswith("tests/") and path.endswith(".tcl"):
+            added.setdefault(path, []).append(line[1:])
+    for path, lines in added.items():
+        text = "\n".join(lines)
+        for wait in _WAIT_RE.finditer(text):
+            condition = _braced(text, wait.end())
+            if _CLOCK_RE.search(condition) and "[" not in _CLOCK_RE.sub("", condition).replace("[expr", ""):
+                return _CLOCK_WAIT.format(path=path)
     return ""
+
+
+# A link in the paragraphs that open a description. They are the squash commit's message, where a link is
+# written out as its address: "(run (https://...))" in the middle of a sentence.
+_LINK_RE = re.compile(r"https?://[^\s)\]>]+")
+_LINKED = (
+    "Your {field} holds a link (`{link}`). It opens the pull request's description and becomes the commit "
+    "message: say it in words and leave the link out."
+)
+
+
+def _linked(candidate: FixCandidate, field: str, opens: bool = True) -> str:
+    """Where ``candidate``'s ``field``, the opening of a description, holds a link, for its author; "" when not.
+
+    An address the text quotes, in backticks or quotation marks, is what a
+    log or a command said and not a link: it is published as it is.
+    """
+    link = _LINK_RE.search(_QUOTED_RE.sub("", getattr(candidate, field))) if opens else None
+    return _LINKED.format(field=field, link=link.group(0).rstrip(".,;:")) if link else ""
 
 
 # How much of an adapting patch must be its upstream commit's change: of the
