@@ -35,7 +35,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import FIX_BRANCH_PREFIX
+from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX
 from scripts.agent_fix.prior_fixes import _CALL_RE, _DEFINITION_RE
 from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push_candidate
 from scripts.ai.claude_code import assisted_by
@@ -295,30 +295,8 @@ def _open_changes(
     repo_full_name, branch = task.failure.repo_full_name, task.failure.base_branch
     try:
         repo = gh.get_repo(repo_full_name)
-        owner, name = repo_full_name.split("/", 1)
-        sharing: list[dict[str, Any]] = []
-        after = None
-        for _page in range(_MAX_SEARCH_PAGES):
-            _headers, answer = retry_github_call(
-                lambda: repo.requester.graphql_query(
-                    _OPEN_PULLS_QUERY, {"owner": owner, "name": name, "branch": branch, "after": after},
-                ),
-                retries=2, description=f"list the open PRs into {branch}",
-            )
-            # Read as it is: an answer without them must not pass for there being none.
-            found = answer["data"]["repository"]["pullRequests"]
-            sharing += [
-                pull for pull in found["nodes"]
-                # Not the change's own pull request, when the change is made again for it.
-                if pull["headRefName"] != task.target.branch
-                # GitHub gives no files for a pull request whose diff it cannot compute.
-                and any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
-            ]
-            if len(sharing) >= _MAX_SHARING_A_FILE or not found["pageInfo"]["hasNextPage"]:
-                break
-            after = found["pageInfo"]["endCursor"]
         changes: list[OpenFix] = []
-        for pull in sharing[:_MAX_SHARING_A_FILE]:
+        for pull in _sharing_a_file(repo, branch, in_file, lambda pull: pull["headRefName"] != task.target.branch):
             number = int(pull["number"])
             files = retry_github_call(
                 lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
@@ -343,6 +321,107 @@ def _open_changes(
     except Exception as exc:  # noqa: BLE001 - without them the change is made and opened all the same
         logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
         return ()
+
+
+def _sharing_a_file(
+    repo: Any, branch: str, in_file: Callable[[str], bool], wanted: Callable[[dict[str, Any]], bool],
+) -> list[dict[str, Any]]:
+    """The open pull requests into ``branch`` that ``wanted`` accepts and that change a file ``in_file`` accepts.
+
+    The most recently updated first, and at most ``_MAX_SHARING_A_FILE`` of them.
+    """
+    owner, name = repo.full_name.split("/", 1)
+    sharing: list[dict[str, Any]] = []
+    after = None
+    for _page in range(_MAX_SEARCH_PAGES):
+        _headers, answer = retry_github_call(
+            lambda: repo.requester.graphql_query(
+                _OPEN_PULLS_QUERY, {"owner": owner, "name": name, "branch": branch, "after": after},
+            ),
+            retries=2, description=f"list the open PRs into {branch}",
+        )
+        # Read as it is: an answer without them must not pass for there being none.
+        found = answer["data"]["repository"]["pullRequests"]
+        sharing += [
+            pull for pull in found["nodes"]
+            if wanted(pull)
+            # GitHub gives no files for a pull request whose diff it cannot compute.
+            and any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
+        ]
+        if len(sharing) >= _MAX_SHARING_A_FILE or not found["pageInfo"]["hasNextPage"]:
+            break
+        after = found["pageInfo"]["endCursor"]
+    return sharing[:_MAX_SHARING_A_FILE]
+
+
+_OLD_LINE_RE = re.compile(r"@@ -(\d+)")
+SAME_LINES = (
+    "#{number}, the bot's open pull request into `{branch}`, already rewrites lines of `{path}` that this fix "
+    "rewrites, so no second pull request was opened: the two are one change or they conflict. If that one "
+    "does not fix this failure, it is the place to say so."
+)
+
+
+def rewritten_lines(patch: str) -> set[tuple[str, int]]:
+    """The lines of its base that ``patch`` takes out or rewrites: each with its file and its number there.
+
+    Not where it only adds lines: two changes that each add a test to one
+    file rewrite nothing of each other's.
+    """
+    # Imported here: the engine imports this module, for the test a fix branch was made for.
+    from scripts.agent_fix.engine import _hunk_lines
+
+    lines = set()
+    at = 0
+    for path, line in _hunk_lines(patch):
+        start = _OLD_LINE_RE.match(line)
+        if start is not None:
+            at = int(start.group(1))
+        elif line.startswith("-"):
+            lines.add((path, at))
+            at += 1
+        elif not line.startswith(("+", "\\")):
+            at += 1
+    return lines
+
+
+def own_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head: str = "") -> tuple[int, str]:
+    """The bot's own open pull request into ``branch`` that rewrites a line ``patch`` rewrites, with the file.
+
+    ``(0, "")`` when none does. A fix has one pull request, and a failing
+    test's name does not say which: two tests that fail on one check each
+    get a fix to that check. Two changes that rewrite the same line are one
+    change or they conflict, so the second is not opened (``SAME_LINES``).
+    Only a fix for a failure counts, not the change a labelled issue asked
+    for, and not the pull request from ``head``, which is this fix's own.
+    Lines are numbered as each change's own base has them, so a file that
+    changed between the two bases hides what they share, and the second is
+    then opened as before. So it is when the pull requests cannot be read.
+    """
+    mine = rewritten_lines(patch)
+    files = {path for path, _line in mine}
+    if not mine:
+        return 0, ""
+    try:
+        repo = gh.get_repo(task.failure.repo_full_name)
+        for pull in _sharing_a_file(
+            repo, branch, files.__contains__,
+            lambda pull: _author(pull) == BOT_LOGIN and pull["headRefName"] != head
+            and not pull["headRefName"].startswith(CHANGE_BRANCH_PREFIX),
+        ):
+            number = int(pull["number"])
+            theirs = retry_github_call(
+                lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
+            )
+            shared = sorted(
+                path for file in theirs if file.filename in files
+                for path, line in rewritten_lines(_file_diff(file)) if (path, line) in mine
+            )
+            if shared:
+                return number, shared[0]
+    except Exception as exc:  # noqa: BLE001 - without them the fix is opened all the same
+        logger.warning("Could not read the bot's open pull requests into %s: %s", branch, exc)
+    return 0, ""
 
 
 def _author(pull: dict[str, Any]) -> str:
@@ -396,6 +475,12 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
             earlier = _pull_from(repo, f"{owner}:{name}")
             if earlier is not None:
                 return _earlier(task, candidate, earlier)
+        number, path = own_pull_rewriting(gh, task, branch, on_upstream(candidate).patch, head=head)
+        if number:
+            # As for the bot's pull request for the same test: the sweep waits for that one's backport.
+            return FixResult(kind=ResultKind.SUGGESTED, task=task, candidate=candidate, pr_number=number,
+                             summary=SAME_LINES.format(number=number, branch=branch, path=path),
+                             open_upstream=True, same_lines=path)
         _delete_branch(repo, head)
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         return FixResult(kind=ResultKind.FAILED, task=task, candidate=candidate,

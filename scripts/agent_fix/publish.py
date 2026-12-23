@@ -702,6 +702,11 @@ def _publish_draft(
         task = replace(task, open_fixes=tuple(
             replace(fix, where="" if fix.number in shown else _NOT_SHOWN) for fix in found
         ))
+        # One of the bot's own may be this fix under another test's name: no second one for the same lines.
+        base = upstream.fix_base(task)
+        number, path = upstream.own_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
+        if number:
+            return _refused(task, candidate, upstream.SAME_LINES.format(number=number, branch=base, path=path))
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)

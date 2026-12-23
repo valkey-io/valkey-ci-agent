@@ -937,6 +937,10 @@ def _establish(
         if plan is None and not tests and job is not None and job.failed_step:
             # The job failed in its setup (its build, a check after it): that step is the failure.
             plan = build_plan(job)
+            # A backport that broke its own build is repaired by hand, beside it, and reviewed with it. The
+            # branch's scheduled run is of what is merged: there the branch takes its product changes from
+            # upstream, as for any other failure of it.
+            upstream_first = task.policy is FixPolicy.BACKPORT and task.failure.scheduled
         elif plan is None and _can_port(task, repo_dir):
             # A sanitizer or valgrind report, a sentinel or legacy-cluster
             # test, a lint: nothing here runs it, but the default branch may

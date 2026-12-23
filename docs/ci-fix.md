@@ -166,7 +166,11 @@ decide whether it needs the same fix. Product source (anything outside the
 tests) changes on a backport branch only by a port or an adaptation of a
 merged upstream commit: a patch that changes it without being one is sent
 back, and if the fix has to be there Claude declines and says what the
-default branch needs.
+default branch needs. One case is repaired by hand: a backport pull request
+whose own run fails in its build. The repair goes beside the backport that
+broke it and is reviewed with it. The branch's scheduled run is of what is
+already merged, so a build that fails there follows the rule like any other
+failure of the branch, whatever broke it.
 
 On every branch Claude first decides which is wrong, the server or the test,
 from what the test is entitled to expect of the server and where the server
@@ -348,6 +352,14 @@ with its diff. When Claude finds that one of them fixes the failure, the bot
 names it on the issue and opens no second pull request. It looks them up
 again when it publishes a fix, and the description names them, saying which
 Claude was shown.
+
+A failing test's name does not always say which fix is which: two tests that
+fail on one check of a helper they share each get a fix to that check. So
+before the bot opens a pull request for a fix, it reads its own open pull
+requests for failures into the same branch, and opens none when one of them
+already rewrites a line this fix rewrites: the two are one change or they
+conflict. It says which pull request that is, where it reports the fix, and
+a sweep waits for that one's backport.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short

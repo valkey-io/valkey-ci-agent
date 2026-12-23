@@ -639,6 +639,69 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
     assert body.endswith(f"{SIGN_BEFORE_MERGE}\n\n{assisted_by()}") and "sign-off" not in body
 
 
+_CHECK = "tests/unit/memefficiency.tcl"
+_BOT = {"__typename": "Bot", "login": upstream.BOT_LOGIN.removesuffix("[bot]")}
+
+
+def _hunk(start: int, old: str, new: str) -> str:
+    return f"@@ -{start},3 +{start},3 @@ run_solo {{defrag}} {{\n     before\n-    {old}\n+    {new}\n     after\n"
+
+
+def test_the_lines_a_patch_rewrites_are_numbered_as_its_base_has_them() -> None:
+    patch = _patch(
+        (_CHECK, _hunk(246, "validate_latency 5", "validate_latency 30") + "@@ -700,2 +700,3 @@\n kept\n+added\n kept\n"),
+        ("src/a.c", "@@ -10,2 +10,1 @@ void a(void) {\n-    gone();\n     kept();\n\\ No newline at end of file\n"),
+    )
+
+    # A line only added between two others rewrites none of them.
+    assert upstream.rewritten_lines(patch) == {(_CHECK, 247), ("src/a.c", 10)}
+
+
+def _overlapping(*pulls, authors):
+    gh, repo = _open_pulls(*pulls, authors=authors)
+    repo.get_pulls.return_value = []
+    repo.get_git_ref.side_effect = GithubException(404, {"message": "Not Found"})
+    return gh, repo
+
+
+def test_a_fix_for_lines_the_bots_open_pull_request_rewrites_opens_no_second_one(monkeypatch) -> None:
+    """Two tests failed on one check of a helper they share. Each fix was named for its own test, so the
+    second was opened beside the first, which a reviewer had already turned down."""
+    pushed = MagicMock(return_value="d" * 40)
+    monkeypatch.setattr(upstream, "push_candidate", pushed)
+    monkeypatch.setattr(upstream, "create_pull_from_push_repo", MagicMock(return_value=SimpleNamespace(number=9, html_url="")))
+    run = replace(_candidate().upstream, patch=_patch((_CHECK, _hunk(246, "validate_latency 5", "validate_work"))),
+                  changed_paths=(_CHECK,))
+    candidate = _candidate(upstream=run)
+    bound = {_CHECK: _hunk(246, "validate_latency 5", "validate_latency 30")}
+
+    gh, _repo = _overlapping((6037, "agent/fix/upstream/other-test", bound), authors={6037: _BOT})
+    result = publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
+
+    # The sweep waits for that pull request's backport, as for the bot's pull request for the same test, and
+    # is not told that it fixes the job: nobody compared the two.
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 6037 and result.open_upstream
+    assert not pushed.called and result.same_lines == _CHECK
+    assert result.summary.startswith(f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}`")
+    assert render_result(result) == (
+        f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
+        "`test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)) rewrites, so no second "
+        "one was opened. Backport it to `8.0` once it merges."
+    )
+
+    # Not a stranger's, not one of the bot's that rewrites other lines or only adds some, not the change a
+    # labelled issue asked for, and not this fix's own.
+    gh, _repo = _overlapping(
+        (5001, "theirs", bound),
+        (6140, "agent/fix/ci-issue-1-2", {_CHECK: _hunk(400, "validate_latency 5", "validate_latency 30")}),
+        (6141, "agent/fix/ci-issue-3-4", {_CHECK: "@@ -245,2 +245,3 @@\n     before\n+    added\n     validate_latency 5\n"}),
+        (6056, "agent/fix/issue-6054-39695726316", bound),
+        (6142, upstream.branch_for(run.tests), bound),
+        authors={6140: _BOT, 6141: _BOT, 6056: _BOT, 6142: _BOT},
+    )
+    assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED
+
+
 def test_a_fix_made_only_on_unstable_shows_no_release_branch_patch(monkeypatch) -> None:
     gh, _repo = _gh()
     monkeypatch.setattr(upstream, "push_candidate", lambda *_a, **_k: "d" * 40)

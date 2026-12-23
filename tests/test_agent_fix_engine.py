@@ -27,6 +27,7 @@ from scripts.agent_fix.models import (
     FixTask,
     IssueRequest,
     ResultKind,
+    Source,
     TargetKind,
 )
 from scripts.agent_fix.verification import TestRun, VerifyPlan
@@ -1899,6 +1900,26 @@ def test_a_backport_that_broke_the_build_may_be_repaired_by_hand(tmp_path, monke
 
     assert not agent.contexts[0].upstream_first
     assert candidate.action is CandidateAction.PATCH and candidate.adapts == ""
+
+
+def test_a_release_branchs_own_build_failure_takes_no_product_change_written_for_it(tmp_path, monkeypatch):
+    """The branch's scheduled run has no backport in it to repair: built with an option only the default
+    branch's build files know, the branch was given that option by a change to its own."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    agent = _adapting_agent("")
+    task = _backport(_task(head_sha))
+    task = replace(task, failure=replace(task.failure, source=Source.DAILY))
+
+    candidate = engine_mod.prepare_fix(
+        task, "make: *** [Makefile:6: all] Error 2", agent_func=agent,
+        job=JobCommands(build="true", runtest="./runtest", failed_step="make"),
+    )
+
+    assert agent.contexts[0].upstream_first
+    assert candidate.action is CandidateAction.REFUSE
+    assert "product source changes only by a commit merged upstream" in agent.feedback[1]
 
 
 def test_a_failure_no_command_can_run_takes_an_upstream_change_first_and_is_only_built(tmp_path, monkeypatch):
