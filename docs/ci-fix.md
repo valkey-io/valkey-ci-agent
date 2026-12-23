@@ -196,8 +196,8 @@ own words decide it.
 
 A fix for a bot PR or a detector issue has to pass a feedback loop before it
 is published. The loop runs at most three rounds within the fix's time
-budget. One Claude session gets at most two hours of it, and an hour is kept
-back for verification and review.
+budget. One Claude session gets at most two hours of it, and 75 minutes are
+kept back for verification and review.
 
 In each round, a port is first cherry-picked into the code. If it conflicts,
 Claude can adapt it into a patch instead. The fix is then built, and a build
@@ -229,7 +229,7 @@ rarely fails on demand. It tells the reviewer how much the loops prove.
 
 The run without the fix takes the loop count the fix passed: 40, or 4 under
 valgrind, or the fewer that fit when one loop is slow, as under a sanitizer.
-It may take the same 45 minutes, but never the last 15 minutes of the fix's
+It may take the same 45 minutes, but never the last 30 minutes of the fix's
 time budget, which are kept for the review. When that leaves time for fewer
 loops, fewer run, and the report gives the number that ran. When it leaves
 no time for one loop, or the run does not finish, the report says that and
@@ -294,7 +294,9 @@ passed its own tests. The last round that did is then opened as a draft pull
 request, whose details say first what it did not get past: **Not approved by
 the bot's reviewer**, with the reviewer's objection, or **Not proven**, for a
 change to the server with no test that fails without it. That last case is
-still reviewed on its last round, so no draft is unreviewed. No draft is kept
+still reviewed on its last round. One draft is unreviewed: a fix whose tests
+passed and whose review then used all the time that was left. Its details say
+that nobody has read the change, and no round follows it. No draft is kept
 once the review has turned a diagnosis down. Where the fix would go onto a
 pull request that is already in review, a CI-sweep's or a contributor's, it
 is posted there as a patch with the same line and not pushed. When the last

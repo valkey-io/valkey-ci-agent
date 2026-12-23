@@ -2468,7 +2468,10 @@ def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof=""):
 
     def review(candidate, *_args, **_kwargs):
         reviews.append(candidate.patch)
-        return next(answers)
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     return engine_mod.prepare_fix(task, _LOG, agent_func=agent, test_func=_blocks_pass, review_func=review), reviews
 
@@ -2493,6 +2496,50 @@ def test_a_fix_that_passed_its_tests_is_a_draft_when_its_rounds_run_out(tmp_path
     assert refused.action is CandidateAction.REFUSE and refused.draft_why == ""
     accepted, _ = _rounds_of_a_fix(tmp_path / "accepted", monkeypatch, [rejected, (True, "fine")])
     assert accepted.action is CandidateAction.PATCH and accepted.draft_why == ""
+
+
+def test_a_fix_that_passed_its_tests_is_a_draft_when_its_review_runs_out_of_time(tmp_path, monkeypatch):
+    """A round whose loops passed and whose review then used all the time that was left failed the attempt:
+    hours of loops went with it, and the next attempt wrote the same patch from the start."""
+    ran_out = AgentTimeout("the review agent failed (exit 1): timeout after 900s")
+    rejected = (False, "It waits on the log, not on the state.")
+    candidate, reviews = _rounds_of_a_fix(tmp_path, monkeypatch, [rejected, ran_out])
+
+    # No round follows a review that had all the time there was, and the patch is the one it did not read.
+    assert candidate.action is CandidateAction.PATCH and len(reviews) == 2
+    assert candidate.draft_why == (
+        "Not approved by the bot's reviewer: its review did not finish in the time that was left, so nobody has"
+        " read the change."
+    )
+    assert "+# round 2" in candidate.patch and "passed 40 loop(s)" in candidate.verification
+
+    # A diagnosis turned down earlier leaves no draft, and a change to the server that nothing proves is not
+    # opened unread: the attempt fails, as it did, and is made again.
+    wrong = (False, "The log shows another cause.", WRONG_DIAGNOSIS)
+    with pytest.raises(AgentTimeout):
+        _rounds_of_a_fix(tmp_path / "wrong", monkeypatch, [wrong, ran_out])
+    with pytest.raises(AgentTimeout):
+        _rounds_of_a_fix(
+            tmp_path / "unproven", monkeypatch, [ran_out],
+            proof=engine_mod._NoProof("Your patch changes `src/a.c`, and nothing shows that change is the fix."),
+        )
+    # A review that crashed judged nothing and says nothing of the time: so does that attempt.
+    with pytest.raises(RuntimeError, match="exit 2"):
+        _rounds_of_a_fix(tmp_path / "crashed", monkeypatch, [RuntimeError("the review agent failed (exit 2): boom")])
+
+
+def test_a_review_that_runs_out_of_time_on_a_patch_nothing_ran_still_fails_the_attempt(tmp_path, monkeypatch):
+    """Only what passed its own tests is worth a draft nobody read."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: None)
+
+    def ran_out(*_args, **_kwargs):
+        raise AgentTimeout("the review agent failed (exit 1): timeout after 900s")
+
+    with pytest.raises(AgentTimeout):
+        engine_mod.prepare_fix(_task(head_sha), _LOG, agent_func=_adapting_agent(""),
+                               test_func=lambda *_args: TestRun(True, ""), review_func=ran_out)
 
 
 def test_the_draft_is_the_last_round_that_passed_its_tests_whatever_the_later_ones_did(tmp_path, monkeypatch):
@@ -3048,11 +3095,11 @@ def test_the_run_without_the_fix_takes_the_loops_that_fit_and_leaves_the_review_
         seen.append((command, timeout))
         return TestRun(True, "", "[ok]: t (1 ms)\n" * 40, seconds=79.0)
 
-    # 18 loops of 79s fit in the 25 minutes left; without the fix, 7 in what is not the review's.
-    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 1500, checks, unfixed={}) == ""
+    # 30 loops of 79s fit in the 40 minutes left; without the fix, 7 in what is not the review's.
+    assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 2400, checks, unfixed={}) == ""
     command, timeout = seen[-1]
-    assert command == "make && only --loops 7" and timeout <= 1500 - engine_mod._REVIEW_RESERVE_S
-    assert "passed 18 loop(s)" in checks[0]
+    assert command == "make && only --loops 7" and timeout <= 2400 - engine_mod._REVIEW_RESERVE_S
+    assert "passed 30 loop(s)" in checks[0]
     assert checks[-1].startswith("Without the fix, the same 7 loop(s) did not fail either")
 
     # With no time for one loop, none is run, and that is said.
@@ -3380,7 +3427,7 @@ def test_the_loops_of_added_tests_share_a_little_time_and_cannot_cost_a_fix_its_
     assert not any("New wait is right" in command for command in seen)
 
 
-@pytest.mark.parametrize("left_min", [18, 24, 30, 35, 60])
+@pytest.mark.parametrize("left_min", [18, 24, 30, 35, 45, 60, 90])
 def test_a_looped_run_of_an_added_test_that_stalls_leaves_the_review_its_time(tmp_path, monkeypatch, left_min):
     """Cut off only where the loops' window ended plus as much again, a stalled run in a round with half an hour
     left took all but a few minutes of it, and the review that came after timed out."""
@@ -3662,6 +3709,18 @@ def test_a_changed_test_whose_name_is_built_at_run_time_is_run_with_its_whole_fi
     patch = f"--- a/{_REVISED_TEST}\n+++ b/{_REVISED_TEST}\n@@ -3 +3 @@\n-        after\n+        wait\n"
 
     assert engine_mod.changed_tests(str(tmp_path), patch) == (FailedTest("", _REVISED_TEST),)
+
+
+def test_a_revision_whose_review_runs_out_of_time_still_fails_the_attempt(tmp_path, monkeypatch):
+    """A revision is pushed and its threads are answered: none of that is done with a change nobody read."""
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
+
+    def ran_out(*_args, **_kwargs):
+        raise AgentTimeout("the review agent failed (exit 1): timeout after 900s")
+
+    with pytest.raises(AgentTimeout):
+        engine_mod.prepare_revision(task, agent_func=_revising_agent({}), test_func=_ran, review_func=ran_out)
 
 
 def test_the_pull_requests_diff_the_agent_is_given_has_a_cap_like_every_other_field(tmp_path, monkeypatch):

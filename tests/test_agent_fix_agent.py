@@ -578,6 +578,23 @@ def test_a_review_that_judged_nothing_fails_the_attempt_rather_than_rejecting_th
         agent_mod.review_candidate(candidate, str(tmp_path), "log", context=FixContext())
 
 
+def test_a_review_that_ran_out_of_time_is_told_apart_from_one_that_crashed(tmp_path, monkeypatch) -> None:
+    """The engine keeps a patch that passed its tests when its review only ran out of time."""
+    from scripts.agent_fix.models import FixCandidate, FixContext
+
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch="diff", failing_check="t", root_cause="race")
+    monkeypatch.setattr(agent_mod, "run_agent", lambda *_a, **_k: SimpleNamespace(
+        stdout="", stderr="timeout after 900s", returncode=1,
+    ))
+    with pytest.raises(agent_mod.AgentTimeout, match="timeout after 900s"):
+        agent_mod.review_candidate(candidate, str(tmp_path), "log", context=FixContext())
+
+    monkeypatch.setattr(agent_mod, "run_agent", lambda *_a, **_k: _result({}, returncode=1))
+    with pytest.raises(RuntimeError) as crashed:
+        agent_mod.review_candidate(candidate, str(tmp_path), "log", context=FixContext())
+    assert not isinstance(crashed.value, agent_mod.AgentTimeout)
+
+
 def test_the_files_an_agent_reads_sit_beside_its_checkout(tmp_path, monkeypatch) -> None:
     """Not in the default temp directory, which the isolated account may not enter."""
     seen = {}
