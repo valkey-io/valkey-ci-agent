@@ -15,6 +15,10 @@ What follows first is the bot's own policy, not a summary of those files.
 
 ## Writing the test
 
+- Before you write a wait, an assertion or a helper, find how the tests in the
+  same file, and then in the same suite, already do it, and do it that way.
+  The existing tests are where the project's conventions show: which state
+  they wait on, how a test is named, how it cleans up.
 - Assert an exact value only while the state it reads cannot move. While the
   server is still doing work in the background, assert a bound
   (`assert_range`, `assert_morethan`) or wait for the state first.
@@ -22,6 +26,11 @@ What follows first is the bot's own policy, not a summary of those files.
   reply, an `INFO` field, a key's value. A log line, a `DEBUG` command or the
   timing of an internal step is for a state no command shows, and the fix
   says which state that is.
+- A wait is on a state, never on time. A number of milliseconds passes
+  differently on every machine, so "use `wait_for_condition`" means wait for
+  what the server or a client reports once the operation is done. Polling the
+  clock in a `wait_for_condition` is the same sleep. When nothing reports the
+  state, say which state is missing.
 - Fix a race by holding the moving part still, not by waiting longer:
   `pause_process` and `resume_process` stop and resume a server, and
   `tests/support/util.tcl` has more.
@@ -47,6 +56,11 @@ the commit message, never in the code. No narration of the fix, no history
 
 ## Scope
 
+- Write a change to the server the way the code around it already handles
+  the same situation. Find the guard, the cleanup, the reply or the log line
+  that a sibling function in the same file has, and use it in the same kind
+  of place. Most of what a fix needs is already written on the default
+  branch: do not invent another shape for it.
 - Keep the change minimal and easy to backport: release branches take the
   same change. Minimal means no refactoring and nothing the fix does not
   need. It does not mean leaving the same fault in the tests beside the one

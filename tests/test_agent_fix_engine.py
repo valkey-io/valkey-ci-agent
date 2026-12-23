@@ -2410,6 +2410,23 @@ def _handed_back(tmp_path, files, *, release=False, **fields):
         return sent_back
 
 
+def test_a_link_in_the_summary_that_opens_a_description_goes_back_with_what_else_is_wrong(tmp_path):
+    """One answer can then put all of it right: sent back one at a time, the third fault cost a round."""
+    run = "https://github.com/valkey-io/valkey/actions/runs/46616296383"
+    commented = {"tests/unit/t.tcl": 'test "A" {\n    # one\n    # two\n    # three\n    # four\n    good\n}\n\n'}
+    opening = f"`A` failed in `job` ([run]({run})).\n\nThe test waits for the state."
+
+    sent = _handed_back(tmp_path / "both", commented, summary=opening, server_behaviour="The server is right.")
+
+    assert isinstance(sent, engine_mod._Reworded)
+    assert "Your patch adds a comment of 4 lines" in str(sent) and f"Your summary holds a link (`{run}`)." in str(sent)
+    # An address the summary quotes from a log or a command is no link.
+    plain = {"tests/unit/t.tcl": 'test "A" {\n    good\n}\n\n'}
+    for quoted in ("`https://example.org/jemalloc-5.3.0.tar.bz2` returns 404.", 'It logged "refused: http://127.0.0.1:21111/".'):
+        made = _handed_back(tmp_path / str(len(quoted)), plain, summary=quoted, server_behaviour="The server is right.")
+        assert isinstance(made, FixCandidate) and made.summary == quoted
+
+
 def test_a_patch_that_leaves_the_servers_code_alone_owes_an_account_of_it(tmp_path):
     tests = {"tests/unit/t.tcl": 'test "A" {\n    good\n}\n\n'}
 
@@ -3279,8 +3296,9 @@ def test_the_tests_a_patch_adds_are_found_by_name_and_file():
     )
 
 
-def test_a_test_the_patch_adds_is_run_once_and_its_failure_goes_back_to_the_agent(tmp_path, monkeypatch):
-    """A fix added a test it never ran, and it failed on the sweep PR."""
+def test_a_test_the_patch_adds_is_looped_and_its_failure_goes_back_to_the_agent(tmp_path, monkeypatch):
+    """A fix added a test it never ran, and it failed on the sweep PR. Another added one that passed its single run,
+    and failed in the pull request's first CI run: a new test is looped like the failing one."""
     seen, checks = [], []
 
     def run(_repo, command, _timeout):
@@ -3294,11 +3312,117 @@ def test_a_test_the_patch_adds_is_run_once_and_its_failure_goes_back_to_the_agen
 
     monkeypatch.setattr(engine_mod, "plan_for", plan_for)
     feedback = engine_mod._verify_added_tests(
-        _task("a" * 40), SimpleNamespace(patch=_ADDS_TESTS), str(tmp_path), run, time.monotonic() + 600, checks, None,
+        _task("a" * 40), SimpleNamespace(patch=_ADDS_TESTS), str(tmp_path), run, time.monotonic() + 3600, checks, None,
     )
 
-    assert seen == ["make", "make && only New wait is right --loops 1", "make", "make && only Braced name --loops 1"]
+    assert seen == [
+        "make", "make && only New wait is right --loops 1", "make && only New wait is right --loops 40",
+        "make", "make && only Braced name --loops 1",
+    ]
     assert feedback.startswith("Your patch adds `Braced name` in `tests/unit/a.tcl`, which does not pass.")
+    # One that passes alone and fails within its loops goes back too.
+    flaky = iter([TestRun(True, "", "[ok]: New wait is right (1 ms)"), TestRun(True, "", "[ok]: New wait is right (1 ms)"),
+                  TestRun(False, "", "[err]: New wait is right in tests/unit/a.tcl")])
+    feedback = engine_mod._verify_added_tests(
+        _task("a" * 40), SimpleNamespace(patch=_ADDS_TESTS), str(tmp_path), lambda *_args: next(flaky),
+        time.monotonic() + 3600, [], None,
+    )
+    assert feedback.startswith("Your patch adds `New wait is right` in `tests/unit/a.tcl`, which does not pass.")
+    assert "within 40 loop(s)" in feedback
+
+
+def _slow_added_tests(monkeypatch, *, loop_s=60.0, looped=None):
+    """Run the tests ``_ADDS_TESTS`` adds on a clock that only their loops move, ``loop_s`` a loop: what ran, and
+    the clock. ``looped`` stands in for the result of a looped run."""
+    now, seen = [1000.0], []
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        engine_mod, "plan_for",
+        lambda _repo, tests, **_kwargs: VerifyPlan(build="make", test=f"only {tests[0].name} --loops {LOOPS}", tests=tests),
+    )
+
+    def run(_repo, command, _timeout):
+        seen.append(command)
+        if "--loops" not in command:
+            return TestRun(True, "", "")
+        name, loops = command.removeprefix("make && only ").rsplit(" --loops ", 1)
+        now[0] += loop_s * int(loops)
+        if looped is not None and int(loops) > 1:
+            return looped
+        return TestRun(True, "", f"[ok]: {name} (1 ms)\n" * int(loops), seconds=loop_s * int(loops))
+
+    return run, seen, now
+
+
+def test_the_loops_of_added_tests_share_a_little_time_and_cannot_cost_a_fix_its_round(tmp_path, monkeypatch):
+    """Each looped for as long as the failing test's own loops may take, two added tests left the review a minute
+    and a half of the hour that was left, and a fix that was published before then failed for want of time."""
+    run, seen, now = _slow_added_tests(monkeypatch)
+    patch, checks = SimpleNamespace(patch=_ADDS_TESTS), []
+
+    assert engine_mod._verify_added_tests(_task("a" * 40), patch, str(tmp_path), run, now[0] + 3 * 3600, checks, None) == ""
+
+    # The first is looped for what is left of the ten minutes, and the second, with none left, is run once.
+    assert [command for command in seen if "--loops" in command] == [
+        "make && only New wait is right --loops 1", "make && only New wait is right --loops 9",
+        "make && only Braced name --loops 1",
+    ]
+    assert now[0] - 1000.0 <= engine_mod._ADDED_LOOPS_S + 60
+    # With only the review's time left in the round, each is run once, as it was before any was looped.
+    run, seen, now = _slow_added_tests(monkeypatch)
+    late = now[0] + engine_mod._REVIEW_RESERVE_S + engine_mod._ADDED_LOOPS_S + 30
+    assert engine_mod._verify_added_tests(_task("a" * 40), patch, str(tmp_path), run, late, [], None) == ""
+    assert [command.rsplit(" ", 1)[1] for command in seen if "--loops" in command] == ["1", "1"]
+    # A test the round's own plan already looped is not run again.
+    run, seen, now = _slow_added_tests(monkeypatch)
+    planned = (FailedTest("New wait is right", "tests/unit/a.tcl"),)
+    engine_mod._verify_added_tests(_task("a" * 40), patch, str(tmp_path), run, now[0] + 3 * 3600, [], None, planned)
+    assert not any("New wait is right" in command for command in seen)
+
+
+@pytest.mark.parametrize("left_min", [18, 24, 30, 35, 60])
+def test_a_looped_run_of_an_added_test_that_stalls_leaves_the_review_its_time(tmp_path, monkeypatch, left_min):
+    """Cut off only where the loops' window ended plus as much again, a stalled run in a round with half an hour
+    left took all but a few minutes of it, and the review that came after timed out."""
+    now, deadline = [1000.0], 1000.0 + left_min * 60
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        engine_mod, "plan_for",
+        lambda _repo, tests, **_kwargs: VerifyPlan(build="make", test=f"only {tests[0].name} --loops {LOOPS}", tests=tests),
+    )
+
+    def run(_repo, command, timeout):
+        if "--loops" not in command:
+            return TestRun(True, "", "")
+        name, loops = command.removeprefix("make && only ").rsplit(" --loops ", 1)
+        if int(loops) > 1:
+            # It never returns: the harness kills it when its time is up.
+            now[0] += timeout
+            return TestRun(False, "killed", "", timed_out=True)
+        now[0] += 30.0
+        return TestRun(True, "", f"[ok]: {name} (1 ms)\n", seconds=30.0)
+
+    assert engine_mod._verify_added_tests(
+        _task("a" * 40), SimpleNamespace(patch=_ADDS_TESTS), str(tmp_path), run, deadline, [], None,
+    ) == ""
+    # All of the review's time but the single runs of the two tests, which they took before any was looped.
+    assert deadline - now[0] >= min(left_min * 60, engine_mod._REVIEW_RESERVE_S) - 2 * 30
+
+
+@pytest.mark.parametrize("looped", [
+    TestRun(False, "the harness died", "[exception]: Executing test client: couldn't open socket"),
+    TestRun(False, "killed", "", timed_out=True),
+], ids=["harness error", "out of time"])
+def test_loops_of_an_added_test_that_did_not_finish_say_nothing_of_it(tmp_path, monkeypatch, looped):
+    """Only the test's own failure in its loops sends the patch back: forty runs meet forty times the harness
+    faults that one run met."""
+    run, _seen, now = _slow_added_tests(monkeypatch, loop_s=1.0, looped=looped)
+    checks: list[str] = []
+
+    assert engine_mod._verify_added_tests(
+        _task("a" * 40), SimpleNamespace(patch=_ADDS_TESTS), str(tmp_path), run, now[0] + 3 * 3600, checks, None,
+    ) == ""
+    assert "passed once, and its loops did not finish: they show nothing of it." in checks[0]
 
 
 def test_a_test_the_patch_adds_that_nothing_here_runs_is_named_in_the_checks(tmp_path, monkeypatch):
@@ -3971,6 +4095,54 @@ def test_a_reply_that_relies_on_an_edit_the_answer_does_not_give_goes_back_to_it
 
     assert [reply.reply for reply in candidate.replies] == ["It waits 30 seconds."]
     assert seen[1].startswith("The reply for `T1` sets `depends_on_pr_edit`, and `title` and `opening` give no new title")
+
+
+def test_a_revision_asked_for_a_wait_does_not_answer_with_a_wait_on_the_clock(tmp_path, monkeypatch):
+    """A reviewer asked for a wait_for_condition in place of a fixed sleep, and the revision polled the clock until
+    the same half second had passed. A revision is held to its reviewer's words, and to this."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        seen.append(feedback)
+        path = Path(repo_dir) / _REVISED_TEST
+        text = path.read_text(encoding="utf-8")
+        if not feedback:
+            path.write_text(text.replace("    wait_for_child", (
+                "    wait_for_condition 100 10 {\n        [clock milliseconds] - $start >= 500\n    } else {\n"
+                '        fail "too early"\n    }\n    wait_for_child'
+            )), encoding="utf-8")
+            return FixCandidate(action=CandidateAction.PATCH, changed_paths=(_REVISED_TEST,),
+                                replies=(ThreadReply("T1", True, "It waits on a condition now."),))
+        git(Path(repo_dir), "checkout", "--", _REVISED_TEST)
+        return FixCandidate(action=CandidateAction.REFUSE, summary="The sleep is what the test measures.",
+                            replies=(ThreadReply("T1", False, "The test needs half the timeout to pass first."),))
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran)
+
+    assert seen[1].startswith(f"Your patch adds a fixed sleep to `{_REVISED_TEST}`, written as a `wait_for_condition`")
+    assert candidate.action is CandidateAction.REFUSE and not candidate.patch
+
+
+def test_a_description_written_again_holds_no_link(tmp_path, monkeypatch):
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    run = "https://github.com/valkey-io/valkey/actions/runs/46616296383"
+    seen: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        seen.append(feedback)
+        opening = "The test raced the fork.\n\nIt waits for the child." if feedback else f"It failed ([run]({run})).\n\nIt waits."
+        return FixCandidate(action=CandidateAction.REFUSE, summary="No file has to change.", opening=opening,
+                            replies=(ThreadReply("T1", False, "A description for this branch.", depends_on_pr_edit=True),))
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=lambda *_args: pytest.fail("nothing runs"))
+
+    assert seen[1].startswith(f"Your opening holds a link (`{run}`).")
+    assert candidate.opening == "The test raced the fork.\n\nIt waits for the child."
 
 
 @pytest.mark.parametrize("claim", [

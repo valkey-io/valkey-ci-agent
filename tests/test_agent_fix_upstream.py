@@ -509,12 +509,48 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
     for fine in ("    after 100 {set done 1}", "    wait_for_condition 50 100 {[s loading] eq 0} else {fail x}",
                  "    # no fixed after 100 here"):
         assert engine_mod._test_lint(_tcl_patch(fine)) == ""
+    # A wait whose whole condition is that time has passed is the sleep, written as a wait: on one line or three.
+    polled = ("    wait_for_condition 100 10 {", "        [clock milliseconds] - $start >= 500", "    } else {",
+              '        fail "too early"', "    }")
+    for clock in (polled, ("    wait_for_condition 50 100 {[clock seconds] - $t0 > $delay} else {fail x}",)):
+        sent = engine_mod._test_lint(_tcl_patch(*clock))
+        assert sent.startswith(f"Your patch adds a fixed sleep to `{_TEST.file}`, written as a `wait_for_condition`")
+        assert engine_mod._clock_wait(_tcl_patch(*clock)) == sent
+    # However the comparison is written: what counts is that the condition calls the clock and nothing else.
+    for spelled in ("[clock clicks -milliseconds] - $::start >= 500", "[expr {[clock milliseconds] - $start}] >= $half",
+                    "[clock milliseconds] >= $deadline", "$start + 500 <= [clock milliseconds]"):
+        wait = f"    wait_for_condition 100 10 {{{spelled}}} else {{fail x}}"
+        assert engine_mod._test_lint(_tcl_patch(wait)).startswith("Your patch adds a fixed sleep"), spelled
+    # A wait that also asks the server, and an assertion on the time a reply took, are not.
+    for fine in ("    wait_for_condition 50 100 {[clock seconds] - $t0 > 2 && [s loading] eq 0} else {fail x}",
+                 "    assert {[clock milliseconds] - $start >= 1000}"):
+        assert engine_mod._test_lint(_tcl_patch(fine)) == ""
+    # A wait on the clock that the patch only moves, here under a loop, is not new.
+    assert engine_mod._clock_wait(_tcl_patch(*(f"    {line}" for line in polled), removed=polled)) == ""
+    # A revision is held to the wait on the clock alone. Its reviewer decides the rest: a test put back as the
+    # base branch has it gets the sleep it had there.
+    assert engine_mod._clock_wait(_tcl_patch(*comment, "    after 1000")) == ""
     # A test file the patch adds may open with a comment on what the file covers.
     new_file = "--- /dev/null\n+++ b/tests/unit/new.tcl\n@@ -0,0 +1,6 @@\n" + "".join(f"+# line {n}\n" for n in range(5)) + "+test {a} {}\n"
     assert engine_mod._test_lint(new_file) == ""
     # Only the Tcl tests are checked: a C comment follows the server's own style.
     c_file = "--- a/src/server.c\n+++ b/src/server.c\n@@ -1 +1,6 @@\n" + "".join(f"+ * line {n}\n" for n in range(5))
     assert engine_mod._test_lint(c_file) == ""
+
+
+def test_a_link_is_not_written_into_the_paragraphs_that_open_a_description() -> None:
+    """They are the commit message, where a link came out as "failed on `9.0` (run (https://...))" in a sentence."""
+    run = "https://github.com/valkey-io/valkey/actions/runs/46616296383"
+    for opening in (f"`a` failed in `job` on `9.0` ([run]({run})), with a leak.", f"See {run}.\n\nThe test waits."):
+        sent_back = engine_mod._linked(FixCandidate(action=CandidateAction.PATCH, summary=opening), "summary")
+        assert sent_back.startswith(f"Your summary holds a link (`{run}`).") and "leave the link out" in sent_back
+    assert engine_mod._linked(FixCandidate(action=CandidateAction.REFUSE, opening=f"Run: {run}"), "opening").startswith(
+        "Your opening holds a link",
+    )
+    # A job or a run named in words is no link, and a summary that opens no description may hold one.
+    plain = FixCandidate(action=CandidateAction.PATCH, summary="`a` failed in `test-sanitizer-address` on `9.0`.")
+    assert engine_mod._linked(plain, "summary") == ""
+    assert engine_mod._linked(FixCandidate(action=CandidateAction.PATCH, summary=f"See {run}."), "summary", False) == ""
 
 
 def test_a_guess_is_not_published_as_the_cause_or_the_summary() -> None:
