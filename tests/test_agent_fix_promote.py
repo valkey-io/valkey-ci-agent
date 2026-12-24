@@ -63,6 +63,9 @@ def _report(
 
     def edit(**changes):
         report.state, report.state_reason = changes["state"], changes["state_reason"]
+        report.events.append(SimpleNamespace(
+            id=2, event="closed", label=None, actor=SimpleNamespace(login=_BOT), created_at=_NOW,
+        ))
 
     report.edit = edit
     return report
@@ -73,7 +76,8 @@ def _repos(*reports):
 
     def get_issues(**kwargs):
         asked.update(kwargs)
-        return list(reports)
+        # Only the open ones, which is what the bot asks for and what GitHub then lists.
+        return [report for report in reports if report.state == "open"]
 
     created = []
 
@@ -310,15 +314,34 @@ def test_a_report_github_would_not_close_stays_published_and_open_and_the_run_go
     assert (first.state, second.state) == ("open", "closed")
     assert "Report #1 was published but not closed" in caplog.text
 
-    # A later run closes it, and publishes nothing again. The listing still holds the closed one, as a fake;
-    # its claim names the issue, so it is closed again and not published.
+    # A later run closes it, and publishes nothing again.
     first.edit = close
-    assert _run(source, client) == [
-        promote.Decision(1, "closed", "published as issue 5001"),
-        promote.Decision(2, "closed", "published as issue 5002"),
-    ]
+    assert _run(source, client) == [promote.Decision(1, "closed", "published as issue 5001")]
     assert len(created) == 2
     assert first.state == "closed"
+
+
+def test_a_report_a_person_opened_again_is_not_closed_a_second_time():
+    """Every open report whose comment names its issue was closed, so one opened again was closed on each run."""
+    report = _report(1)
+    source, client, created, _asked = _repos(report)
+    assert _run(source, client) == [promote.Decision(1, "published", "valkey-io/valkey#5001")]
+    assert report.state == "closed"
+
+    report.state, report.state_reason = "open", None
+    report.events.append(SimpleNamespace(
+        id=3, event="reopened", label=None, actor=SimpleNamespace(login="triage"), created_at=_NOW,
+    ))
+
+    assert _run(source, client) == [promote.Decision(1, "skipped", "it was opened again after the bot closed it")]
+    assert report.state == "open" and len(created) == 1
+    # One that somebody else closed and opened again was never closed by the bot, and still is.
+    theirs = _report(2, comments=[_comment("Published as valkey-io/valkey#4000.\n<!-- valkey-ci-agent:promoted issue=4000 -->")])
+    theirs.events.append(SimpleNamespace(
+        id=4, event="closed", label=None, actor=SimpleNamespace(login="triage"), created_at=_NOW,
+    ))
+    decisions, _created, _asked = _promote(theirs)
+    assert decisions == [promote.Decision(2, "closed", "published as issue 4000")]
 
 
 def test_a_rate_limit_while_closing_stops_the_run():
@@ -490,6 +513,10 @@ def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():
 
     decisions, created, _asked = _promote(report, dry_run=True)
     assert report.state == "open"
+    # Nor closes one an earlier run published, which it lists.
+    earlier = _report(2, comments=[_comment("Published as valkey-io/valkey#4000.\n<!-- valkey-ci-agent:promoted issue=4000 -->")])
+    listed, _created, _asked = _promote(earlier, dry_run=True)
+    assert listed == [promote.Decision(2, "would close", "published as issue 4000")] and earlier.state == "open"
 
     # By its number alone: the run's log is public, and the report is not yet.
     assert decisions == [promote.Decision(1, "would publish", "valkey-io/valkey")]
