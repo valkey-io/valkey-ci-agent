@@ -59,6 +59,12 @@ def _report(
         return comment
 
     report.create_comment = create_comment
+    report.state, report.state_reason = "open", None
+
+    def edit(**changes):
+        report.state, report.state_reason = changes["state"], changes["state_reason"]
+
+    report.edit = edit
     return report
 
 
@@ -126,6 +132,8 @@ def test_a_bug_class_report_is_published_with_the_label_the_bot_answers():
     (comment,) = report.comments
     assert comment.body.startswith("Published as valkey-io/valkey#5001.")
     assert comment.body.endswith("<!-- valkey-ci-agent:promoted issue=5001 -->")
+    # The public issue tracks it from then on.
+    assert (report.state, report.state_reason) == ("closed", "completed")
 
 
 def test_a_report_is_published_in_the_repository_of_the_organisation_its_label_names():
@@ -274,10 +282,57 @@ def test_a_report_is_never_published_twice():
     decisions, created, _asked = _promote(published, unfinished, quoted)
 
     assert decisions == [
+        # Published by an earlier run and still open: closed, not published again.
+        promote.Decision(1, "closed", "published as issue 4000"),
         promote.Decision(2, "skipped", "an earlier run started publishing it and did not finish"),
         promote.Decision(3, "published", "valkey-io/valkey#5001"),
     ]
     assert len(created) == 1
+    assert [report.state for report in (published, unfinished, quoted)] == ["closed", "open", "closed"]
+
+
+@pytest.mark.parametrize("status", [403, 404, 422, 502])
+def test_a_report_github_would_not_close_stays_published_and_open_and_the_run_goes_on(status, caplog):
+    first, second = _report(1), _report(2)
+    close = first.edit
+
+    def refuse(**_changes):
+        raise GithubException(status, {"message": "no"}, None)
+
+    first.edit = refuse
+    source, client, created, _asked = _repos(first, second)
+
+    assert _run(source, client) == [
+        promote.Decision(1, "published", "valkey-io/valkey#5001"),
+        promote.Decision(2, "published", "valkey-io/valkey#5002"),
+    ]
+    assert len(created) == 2
+    assert (first.state, second.state) == ("open", "closed")
+    assert "Report #1 was published but not closed" in caplog.text
+
+    # A later run closes it, and publishes nothing again. The listing still holds the closed one, as a fake;
+    # its claim names the issue, so it is closed again and not published.
+    first.edit = close
+    assert _run(source, client) == [
+        promote.Decision(1, "closed", "published as issue 5001"),
+        promote.Decision(2, "closed", "published as issue 5002"),
+    ]
+    assert len(created) == 2
+    assert first.state == "closed"
+
+
+def test_a_rate_limit_while_closing_stops_the_run():
+    report = _report(1)
+
+    def limited(**_changes):
+        raise RateLimitExceededException(403, {"message": "API rate limit exceeded"}, None)
+
+    report.edit = limited
+
+    with pytest.raises(RateLimitExceededException):
+        _promote(report)
+    # It was published all the same, and its claim says where.
+    assert report.comments[-1].body.endswith("<!-- valkey-ci-agent:promoted issue=5001 -->")
 
 
 @pytest.mark.parametrize("error", [
@@ -421,7 +476,8 @@ def test_the_days_worth_is_counted_over_the_last_day_whoever_started_the_runs():
     decisions, created, _asked = _promote(*earlier, *waiting)
 
     # Two went out in the last 20 hours, so two fewer than a day's worth are left.
-    assert [decision.report for decision in decisions] == [report.number for report in waiting[:-2]]
+    published_now = [decision.report for decision in decisions if decision.action == "published"]
+    assert published_now == [report.number for report in waiting[:-2]]
     assert len(created) == promote.MAX_PER_DAY - 2
     # With the day used up, no report is even listed.
     today = [published(number, 1) for number in range(1, 1 + promote.MAX_PER_DAY)]
@@ -433,6 +489,7 @@ def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():
     report = _report(1)
 
     decisions, created, _asked = _promote(report, dry_run=True)
+    assert report.state == "open"
 
     # By its number alone: the run's log is public, and the report is not yet.
     assert decisions == [promote.Decision(1, "would publish", "valkey-io/valkey")]
