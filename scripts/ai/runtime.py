@@ -39,6 +39,7 @@ AgentProfileName = Literal[
     "learning_reflect_readonly",
     "learning_fix_edit",
     "learning_fix_review",
+    "stale_pr_analysis_readonly",
 ]
 
 
@@ -216,6 +217,21 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
         confined=True,
         # It reads a tree the isolated account just ran tests in.
+        isolated=True,
+    ),
+    # Stale PR triage reads a checkout of the base branch, the PR, and the
+    # facts the script collected. The PR's text and code are untrusted, so it
+    # can only read, and only there; its JSON answer is checked against the
+    # repository before anything uses it.
+    "stale_pr_analysis_readonly": AgentProfile(
+        name="stale_pr_analysis_readonly",
+        allowed_tools="Read,Grep",
+        timeout=1800,
+        effort="xhigh",
+        max_turns=120,
+        output_schema="json",
+        disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
+        confined=True,
         isolated=True,
     ),
 }
