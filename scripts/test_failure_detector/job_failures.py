@@ -88,9 +88,9 @@ _REPLY_SCHEMA_LINES = 20
 # valgrind report it is not a test's own failure, and runtest's artifact
 # leaves it out too, so it is a job-level failure: as a test it would get a
 # new issue for every pid.
-_LEAK_CHECK_RE = re.compile(r"^Check for memory leaks\b")
+LEAK_CHECK_RE = re.compile(r"^Check for memory leaks\b")
 # Steps that prepare the runner rather than build or test the repository.
-_SETUP_STEP_RE = re.compile(
+SETUP_STEP_RE = re.compile(
     r"^(?:set up job|initialize containers|complete job|stop containers|run actions/|post )"
     r"|\b(?:install|checkout|cache|upload|prep|testprep|libbacktrace)\b",
     re.IGNORECASE,
@@ -121,7 +121,7 @@ class JobFailure:
 
 
 @dataclass(frozen=True)
-class _LogFinding:
+class LogFinding:
     """One failure found in a job log, with its original error when attributed."""
 
     status: str
@@ -187,7 +187,7 @@ def find_unrecorded_failures(
         for finding in summary:
             status, data = finding.status, finding.data
             test = test_in_file(data)
-            if test is None or status == "exception" or _LEAK_CHECK_RE.match(data):
+            if test is None or status == "exception" or LEAK_CHECK_RE.match(data):
                 causes[f"[{status}]: {data}"] = None
                 continue
             failure = tests.setdefault(test, UniqueFailure(
@@ -202,7 +202,7 @@ def find_unrecorded_failures(
             continue
         step = _failed_step(job)
         if not causes:
-            if _SETUP_STEP_RE.search(step):
+            if SETUP_STEP_RE.search(step):
                 logger.info("Not reporting %s: it failed in setup step %r without a summary", name, step)
             elif unexplained is not None:
                 unexplained.append(f"{name} ({step or 'no failed step'})")
@@ -239,7 +239,7 @@ def _failure_summary(
     artifact_client: ArtifactClient,
     repo_full_name: str,
     job: Any,
-) -> tuple[list[_LogFinding] | None, bool]:
+) -> tuple[list[LogFinding] | None, bool]:
     """The job-log summary and whether an unavailable log has expired."""
     try:
         log = artifact_client.download_job_log(repo_full_name, int(job.id))
@@ -250,38 +250,43 @@ def _failure_summary(
         # The download answers an expired log with nothing; a real log is never empty.
         logger.warning("The log of job %s is gone (expired)", getattr(job, "id", "?"))
         return None, True
+    return findings_in_log(log), False
+
+
+def findings_in_log(log: str) -> list[LogFinding]:
+    """The failures a job log's text shows, in log order. Pure: no download, no job."""
     plain = [strip_log_prefix(raw) for raw in log.splitlines()]
-    lines: list[_LogFinding] = []
+    lines: list[LogFinding] = []
     for index, line in enumerate(plain):
         if match := _SUMMARY_RE.match(line):
             data = match.group("data").strip()
             if report := _REPORT_RE.match(data):
                 data = _report_cause(report.group("kind"), data, plain[index + 1:index + 1 + _REPORT_LINES])
-            lines.append(_LogFinding(match.group("status"), data))
+            lines.append(LogFinding(match.group("status"), data))
         elif match := _EXCEPTION_RE.match(line):
             before = plain[max(0, index - _EXCEPTION_LINES):index]
             following = plain[index + 1:index + 1 + _EXCEPTION_LINES]
             where = _exception_location(following)
             message = match.group("data").strip() + (f" at {where}" if where else "")
             if test := _exception_test(before, following, where):
-                lines.append(_LogFinding(
+                lines.append(LogFinding(
                     "err",
                     f"{test[0]} in {test[1]}",
                     error=f"[exception]: {message}",
                 ))
             else:
-                lines.append(_LogFinding("exception", message))
+                lines.append(LogFinding("exception", message))
         elif (unit_test := gtest_failure(line)) is not None:
-            lines.append(_LogFinding("err", _gtest_cause(unit_test, plain[:index])))
+            lines.append(LogFinding("err", _gtest_cause(unit_test, plain[:index])))
         elif match := _REPLY_SCHEMA_ERROR_RE.match(line):
-            lines.append(_LogFinding(
+            lines.append(LogFinding(
                 "err",
                 _reply_schema_cause(
                     match.group("error"),
                     plain[index + 1:index + 1 + _REPLY_SCHEMA_LINES],
                 ),
             ))
-    return lines, False
+    return lines
 
 
 def _gtest_cause(test: str, before: list[str]) -> str:
