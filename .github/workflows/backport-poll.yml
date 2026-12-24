@@ -75,6 +75,7 @@ jobs:
     if: needs.preflight.outputs.has_entries == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    environment: ci-agent-aws
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.preflight.outputs.matrix) }}

@@ -71,6 +71,7 @@ jobs:
       started: ${{ steps.fix.outputs.started }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    environment: ci-agent-aws
     permissions:
       contents: read
       id-token: write
@@ -168,6 +169,7 @@ jobs:
     runs-on: ${{ inputs.runs_on }}
     container: ${{ inputs.container }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    environment: ci-agent-aws
     permissions:
       contents: read
       id-token: write
@@ -266,6 +268,7 @@ jobs:
       && needs.fix-in-job.outputs.started != 'true' && needs.fix-in-container.outputs.started != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    environment: ci-agent-aws
     permissions:
       contents: read
       id-token: write

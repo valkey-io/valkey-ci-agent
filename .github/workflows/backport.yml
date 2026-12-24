@@ -38,6 +38,7 @@ jobs:
   backport:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    environment: ci-agent-aws
     concurrency:
       group: backport-${{ inputs.repo_full_name }}-${{ inputs.source_pr_number }}-${{ inputs.target_branch }}
       cancel-in-progress: false

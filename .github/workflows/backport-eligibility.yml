@@ -51,6 +51,7 @@ jobs:
     if: github.repository == 'valkey-io/valkey-ci-agent'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    environment: ci-agent-aws
     strategy:
       fail-fast: false
       matrix:
