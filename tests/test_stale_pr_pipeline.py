@@ -123,3 +123,19 @@ def test_select_candidates_skips_cheaply_and_picks_oldest() -> None:
     assert fetched == [1, 3, 4]  # #2 has a skip label, #5 is too new to read
     assert [d.number for d in picked] == [1, 4]
     assert {d.number: d.reason for d in decisions}[3] == "already waiting for a reply"
+
+
+def test_select_candidates_skips_a_pr_that_cannot_be_read() -> None:
+    pulls = [SimpleNamespace(number=n, created_at=NOW - timedelta(days=1000), labels=[]) for n in (1, 2)]
+
+    def fetcher(repo, n):
+        if n == 1:
+            raise RuntimeError("timeline failed")
+        return _facts(n, days_idle=1000)
+
+    picked, decisions = select_candidates(SimpleNamespace(get_pulls=lambda **kw: pulls), CandidatePolicy(),
+                                          now=NOW, fetcher=fetcher)
+    assert [d.number for d in picked] == [2]
+    failed = {d.number: d for d in decisions}[1]
+    assert failed.read_failed and not failed.due
+    assert failed.reason == "could not be read: RuntimeError: timeline failed"

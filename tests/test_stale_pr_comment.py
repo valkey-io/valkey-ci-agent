@@ -35,6 +35,15 @@ def test_ask_author_comment() -> None:
     assert "30 days" in text
 
 
+def test_claudes_text_mentions_and_links_nobody() -> None:
+    verdict = _verdict(summary="@maintainer said no, see https://example.com.",
+                       evidence=(Citation("pr", "4356", "@other agreed"),))
+    text = render_comment(_facts(), verdict)
+    assert "@contributor" in text
+    assert "@maintainer" not in text and "@other" not in text
+    assert "https://example.com" not in text
+
+
 def test_still_relevant_only_asks() -> None:
     text = render_comment(_facts(), _verdict(state="still-relevant", summary="", evidence=()))
     assert "What this is based on" not in text

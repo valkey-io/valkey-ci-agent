@@ -90,7 +90,7 @@ def test_superseded_needs_a_merged_replacement(repo) -> None:
 
 def test_implemented_needs_a_code_location(repo) -> None:
     verdict = _validate(repo, _verdict("implemented", Citation("pr", "4356"), implemented="mostly"))
-    assert verdict.state == "partly-implemented"
+    assert verdict.state == "still-relevant"
     assert "no code location" in verdict.notes[-1]
 
 
@@ -106,6 +106,15 @@ def test_duplicate_needs_an_open_pr(repo) -> None:
 
 def test_the_pr_itself_is_not_a_citation(repo) -> None:
     assert _validate(repo, _verdict("duplicate", Citation("pr", URL), implemented="no")).state == "still-relevant"
+
+
+def test_a_pr_from_another_repository_is_not_a_citation(repo) -> None:
+    here = _validate(repo, _verdict("duplicate", Citation("pr", "https://github.com/valkey-io/valkey/pull/7")))
+    assert here.state == "duplicate"
+    other = _validate(repo, _verdict("duplicate", Citation("pr", "https://github.com/redis/redis/pull/7"),
+                                     implemented="no"))
+    assert other.state == "still-relevant"
+    assert other.notes[0] == "citation did not check out: pr https://github.com/redis/redis/pull/7"
 
 
 def test_pr_code_is_checked_against_the_pr(repo) -> None:

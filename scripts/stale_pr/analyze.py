@@ -144,11 +144,13 @@ def analysis_workspace(
 
 
 def analyze(workspace: Path, *, runner: AgentRunner = run_agent) -> Verdict:
-    """Run the analysis and return its verdict, or a fallback if it gave no usable answer."""
+    """Run the analysis and return its verdict, or a fallback if its answer can't be read."""
     result = runner("stale_pr_analysis_readonly", ANALYSIS_PROMPT, cwd=str(workspace))
-    verdict = parse_verdict(result.stdout) if result.returncode == 0 else None
+    if result.returncode != 0:
+        raise RuntimeError(f"the analysis failed (exit {result.returncode}): {result.stderr.strip()[:300]}")
+    verdict = parse_verdict(result.stdout)
     if verdict is None:
-        logger.warning("The analysis gave no usable answer (exit %d)", result.returncode)
+        logger.warning("The analysis gave no usable answer")
         return fallback_verdict("the AI analysis gave no usable answer")
     if verdict.state == "waiting-on-maintainers" and verdict.action != "needs-decision":
         verdict = replace(
@@ -187,13 +189,12 @@ def parse_verdict(stdout: str) -> Verdict | None:
 
 
 def drop_claim(verdict: Verdict, note: str) -> Verdict:
-    """Withdraw a "no longer needed" claim: the PR becomes still relevant, or partly implemented.
+    """Withdraw a "no longer needed" claim: the PR becomes still relevant.
 
     The summary argued for the claim, so it is dropped too; the comment then
     only asks the author whether they plan to continue.
     """
-    state = "partly-implemented" if verdict.implemented_today in {"partly", "mostly"} else "still-relevant"
-    return replace(verdict, state=state, summary="", evidence=(), notes=(*verdict.notes, note))
+    return replace(verdict, state="still-relevant", summary="", evidence=(), notes=(*verdict.notes, note))
 
 
 def fallback_verdict(note: str) -> Verdict:

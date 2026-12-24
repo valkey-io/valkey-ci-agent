@@ -22,6 +22,20 @@ def test_publishing_is_refused() -> None:
         stale_main.main(["--no-dry-run", "--pr", "1"])
 
 
+@pytest.mark.parametrize("read_failed, code", [(False, 0), (True, 1)])
+def test_run_fails_when_a_pr_could_not_be_read(monkeypatch, read_failed: bool, code: int) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from scripts.stale_pr.models import CandidateDecision
+
+    decision = CandidateDecision(number=1, due=False, reason="r", read_failed=read_failed,
+                                 last_activity_at=datetime(2024, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(stale_main, "Github", lambda **kw: SimpleNamespace(get_repo=lambda name: None))
+    monkeypatch.setattr(stale_main, "select_candidates", lambda *a, **kw: ([], [decision]))
+    assert stale_main.main(["--candidates-only", "--token", "t"]) == code
+
+
 def test_answer_key_accepts_both_forms(tmp_path: Path) -> None:
     path = tmp_path / "key.json"
     path.write_text(json.dumps({"1418": "keep", "1672": {"verdict": "close", "superseded_by": [4356]}}))

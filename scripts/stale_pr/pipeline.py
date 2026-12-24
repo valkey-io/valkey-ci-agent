@@ -99,7 +99,15 @@ def select_candidates(
             break  # listed oldest first, so every later PR is newer still
         if any(label.name.casefold() in skip for label in pull.labels):
             continue
-        facts = fetcher(gh_repo, pull.number)
+        try:
+            facts = fetcher(gh_repo, pull.number)
+        except Exception as exc:
+            logger.exception("Reading #%d failed", pull.number)
+            decisions.append(CandidateDecision(
+                number=pull.number, due=False, reason=f"could not be read: {type(exc).__name__}: {exc}"[:500],
+                last_activity_at=pull.created_at, read_failed=True,
+            ))
+            continue
         decisions.append(decide(
             facts.number, activity=facts.activity, opened_at=facts.created_at, labels=facts.labels, now=now,
             policy=policy, job_commented=facts.job_comment_url is not None,

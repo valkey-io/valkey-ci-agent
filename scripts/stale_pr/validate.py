@@ -73,7 +73,7 @@ def _holds(
             return False
         return is_ancestor(repo_dir, citation.ref, base_sha) is True
     if citation.kind == "pr":
-        number = _pr_number(citation.ref)
+        number = _pr_number(citation.ref, facts.url)
         if number is None or number == facts.number:
             return False
         found = pr_state(number)
@@ -111,9 +111,13 @@ def _missing_support(verdict: Verdict, facts: PRFacts) -> str:
     return ""
 
 
-def _pr_number(ref: str) -> int | None:
-    text = ref.strip().lstrip("#").rstrip("/")
-    text = text.rsplit("/", 1)[-1] if "/" in text else text
+def _pr_number(ref: str, pr_url: str) -> int | None:
+    """The number in "#12", "12" or a link to a PR in the same repository as *pr_url*."""
+    text = ref.strip().rstrip("/")
+    in_repo = pr_url.rsplit("/", 1)[0] + "/"
+    if text.startswith(in_repo):
+        text = text[len(in_repo):]
+    text = text.lstrip("#")
     return int(text) if text.isdigit() else None
 
 

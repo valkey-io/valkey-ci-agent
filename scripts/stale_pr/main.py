@@ -62,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     answer_key = _load_answer_key(args.eval) if args.eval else None
 
     numbers: list[tuple[int, str]]
+    unread = 0
     if args.pr:
         numbers = [(n, "requested") for n in args.pr]
     elif answer_key is not None:
@@ -69,11 +70,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         picked, decisions = select_candidates(gh_repo, policy, now=datetime.now(timezone.utc), scan_limit=args.scan_limit)
         logger.info("Scanned %d PRs, %d are due; reviewing %d", len(decisions), sum(d.due for d in decisions), len(picked))
+        unread = sum(d.read_failed for d in decisions)
+        if unread:
+            logger.error("%d of %d PRs could not be read", unread, len(decisions))
         numbers = [(d.number, d.reason) for d in picked]
         if args.candidates_only:
             for d in decisions:
                 print(f"#{d.number}: {'DUE' if d.due else 'skip'} - {d.reason}")
-            return 0
+            return 1 if unread else 0
 
     with tempfile.TemporaryDirectory(prefix="stale-pr-clone-") as tmp:
         repo_dir = str(Path(args.repo_dir).expanduser()) if args.repo_dir else _clone(remote_url, Path(tmp) / "repo")
@@ -96,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         Path(args.output).write_text(json.dumps(result_payload(args.repo, results), indent=2) + "\n", encoding="utf-8")
         logger.info("Wrote %s", args.output)
-    return 1 if any(r.error for r in results) else 0
+    return 1 if unread or any(r.error for r in results) else 0
 
 
 def _parser() -> argparse.ArgumentParser:

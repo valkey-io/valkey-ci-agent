@@ -232,6 +232,7 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         output_schema="json",
         disallowed_tools="Bash,Glob,Edit,MultiEdit,Write",
         confined=True,
+        isolated=True,
     ),
 }
 

@@ -55,6 +55,8 @@ class CandidateDecision:
     reason: str
     # The newer of the PR's last code and last comment; candidates are reviewed oldest first.
     last_activity_at: datetime
+    # GitHub's data for the PR could not be read, so it was not checked.
+    read_failed: bool = False
 
 
 @dataclass(frozen=True)

@@ -62,7 +62,7 @@ class Runner:
 def test_analysis_profile_is_read_only() -> None:
     profile = agent_runtime.AGENT_PROFILES["stale_pr_analysis_readonly"]
     assert profile.writes_allowed is False
-    assert profile.confined is True
+    assert profile.confined is True and profile.isolated is True
     assert profile.allowed_tools == "Read,Grep"
     assert set(profile.disallowed_tools.split(",")) >= {"Bash", "Glob", "Edit", "MultiEdit", "Write"}
 
@@ -108,6 +108,11 @@ def test_unusable_answer_falls_back_to_a_maintainer_decision() -> None:
     verdict = analyze(Path("/ws"), runner=Runner(_result("I could not decide.")))
     assert (verdict.action, verdict.confidence) == ("needs-decision", 0.0)
     assert verdict.notes == ("the AI analysis gave no usable answer",)
+
+
+def test_failed_session_raises() -> None:
+    with pytest.raises(RuntimeError, match=r"exit 1"):
+        analyze(Path("/ws"), runner=Runner(_result("", returncode=1)))
 
 
 def test_prompt_shapes_the_summary_for_its_reader() -> None:

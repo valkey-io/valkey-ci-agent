@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from scripts.common.text_utils import defused
 from scripts.stale_pr.github_facts import COMMENT_MARKER
 from scripts.stale_pr.models import CandidatePolicy, Citation, PRFacts, Verdict
 
@@ -93,8 +94,8 @@ def _top_citations(evidence: tuple[Citation, ...]) -> list[Citation]:
 
 
 def _readable(text: str) -> str:
-    """Drop the workspace folders from paths: "main/src/a.c" is "src/a.c"."""
-    return _WORKSPACE_PATH_RE.sub("", text)
+    """Claude's text without workspace folders ("main/src/a.c" is "src/a.c"), mentions or live links."""
+    return defused(_WORKSPACE_PATH_RE.sub("", text))
 
 
 def _cite(kind: str, ref: str) -> str:
