@@ -662,7 +662,8 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
 
 
 class AgentTimeout(RuntimeError):
-    """The edit agent used its whole session without choosing an action."""
+    """A session used its whole time: the edit agent's without choosing an action, the reviewer's without a
+    verdict."""
 
 
 class ModelUnavailable(RuntimeError):
@@ -1457,9 +1458,12 @@ def review_candidate(
             left = None if timeout is None else max(60, timeout - int(time.monotonic() - started))
             result = run_agent("agent_fix_review", prompt, cwd=repo_dir, timeout=left, extra_dirs=(log_dir,))
     # A review that crashed, timed out, or gave no verdict judged nothing: the
-    # attempt failed, and is retried, rather than the patch being rejected.
+    # attempt failed, and is retried, rather than the patch being rejected. One
+    # that ran out of time is told apart from the others: the caller may keep a
+    # patch that passed its tests (``engine._fix_loop``).
     if result.returncode != 0:
-        raise RuntimeError(f"the review agent failed (exit {result.returncode}): {result.stderr.strip()[:300]}")
+        error = AgentTimeout if result.stderr.startswith("timeout") else RuntimeError
+        raise error(f"the review agent failed (exit {result.returncode}): {result.stderr.strip()[:300]}")
     payload = extract_json_object(result.stdout, required_key="approved", strict=True)
     if payload is None:
         raise ValueError("the review returned no verdict")

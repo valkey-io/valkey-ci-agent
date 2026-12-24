@@ -143,9 +143,11 @@ PREPARE_BUDGET_S = 4 * 60 * 60 + 30 * 60
 _MIN_ROUND_S = 8 * 60
 # Of each round's time, what the agent may not use: the candidate's
 # verification (looped tests, possibly under valgrind) and review come after it.
-_VERIFY_RESERVE_S = 60 * 60
-# The same for a fix that is reviewed but not run.
-_REVIEW_RESERVE_S = 15 * 60
+_VERIFY_RESERVE_S = 75 * 60
+# The same for a fix that is reviewed but not run, and what the loops without the fix and of the tests a
+# patch adds leave for the review. A review of a patch with its log and its results has taken more than a
+# quarter of an hour.
+_REVIEW_RESERVE_S = 30 * 60
 # One agent session's share of the budget, so that a first round cannot use
 # all of it: a candidate that fails its test still gets a second round.
 _MAX_AGENT_ROUND_S = 2 * 60 * 60
@@ -935,6 +937,10 @@ def _establish(
         if plan is None and not tests and job is not None and job.failed_step:
             # The job failed in its setup (its build, a check after it): that step is the failure.
             plan = build_plan(job)
+            # A backport that broke its own build is repaired by hand, beside it, and reviewed with it. The
+            # branch's scheduled run is of what is merged: there the branch takes its product changes from
+            # upstream, as for any other failure of it.
+            upstream_first = task.policy is FixPolicy.BACKPORT and task.failure.scheduled
         elif plan is None and _can_port(task, repo_dir):
             # A sanitizer or valgrind report, a sentinel or legacy-cluster
             # test, a lint: nothing here runs it, but the default branch may
@@ -1277,6 +1283,8 @@ def _fix_loop(
         checked_tree = tree_patch(repo_dir)
         touches: tuple[int, ...] = ()
         restart = False
+        # The round's review running out of time, on a patch that had passed its tests.
+        unread: AgentTimeout | None = None
         # Why this round's candidate, which passed its own tests, is worth a draft though the round failed.
         draft = unproven = ""
         try:
@@ -1309,12 +1317,6 @@ def _fix_loop(
                 if not failed and also is not None:
                     failed = also(reviewed, checks)
             if not failed:
-                # The reviewer sees what the checks showed, not only the plan.
-                approved, reasoning, *grounds = review(
-                    replace(reviewed, verification="\n".join(checks)), repo_dir, job_log,
-                    context=context, timeout=_timeout(deadline),
-                )
-                restart = not approved and grounds == [WRONG_DIAGNOSIS]
                 # A patch written here that its own tests were run on: not one only built or only read, which
                 # is posted when it is approved and is nothing when it is not; nor a merged commit adapted.
                 tested = (
@@ -1322,10 +1324,26 @@ def _fix_loop(
                     and candidate.action is CandidateAction.PATCH and not candidate.adapts
                     and not ((context.reviewed_only or context.only_built) and named is None)
                 )
+                try:
+                    # The reviewer sees what the checks showed, not only the plan.
+                    approved, reasoning, *grounds = review(
+                        replace(reviewed, verification="\n".join(checks)), repo_dir, job_log,
+                        context=context, timeout=_timeout(deadline),
+                    )
+                except AgentTimeout as ran_out:
+                    if not tested or unproven or rejected or task.revision is not None:
+                        # No draft is kept of it: nothing was run on it, nothing shows its change to the
+                        # server is the fix, a diagnosis was turned down, or its threads would count as
+                        # answered. The attempt failed.
+                        raise
+                    # Its tests passed, and its review used all the time that was left. As a failed attempt,
+                    # hours of loops went with it, and the next attempt made the same patch from the start.
+                    unread, approved, reasoning, grounds = ran_out, False, _UNREAD, []
+                restart = not approved and grounds == [WRONG_DIAGNOSIS]
                 if not approved:
                     what = "diagnosis" if restart else _noun(candidate)
-                    failed = f"A reviewer rejected the {what}: {reasoning}"
-                    logger.info("Agent-fix round %d: review rejected the %s", attempt, what)
+                    failed = _REVIEW_RAN_OUT if unread else f"A reviewer rejected the {what}: {reasoning}"
+                    logger.info("Agent-fix round %d: %s", attempt, "its review ran out" if unread else f"review rejected the {what}")
                     if tested and not restart:
                         draft = f"{NOT_APPROVED}: {reasoning or 'it gave no reason.'}"
                 else:
@@ -1356,6 +1374,12 @@ def _fix_loop(
             # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
             if candidate.action is CandidateAction.PORT or restart:
                 restore(repo_dir)
+        if unread:
+            if best is None:
+                # The tree changed under it, and no earlier round left a draft.
+                raise unread
+            # The review had all the time there was, so no round can follow: the rounds end here.
+            break
         if failed:
             last, undiagnosed = failed, restart
             found = candidate.root_cause or found
@@ -1522,6 +1546,9 @@ _ANSWER_EACH = (
 # What a candidate that passed its own tests did not get past, as its draft says first (``FixCandidate.draft_why``).
 NOT_PROVEN = "Not proven"
 NOT_APPROVED = "Not approved by the bot's reviewer"
+# For a patch whose review ran out of time: why it is not approved, and what the round did not get past.
+_UNREAD = "its review did not finish in the time that was left, so nobody has read the change."
+_REVIEW_RAN_OUT = "The review of the patch did not finish in the time that was left."
 _NO_PROOF = "no test here fails every run without the change to {paths} and passes with it."
 
 

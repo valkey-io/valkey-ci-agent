@@ -513,7 +513,16 @@ def _suggest_backport(pull: Any, result: FixResult, body: str, markers: str) -> 
         )
         return
     job = result.task.failure.job_name
-    also = f"By the same reading, `{job}` does not fail there either." if read_not_run(result) else f"It also fixes `{job}`."
+    if result.same_lines:
+        # Nobody compared the two: it is not said to fix this job.
+        also = (
+            f"A fix for `{job}` rewrites lines of `{result.same_lines}` that it rewrites too, so no second pull "
+            "request was opened."
+        )
+    elif read_not_run(result):
+        also = f"By the same reading, `{job}` does not fail there either."
+    else:
+        also = f"It also fixes `{job}`."
     retry_github_call(
         lambda: earlier.edit(body=f"{earlier.body}\n{also}\n{markers}"),
         retries=3,

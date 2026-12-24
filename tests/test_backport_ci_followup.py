@@ -924,13 +924,13 @@ def test_a_sweep_fix_is_a_line_on_the_sweep_pr_and_explained_on_the_ci_sweep_pr(
 
 
 
-def _suggest(monkeypatch, sweep, job: str, job_id: int, candidate: FixCandidate | None = None):
+def _suggest(monkeypatch, sweep, job: str, job_id: int, candidate: FixCandidate | None = None, **result):
     gh = MagicMock()
     gh.get_repo.return_value.get_pull.return_value = sweep
     plan = _plan(monkeypatch, _target(sweep, job=FailedJob(job, id=job_id)))
     candidate = candidate or FixCandidate(action=CandidateAction.PORT, port_commit="c" * 40)
     ci_followup.report_result(gh, plan, FixResult(
-        kind=ResultKind.SUGGESTED, summary="s", task=plan.task, candidate=candidate, pr_number=4726,
+        kind=ResultKind.SUGGESTED, summary="s", task=plan.task, candidate=candidate, pr_number=4726, **result,
     ))
 
 
@@ -954,6 +954,15 @@ def test_an_upstream_fix_is_suggested_once_however_many_failures_it_fixes(monkey
     (edited,) = edits
     assert edited.startswith(comment.body) and "It also fixes `test-alpine`." in edited
     assert edited.count("reason=backport") == 2
+
+    # A fix that was not opened because that pull request rewrites the same lines: the sweep waits for it all
+    # the same, and it is not said to fix a job nobody ran it on.
+    edits.clear()
+    patch = FixCandidate(action=CandidateAction.PATCH)
+    _suggest(monkeypatch, sweep, "test-fedora", 29, patch, open_upstream=True, same_lines="tests/unit/a.tcl")
+    (edited,) = edits
+    assert "A fix for `test-fedora` rewrites lines of `tests/unit/a.tcl` that it rewrites too" in edited
+    assert "fixes `test-fedora`" not in edited and edited.count("reason=backport") == 2
 
 
 def test_a_backport_the_agent_only_read_as_the_fix_is_suggested_as_a_reading(monkeypatch) -> None:
