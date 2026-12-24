@@ -51,6 +51,10 @@ number is one an earlier run did not finish, and is left for a person. One
 GitHub refused (the bot may not open issues there, the text is too long)
 has that comment say so instead, once: each run tries again, and edits
 that same comment, which tells the report's watchers nothing more.
+
+Once its comment names the public issue, the report is closed as
+completed: the public issue tracks it from then on. One the bot could not
+close stays open with its comment, and a later run closes it.
 """
 
 from __future__ import annotations
@@ -643,6 +647,8 @@ def promote(
         if claims:
             if not claims[-1].group("issue"):
                 decisions.append(Decision(number, "skipped", "an earlier run started publishing it and did not finish"))
+            elif not dry_run and _close(report, number):
+                decisions.append(Decision(number, "closed", f"published as issue {claims[-1].group('issue')}"))
             continue
         why = held(report, public, full_name) or waiting(report, now) or (
             "a comment already names a public issue or pull request"
@@ -751,7 +757,24 @@ def promote(
             listed[name].append({"number": int(issue.number), **opened})
         logger.info("Published report #%d as %s#%d", number, name, issue.number)
         decisions.append(Decision(number, "published", f"{name}#{issue.number}"))
+        _close(report, number)
     return decisions
+
+
+def _close(report: Any, number: int) -> bool:
+    """Close ``report`` as completed, and whether it was; one GitHub would not close stays open for a later run."""
+    try:
+        retry_github_call(
+            lambda: report.edit(state="closed", state_reason="completed"), retries=2,
+            description=f"close report #{number}",
+        )
+    except GithubException as exc:
+        if _rate_limited(exc):
+            raise
+        logger.warning("Report #%d was published but not closed (GitHub answered %s)", number, exc.status)
+        return False
+    logger.info("Closed report #%d", number)
+    return True
 
 
 def _rate_limited(exc: GithubException) -> bool:
