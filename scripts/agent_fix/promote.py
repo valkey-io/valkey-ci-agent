@@ -54,7 +54,8 @@ that same comment, which tells the report's watchers nothing more.
 
 Once its comment names the public issue, the report is closed as
 completed: the public issue tracks it from then on. One the bot could not
-close stays open with its comment, and a later run closes it.
+close stays open with its comment, and a later run closes it. It is closed
+once: one that a person opens again stays open.
 """
 
 from __future__ import annotations
@@ -280,7 +281,8 @@ def _removed(match: re.Match[str]) -> str:
 @dataclass(frozen=True)
 class Decision:
     report: int
-    action: str  # "published", "would publish" (dry run), "skipped" or "not judged"
+    # "published", "closed", "would publish" or "would close" (dry run), "skipped" or "not judged"
+    action: str
     detail: str = ""
 
 
@@ -647,7 +649,11 @@ def promote(
         if claims:
             if not claims[-1].group("issue"):
                 decisions.append(Decision(number, "skipped", "an earlier run started publishing it and did not finish"))
-            elif not dry_run and _close(report, number):
+            elif _closed_before(report, number, bot_login):
+                decisions.append(Decision(number, "skipped", "it was opened again after the bot closed it"))
+            elif dry_run:
+                decisions.append(Decision(number, "would close", f"published as issue {claims[-1].group('issue')}"))
+            elif _close(report, number):
                 decisions.append(Decision(number, "closed", f"published as issue {claims[-1].group('issue')}"))
             continue
         why = held(report, public, full_name) or waiting(report, now) or (
@@ -759,6 +765,18 @@ def promote(
         decisions.append(Decision(number, "published", f"{name}#{issue.number}"))
         _close(report, number)
     return decisions
+
+
+def _closed_before(report: Any, number: int, bot_login: str) -> bool:
+    """Whether the bot has closed ``report`` already: one that is open after that was opened again by a person."""
+    events = retry_github_call(
+        lambda: list(report.get_events()), retries=2, description=f"read report #{number} events",
+    )
+    return any(
+        str(getattr(event, "event", "") or "") == "closed"
+        and str(getattr(getattr(event, "actor", None), "login", "") or "") == bot_login
+        for event in events
+    )
 
 
 def _close(report: Any, number: int) -> bool:
