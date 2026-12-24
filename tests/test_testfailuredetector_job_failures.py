@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -365,6 +366,92 @@ def test_a_reply_schema_mismatch_is_a_reproducible_job_failure():
         "min-io-threads-avoid-copy-reply: 'OK' was expected (response: null)",
     )
     assert [ref.job for ref in failure.jobs] == ["reply-schemas-validator"]
+
+
+_FIXTURES = Path(__file__).parent / "fixtures" / "test_failure_detector"
+
+
+def test_a_reply_schema_mismatch_reraised_by_the_pool_is_a_job_failure():
+    """Daily run 50189757748: the pool worker's report was lost, only its RuntimeError reached the log."""
+    log = (_FIXTURES / "reply-schemas-validator-50189757748.txt").read_text()
+
+    tests, (failure,) = _find([_job(1, "reply-schemas-validator", step="validator")], {1: log})
+
+    assert tests == []
+    assert failure.summary == (
+        "[err]: Reply schema validation failed: "
+        "['invalidate', ['ord:k']] is not valid under any of the given schemas",
+    )
+
+
+@pytest.mark.parametrize("report_first", [True, False])
+def test_a_reply_schema_mismatch_reported_twice_is_one_cause_named_by_its_command(report_first):
+    """When the worker's report is flushed too, its argv names the command; the bare re-raise adds nothing."""
+    reraised = (_FIXTURES / "reply-schemas-validator-50189757748.txt").read_text()
+    report = (
+        "JSON schema validation error on /home/runner/work/valkey/valkey/tests/tmp/server.10481.41/stdout.reqres: "
+        "['invalidate', ['ord:k']] is not valid under any of the given schemas\n"
+        "argv: ['get', 'ord:k']\n"
+        "Response: ['invalidate', ['ord:k']]\n"
+    )
+    log = report + reraised if report_first else reraised + report
+
+    _tests, (failure,) = _find([_job(1, "reply-schemas-validator")], {1: log})
+
+    assert failure.summary == (
+        "[err]: Reply schema validation failed for GET: ['invalidate', ['ord:k']] is not valid under "
+        "any of the given schemas (response: ['invalidate', ['ord:k']])",
+    )
+
+
+def test_reply_schema_mismatches_of_two_commands_stay_two_causes():
+    report = (
+        "JSON schema validation error on /tmp/server.1.1/stdout.reqres: 'OK' was expected\n"
+        "argv: [{argv}]\n"
+        "Response: null\n"
+    )
+    log = report.format(argv="'config', 'set', 'a', '1'") + report.format(argv="'set', 'k', 'v'")
+
+    _tests, found = _find([_job(1, "reply-schemas-validator")], {1: log})
+
+    assert [f.summary for f in found] == [
+        ("[err]: Reply schema validation failed for CONFIG SET a: 'OK' was expected (response: null)",),
+        ("[err]: Reply schema validation failed for SET: 'OK' was expected (response: null)",),
+    ]
+
+
+def test_a_runner_shutdown_is_a_job_failure_of_its_job_and_step():
+    """Daily run 50189757748: unit tests were killed with the runner, so no test failed."""
+    log = (_FIXTURES / "sanitizer-large-memory-50189757748.txt").read_text()
+    jobs = [_job(1, "test-sanitizer-undefined-large-memory (clang)", step="unittest"),
+            _job(2, "test-sanitizer-undefined-large-memory (gcc)", step="unittest")]
+    unexplained = []
+
+    tests, found = find_unrecorded_failures(
+        MagicMock(download_job_log=lambda _repo, _job_id: log), "valkey-io/valkey", {},
+        jobs=jobs, unexplained=unexplained,
+    )
+
+    assert tests == []
+    assert unexplained == []
+    assert [f.summary for f in found] == [
+        ("[err]: Runner shut down during step unittest of test-sanitizer-undefined-large-memory (clang)",),
+        ("[err]: Runner shut down during step unittest of test-sanitizer-undefined-large-memory (gcc)",),
+    ]
+    assert issue_renderer.job_title_for(found[0]) == (
+        "[JOB-FAILURE] Runner shut down during step unittest of "
+        "test-sanitizer-undefined-large-memory (clang) in Daily"
+    )
+
+
+def test_a_runner_shutdown_without_a_failed_step_names_the_job():
+    job = SimpleNamespace(id=1, name="test-macos-latest", conclusion="timed_out", html_url="https://job/1",
+                          steps=[SimpleNamespace(name="test", conclusion="cancelled")])
+    log = "2026-12-18T00:18:37.3432882Z ##[error]The runner has received a shutdown signal.\n"
+
+    _tests, (failure,) = _find([job], {1: log})
+
+    assert failure.summary == ("[err]: Runner shut down during test-macos-latest",)
 
 
 def test_a_valgrind_report_is_identified_by_its_first_error_and_frames():
