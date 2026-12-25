@@ -35,7 +35,7 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX
+from scripts.agent_fix.policy import FIX_BRANCH_PREFIX
 from scripts.agent_fix.prior_fixes import _CALL_RE, _DEFINITION_RE
 from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push_candidate
 from scripts.ai.claude_code import assisted_by
@@ -187,7 +187,10 @@ query($owner: String!, $name: String!, $branch: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, baseRefName: $branch, first: 100, after: $after,
                  orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { number title headRefName author { __typename login } files(first: 100) { nodes { path } } }
+      nodes {
+        number title headRefName isDraft mergeable author { __typename login }
+        files(first: 100) { nodes { path } }
+      }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -296,7 +299,8 @@ def _open_changes(
     try:
         repo = gh.get_repo(repo_full_name)
         changes: list[OpenFix] = []
-        for pull in _sharing_a_file(repo, branch, in_file, lambda pull: pull["headRefName"] != task.target.branch):
+        sharing = _sharing_a_file(repo, branch, in_file, lambda pull: pull["headRefName"] != task.target.branch)
+        for pull in sharing[:_MAX_SHARING_A_FILE]:
             number = int(pull["number"])
             files = retry_github_call(
                 lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
@@ -328,7 +332,7 @@ def _sharing_a_file(
 ) -> list[dict[str, Any]]:
     """The open pull requests into ``branch`` that ``wanted`` accepts and that change a file ``in_file`` accepts.
 
-    The most recently updated first, and at most ``_MAX_SHARING_A_FILE`` of them.
+    The most recently updated first.
     """
     owner, name = repo.full_name.split("/", 1)
     sharing: list[dict[str, Any]] = []
@@ -348,79 +352,102 @@ def _sharing_a_file(
             # GitHub gives no files for a pull request whose diff it cannot compute.
             and any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
         ]
-        if len(sharing) >= _MAX_SHARING_A_FILE or not found["pageInfo"]["hasNextPage"]:
+        if not found["pageInfo"]["hasNextPage"]:
             break
         after = found["pageInfo"]["endCursor"]
-    return sharing[:_MAX_SHARING_A_FILE]
+    return sharing
 
 
-_OLD_LINE_RE = re.compile(r"@@ -(\d+)")
 SAME_LINES = (
-    "#{number}, the bot's open pull request into `{branch}`, already rewrites lines of `{path}` that this fix "
-    "rewrites, so no second pull request was opened: the two are one change or they conflict. If that one "
-    "does not fix this failure, it is the place to say so."
+    "#{number}, open into `{branch}`, already rewrites lines of `{path}` that this fix rewrites, so no second "
+    "pull request was opened: the two are one change or they conflict. If that one does not fix this "
+    "failure, it is the place to say so."
 )
 
 
-def rewritten_lines(patch: str) -> set[tuple[str, int]]:
-    """The lines of its base that ``patch`` takes out or rewrites: each with its file and its number there.
+def rewritten_lines(patch: str) -> set[tuple[str, str, str, str]]:
+    """The lines of its base that ``patch`` takes out or rewrites: each with its file and the lines around it.
 
-    Not where it only adds lines: two changes that each add a test to one
-    file rewrite nothing of each other's.
+    A line is its text with the nearest lines of the base above and below
+    it, all without indentation: its number is counted on the change's own
+    base, and its text alone is in the file many times over (``} else {``,
+    ``after 100``). With its neighbours a line of a test file is still not
+    always the only one of its kind, but no two changes read for this met
+    on different copies. Not where the patch only adds lines: two changes that
+    each add a test to one file rewrite nothing of each other's. A lone
+    brace says nothing.
     """
     # Imported here: the engine imports this module, for the test a fix branch was made for.
     from scripts.agent_fix.engine import _hunk_lines
 
-    lines = set()
-    at = 0
+    lines: set[tuple[str, str, str, str]] = set()
+    # One hunk's lines of the base, in order: the text, and whether the patch takes it out.
+    hunk: list[tuple[str, bool]] = []
+    file = ""
+
+    def rewritten() -> None:
+        texts = [text for text, _removed in hunk]
+        for at, (text, removed) in enumerate(hunk):
+            above = next((other for other in reversed(texts[:at]) if other), "")
+            below = next((other for other in texts[at + 1:] if other), "")
+            if removed and len(text) > 3 and (above or below):
+                lines.add((file, above, text, below))
+        hunk.clear()
+
     for path, line in _hunk_lines(patch):
-        start = _OLD_LINE_RE.match(line)
-        if start is not None:
-            at = int(start.group(1))
-        elif line.startswith("-"):
-            lines.add((path, at))
-            at += 1
-        elif not line.startswith(("+", "\\")):
-            at += 1
+        if line.startswith("@@"):
+            rewritten()
+            file = path
+        elif line[:1] in (" ", "-", ""):
+            hunk.append((line[1:].strip(), line.startswith("-")))
+    rewritten()
     return lines
 
 
-def own_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head: str = "") -> tuple[int, str]:
-    """The bot's own open pull request into ``branch`` that rewrites a line ``patch`` rewrites, with the file.
+def open_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head: str = "") -> tuple[int, str]:
+    """The open pull request into ``branch`` that rewrites a line ``patch`` rewrites, with the file.
 
     ``(0, "")`` when none does. A fix has one pull request, and a failing
     test's name does not say which: two tests that fail on one check each
-    get a fix to that check. Two changes that rewrite the same line are one
-    change or they conflict, so the second is not opened (``SAME_LINES``).
-    Only a fix for a failure counts, not the change a labelled issue asked
-    for, and not the pull request from ``head``, which is this fix's own.
-    Lines are numbered as each change's own base has them, so a file that
-    changed between the two bases hides what they share, and the second is
-    then opened as before. So it is when the pull requests cannot be read.
+    get a fix to that check, and a person's pull request for it does not
+    name the test that failed here. Two changes that rewrite the same line
+    are one change or they conflict, so the second is not opened
+    (``SAME_LINES``), whoever wrote the first. The earliest one is named.
+    The bot's own counts whatever its state: it is the bot's pull request
+    for the fix. A person's counts when it could merge as it is: nothing
+    waits for a draft or for one with conflicts. Not the pull request from
+    ``head``, which is this fix's own. When the pull requests cannot be
+    read, none is found, and the fix is opened as before.
     """
     mine = rewritten_lines(patch)
-    files = {path for path, _line in mine}
+    files = {line[0] for line in mine}
     if not mine:
         return 0, ""
+
+    def counts(pull: dict[str, Any]) -> bool:
+        if pull["headRefName"] == head:
+            return False
+        return _author(pull) == BOT_LOGIN or not (pull.get("isDraft") or pull.get("mergeable") == "CONFLICTING")
+
     try:
         repo = gh.get_repo(task.failure.repo_full_name)
-        for pull in _sharing_a_file(
-            repo, branch, files.__contains__,
-            lambda pull: _author(pull) == BOT_LOGIN and pull["headRefName"] != head
-            and not pull["headRefName"].startswith(CHANGE_BRANCH_PREFIX),
-        ):
-            number = int(pull["number"])
+        sharing = _sharing_a_file(repo, branch, files.__contains__, counts)
+        if any(pull.get("mergeable") == "UNKNOWN" for pull in sharing):
+            # GitHub works out whether a pull request has conflicts when it is first asked, and says so the
+            # next time: without the second reading, one with conflicts counts until then.
+            sharing = _sharing_a_file(repo, branch, files.__contains__, counts)
+        for number in sorted(int(pull["number"]) for pull in sharing):
             theirs = retry_github_call(
                 lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
             )
             shared = sorted(
-                path for file in theirs if file.filename in files
-                for path, line in rewritten_lines(_file_diff(file)) if (path, line) in mine
+                line[0] for file in theirs if file.filename in files
+                for line in rewritten_lines(_file_diff(file)) if line in mine
             )
             if shared:
                 return number, shared[0]
     except Exception as exc:  # noqa: BLE001 - without them the fix is opened all the same
-        logger.warning("Could not read the bot's open pull requests into %s: %s", branch, exc)
+        logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
     return 0, ""
 
 
@@ -475,9 +502,9 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
             earlier = _pull_from(repo, f"{owner}:{name}")
             if earlier is not None:
                 return _earlier(task, candidate, earlier)
-        number, path = own_pull_rewriting(gh, task, branch, on_upstream(candidate).patch, head=head)
+        number, path = open_pull_rewriting(gh, task, branch, on_upstream(candidate).patch, head=head)
         if number:
-            # As for the bot's pull request for the same test: the sweep waits for that one's backport.
+            # As for the bot's pull request for the same test: the sweep leaves the failure to that one.
             return FixResult(kind=ResultKind.SUGGESTED, task=task, candidate=candidate, pr_number=number,
                              summary=SAME_LINES.format(number=number, branch=branch, path=path),
                              open_upstream=True, same_lines=path)
