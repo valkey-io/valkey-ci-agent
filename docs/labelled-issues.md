@@ -94,7 +94,9 @@ references to other private reports are kept from linking a public issue of
 the same number, in the issue and in what the bot then writes about it (its
 pull request, its comment, its commit message). A report whose title is such a line stays private. The
 report's comments are not published. The report gets a comment with the
-public issue's number, and is never published twice. A report GitHub refused
+public issue's number, and is never published twice. It is then closed as
+completed, because the public issue tracks it from there. The bot closes a
+report once: one that a person opens again stays open. A report GitHub refused
 to open an issue for (the bot may not open issues in that repository, the text
 is too long) gets that comment once, saying why; each run tries again and
 edits the same comment, so that the report's watchers are told once.

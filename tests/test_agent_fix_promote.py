@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+import requests
 from github import RateLimitExceededException
 from github.GithubException import GithubException
 
@@ -59,6 +60,15 @@ def _report(
         return comment
 
     report.create_comment = create_comment
+    report.state, report.state_reason = "open", None
+
+    def edit(**changes):
+        report.state, report.state_reason = changes["state"], changes["state_reason"]
+        report.events.append(SimpleNamespace(
+            id=2, event="closed", label=None, actor=SimpleNamespace(login=_BOT), created_at=_NOW,
+        ))
+
+    report.edit = edit
     return report
 
 
@@ -67,7 +77,8 @@ def _repos(*reports):
 
     def get_issues(**kwargs):
         asked.update(kwargs)
-        return list(reports)
+        # Only the open ones, which is what the bot asks for and what GitHub then lists.
+        return [report for report in reports if report.state == "open"]
 
     created = []
 
@@ -126,6 +137,8 @@ def test_a_bug_class_report_is_published_with_the_label_the_bot_answers():
     (comment,) = report.comments
     assert comment.body.startswith("Published as valkey-io/valkey#5001.")
     assert comment.body.endswith("<!-- valkey-ci-agent:promoted issue=5001 -->")
+    # The public issue tracks it from then on.
+    assert (report.state, report.state_reason) == ("closed", "completed")
 
 
 def test_a_report_is_published_in_the_repository_of_the_organisation_its_label_names():
@@ -274,10 +287,118 @@ def test_a_report_is_never_published_twice():
     decisions, created, _asked = _promote(published, unfinished, quoted)
 
     assert decisions == [
+        # Published by an earlier run and still open: closed, not published again.
+        promote.Decision(1, "closed", "published as issue 4000"),
         promote.Decision(2, "skipped", "an earlier run started publishing it and did not finish"),
         promote.Decision(3, "published", "valkey-io/valkey#5001"),
     ]
     assert len(created) == 1
+    assert [report.state for report in (published, unfinished, quoted)] == ["closed", "open", "closed"]
+
+
+@pytest.mark.parametrize("status", [403, 404, 422, 502])
+def test_a_report_github_would_not_close_stays_published_and_open_and_the_run_goes_on(status, caplog):
+    first, second = _report(1), _report(2)
+    close = first.edit
+
+    def refuse(**_changes):
+        raise GithubException(status, {"message": "no"}, None)
+
+    first.edit = refuse
+    source, client, created, _asked = _repos(first, second)
+
+    assert _run(source, client) == [
+        promote.Decision(1, "published", "valkey-io/valkey#5001"),
+        promote.Decision(2, "published", "valkey-io/valkey#5002"),
+    ]
+    assert len(created) == 2
+    assert (first.state, second.state) == ("open", "closed")
+    assert "Report #1 was published but not closed" in caplog.text
+
+    # A later run closes it, and publishes nothing again.
+    first.edit = close
+    assert _run(source, client) == [promote.Decision(1, "closed", "published as issue 5001")]
+    assert len(created) == 2
+    assert first.state == "closed"
+
+
+def _published_earlier(number, issue=4000):
+    return _report(number, comments=[
+        _comment(f"Published as valkey-io/valkey#{issue}.\n<!-- valkey-ci-agent:promoted issue={issue} -->"),
+    ])
+
+
+@pytest.mark.parametrize("fails, error", [
+    ("get_events", GithubException(502, {"message": "Bad Gateway"}, None)),
+    ("edit", requests.exceptions.ReadTimeout("no answer")),
+], ids=["its history is not given", "the close times out"])
+def test_a_report_that_could_not_be_closed_does_not_keep_the_next_from_being_published(fails, error, caplog):
+    """The run ended on the first report, with the second still waiting."""
+    first, second = _published_earlier(1), _report(2)
+
+    def unanswered(**_changes):
+        raise error
+
+    setattr(first, fails, unanswered)
+
+    decisions, created, _asked = _promote(first, second)
+
+    assert decisions == [promote.Decision(2, "published", "valkey-io/valkey#5001")]
+    assert (first.state, second.state) == ("open", "closed") and len(created) == 1
+    assert "Report #1 was published but not closed" in caplog.text
+
+
+def test_too_many_requests_while_closing_stops_the_run_before_the_next_report():
+    """A 429 says nothing of the report: the next one was published into the same limit."""
+    first, second = _published_earlier(1), _report(2)
+
+    def limited(**_changes):
+        raise GithubException(429, {"message": "Too Many Requests"}, None)
+
+    first.edit = limited
+
+    with pytest.raises(GithubException):
+        _promote(first, second)
+    # Nothing of the second went out, and the first still says where it was published.
+    assert second.comments == [] and second.state == "open"
+    assert first.comments[-1].body.endswith("<!-- valkey-ci-agent:promoted issue=4000 -->")
+
+
+def test_a_report_a_person_opened_again_is_not_closed_a_second_time():
+    """Every open report whose comment names its issue was closed, so one opened again was closed on each run."""
+    report = _report(1)
+    source, client, created, _asked = _repos(report)
+    assert _run(source, client) == [promote.Decision(1, "published", "valkey-io/valkey#5001")]
+    assert report.state == "closed"
+
+    report.state, report.state_reason = "open", None
+    report.events.append(SimpleNamespace(
+        id=3, event="reopened", label=None, actor=SimpleNamespace(login="triage"), created_at=_NOW,
+    ))
+
+    assert _run(source, client) == [promote.Decision(1, "skipped", "it was opened again after the bot closed it")]
+    assert report.state == "open" and len(created) == 1
+    # One that somebody else closed and opened again was never closed by the bot, and still is.
+    theirs = _published_earlier(2)
+    theirs.events.append(SimpleNamespace(
+        id=4, event="closed", label=None, actor=SimpleNamespace(login="triage"), created_at=_NOW,
+    ))
+    decisions, _created, _asked = _promote(theirs)
+    assert decisions == [promote.Decision(2, "closed", "published as issue 4000")]
+
+
+def test_a_rate_limit_while_closing_stops_the_run():
+    report = _report(1)
+
+    def limited(**_changes):
+        raise RateLimitExceededException(403, {"message": "API rate limit exceeded"}, None)
+
+    report.edit = limited
+
+    with pytest.raises(RateLimitExceededException):
+        _promote(report)
+    # It was published all the same, and its claim says where.
+    assert report.comments[-1].body.endswith("<!-- valkey-ci-agent:promoted issue=5001 -->")
 
 
 @pytest.mark.parametrize("error", [
@@ -421,7 +542,8 @@ def test_the_days_worth_is_counted_over_the_last_day_whoever_started_the_runs():
     decisions, created, _asked = _promote(*earlier, *waiting)
 
     # Two went out in the last 20 hours, so two fewer than a day's worth are left.
-    assert [decision.report for decision in decisions] == [report.number for report in waiting[:-2]]
+    published_now = [decision.report for decision in decisions if decision.action == "published"]
+    assert published_now == [report.number for report in waiting[:-2]]
     assert len(created) == promote.MAX_PER_DAY - 2
     # With the day used up, no report is even listed.
     today = [published(number, 1) for number in range(1, 1 + promote.MAX_PER_DAY)]
@@ -433,6 +555,11 @@ def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():
     report = _report(1)
 
     decisions, created, _asked = _promote(report, dry_run=True)
+    assert report.state == "open"
+    # Nor closes one an earlier run published, which it lists.
+    earlier = _published_earlier(2)
+    listed, _created, _asked = _promote(earlier, dry_run=True)
+    assert listed == [promote.Decision(2, "would close", "published as issue 4000")] and earlier.state == "open"
 
     # By its number alone: the run's log is public, and the report is not yet.
     assert decisions == [promote.Decision(1, "would publish", "valkey-io/valkey")]
