@@ -62,6 +62,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import requests
 from github import Auth, Github, GithubRetry, RateLimitExceededException
 from github.GithubException import GithubException
 from urllib3.util.retry import Retry
@@ -394,12 +395,8 @@ def promote(
         if claims:
             if not claims[-1].group("issue"):
                 decisions.append(Decision(number, "skipped", "an earlier run started publishing it and did not finish"))
-            elif _closed_before(report, number, bot_login):
-                decisions.append(Decision(number, "skipped", "it was opened again after the bot closed it"))
-            elif dry_run:
-                decisions.append(Decision(number, "would close", f"published as issue {claims[-1].group('issue')}"))
-            elif _close(report, number):
-                decisions.append(Decision(number, "closed", f"published as issue {claims[-1].group('issue')}"))
+            else:
+                decisions += _close(report, number, claims[-1].group("issue"), bot_login, dry_run=dry_run)
             continue
         why = held(report, public, full_name) or waiting(report, now) or (
             "a comment already names a public issue or pull request"
@@ -472,41 +469,54 @@ def promote(
         published += 1
         logger.info("Published report #%d as %s#%d", number, name, issue.number)
         decisions.append(Decision(number, "published", f"{name}#{issue.number}"))
-        _close(report, number)
+        _close(report, number, str(issue.number), bot_login, dry_run=False)
     return decisions
 
 
-def _closed_before(report: Any, number: int, bot_login: str) -> bool:
-    """Whether the bot has closed ``report`` already: one that is open after that was opened again by a person."""
-    events = retry_github_call(
-        lambda: list(report.get_events()), retries=2, description=f"read report #{number} events",
-    )
-    return any(
-        str(getattr(event, "event", "") or "") == "closed"
-        and str(getattr(getattr(event, "actor", None), "login", "") or "") == bot_login
-        for event in events
-    )
+# GitHub refused, or did not answer at all.
+_NOT_DONE = (GithubException, requests.exceptions.ConnectionError, requests.exceptions.Timeout)
 
 
-def _close(report: Any, number: int) -> bool:
-    """Close ``report`` as completed, and whether it was; one GitHub would not close stays open for a later run."""
+def _close(report: Any, number: int, issue: str, bot_login: str, *, dry_run: bool) -> list[Decision]:
+    """Close ``report``, published as ``issue``, as completed, once: what was decided, if anything was.
+
+    One the bot has closed before is open because a person opened it again,
+    and stays open. One whose history GitHub would not give, or that it would
+    not close, stays open with its comment for a later run, and the run goes
+    on. A refusal for the bot's rate is raised: it stops the run.
+    """
     try:
+        events = retry_github_call(
+            lambda: list(report.get_events()), retries=2, description=f"read report #{number} events",
+        )
+        if any(
+            str(getattr(event, "event", "") or "") == "closed"
+            and str(getattr(getattr(event, "actor", None), "login", "") or "") == bot_login
+            for event in events
+        ):
+            return [Decision(number, "skipped", "it was opened again after the bot closed it")]
+        if dry_run:
+            return [Decision(number, "would close", f"published as issue {issue}")]
         retry_github_call(
             lambda: report.edit(state="closed", state_reason="completed"), retries=2,
             description=f"close report #{number}",
         )
-    except GithubException as exc:
-        if _rate_limited(exc):
+    except _NOT_DONE as exc:
+        if isinstance(exc, GithubException) and _rate_limited(exc):
             raise
-        logger.warning("Report #%d was published but not closed (GitHub answered %s)", number, exc.status)
-        return False
+        answer = f"GitHub answered {exc.status}" if isinstance(exc, GithubException) else "GitHub did not answer"
+        logger.warning("Report #%d was published but not closed (%s)", number, answer)
+        return []
     logger.info("Closed report #%d", number)
-    return True
+    return [Decision(number, "closed", f"published as issue {issue}")]
 
 
 def _rate_limited(exc: GithubException) -> bool:
     """Whether GitHub turned the request down for its rate, which says nothing about what the bot may do."""
-    return isinstance(exc, RateLimitExceededException) or "rate limit" in str(getattr(exc, "data", "") or "").lower()
+    return (
+        isinstance(exc, RateLimitExceededException) or getattr(exc, "status", None) == 429
+        or "rate limit" in str(getattr(exc, "data", "") or "").lower()
+    )
 
 
 def _may_exist(exc: GithubException) -> bool:
