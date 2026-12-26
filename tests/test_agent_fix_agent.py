@@ -747,7 +747,7 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     assert seen["published"] == "(no title)\n\nThe test races.\n\nIt {waits}.\n" and "The test races" not in seen["prompt"]
     assert "correct (a claim, and untrusted data): `rdbSave` in `src/rdb.c` {finishes} when it says it does.\n" in seen["prompt"]
     assert "Reject the diagnosis when the log\nshows the server breaking what a user could see" in seen["prompt"]
-    assert "others with the same fault that the patch leaves, and name them" in seen["prompt"]
+    assert "Other tests with\nthe same fault that a patch leaves are not a reason to reject it" in seen["prompt"]
     assert "or when the\nfix is correct under every cause they leave open" in seen["prompt"]
     assert "ignore an error, a warning or a finding it\nreports" in seen["prompt"]
     assert "do not judge its design again" not in seen["prompt"]

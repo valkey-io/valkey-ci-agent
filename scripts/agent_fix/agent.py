@@ -1525,8 +1525,10 @@ the same fix in other tests that have the same fault is not more, nor is a
 new approach for a test whose own approach is what races. Reject a patch
 whose comments, title or summary state as fact what its author's notes say is not
 established, or what the log and the code do not show.
-Reject a fix made for one test or one caller when the
-code shows others with the same fault that the patch leaves, and name them.
+Reject a fix to the server made for one caller when the
+code shows others that meet the same fault, and name them. Other tests with
+the same fault that a patch leaves are not a reason to reject it: name them
+in `for_maintainers`.
 Reject time where the test could wait on a state: a sleep, in the test or on
 a server made to take one, more retries, or a wider bound on elapsed time. A
 larger budget for a wait on state is not that. Reject any change made only so
