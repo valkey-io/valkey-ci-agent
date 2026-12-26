@@ -753,11 +753,13 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     assert "leaves for maintainers to decide, is\na reason to reject" in seen["prompt"]
     assert "or when the\nfix is correct under every cause they leave open" in seen["prompt"]
     assert "ignore an error, a warning or a finding it\nreports" in seen["prompt"]
+    assert "a wait that cannot time\nout is not a larger budget" in seen["prompt"]
+    assert "a fault is not settled by being named" in seen["prompt"]
     assert "do not judge its design again" not in seen["prompt"]
     # As the repository's test guide has it: a larger budget for a wait on state is right, and time in place of
     # the state is not; a skip is for a test that cannot apply.
     assert "Reject time where the test could wait on a state: a sleep, in the test or on\na server made to take one" in seen["prompt"]
-    assert "A\nlarger budget for a wait on state is not that." in seen["prompt"] and "a longer timeout" not in seen["prompt"]
+    assert "A\nlarger budget for a wait on state is not that," in seen["prompt"] and "a longer timeout" not in seen["prompt"]
     assert "skips one that can apply" in seen["prompt"]
     # Written fixes are also held to the test-quality rules in the bot's guide, which says the rest once.
     assert "for a state that cannot happen" in seen["prompt"]

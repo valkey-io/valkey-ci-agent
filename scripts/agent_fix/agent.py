@@ -1531,7 +1531,11 @@ the same fault that a patch leaves are not a reason to reject it: name them
 in `for_maintainers`.
 Reject time where the test could wait on a state: a sleep, in the test or on
 a server made to take one, more retries, or a wider bound on elapsed time. A
-larger budget for a wait on state is not that. Reject any change made only so
+larger budget for a wait on state is not that, and a wait that cannot time
+out is not a larger budget. Reject what the patch adds that the guide rules
+out, even where the file or another branch's fix already does the same, and
+even where the author's notes say so: a fault is not settled by being named.
+Reject any change made only so
 that code's command can run a test. Reject a change
 that makes a test or the harness ignore an error, a warning or a finding it
 reports, or accept an outcome it rejected, unless the author shows that every
