@@ -252,6 +252,8 @@ def upstream_task(task: FixTask, sha: str) -> FixTask:
 
     It runs in that branch's own CI job, the one named like the failed job in
     the same workflow file at ``sha`` (``scripts/agent_fix/run.py`` ``plan_upstream``).
+    The open pull requests into that branch that planning found go with it:
+    the fix written there is the one a pull request is opened with.
     """
     branch, release = task.target.upstream_branch, task.failure.base_branch
     return replace(
@@ -266,7 +268,6 @@ def upstream_task(task: FixTask, sha: str) -> FixTask:
             base_repo_full_name=task.target.base_repo_full_name, branch=f"{branch}-fix", expected_sha=sha,
         ),
         policy=FixPolicy.GENERAL,
-        open_fixes=(),
     )
 
 
@@ -304,7 +305,10 @@ def prepare_upstream(
     here, with no patch of the release branch's beside it, and stays the
     refusal it was when none is. A commit the agent names that is not one of
     those holds the fix, as any other refusal does:
-    ``release.upstream_refusal`` says why and nothing is published.
+    ``release.upstream_refusal`` says why and nothing is published. When
+    the agent finds here that an open pull request it was shown already
+    fixes the failure, ``release`` is the refusal a session makes for one
+    (``FixCandidate.open_fix``): that pull request is the fix to backport.
     """
     branch = task.target.upstream_branch
     on_branch = upstream_task(task, sha)
@@ -325,6 +329,9 @@ def prepare_upstream(
             agent_func=agent_func, review=review_func or review_candidate, run_test=test_func or run_test_command,
             deadline=deadline, job=job, changes=changes,
         )
+    if made.agent_refused and made.open_fix:
+        # As when the release branch's session finds it: no second pull request is opened for one defect.
+        return replace(release, action=CandidateAction.REFUSE, open_fix=made.open_fix)
     needs_none = made.agent_refused and made.unaffected and not made.undiagnosed
     # The release branch could take no fix of its own: what the default branch gets is the only one.
     refused = release.action is CandidateAction.REFUSE
@@ -1939,14 +1946,20 @@ def _built_here(repo_dir: str, test: FailedTest) -> bool:
     path = Path(repo_dir, test.file)
     if not _inside_checkout(repo_dir, path) or not path.is_file():
         return False
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    return bool(built_titles(path.read_text(encoding="utf-8", errors="replace").splitlines(), test.name))
+
+
+def built_titles(source: Iterable[str], name: str) -> list[str]:
+    """The titles in ``source``, as its tests write them, that a variable or a command can build ``name`` from."""
+    titles = []
+    for line in source:
         title = _QUOTED_TITLE_RE.match(line)
         if title is None or not _SUBSTITUTED_RE.search(title.group(1)):
             continue
         words = _SUBSTITUTED_RE.split(title.group(1))
-        if sum(map(len, words)) >= _TITLE_WORDS and re.fullmatch(".*".join(map(re.escape, words)), test.name):
-            return True
-    return False
+        if sum(map(len, words)) >= _TITLE_WORDS and re.fullmatch(".*".join(map(re.escape, words)), name):
+            titles.append(title.group(1))
+    return titles
 
 
 def _shared_test_code(path: str) -> bool:

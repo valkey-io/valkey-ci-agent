@@ -164,6 +164,31 @@ def test_the_fix_for_unstable_is_written_there_though_the_release_branchs_applie
     assert _adapted["kwargs"]["min_loops"] == engine_mod.UPSTREAM_MIN_LOOPS
 
 
+def test_the_session_on_unstable_is_shown_the_open_pull_requests_and_may_decline_for_one(
+    tmp_path, _no_isolation, _adapted,
+) -> None:
+    """The fix a pull request is opened with is the one written on unstable, and its session was shown none of
+    the open pull requests that the release branch's session had read: it could decline for none of them."""
+    repo, patch = _repo(tmp_path, "before\n")
+    shown = (OpenFix(number=2283, title="Wait for the shard_id", diff="+wait_for_shard_id"),)
+    _adapted["made"] = FixCandidate(
+        action=CandidateAction.REFUSE, open_fix=2283, agent_refused=True, summary="#2283 waits for the same state.",
+    )
+
+    candidate = engine_mod.prepare_upstream(
+        _task(open_fixes=shown), _FAILED, _candidate(upstream=None, patch=patch), MagicMock(), MagicMock(), _passing,
+        sha=git(Path(repo), "rev-parse", "HEAD"), repo_dir=repo,
+    )
+
+    # What planning found, and no second lookup: the session and its reviewer read the same context.
+    assert _adapted["task"].open_fixes == shown
+    assert _adapted["context"].open_fixes == "## #2283: Wait for the shard_id\n\n```diff\n+wait_for_shard_id\n```\n\n"
+    # As when the release branch's session finds it: that pull request is the fix to backport.
+    assert candidate.action is CandidateAction.REFUSE and candidate.open_fix == 2283 and candidate.upstream is None
+    result = publish_mod.publish_candidate(MagicMock(), _task(open_fixes=shown), candidate, git_env={})
+    assert result.kind is ResultKind.SUGGESTED and result.open_upstream and result.pr_number == 2283
+
+
 def test_no_fix_for_unstable_is_a_refusal(tmp_path, _no_isolation, _adapted) -> None:
     repo, patch = _repo(tmp_path, "other\n")
     _adapted["made"] = FixCandidate(action=CandidateAction.REFUSE, summary="No candidate passed in 3 rounds.")
@@ -1059,6 +1084,123 @@ def test_open_pull_requests_that_cannot_be_listed_are_not_shown() -> None:
     gh = MagicMock()
     gh.search_issues.side_effect = RuntimeError("down")
     assert upstream.find_open_fixes(gh, _task(), (_TEST,)) == ()
+
+
+_RESET = """\
+start_server {tags {"cluster"}} {
+    test "Replica keeps its shard_id" {
+        after 200
+        assert_equal 1 [s cluster_ok]
+    }
+
+    foreach how {soft hard} {
+        test "Reset $how keeps the node name" {
+            after 100
+        }
+    }
+}
+"""
+_IN_THE_TEST = "@@ -2,3 +2,3 @@ start_server {\n     test \"Replica keeps its shard_id\" {\n-        after 200\n+        wait_for_cluster_state ok\n         assert_equal 1 [s cluster_ok]"
+_IN_THE_BUILT_ONE = "@@ -8,3 +8,3 @@ start_server {\n         test \"Reset $how keeps the node name\" {\n-            after 100\n+            after 500\n         }"
+
+
+def _changing(*pulls, found=()):
+    """``_open_pulls`` whose pull requests have a title and a head, each with the test's file as its head has it."""
+    gh, repo = _open_pulls(*pulls)
+    for number, _head, _files in pulls:
+        vars(repo.get_pull(number)).update(title=f"Pull request {number}", head=SimpleNamespace(sha=f"head of {number}"))
+    repo.get_pull.reset_mock()
+    repo.get_contents.side_effect = lambda _path, ref: SimpleNamespace(decoded_content=_RESET.encode())
+    gh.search_issues.return_value = [SimpleNamespace(number=number) for number in found]
+    return gh, repo
+
+
+def test_an_open_pull_request_that_changes_the_failing_test_is_shown_though_it_does_not_name_it(monkeypatch) -> None:
+    """A fix was opened beside a person's for the same test, which was written of the race and of the test's
+    title without the variant that failed: the search for the failing name found neither."""
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    gh, repo = _changing(
+        (21, "its-fix", {_TEST.file: f"{_IN_THE_BUILT_ONE}\n{_IN_THE_TEST}", "src/cluster.c": "@@ -1 +1 @@\n-a\n+b"}),
+        (22, "another-test", {_TEST.file: _IN_THE_BUILT_ONE}),
+        (23, "another-file", {"tests/unit/other.tcl": _IN_THE_TEST}),
+        (24, _task().target.branch, {_TEST.file: _IN_THE_TEST}),
+    )
+
+    (shown,) = upstream.find_open_fixes(gh, _task(), (_TEST,))
+
+    # With the hunk that changes the test, and not what else the pull request changes.
+    assert (shown.number, shown.title) == (21, "Pull request 21")
+    assert shown.diff == f"--- a/{_TEST.file}\n+++ b/{_TEST.file}\n{_IN_THE_TEST}"
+    # Each is read as its own head has the file. Not one that does not change the file, nor this task's own.
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [22, 21]
+    assert repo.get_contents.call_args_list[-1].kwargs == {"ref": "head of 21"}
+
+    # A name the file builds from a variable is the test whose title can build it.
+    built = FailedTest("Reset soft keeps the node name", _TEST.file)
+    assert [fix.number for fix in upstream.find_open_fixes(gh, _task(), (built,))] == [22, 21]
+    # A file that failed as a whole has no test of its own to look for, and nothing is listed for it.
+    repo.requester.graphql_query.reset_mock()
+    assert upstream.find_open_fixes(gh, _task(), (FailedTest("", _TEST.file),)) == ()
+    assert not repo.requester.graphql_query.called
+
+
+def test_no_more_pull_requests_are_read_for_a_failure_than_before(monkeypatch) -> None:
+    """Twenty open pull requests can change one test file, and each one read is three calls to GitHub."""
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    others = {f"tests/unit/other-{n}.tcl": "@@ -1 +1 @@" for n in range(3)}
+    pulls = [(number, f"branch-{number}", {_TEST.file: _IN_THE_TEST, **others}) for number in range(31, 37)]
+    gh, repo = _changing(*pulls, (40, "its-fix", {_TEST.file: _IN_THE_TEST}), (11, "named", {_TEST.file: ""}), found=(11, 12, 13))
+    named = SimpleNamespace(state="open", base=SimpleNamespace(ref="unstable"), title="Names it", get_files=lambda: [])
+    by_number = repo.get_pull.side_effect
+    repo.get_pull.side_effect = lambda number: named if number in (11, 12, 13) else by_number(number)
+
+    shown = upstream.find_open_fixes(gh, _task(), (_TEST,))
+
+    # Five in all, the ones that name the test among them: of the rest, the ones that change the fewest files.
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [11, 12, 13, 40, 31]
+    assert [fix.number for fix in shown] == [11, 12, 13, 40, 31]
+
+    # When the others cannot be listed, the ones that name the test are shown all the same.
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+    assert [fix.number for fix in upstream.find_open_fixes(gh, _task(), (_TEST,))] == [11, 12, 13]
+
+
+def test_an_open_pull_request_that_cannot_be_read_costs_only_itself(monkeypatch) -> None:
+    """A pull request that deletes the test's file has no such file to read. The reading ended there, so the
+    fix that would have been read after it was not shown; and at publication, a read that failed took the pull
+    requests the agent had been shown off the list its description gives."""
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    gh, repo = _changing(
+        (30, "moves-the-tests", {_TEST.file: "@@ -1,12 +0,0 @@\n-start_server {tags {\"cluster\"}} {"}),
+        (32, "another-test", {_TEST.file: _IN_THE_BUILT_ONE}),
+        (31, "its-fix", {_TEST.file: _IN_THE_TEST, "src/cluster.c": "@@ -1 +1 @@\n-a\n+b"}),
+    )
+    readable = repo.get_contents.side_effect
+
+    def contents(path, ref):
+        if ref == "head of 30":
+            raise GithubException(404, {"message": "Not Found"})
+        return readable(path, ref=ref)
+
+    repo.get_contents.side_effect = contents
+
+    shown = upstream.find_open_fixes(gh, _task(), (_TEST,))
+
+    assert [fix.number for fix in shown] == [31]
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [30, 32, 31]
+
+    # At publication the task holds what the agent was shown: read first, and kept when it cannot be read again.
+    task = _task(open_fixes=shown)
+    repo.get_pull.reset_mock()
+    repo.get_contents.side_effect = RuntimeError("down")
+    assert upstream.open_fixes(gh, task, (_TEST,)) == shown
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [31, 30, 32]
+    # Nor when they cannot be listed again. One that is no longer open, or no longer changes the test, is gone.
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+    assert upstream.open_fixes(gh, task, (_TEST,)) == shown
+    repo.requester.graphql_query.side_effect = None
+    repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"].pop()
+    assert upstream.open_fixes(gh, task, (_TEST,)) == ()
 
 
 

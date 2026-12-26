@@ -771,10 +771,10 @@ def test_a_drafts_details_open_with_what_the_checks_showed_and_fold_the_rest():
     assert lead in body and "**What the bot checked**" in body.split("<details><summary>Diagnosis and checks</summary>")[1]
     assert body.count("</details>") == 1 and body.index("</details>") < body.index("---\n\n<sub>")
 
-    # The open pull requests that name the test, looked up again when the fix is published.
+    # The open pull requests that name the test or change it, looked up again when the fix is published.
     open_fixes = (OpenFix(number=11, title="t"), OpenFix(number=14, title="t", where=publish_mod._NOT_SHOWN))
     named = publish_mod._draft_body(replace(task, open_fixes=open_fixes), unproven)
-    assert ("**Open pull requests that name the same test:** #11, #14. The agent was shown #11 and did not find "
+    assert ("**Open pull requests for the same test:** #11, #14. The agent was shown #11 and did not find "
             "this failure's fix there. It was not shown #14.\n") in named
 
     # A draft's own line goes the same way, and what stood in a reviewer's words is not a link to an issue.

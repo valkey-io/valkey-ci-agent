@@ -384,10 +384,15 @@ two answers an issue gets before a person has to comment.
 
 Before Claude starts, the bot looks up the open pull requests into that
 branch that name the failing test or close its issue, and shows Claude each
-with its diff. When Claude finds that one of them fixes the failure, the bot
-names it on the issue and opens no second pull request. It looks them up
-again when it publishes a fix, and the description names them, saying which
-Claude was shown.
+with its diff. A fix for a test does not always name it, so the bot also
+reads the open pull requests that change the test's file, the ones that
+change the fewest files first and no more than five pull requests in all,
+and shows Claude each one that changes the failing test itself, with that
+part of its diff. When Claude finds that one of them fixes the failure, the
+bot names it on the issue and opens no second pull request. Otherwise Claude
+says of each why it does not, and the reviewer of its fix reads them too.
+The bot looks them up again when it publishes a fix, and the description
+names them, saying which Claude was shown.
 
 A failing test's name does not always say which fix is which: two tests that
 fail on one check of a helper they share each get a fix to that check. So
