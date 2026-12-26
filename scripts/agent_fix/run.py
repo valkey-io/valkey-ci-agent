@@ -29,7 +29,8 @@ too, is made for the default branch before it is published:
 job of the same name, and a second ``fix`` job, that one (or the bot's
 runner, when it cannot host a fix), writes the fix there
 (:func:`scripts.agent_fix.engine.prepare_upstream`). Its outcome is the one
-published.
+published. A fix whose test already has a pull request into the default
+branch gets no second job (:func:`scripts.agent_fix.upstream.settled`).
 
 The plan, the resolved job and the fix's outcome pass between the jobs as
 JSON (:mod:`scripts.agent_fix.state`).
@@ -234,7 +235,10 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     is then made on the bot's runner. Otherwise the outcome for publish, the
     release branch's as it is, is in ``result_dir``. A refusal that says the
     fix is a product change (``FixCandidate.needs_upstream``) is planned the
-    same way: only the default branch takes such a change.
+    same way: only the default branch takes such a change. A fix whose test
+    already has a pull request into the default branch is not made there
+    again: the outcome in ``result_dir`` says what becomes of it
+    (:func:`scripts.agent_fix.upstream.settled`).
     """
     fix_plan = load(plan_dir / PLAN_FILE, FixPlan)
     source = outcome_dir / OUTCOME_FILE
@@ -269,6 +273,12 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     if all("/" in path and not _has_file(repo, path, sha) for path in paths):
         logger.info("%s does not have the failing test: the fix is %s's own", branch, task.failure.base_branch)
         save(result_dir / OUTCOME_FILE, outcome)
+        return {"mode": ""}
+    settled = upstream.settled(gh, task, candidate, tests)
+    if settled is not None:
+        # Its test has a pull request into the branch already: what becomes of the fix is known without making it there.
+        logger.info("%s already has a pull request for the failing test: no fix is made there", branch)
+        save(result_dir / OUTCOME_FILE, replace(outcome, candidate=settled))
         return {"mode": ""}
     outputs = _job_outputs(gh, upstream_task(task, sha), out)
     save(out / PLAN_FILE, fix_plan)

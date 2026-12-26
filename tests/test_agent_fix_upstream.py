@@ -848,6 +848,19 @@ def test_a_fix_branch_names_its_test_among_the_tests_a_checkout_has() -> None:
     assert upstream.fixed_tests("agent/fix/issue-7-500", tests) == ()
 
 
+def test_a_c_unit_tests_branch_is_the_same_by_the_name_a_log_has_as_by_the_path_a_checkout_finds() -> None:
+    """A log and an issue name its file by base name, and the fix job's checkout by path: the branch the bot
+    looked for before a fix job was never the one it had opened the pull request from."""
+    logged = FailedTest("Crc64Test.Combine", "test_crc64.cpp")
+    located = FailedTest("Crc64Test.Combine", "src/unit/test_crc64.cpp")
+
+    assert upstream.branch_for((logged,)) == upstream.branch_for((located,))
+    assert upstream.fixed_tests(upstream.branch_for((located,)), (logged,)) == (logged,)
+    # Another test of the file, and a Tcl test, which is known by its whole path, are other branches.
+    assert upstream.branch_for((logged,)) != upstream.branch_for((FailedTest("Crc64Test.Speed", "test_crc64.cpp"),))
+    assert upstream.branch_for((_TEST,)) != upstream.branch_for((FailedTest(_TEST.name, "tests/unit/reset.tcl"),))
+
+
 def test_a_pull_request_from_the_branchs_earlier_name_still_answers_for_the_test(monkeypatch) -> None:
     """Opened under agent/ci-fix/, before the package was renamed: no second one is opened for the same test."""
     pull = SimpleNamespace(number=9, state="open", merged_at=None)
@@ -879,6 +892,60 @@ def test_a_closed_pull_request_for_the_test_turned_the_fix_down(monkeypatch) -> 
     result = publish_mod.publish_candidate(gh, _task(), _candidate(), git_env={})
 
     assert result.kind is ResultKind.REFUSED and "closed without merging" in result.summary
+
+
+def _release_fix() -> FixCandidate:
+    """The release branch's fix, before one is made for unstable."""
+    return _candidate(upstream=None, failing_tests=(_TEST,))
+
+
+def test_a_fix_whose_test_has_the_bots_pull_request_is_settled_before_one_is_made_for_unstable(monkeypatch) -> None:
+    """It was found when the fix made for unstable was published: that fix's job, up to two hours, changed nothing."""
+    release = _release_fix()
+
+    gh, repo = _gh(earlier=(SimpleNamespace(number=9, state="open", merged_at=None),))
+    settled = upstream.settled(gh, _task(), release, (_TEST,))
+    assert settled.action is CandidateAction.REFUSE and settled.open_fix == 9
+    assert repo.get_pulls.call_args.kwargs["head"] == f"valkey-io:{upstream.branch_for((_TEST,))}"
+    # Published as the open fix a session finds: the sweep is told to backport it, and nothing is pushed.
+    result = publish_mod.publish_candidate(gh, _task(), settled, git_env={})
+    assert result.kind is ResultKind.SUGGESTED and result.open_upstream and result.pr_number == 9
+
+    # One that was closed without merging turned the fix down, as it does at publication.
+    gh, _repo = _gh(earlier=(SimpleNamespace(number=9, state="closed", merged_at=None),))
+    settled = upstream.settled(gh, _task(), release, (_TEST,))
+    assert settled.action is CandidateAction.PATCH and "#9" in settled.upstream_refusal
+    result = publish_mod.publish_candidate(gh, _task(), settled, git_env={})
+    assert result.kind is ResultKind.REFUSED and "closed without merging" in result.summary
+
+    # A merged one does not say why the release branch fails, and no pull request at all says nothing.
+    gh, _repo = _gh(earlier=(SimpleNamespace(number=9, state="closed", merged_at="2026-11-01"),))
+    assert upstream.settled(gh, _task(), release, (_TEST,)) is None
+    assert upstream.settled(_gh()[0], _task(), release, (_TEST,)) is None
+
+
+def test_a_pull_request_the_session_was_shown_and_passed_over_does_not_settle_its_fix(monkeypatch) -> None:
+    """Anyone can open a pull request that says it closes a test's detector issue. The session was shown it,
+    and wrote a fix that passed: it was published as "backport that one once it merges" all the same."""
+    client, repo = _gh()
+    issue = SimpleNamespace(number=2600, failed_tests=(_TEST,))
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [(issue, issue)])
+    monkeypatch.setattr(upstream, "open_linked_prs", lambda _issue: [14])
+    repo.get_pull.return_value = SimpleNamespace(
+        state="open", base=SimpleNamespace(ref="unstable"), draft=False, mergeable=None, title="Somebody's change",
+        get_files=lambda: [],
+    )
+    shown = upstream.find_open_fixes(client, _task(), (_TEST,))
+    assert [fix.number for fix in shown] == [14]
+
+    assert upstream.settled(client, _task(open_fixes=shown), _release_fix(), (_TEST,)) is None
+
+
+def test_a_fix_is_made_for_unstable_when_its_pull_requests_cannot_be_read() -> None:
+    gh, repo = _gh()
+    repo.get_pulls.side_effect = RuntimeError("down")
+
+    assert upstream.settled(gh, _task(), _release_fix(), (_TEST,)) is None
 
 
 def test_a_fix_that_failed_upstream_is_refused() -> None:

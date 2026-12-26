@@ -377,6 +377,11 @@ normally `unstable`, using the original log and commit as evidence. Only the
 issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
+A test the bot already has an open pull request for, opened for a release
+branch that failed it too, gets no second one: the bot names that pull
+request on the issue and starts no fix job. That note counts as one of the
+two answers an issue gets before a person has to comment.
+
 Before Claude starts, the bot looks up the open pull requests into that
 branch that name the failing test or close its issue, and shows Claude each
 with its diff. When Claude finds that one of them fixes the failure, the bot
