@@ -514,8 +514,19 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
     }
 
 
+# What follows each reply of a revision that pushed nothing and edited nothing. No review reads a revision
+# that changes no file, and a reply is written before anything is done: one said that the description had
+# been updated, on a pull request that nothing touched.
+_NOTHING_CHANGED = "Nothing on the pull request was changed, its title and description included."
+
+
 def thread_reply(thread: ReviewThread, result: FixResult) -> str:
-    """The bot's answer in ``thread``: the agent's own, when what it says happened did."""
+    """The bot's answer in ``thread``: the agent's own, when what it says happened did.
+
+    With what code did after it: the commit a pushed revision addresses the
+    thread in, and for a revision that pushed nothing, what became of the
+    pull request's title and description, or that nothing was changed.
+    """
     candidate = result.candidate
     reply = next((reply for reply in candidate.replies if reply.node_id == thread.node_id), None) if candidate else None
     if result.kind is ResultKind.PUSHED:
@@ -525,7 +536,9 @@ def thread_reply(thread: ReviewThread, result: FixResult) -> str:
         return f"{answer} Addressed in {result.commit_sha}." if reply.addressed else answer
     # Nothing was pushed: only an agent that chose to change nothing speaks for the result.
     if reply is not None and candidate is not None and candidate.agent_refused:
-        return sentence(reply.reply)
+        answer, done = sentence(reply.reply), result.described or _NOTHING_CHANGED
+        # A reply that relies on the title or the description was told what became of them already.
+        return answer if done in answer else f"{answer} {done}"
     if not thread.comment_id:
         # Answered in the pull request's own comment, which says why right above.
         return "No change was made for it."

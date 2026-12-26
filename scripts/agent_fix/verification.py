@@ -92,7 +92,8 @@ class VerifyPlan:
     # count: a valgrind or sanitizer report cannot be told apart from theirs.
     attributed: bool = False
     # The test command as a report quotes it, when the one that runs is not
-    # for reading (the isolated plan writes its file with an inline script).
+    # for reading (the isolated plan writes its file with an inline script,
+    # and runs it under a name that no reader has).
     shown: str = ""
 
     def command(self, loops: int) -> str:
@@ -355,7 +356,7 @@ def plan_for(
         # clients its copies would run side by side: a race of the bot's own
         # making, which no fix could pass.
         options += ["--clients", "1"]
-        notes.append("A planned file uses run_solo, so its loops run one at a time.")
+        notes.append("A file the command runs uses run_solo, so its loops run one at a time.")
     selection = _selection(repo_dir, tests, notes)
     if default:
         notes.append("The failed job could not host the fix, so plain make and runtest stand in for it.")
@@ -556,16 +557,20 @@ def _isolated_plan(
         f"{shlex.quote(source)} {' '.join(shlex.quote(test.name) for test in tests)} > {shlex.quote(copy)}"
     )
     fastfail = ["--fastfail"] if _runtest_supports(repo_dir, "--fastfail") else []
-    run = " ".join([base, "--single", shlex.quote(unit), *fastfail, "--loops", LOOPS, *options])
-    test = f"{{ {generate} && {run}; }}; agent_fix_status=$?; rm -f {shlex.quote(copy)}; exit $agent_fix_status"
+
+    def run(unit: str) -> str:
+        return " ".join([base, "--single", shlex.quote(unit), *fastfail, "--loops", LOOPS, *options])
+
+    test = f"{{ {generate} && {run(unit)}; }}; agent_fix_status=$?; rm -f {shlex.quote(copy)}; exit $agent_fix_status"
     return VerifyPlan(
         build=_one_line_build(build), test=test, valgrind="--valgrind" in base.split(),
-        notes=(*notes, f"With --only, {source} failed before reaching the test, so the test runs in its own "
-                       f"top-level block of the file, whole ({copy}, regenerated for each run)."),
+        notes=(*notes, f"With --only, {source} failed before reaching the test, so the test's command runs a copy "
+                       "of its own top-level block of the file, whole, and not the rest of the file."),
         tests=tuple(replace(test, file=copy) for test in tests),
         fallback=_whole_file_plan(repo_dir, tests, base, options, build, notes),
         attributed=True,
-        shown=run,
+        # By the file's own name: the copy is written for the run and removed after it, and nobody else has it.
+        shown=run(source.removeprefix("tests/").removesuffix(".tcl")),
     )
 
 

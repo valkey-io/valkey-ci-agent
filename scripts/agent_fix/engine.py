@@ -55,6 +55,7 @@ from typing import Callable, Protocol, TypeVar
 
 from scripts.agent_fix import upstream
 from scripts.agent_fix.agent import (
+    ANSWER_FIELDS,
     API_ERROR_PAUSE_S,
     WRONG_DIAGNOSIS,
     AgentTimeout,
@@ -187,7 +188,12 @@ AgentFunc = Callable[..., FixCandidate]
 
 
 class ReviewFunc(Protocol):
-    """Whether a candidate is approved, and why; with ``WRONG_DIAGNOSIS`` third when its diagnosis is what is rejected."""
+    """Whether a candidate is approved, and what the review says of it; with ``WRONG_DIAGNOSIS`` third when its
+    diagnosis is what is rejected.
+
+    Of a rejection, why, which goes back to the author. Of an approval, what
+    the reviewer wrote for the pull request's readers, which is published.
+    """
 
     def __call__(
         self, candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
@@ -1260,7 +1266,7 @@ def _fix_loop(
                 return _refusal(
                     "The fix agent investigated for its whole session without finding an "
                     "evidence-backed fix. No change was made.",
-                    verification="\n".join([*established, *([f"Earlier round: {last}"] if attempt > 1 else [])]),
+                    verification="\n".join([*established, *([f"An earlier attempt: {last}"] if attempt > 1 else [])]),
                 )
             except Exception as exc:
                 if attempt == 1:
@@ -1282,7 +1288,7 @@ def _fix_loop(
                     candidate = _keep_pr_text(task.revision, candidate)
                 # What the review found is why the agent looked again, and part of what it then concluded.
                 return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
-                    [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
+                    [*established, *([f"An earlier attempt: {rejected}"] if rejected else [])],
                 ))
 
             checks = list(established)
@@ -1410,8 +1416,6 @@ def _fix_loop(
                             failed = lacking
                             draft = f"{NOT_PROVEN}: {_not_shown(reviewed)}" if tested else ""
                 if not failed:
-                    if attempt - reworded > 1:
-                        checks.append(f"Accepted on round {attempt - reworded} of {MAX_ROUNDS}.")
                     # While the change is still in the tree: a port's cherry-pick
                     # is undone below, and its patch is the one it applied.
                     touches = other_issues_touched(task, reviewed, repo_dir)
@@ -1451,6 +1455,8 @@ def _fix_loop(
                 feedback = "\n\n".join(part for part in (failed, told, tree) if part)
                 logger.info("Agent-fix round %d: %s", attempt, failed.splitlines()[0])
                 continue
+            # For the run's log: which round it was says nothing to whoever reads the pull request.
+            logger.info("Agent-fix round %d: accepted, as round %d of %d", attempt, attempt - reworded, MAX_ROUNDS)
             return replace(
                 candidate, verification="\n".join(checks), also_touches=touches,
                 not_run=(context.reviewed_only or context.only_built) and named is None,
@@ -1461,7 +1467,7 @@ def _fix_loop(
         logger.info("Agent-fix: no round was accepted; the last one that passed its tests is a draft (%s)", best.draft_why)
         return best
     return _refusal(
-        (_UNDIAGNOSED if undiagnosed else f"No candidate passed its test and review in {MAX_ROUNDS} rounds.")
+        (_UNDIAGNOSED if undiagnosed else f"None of {MAX_ROUNDS} attempts passed its test and review.")
         # Without what was for the agent alone.
         + f" Last: {last.removesuffix(_ANSWER_EACH)}",
         verification="\n".join(established), root_cause="" if rejected else found,
@@ -1744,20 +1750,6 @@ _SERVER_FIX_UPSTREAM = (
     "branch needs."
 )
 _UNANSWERED = "Every review thread needs a reply, and `replies` has none for {threads}."
-# A reply or a summary that says the pull request's title or description was changed. Its author writes before
-# any edit is made, and the edit may not be: a description a person edited is left alone.
-_SAYS_EDITED_RE = re.compile(
-    # Within one clause: "the helper was renamed in the suite, so the title names it" says nothing of the kind.
-    # A first line only: a paraphrase gets past it, and the publisher says what was changed whatever the reply says
-    # (``FixCandidate.with_pr_edit_result``).
-    r"\b(?:updated|changed|rewrote|rewritten|replaced|renamed|retitled|edited|written again)\b[^.,;:\n]{0,30}\b(?:title|description|opening)\b"
-    r"|\b(?:title|description|opening)\b[^.,;:\n]{0,30}\b(?:updated|changed|rewritten|replaced|renamed|retitled|edited|written again)\b",
-    re.IGNORECASE,
-)
-_SAYS_EDITED = (
-    "{where} says that the title or the description was changed. Code changes them after you answer, and says "
-    "which it changed after your reply: say what you answer or what the patch does, and leave that out."
-)
 # For the agent: a reply that relies on a title or description edit, in an answer that gives neither.
 _NO_EDIT = (
     "The reply for {threads} sets `depends_on_pr_edit`, and `title` and `opening` give no new title or description. "
@@ -1785,7 +1777,8 @@ class _NoProof(str):
     that fails without the change does not pass with it: those are a patch
     that does not work, which the same words could begin.
     """
-_NOT_RUN = "No command here can run the failing check, so this fix was reviewed, not run."
+# Said before there is a fix, and of a refusal too: "this fix was reviewed" stood under "No fix for the job".
+_NOT_RUN = "No command here can run the failing check, so a fix for it is reviewed, not run."
 # A flaky test passes most runs with no fix at all, so its loops cannot show
 # that a change to the server is the fix; and review was the only other check.
 _PRODUCT_NEEDS_TEST = (
@@ -2825,12 +2818,6 @@ def _checked_candidate(
         unanswered = [thread.node_id for thread in task.revision.threads if thread.node_id not in answered]
         if unanswered:
             raise _Reworded(_UNANSWERED.format(threads=", ".join(f"`{thread}`" for thread in unanswered)) + _ANSWER_EACH)
-        said = [
-            reply.node_id for reply in candidate.replies if _SAYS_EDITED_RE.search(reply.reply)
-        ] + (["summary"] if _SAYS_EDITED_RE.search(candidate.summary) else [])
-        if said:
-            # Written before any edit is made: code says which of them it changed, after the reply.
-            raise _Reworded(_SAYS_EDITED.format(where=", ".join(f"`{name}`" for name in said)))
         linked = _linked(candidate, "opening")
         if linked and candidate.action is CandidateAction.REFUSE:
             # A patch's is sent back with what else is wrong with the patch, below.
@@ -2899,7 +2886,7 @@ def _checked_candidate(
         found = (_linked(candidate, "summary", opens),)
     else:
         found = (_test_lint(patch), _guessed(candidate), _linked(candidate, "summary", opens))
-    sent_back = "\n\n".join(filter(None, found))
+    sent_back = "\n\n".join(filter(None, (*found, _names_a_field(candidate))))
     # A change that leaves the server's code alone says the server is right: its author says why, for the
     # reviewer. Asked of the sessions whose prompt has the field, and not of a commit merged upstream.
     owes_account = not adapts and task.revision is None and task.request is None and not _server_source(product)
@@ -2973,6 +2960,23 @@ def _guessed(candidate: FixCandidate) -> str:
         guess = _GUESS_RE.search(_QUOTED_RE.sub("", getattr(candidate, field)))
         if guess:
             return _GUESSED.format(field=field.replace("_", " "), words=guess.group(0))
+    return ""
+
+
+# What a patch's author writes is published under the patch, for people who never saw the answer it was a field of.
+_FIELD_NAME_RE = re.compile(rf"\b(?:{'|'.join(sorted(ANSWER_FIELDS))})\b")
+_NAMES_A_FIELD = (
+    "Your {field} names `{name}`, a field of this answer. It is published for maintainers, who have no such "
+    "field: say what it holds, or leave it out."
+)
+
+
+def _names_a_field(candidate: FixCandidate) -> str:
+    """Where a text of ``candidate`` that is published names a field of its answer, for its author; "" when none does."""
+    for field in ("summary", "root_cause", "reasoning", "validation"):
+        name = _FIELD_NAME_RE.search(getattr(candidate, field))
+        if name:
+            return _NAMES_A_FIELD.format(field=f"`{field}`", name=name.group(0))
     return ""
 
 

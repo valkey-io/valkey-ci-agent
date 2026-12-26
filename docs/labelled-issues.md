@@ -211,7 +211,9 @@ its cause. Such a rejection stands whether or not the reviewer also wrote a
 test. A rejection on any other grounds is a note like a case without a test:
 the size of a change, its style and how it would backport are not grounds,
 and code holds the reviewer to that, not the prompt alone. It is asked to say
-which cases it examined when it approves. Each round's reviewer is a new
+which cases it examined when it approves. That is its reasoning, for the bot
+and the next reviewer: what the pull request shows of the review is what the
+reviewer wrote for its readers, apart from that. Each round's reviewer is a new
 session, and is shown what the earlier rounds' reviewers found and asked for:
 the author was sent back with that, so the shape one reviewer asked for is not
 what the next one sends the change back for.
@@ -288,8 +290,8 @@ A change the bot could not run here is never pushed: it is posted on the
 issue as a patch instead, with the root cause and what it checked.
 
 When there is no change, the comment says why in a line, and names what
-stopped the last round (a reviewer's rejection, a build that broke). What
-that round was told, and the last 40 lines of its output, are folded below
+stopped the last attempt (a reviewer's rejection, a build that broke). What
+that attempt was sent back with, and the last 40 lines of its output, are folded below
 it; every word of them is in the run's `agent-fix-result` artifact, which
 the comment links.
 

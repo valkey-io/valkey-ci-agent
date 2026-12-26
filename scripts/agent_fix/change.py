@@ -974,7 +974,10 @@ def _counterexample_review(
     the unchanged code has been seen not to crash (:func:`_reviewers_run`).
     A test that passes showed nothing wrong and is dropped, as are edits
     that are not a test. A case without a test that fails is a note in what
-    the bot checked.
+    the bot checked, in the words the reviewer wrote for the pull request's
+    readers: its reasoning, which says what cases it examined and what it
+    could not run, goes to the author and the next reviewer, and is not
+    published.
     A rejection stands on the reviewer's word only for what no test shows, a
     weakened test or a symptom fixed in place of its cause, which it has to
     name in ``grounds`` (``REJECT_GROUNDS``); it then stands whether or not
@@ -989,13 +992,14 @@ def _counterexample_review(
         candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
     ) -> tuple[bool, str]:
         context = replace(context, past_reviews="\n\n".join(verdicts))
-        approved, reasoning = judge(candidate, repo_dir, job_log, context=context, timeout=timeout)
+        approved, reasoning, said = judge(candidate, repo_dir, job_log, context=context, timeout=timeout)
         verdicts.append(f"## Review {len(verdicts) + 1}: {'approved' if approved else 'sent back'}\n\n{reasoning}")
-        return approved, reasoning
+        return approved, said if approved else reasoning
 
     def judge(
         candidate: FixCandidate, repo_dir: str, job_log: str, *, context: FixContext, timeout: int,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, str]:
+        """The verdict, its reasoning for the author and the next reviewer, and what an approval is published with."""
         checked = tree_patch(repo_dir)
         before = _digests(repo_dir)
         context = replace(context, past_changes=_recent_changes(repo_dir, candidate.changed_paths))
@@ -1026,7 +1030,7 @@ def _counterexample_review(
                         "The test is in the working tree, in " + ", ".join(f"`{path}`" for path in wrote) + ". Make "
                         "the change handle that case. If the test itself expects the wrong behaviour, correct the "
                         f"test and say why in `validation`.\n\nIts output:\n{result.output}"
-                    )
+                    ), ""
                 note = (
                     " The reviewer wrote a test for a case it expected the change to get wrong, and it passed."
                     if result.passed and plan.ran(result)
@@ -1035,12 +1039,13 @@ def _counterexample_review(
             _reset_to(repo_dir, checked)
             logger.info("Counterexample review:%s", note)
         if found.verdict == "approve":
-            return True, found.reasoning + note
+            return True, found.reasoning + note, (found.for_maintainers + note).strip()
         if found.verdict == "reject" and found.grounds in REJECT_GROUNDS:
-            return False, found.reasoning + note
+            return False, found.reasoning + note, ""
         # A third round once sent a correct change back on style, by a reviewer that ran nothing.
         logger.info("Counterexample review: a %s with no test that fails, kept as a note", found.verdict)
-        return True, f"A reviewer named a case and no test that fails on the change, so it is a note: {found.reasoning}{note}"
+        kept = "A reviewer named a case and no test that fails on the change, so it is a note: "
+        return True, f"{kept}{found.reasoning}{note}", f"{kept}{found.for_maintainers or found.reasoning}{note}"
 
     return review
 

@@ -165,7 +165,7 @@ def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once()
         f"With the fix, {_ran(_BUILD, '--only', chr(39) + 'KEYSLOT is fast' + chr(39), '--durable --loops 40')} passed 40 loop(s).",
         f"With the fix, {_ran(_BUILD, '--fastfail --loops 1')} passed 1 loop(s).",
         f"With the fix, {_ran('make SANITIZER=address -j4 all-with-unit-tests SERVER_CFLAGS=' + chr(39) + '-Werror' + chr(39) + ' BUILD_TLS=yes', '--fastfail --loops 1')} passed 1 loop(s).",
-        "Accepted on round 2 of 3.",
+        "No merged change that looks like a fix was found.",
     ]))
 
     assert items == [
@@ -180,11 +180,32 @@ def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once()
         "| `--fastfail` | 1 | With the fix: passed 1 loop |",
         "| `SANITIZER=address --fastfail` | 1 | With the fix: passed 1 loop |",
         "",
-        "- Accepted on round 2 of 3.",
+        "- No merged change that looks like a fix was found.",
     ]
     # One fenced block, and no command of the table repeated in it.
     assert sum(line.startswith("```") for line in items) == 2
     assert sum("--only" in line for line in items) == 2
+
+
+def test_a_tests_long_name_is_not_set_out_as_a_command():
+    """A test whose name ran past a command's length was a row of the table: its name as the command, no result."""
+    from scripts.agent_fix.comment import check_items
+
+    name = "Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines"
+    named = [
+        f"The patch changes `{name}`, which passed with it.",
+        f"The patch changes the pull request's tests, so code ran the ones it has now: `{name}` in `tests/unit/scripting.tcl`.",
+    ]
+    items = check_items("\n".join([
+        f"With the fix, {_ran(_BUILD, '--fastfail --loops 40')} passed 40 loop(s).",
+        f"With the fix, {_ran(_BUILD, '--only x --fastfail --loops 1')} passed 1 loop(s).",
+        *named,
+    ]))
+
+    assert items[-2:] == [f"- {line}" for line in named]
+    assert sum(line.startswith("| ") for line in items) == 3  # the heading, and a row for each command
+    # Alone too: a check that ran no command is a list item, whatever code it names.
+    assert check_items(named[0]) == [f"- {named[0]}"]
 
 
 def test_a_unit_test_commands_grouping_is_shared_whole_and_its_repeats_are_its_loops():
@@ -224,36 +245,27 @@ def test_a_unit_test_commands_grouping_is_shared_whole_and_its_repeats_are_its_l
     ]
 
 
-def test_a_review_with_cases_is_a_list_and_its_notes_one_line():
+def test_what_a_review_wrote_for_maintainers_is_one_item_as_it_wrote_it():
+    """It is not taken apart: a number in parentheses in it, a pid or a count, began a numbered list of cases."""
     from scripts.agent_fix.comment import check_items
 
-    items = check_items(
-        "Review: I found no case the change gets wrong. Cases examined: (1) The other half of the pair: granted. "
-        "(2) Other built-ins: unchanged. Notes, not grounds: SENTINEL HELP widens. A maintainer should weigh it."
-    )
+    said = "Review: The primary (73287) became ready ten seconds before the PING, and SENTINEL HELP (1) widens."
 
-    assert items == [
-        "**Review**", "",
-        "I found no case the change gets wrong. Cases examined:", "",
-        "1. The other half of the pair: granted.",
-        "2. Other built-ins: unchanged.", "",
-        "Notes, not grounds: SENTINEL HELP widens. A maintainer should weigh it.",
-    ]
+    assert check_items(said) == [f"- {said}"]
 
 
-def test_the_agents_notes_keep_only_what_the_body_does_not_already_say():
-    from scripts.agent_fix.comment import candidate_context, own_notes
+def test_the_agents_notes_are_published_whole():
+    """What is not established is said in the words of the cause it qualifies: a note is not dropped for sharing them."""
+    from scripts.agent_fix.comment import candidate_context, prose
 
     review = ("Review: Notes, not grounds: in Sentinel mode SENTINEL HELP is no longer covered by +@admin, "
               "-@admin or the dangerous rules.")
     notes = ("In Sentinel mode, SENTINEL HELP is no longer covered by the +@admin and -@admin rules. "
              "I added no tests, and the reviewer's two tests stay as they are.")
-    assert own_notes(notes, review) == "I added no tests, and the reviewer's two tests stay as they are."
-    assert own_notes("", review) == ""
 
     lines = candidate_context(_candidate(validation=notes, verification=review), include_reasoning=True)
     assert "<details><summary>The agent's own notes</summary>" in lines
-    assert "I added no tests, and the reviewer's two tests stay as they are." in lines
+    assert prose(notes, 2_000) in lines
     # A session runs nothing and its notes say so: beside checks the bot ran, the heading says which came first.
     ran = "With the fix, `make && ./runtest --single unit/acl --loops 40` passed 40 loop(s).\n" + review
     lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=ran), include_reasoning=True)
@@ -265,12 +277,12 @@ def test_the_agents_notes_keep_only_what_the_body_does_not_already_say():
     ):
         lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=verification), include_reasoning=True)
         assert ("<details><summary>The agent's own notes</summary>" in lines) is not written_before, verification
-    assert "In Sentinel mode, SENTINEL HELP" not in "\n".join(lines)
-    all_said = candidate_context(_candidate(validation="Ran the focused payload test.", verification=review),
+    # A note that says the cause again is still the author's, and no notes make no block.
+    repeated = candidate_context(_candidate(validation="The fixture embeds an obsolete payload.", verification=review),
                                  include_reasoning=True)
-    assert "The agent's own notes" in "\n".join(all_said)
+    assert "The agent's own notes" in "\n".join(repeated)
     assert "The agent's own notes" not in "\n".join(candidate_context(
-        _candidate(validation="The fixture embeds an obsolete payload.", verification=review), include_reasoning=True))
+        _candidate(validation="", verification=review), include_reasoning=True))
 
 
 def test_no_dash_survives_into_the_report():
@@ -332,7 +344,7 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     assert render_result(result(ResultKind.PUSHED)) == f"Pushed a fix for {job} to #61: {'b' * 40}."
     assert render_result(result(ResultKind.REFUSED, "It is fixed in #61")) == f"No fix for {job}. It is fixed in #61."
     # Rounds that ended with no fix say what they found, and fold what the last one was told: it is for the author.
-    rounds = ("No candidate passed its test and review in 3 rounds. Last: A reviewer rejected the patch: it "
+    rounds = ("None of 3 attempts passed its test and review. Last: A reviewer rejected the patch: it "
               "raises the bound.\n\nYour previous session's diagnosis was kept.")
     found = "The defrag cycle starts late under lttng"
     gave_up = FixResult(
@@ -341,11 +353,11 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     )
     lines = render_result(gave_up).splitlines()
     assert lines[:5] == [
-        f"No fix for {job}. No candidate passed its test and review in 3 rounds.", "",
+        f"No fix for {job}. None of 3 attempts passed its test and review.", "",
         "**What the last attempt found:** The defrag cycle starts late under lttng.", "",
-        "**Last round:** A reviewer rejected the patch.",
+        "**The last attempt:** A reviewer rejected the patch.",
     ]
-    assert "<details><summary>What the last round was told</summary>" in lines and "</details>" in lines
+    assert "<details><summary>What the last attempt was sent back with</summary>" in lines and "</details>" in lines
     # Not the cause of the release branch's own patch, when it is the default branch's rounds that found none.
     held = replace(gave_up, candidate=FixCandidate(action=CandidateAction.PATCH, summary="s", root_cause=found))
     assert "What the last attempt found" not in render_result(held)
@@ -455,18 +467,18 @@ def test_a_refusal_after_rounds_says_why_in_short_and_folds_what_the_last_round_
     grounds = "I could not build or run anything in this session. " * 80
     log = "\n".join(f"make line {n}" for n in range(1, 101)) + "\n=== ASSERTION FAILED ===\n[err]: the case in tests/unit/x.tcl"
     summary = (
-        "No candidate passed its test and review in 3 rounds. Last: A reviewer rejected the patch: A reviewer wrote a "
+        "None of 3 attempts passed its test and review. Last: A reviewer rejected the patch: A reviewer wrote a "
         f"test for a case the change gets wrong, and it fails: {grounds}\n\nThe test is in the working tree, in "
         f"`tests/unit/x.tcl`. Make the change handle that case.\n\nIts output:\n{log}"
     )
     result = replace(_change(ResultKind.REFUSED, candidate=_candidate(action=CandidateAction.REFUSE, patch="")), summary=summary)
 
     body = render_result(result)
-    head, _, folded = body.partition("<details><summary>What the last round was told</summary>")
+    head, _, folded = body.partition("<details><summary>What the last attempt was sent back with</summary>")
 
     assert head.startswith(
-        "No change was prepared. No candidate passed its test and review in 3 rounds.\n\n"
-        "**Last round:** A reviewer rejected the patch.\n\n"
+        "No change was prepared. None of 3 attempts passed its test and review.\n\n"
+        "**The last attempt:** A reviewer rejected the patch.\n\n"
     )
     assert "I could not build" not in head and "make line" not in head
     # What the round was told, then the end of its output, capped, and where the rest is.
@@ -488,7 +500,7 @@ def test_a_refusal_without_rounds_stays_one_line() -> None:
     assert body.startswith(
         "No change was prepared. The agent investigated for its whole session without finding an evidence-backed fix."
     )
-    assert "<details><summary>What the last round was told" not in body
+    assert "<details><summary>What the last attempt was sent back with" not in body
 
 
 def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:

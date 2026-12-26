@@ -392,7 +392,7 @@ class FixCandidate:
     failing_tests: tuple[FailedTest, ...] = ()
     # What code established about the candidate (local test runs and the
     # review), for the maintainer report. Assembled by code, which quotes
-    # the reviewer session's reasoning in it.
+    # in it what the reviewer session wrote for the pull request's readers.
     verification: str = ""
     # Other detector issues whose test the patch changed, without showing
     # that it fixes them. Never written by the agent.

@@ -687,7 +687,7 @@ def _reviewed_tree(tmp_path):
     return source, task, candidate
 
 
-def _counterexample(verdict, body=None, path="tests/unit/more.tcl", grounds=""):
+def _counterexample(verdict, body=None, path="tests/unit/more.tcl", grounds="", for_maintainers=""):
     from scripts.agent_fix.agent import Review
 
     def reviewer(task, candidate, repo_dir, job_log, *, context, timeout):  # noqa: ARG001
@@ -698,6 +698,7 @@ def _counterexample(verdict, body=None, path="tests/unit/more.tcl", grounds=""):
             target.write_text(f'test "after a restart" {{\n    {body}\n}}\n', encoding="utf-8")
         return Review(
             verdict, "It is wrong after a restart.", (FailedTest("after a restart", path),) if body else (), grounds,
+            for_maintainers,
         )
 
     return reviewer
@@ -770,8 +771,25 @@ def test_a_reviewer_may_only_write_tests(tmp_path):
     assert (source / "value.txt").read_text() == "right\n"
 
 
+def test_what_is_published_of_a_review_is_what_it_wrote_for_the_pull_requests_readers(tmp_path):
+    """Its reasoning says which cases it examined and what it could not run, to the bot: a maintainer is told neither."""
+    said = "HLEN counts an expired field until the save reaches its hash."
+    assert _review(tmp_path, _counterexample("approve", for_maintainers=said))[1] == (True, said)
+    (tmp_path / "nothing").mkdir()
+    assert _review(tmp_path / "nothing", _counterexample("approve"))[1] == (True, "")
+    # A case with no test that fails is a note, in the words written for them where there are some.
+    (tmp_path / "case").mkdir()
+    assert _review(tmp_path / "case", _counterexample("counterexample", for_maintainers=said))[1] == (
+        True, f"A reviewer named a case and no test that fails on the change, so it is a note: {said}",
+    )
+    # A rejection goes back to the author, with the reasoning written for it.
+    (tmp_path / "rejected").mkdir()
+    assert _review(tmp_path / "rejected", _counterexample("reject", grounds="weakens_test", for_maintainers=said))[1] == (
+        False, "It is wrong after a restart.",
+    )
+
+
 def test_without_a_test_a_case_is_a_note_and_a_rejection_stands(tmp_path):
-    assert _review(tmp_path, _counterexample("approve"))[1] == (True, "It is wrong after a restart.")
     (tmp_path / "case").mkdir()
     assert _review(tmp_path / "case", _counterexample("counterexample"))[1] == (
         True, "A reviewer named a case and no test that fails on the change, so it is a note: It is wrong after a restart.",
@@ -859,7 +877,7 @@ def test_a_review_cut_short_by_an_outage_is_run_once_more_on_the_tree_it_was_giv
 
     source, verdict, _ran = _review(tmp_path, reviewer)
 
-    assert verdict == (True, "It is wrong after a restart.")
+    assert verdict == (True, "")
     # What the first session left is gone before the second starts, and the change is still there.
     assert trees == [False, False]
     assert (source / "value.txt").read_text() == "right\n"
@@ -982,7 +1000,7 @@ def test_a_change_that_never_passes_is_reported_with_the_test_that_shows_the_iss
     )
 
     assert candidate.action is CandidateAction.REFUSE and candidate.patch == ""
-    assert candidate.summary.startswith("No candidate passed its test and review in 3 rounds. Last: ")
+    assert candidate.summary.startswith("None of 3 attempts passed its test and review. Last: ")
     # What the next person starts from.
     assert f"+++ b/{_TEST_FILE}" in candidate.test_patch and "assert_equal right" in candidate.test_patch
 
@@ -1263,9 +1281,10 @@ def test_three_hundred_lines_of_product_source_added_and_removed_is_the_most(tmp
     assert allowed or f"adds and removes {added + removed} lines of product source" in rejection
 
 
-def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch):
+def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch, caplog):
     """The author has no git to count with, and lost two of three rounds to the cap. Code counts,
     in the same round; a second change still over it goes back as before, and that one costs the round."""
+    caplog.set_level("INFO")
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
     agent = _value_agent(large, large, "right")
     timeouts = []
@@ -1286,14 +1305,15 @@ def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(
     assert "The answer that was sent back concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
     # Still over: the rule costs the round, as before.
     assert agent.feedback[2].startswith("The change adds and removes 302 lines of product source")
-    assert "Accepted on round 2 of 3." in candidate.verification
+    assert "accepted, as round 2 of 3" in caplog.text
     # Trimming a change is bounded, the round's session is not.
     assert timeouts[1] == change_mod._TRIM_S and timeouts[0] > change_mod._TRIM_S and timeouts[2] > change_mod._TRIM_S
 
 
-def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path, monkeypatch):
+def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path, monkeypatch, caplog):
     """The trim is one session inside the round. When it runs out, the change goes back as it was before the trim,
     the cap costs the round as before, and the run goes on to the next round: a timeout there ended the run."""
+    caplog.set_level("INFO")
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
     agent = _value_agent(large, "right")
     seen = []
@@ -1313,7 +1333,7 @@ def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path
     )
 
     assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
-    assert "Accepted on round 2 of 3." in candidate.verification
+    assert "accepted, as round 2 of 3" in caplog.text
     # Round 1 is lost to the cap, as before the correction; round 2 starts from the change as it was before the trim.
     assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source")
     assert engine_mod._KEPT_TREE in agent.feedback[1]
