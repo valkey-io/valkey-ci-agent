@@ -1845,7 +1845,10 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
     assert "fix the server and leave the test as its coverage" in guide
     assert "no correct test could pass without it" not in guide
     assert "Comments follow `DEVELOPMENT_GUIDE.md`" in guide and "one to three lines" not in guide
-    assert "In a Tcl test, code sends back a comment of more than three lines" in guide
+    # The rule as code holds it: every Tcl file under tests/, a helper's too, and not the two it leaves.
+    assert "In a Tcl file under `tests/`, code sends back a comment of more than three lines that a fix or a new test adds" in guide
+    assert "a helper's documentation too" in guide and "and a C function you add is documented" in guide
+    assert "It leaves the comment a file you add opens with, and a revision's, which its reviewer decides." in guide
     assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
     # Three fixes put the wait in other files and missed the two tests beside the failing one.
     assert "A test has the same fault when it makes the same assumption the failing one did. Start with its own file." in guide
@@ -2832,6 +2835,39 @@ def test_what_a_fix_replaces_is_looked_for_with_the_line_that_stood_beside_it(tm
     wait = "".join(_waits("A").splitlines(keepends=True)[2:7])
     twice = _waits("A").replace("}\n\n", wait + "}\n\n") + _waits("B")
     assert left("own", twice, twice.replace("50 100", "500 100", 1)) == [(17, "wait_for_condition 50 100 {")]
+
+
+def test_a_line_moved_within_its_file_is_not_new_whatever_hunk_it_lands_in(tmp_path):
+    """A sleep moved twenty lines down its own test was sent back as one the patch adds, and cost a round: the hunk
+    it landed in did not show which test it was in."""
+    steps = [f"    r set key:{number} value\n" for number in range(30)]
+    comment = "".join(f"    # line {number} of the diagnosis\n" for number in range(4))
+    helper = "proc wait_for_save {} {\n"
+
+    def sent_back(name, before, after):
+        """What a patch to one file is sent back with, and what a revision that makes it is."""
+        path = "tests/unit/t.tcl"
+        _repo, _head, patch = _rewritten(tmp_path / name, {path: "".join(before)}, {path: "".join(after)})
+        return engine_mod._test_lint(patch), engine_mod._fixed_sleep(patch)
+
+    def a(*lines, at):
+        """Test A, which is long, with ``lines`` after its first ``at`` steps."""
+        return ['test "A" {\n', *steps[:at], *lines, *steps[at:], "}\n\n"]
+
+    sleep = "    after 100\n"
+    # From where the patch shows the test's first line, and from where it does not.
+    for start in (1, 8):
+        assert sent_back(f"down-{start}", a(sleep, at=start), a(sleep, at=25)) == ("", "")
+        assert sent_back(f"up-{start}", a(sleep, at=25), a(sleep, at=start)) == ("", "")
+    # A second one is new, wherever the first went.
+    for found in sent_back("twice", a(sleep, at=8), a(sleep, *steps[:9], sleep, at=20)):
+        assert found.startswith("Your patch adds a fixed sleep to `tests/unit/t.tcl` (`after 100`).")
+    # A comment goes where its code goes, a helper too.
+    proc = [helper, "    wait_for_condition 50 100 {[s loading] eq 0} else {fail x}\n", "}\n\n"]
+    assert sent_back("helper", [*proc, *a(comment, at=1)], [helper, comment, *proc[1:], *a(at=1)]) == ("", "")
+    assert sent_back("written", [*proc, *a(at=1)], [helper, comment, *proc[1:], *a(at=1)])[0].startswith(
+        "Your patch adds a comment of 4 lines",
+    )
 
 
 def test_what_a_fix_was_asked_about_and_left_reaches_its_reviewer_with_its_answer(tmp_path, monkeypatch):
@@ -4953,7 +4989,7 @@ def test_a_revision_does_not_put_a_sleep_where_the_wait_was(tmp_path, monkeypatc
     candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran, review_func=lambda *_a, **_k: (True, "ok"))
 
     assert seen[1].startswith(f"Your patch adds a fixed sleep to `{_REVISED_TEST}` (`after 500`).")
-    assert "leave the test's timing as the base branch has it" in seen[1]
+    assert "a test the base branch has keeps the timing it has there" in seen[1]
     assert len(seen) == 2 and candidate.action is CandidateAction.PATCH and "+    after 100" in candidate.patch
 
 

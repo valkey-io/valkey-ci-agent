@@ -1154,6 +1154,8 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
     assert "it is kept\nas a note, so say it in `for_maintainers`" in prompt and '"for_maintainers": "what a maintainer' in prompt
     assert "Choose `reject` only for what no test of yours can show" in prompt and "not in your style" in prompt
     assert "name which in\n`grounds`: `weakens_test`" in prompt and '"grounds": "weakens_test|symptom_not_cause' in prompt
+    assert "the change weakens a test or skips one that can\napply" in prompt
+    assert "A `reject` on any other grounds is kept as a note in the same way." in prompt
     # The shared review rules are style, which is no grounds here: they are named as what to say in `reasoning`.
     assert "an exact assertion on state the server is still changing" in prompt
     assert " ".join(agent_mod._REVIEW_RULES.split()) not in prompt and "Reject a handler" not in prompt
@@ -1271,6 +1273,8 @@ def test_a_revision_is_asked_for_with_the_pull_request_and_its_threads_not_a_job
     policy = " ".join(seen["prompt"].split())
     assert "a comment or a test they do not want goes" in policy and "a doubt you have about it goes in the reply" in policy
     assert "Do not keep what they asked to change and argue for it." in policy and "you find wrong" not in policy
+    # The one thing code holds a revision to against a reviewer's word, said where that word is said to decide.
+    assert "Code sends back a sleep the base branch's test does not have, whoever asks for it: say so in the reply." in policy
     assert "### Verification\nCode checks your change with `make`." in seen["prompt"]
     assert "do not claim to have\nrun anything" in seen["prompt"]
     assert "failed-job log" not in seen["prompt"] and "`port`" not in seen["prompt"]
@@ -1580,8 +1584,9 @@ def test_a_revisions_review_judges_it_against_the_threads(tmp_path, monkeypatch)
     assert approved
     assert seen["prompt"].startswith("You are reviewing a revision of a pull request that the agent-fix bot opened")
     assert "each of its changes is what a thread asks\nfor" in seen["prompt"]
-    assert "Reject one that undoes the fix, weakens or skips a test, or changes what no\nthread asks for" in seen["prompt"]
-    assert "A test that a thread asks to change or to take out is not\nweakened by doing as it asks" in seen["prompt"]
+    # A skip is right for a test that cannot apply, and a reviewer may ask for one: neither is a rejection.
+    assert "Reject one that undoes the fix, weakens a test, skips one that can apply, or\nchanges what no thread asks for" in seen["prompt"]
+    assert "A test that a thread asks to change, to skip\nor to take out is not weakened by doing as it asks" in seen["prompt"]
     assert "Why this change: adds the reason" in seen["prompt"]
     assert "What code checked:\nWith the fix, `make` passed 40 loop(s)." in seen["prompt"]
     assert "Judge the change against" in seen["prompt"] and "a skip tag" not in seen["prompt"]

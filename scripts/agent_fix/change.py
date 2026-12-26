@@ -55,11 +55,9 @@ from scripts.agent_fix.engine import (
     ReviewFunc,
     TestFunc,
     _changes_test,
-    _clock_wait,
     _digest,
     _earlier_diagnosis,
     _fix_loop,
-    _fixed_sleep,
     _from_source,
     _hunk_lines,
     _ignore_generated_copies,
@@ -72,6 +70,7 @@ from scripts.agent_fix.engine import (
     _runs_before,
     _shows_failure,
     _taken_out,
+    _test_lint,
     _tidy,
     _verify_with_plan,
     _written_with_checks,
@@ -664,7 +663,9 @@ def _evidence_of(
         patch = build_approved_patch(repo_dir, paths, strict=True)
     except EmptyPatch:
         return None, "You wrote no test: no file changed."
-    rejection = change_rejection(repo_dir, paths, patch)
+    # What every fix's patch is held to where it is built (``engine._checked_candidate``): a test's author has
+    # no patch built there.
+    rejection = change_rejection(repo_dir, paths, patch) or _test_lint(patch)
     if rejection:
         return None, rejection
     # A refusal shows the test on the issue, in a comment.
@@ -1027,6 +1028,11 @@ def _trim_timeout(timeout: object, deadline: float) -> int:
 
 
 
+# In place of the case, where a review that is kept as a note wrote nothing for the pull request's readers: its
+# reasoning is for the author and the next reviewer, and is not published.
+_NO_NOTE = "the reviewer wrote nothing about it for maintainers."
+
+
 def _counterexample_review(
     task: FixTask,
     run_test: TestFunc,
@@ -1115,7 +1121,7 @@ def _counterexample_review(
         # A third round once sent a correct change back on style, by a reviewer that ran nothing.
         logger.info("Counterexample review: a %s with no test that fails, kept as a note", found.verdict)
         kept = "A reviewer named a case and no test that fails on the change, so it is a note: "
-        return True, f"{kept}{found.reasoning}{note}", f"{kept}{found.for_maintainers or found.reasoning}{note}"
+        return True, f"{kept}{found.reasoning}{note}", f"{kept}{found.for_maintainers or _NO_NOTE}{note}"
 
     return review
 
@@ -1223,12 +1229,14 @@ def change_rejection(
     configuration or vendored code, a file git shows no lines of, a new
     command (the project's own decision, unless it made it:
     ``decision_approved``, the issue's ``major-decision-approved`` label),
-    the test that code saw fail rewritten, more product source than one
-    sitting reviews, and a test that waits on time. The test is
-    rewritten by removing a line that ``frozen_patch`` added, or by any
-    change inside a test of ``frozen_tests``: a line added there can make it
-    pass without the issue being fixed. The rest of its file is the change's
-    to edit, as an older test of the behaviour may have to be.
+    the test that code saw fail rewritten, and more product source than one
+    sitting reviews. The test is rewritten by removing a line that
+    ``frozen_patch`` added, or by any change inside a test of
+    ``frozen_tests``: a line added there can make it pass without the issue
+    being fixed. The rest of its file is the change's to edit, as an older
+    test of the behaviour may have to be. What a patch adds to a Tcl test is
+    checked where the patch is built (``engine._checked_candidate``), a
+    revision's as a revision's.
     """
 
     def named(paths: list[str]) -> str:
@@ -1273,8 +1281,7 @@ def change_rejection(
             f"The change rewrites the test that code saw fail before it, in {named(rewritten)}. You may add tests "
             "to that file, and change its other tests. That test stays as it is."
         )
-    # What every fix's patch is held to (``engine._test_lint``): the test written before the change is held to it here.
-    return _too_large(patch) or _fixed_sleep(patch) or _clock_wait(patch)
+    return _too_large(patch)
 
 
 def _unasked_documentation(

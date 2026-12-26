@@ -208,7 +208,12 @@ Some changes are sent back before they are run:
   with, so code tells it the number once, in the same round, and only a
   change still over the cap after that costs the round.
 - a test that waits on time, with a fixed sleep or a `wait_for_condition`
-  that only polls the clock, instead of on a condition
+  that only polls the clock, instead of on a condition, and a comment of more
+  than three lines in a Tcl test or helper. Every fix is held to both
+  ([What the bot does with a failure](ci-fix.md#what-the-bot-does-with-a-failure)),
+  and so is the test Claude writes first. A review round is held to the wait
+  on time alone, as any revision is, and may put back a sleep the base
+  branch's test had
 - for a bug, an edit to documentation (a `.md` file, or anything under
   `docs/`) that the issue does not name, in its text or in a committer's
   comment. A bug's fix brings the code to what is documented, and code cannot
