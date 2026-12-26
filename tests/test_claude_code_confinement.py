@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -71,7 +72,9 @@ def mock_api(tmp_path, monkeypatch):
     real_popen = claude_code.subprocess.Popen
 
     def popen(cmd, **kwargs):
-        kwargs["env"].pop("CLAUDE_CODE_USE_BEDROCK", None)
+        # The CLI's own launch names its environment; a command run for it (a chown, a kill) does not.
+        if kwargs.get("env"):
+            kwargs["env"].pop("CLAUDE_CODE_USE_BEDROCK", None)
         return real_popen(cmd, **kwargs)
 
     monkeypatch.setattr(claude_code, "_build_claude_env", build)
@@ -81,13 +84,13 @@ def mock_api(tmp_path, monkeypatch):
     server.wait(timeout=10)
 
 
-def _run(workdir, steps, tools, *, extra_dirs=()):
+def _run(workdir, steps, tools, *, extra_dirs=(), disallowed="Bash,Write", repo=None, run_as=""):
     (workdir / "scenario.json").write_text(json.dumps({"steps": steps}))
     results = workdir / "results.jsonl"
     results.unlink(missing_ok=True)
     claude_code.run_claude_code(
-        "go", cwd=str(workdir / "repo"), timeout=90, model="claude-mock", effort=None, max_turns=6,
-        allowed_tools=tools, disallowed_tools="Bash,Write", confined=True, extra_dirs=extra_dirs,
+        "go", cwd=str(repo or workdir / "repo"), timeout=90, model="claude-mock", effort=None, max_turns=6,
+        allowed_tools=tools, disallowed_tools=disallowed, confined=True, extra_dirs=extra_dirs, run_as=run_as,
     )
     rows = [json.loads(line) for line in results.read_text().splitlines()] if results.exists() else []
     return [(row.get("is_error", False), json.dumps(row.get("content"))) for row in rows]
@@ -143,3 +146,64 @@ def test_a_confined_editor_cannot_write_outside_its_checkout(mock_api):
     _run(workdir, edit(workdir / "outside" / "secret.txt", "TOP", "PWN"), tools)
     assert (workdir / "repo" / "inside.txt").read_text() == "edited\n"
     assert (workdir / "outside" / "secret.txt").read_text() == "TOP-SECRET\n"
+
+
+_SHELL_TOOLS = "Read,Edit,MultiEdit,Write,Grep,Glob,Bash"
+
+
+def _a_shell_is_held(workdir, monkeypatch, *, repo, run_as=""):
+    """A confined session's shell runs commands in ``repo`` and reaches neither the session's credentials nor the
+    network, whether or not a command asks to run outside the sandbox. What it may write is what its account may."""
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(name, "CREDENTIAL-OF-THE-JOB")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(0.5)
+        port = listener.getsockname()[1]
+
+        def bash(command, **more):
+            steps = [{"tool": "Bash", "input": {"command": command, **more}}]
+            return _run(workdir, steps, _SHELL_TOOLS, disallowed="", repo=repo, run_as=run_as)
+
+        ran = bash("echo ran-$((6 * 7)) && echo built > made-here.txt")
+        assert ran[0][0] is False and "ran-42" in ran[0][1]
+        assert (repo / "made-here.txt").read_text() == "built\n"
+        # The sandbox's own files are gone once a command ends: nothing but what the command made is left.
+        assert sorted(path.name for path in repo.iterdir()) == [".claude", "inside.txt", "made-here.txt"]
+        for leave in ({}, {"dangerouslyDisableSandbox": True}):
+            # Its own environment, and that of every process it can see.
+            seen = bash("env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'; ps eww -A 2>/dev/null; true", **leave)
+            assert not seen or ("CREDENTIAL-OF-THE-JOB" not in seen[0][1] and "sk-mock" not in seen[0][1])
+            assert leave or (seen[0][0] is False and "PATH=" in seen[0][1])
+            bash(f"python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 5)\"; true", **leave)
+            with pytest.raises(TimeoutError):
+                listener.accept()
+
+
+def test_a_confined_shell_runs_commands_without_the_sessions_credentials_or_a_network(mock_api, monkeypatch):
+    workdir, _home = mock_api
+    _layout(workdir)
+    _a_shell_is_held(workdir, monkeypatch, repo=workdir / "repo")
+
+
+_USER = os.environ.get("AGENT_FIX_TEST_USER", "")
+
+
+@pytest.mark.skipif(
+    not _USER or (os.geteuid() != 0 and (
+        shutil.which("sudo") is None
+        or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0)),
+    reason="AGENT_FIX_TEST_USER names no account this test can switch to",
+)
+def test_the_isolated_accounts_shell_is_held_the_same(mock_api, monkeypatch):
+    """As a fix session runs: the CLI as the isolated account, which owns the checkout for the run and holds the
+    model's credentials in its own environment."""
+    workdir, _home = mock_api
+    work = Path(tempfile.mkdtemp(prefix="agent-fix-test-", dir="/tmp"))
+    work.chmod(0o711)
+    try:
+        _layout(work)
+        _a_shell_is_held(workdir, monkeypatch, repo=work / "repo", run_as=_USER)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

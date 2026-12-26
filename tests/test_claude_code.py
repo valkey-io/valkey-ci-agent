@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import logging
 import subprocess
 import time
@@ -413,11 +414,17 @@ def test_a_confined_edit_run_accepts_edits_only_inside(monkeypatch):
     assert "--add-dir" not in cmd
 
 
-def test_a_confined_profile_cannot_allow_bash(monkeypatch):
-    import pytest
-
-    with pytest.raises(ValueError, match="cannot allow Bash"):
-        _captured_cmd(monkeypatch, allowed_tools="Read,Bash", confined=True)
+def test_a_confined_profiles_shell_runs_in_the_sandbox_or_not_at_all(monkeypatch):
+    cmd = _captured_cmd(monkeypatch, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", confined=True)
+    assert "--dangerously-skip-permissions" not in cmd
+    assert cmd[cmd.index("--setting-sources") + 1] == ""
+    sandbox = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
+    assert sandbox["enabled"] is True and sandbox["failIfUnavailable"] is True
+    assert sandbox["allowUnsandboxedCommands"] is False
+    # Git reads a partial clone's older files from there, and nothing else is reached.
+    assert sandbox["network"] == {"allowedDomains": ["github.com"]}
+    # Only the shell is allowed outright: a file tool still stops at the checkout.
+    assert cmd[cmd.index("--allowedTools") + 1] == "Bash"
 
 
 def test_a_confined_profile_cannot_allow_glob(monkeypatch):
@@ -469,3 +476,19 @@ def test_a_sessions_commit_names_the_app_and_the_model_sessions_are_set_to_run(m
         monkeypatch.setenv(name, value)
 
     assert claude_code.assisted_by() == trailer
+
+
+def test_what_the_sandbox_leaves_at_the_top_of_a_checkout_is_removed(tmp_path):
+    """Only what is empty and was not there before the run: the session's own files stay."""
+    (tmp_path / "Makefile").write_text("")
+    there_before = {"Makefile"}
+    (tmp_path / ".env").write_text("")
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "new-test.tcl").write_text("test {x} {}\n")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "out.o").write_text("")
+    (tmp_path / "link").symlink_to(tmp_path / "Makefile")
+
+    claude_code._remove_sandbox_leftovers(tmp_path, there_before)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["Makefile", "build", "link", "new-test.tcl"]

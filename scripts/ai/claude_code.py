@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -51,6 +52,21 @@ _PASSTHROUGH_ENV_VARS = {
 }
 DEFAULT_CLAUDE_ENV_ALLOWLIST = tuple(sorted(_PASSTHROUGH_ENV_VARS))
 
+# What a confined run's shell is held to. Every command runs in the CLI's
+# sandbox or not at all: the session reads text anyone can write, and a
+# command it was talked into must have nothing to send. The one host it
+# reaches is GitHub, which git reads an older commit's files from in a
+# partial clone, with no token to write anywhere.
+_SHELL_SANDBOX = {
+    "sandbox": {
+        "enabled": True,
+        "failIfUnavailable": True,
+        "allowUnsandboxedCommands": False,
+        "autoAllowBashIfSandboxed": True,
+        "network": {"allowedDomains": ["github.com"]},
+    },
+}
+
 
 def run_claude_code(
     prompt: str,
@@ -89,13 +105,18 @@ def run_claude_code(
     ``acceptEdits``, edit) only ``cwd`` and ``extra_dirs``, and a request for
     anything else - another directory, ``/proc``, a symlink out of the tree - is
     refused. Use it whenever the prompt or the files carry untrusted content.
-    A confined profile cannot use Bash, which would stall on an approval, or
-    Glob, whose absolute patterns are not boundary-checked.
+    A confined profile's Bash runs every command in the CLI's sandbox
+    (:data:`_SHELL_SANDBOX`), without the session's credentials in its
+    environment. Without Bash it cannot use Glob, whose absolute patterns are
+    not boundary-checked.
     """
     if timeout is None:
         timeout = _DEFAULT_TIMEOUT_SECONDS
     env = _build_claude_env(env_allowlist)
     env["CLAUDE_CODE_USE_BEDROCK"] = "1"
+    if confined and _has_shell(allowed_tools):
+        # The CLI holds the model's credentials; what it runs does not get them.
+        env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
     # Resolve once here so the env-var override (CI_AGENT_CLAUDE_MODEL)
     # always wins, regardless of whether the caller pre-resolved.
     # runtime.run_agent intentionally calls _resolve_claude_model too so
@@ -145,6 +166,8 @@ def run_claude_code(
         cmd.extend(["--resume", resume])
 
     logger.info("Running Claude Code in %s (timeout %ds)", cwd or ".", timeout)
+    checkout = Path(cwd) if cwd and confined and _has_shell(allowed_tools) and Path(cwd).is_dir() else None
+    there_before = {entry.name for entry in checkout.iterdir()} if checkout else set()
     started = time.monotonic()
     # The event stream is long; fold it so the lines around it stay readable.
     with log_group("Claude Code output"):
@@ -166,6 +189,8 @@ def run_claude_code(
                 )
         else:
             stdout, stderr, returncode = _run_streaming(cmd, prompt, cwd=cwd, env=env, timeout=timeout, quiet=quiet)
+    if checkout:
+        _remove_sandbox_leftovers(checkout, there_before)
     elapsed = time.monotonic() - started
     if stderr.startswith("timeout"):
         logger.error("Claude Code timed out after %ds.", timeout)
@@ -280,21 +305,53 @@ def _permission_args(allowed_tools: str, confined: bool, extra_dirs: tuple[str, 
     """
     if not confined:
         return ["--dangerously-skip-permissions"]
-    tools = {token.split("(", 1)[0] for token in re.split(r"[\s,]+", allowed_tools) if token}
-    if "Bash" in tools:
-        raise ValueError("a confined agent profile cannot allow Bash")
+    shell = _has_shell(allowed_tools)
     # Glob checks its path argument but not an absolute pattern, so it lists
     # file names anywhere; Grep (files_with_matches) lists inside the boundary.
-    if "Glob" in tools:
+    # A shell lists them too, so with one Glob gives nothing away.
+    if "Glob" in _tool_names(allowed_tools) and not shell:
         raise ValueError("a confined agent profile cannot allow Glob")
     edits = any(tool in allowed_tools for tool in ("Edit", "MultiEdit"))
     # No settings files at all: a checkout's .claude/settings.json (or one a
     # test planted in ~/.claude) could add directories or allow rules that
     # lift the boundary. Model, region and credentials come from flags and env.
     args = ["--permission-mode", "acceptEdits" if edits else "default", "--setting-sources", ""]
+    if shell:
+        # Allowed outright: the sandbox is what holds a command, and a prompt
+        # for one has nobody to answer it.
+        args += ["--settings", json.dumps(_SHELL_SANDBOX), "--allowedTools", "Bash"]
     for directory in extra_dirs:
         args += ["--add-dir", directory]
     return args
+
+
+def _remove_sandbox_leftovers(checkout: Path, there_before: set[str]) -> None:
+    """Remove the empty files and directories a run's sandbox left at the top of ``checkout``.
+
+    On Linux the sandbox puts an empty file, or a directory of empty
+    directories, where a path it protects (``.env``, ``package.json``,
+    ``node_modules``) does not exist, and leaves some of them behind: a patch
+    built from the checkout would carry the files. No change adds an empty
+    file there.
+    """
+    for entry in checkout.iterdir():
+        if entry.name in there_before or entry.is_symlink():
+            continue
+        if entry.is_dir():
+            # A directory with a file or a link anywhere in it is the session's own.
+            if all(not files and not any(Path(root, name).is_symlink() for name in dirs)
+                   for root, dirs, files in os.walk(entry)):
+                shutil.rmtree(entry, ignore_errors=True)
+        elif entry.stat().st_size == 0:
+            entry.unlink()
+
+
+def _tool_names(allowed_tools: str) -> set[str]:
+    return {token.split("(", 1)[0] for token in re.split(r"[\s,]+", allowed_tools) if token}
+
+
+def _has_shell(allowed_tools: str) -> bool:
+    return "Bash" in _tool_names(allowed_tools)
 
 
 def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str, str]:
