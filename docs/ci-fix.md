@@ -188,9 +188,11 @@ add up: a commit Claude made itself, a fix with no root cause or reasoning, a
 port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
 A patch Claude wrote is also sent back when it adds a comment longer than
-three lines to a Tcl test, a fixed `after N` sleep, or a `wait_for_condition`
-that only polls the clock, which is the same sleep: what reviewers sent
-back most often is checked in code, not left to Claude's instructions. So is
+three lines to a Tcl file under `tests/`, a helper's documentation too and
+all but the one a new file opens with, a fixed `after N` sleep, or a
+`wait_for_condition` that only polls the clock, which is the same sleep: what
+reviewers sent back most often is checked in code, not left to Claude's
+instructions. So is
 a guess in Claude's own voice ("I estimate", "probably") in the root cause or
 the summary, which are published as what the log and the code show: what it
 infers goes in its notes. And so is a link in the paragraphs that open a
@@ -325,9 +327,11 @@ written here is told so. The loops' 45 minutes are kept back for them out of
 what is left, as long as that leaves the review 30. A revision and a
 labelled issue's change are reviewed last, after
 their loops. It is told to check Claude's diagnosis against the
-log rather than take it as given, and to reject a longer timeout or a looser
-threshold that comes without a reason, and any change made so that a test can
-run alone. A port is reviewed differently: its commit is already merged
+log rather than take it as given, and to reject time where the test could
+wait on a state (a sleep, more retries, a wider bound on elapsed time), though
+not a larger budget for a wait on state, and any change made only so that the
+bot's own command can run a test. A port is reviewed differently: its commit
+is already merged
 upstream, where maintainers reviewed it, so the reviewer only checks that it
 addresses this failure and brings nothing else. A reviewer that rejects a fix
 says what change it would approve. Its reasoning is for the bot and for

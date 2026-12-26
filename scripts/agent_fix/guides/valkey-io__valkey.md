@@ -17,7 +17,8 @@ reviewer holds a test to. With it:
 
 - A wait is on what the server or a client reports once the operation is
   done, never on time, which passes differently on every machine. Code sends
-  back a fixed `after` and a `wait_for_condition` that reads only the clock.
+  back a fixed `after` and a `wait_for_condition` that reads only the clock;
+  a revision may put back a sleep the base branch's test had, and no other.
   Time added on the server's side (a `DEBUG SLEEP`, a delay that is never
   released) so that an operation lasts long enough to be caught is the same
   sleep.
@@ -32,8 +33,8 @@ reviewer holds a test to. With it:
   how long something takes), replace the approach with one that cannot race:
   hold the moving part still while the test acts (`pause_process`, a `DEBUG`
   pause, a delay the test sets and releases), then wait on the state.
-- When nothing reports the state, leave the test's timing as the base branch
-  has it and say which state is missing.
+- When nothing reports the state, add no wait on time: a test the base branch
+  has keeps the timing it has there, and you say which state is missing.
 - Give a wait a deadline, as `wait_for_condition` has, and an `else` that
   prints the state it waited for. A wait with no deadline hangs the suite
   where it should fail the test.
@@ -43,12 +44,15 @@ reviewer holds a test to. With it:
 ## Comments
 
 Comments follow `DEVELOPMENT_GUIDE.md`: they say what is not obvious and why,
-and a function you add is documented. The diagnosis, the timings and the
-reasoning behind a fix go in your `root_cause` and `reasoning`, which become
-the commit message, never in the code: no narration of the fix and no history
-("previously", "now"). In a Tcl test, code sends back a comment of more than
-three lines: maintainers sent the bot's longer ones back for saying more than
-why.
+and a C function you add is documented. The diagnosis, the timings and the
+reasoning behind a fix go in your answer, never in the code: no narration of
+the fix and no history ("previously", "now").
+
+In a Tcl file under `tests/`, code sends back a comment of more than three
+lines that a fix or a new test adds, a helper's documentation too:
+maintainers sent the bot's longer ones back, a helper's among them, for
+saying more than why. It leaves the comment a file you add opens with, and a
+revision's, which its reviewer decides.
 
 ## Scope
 

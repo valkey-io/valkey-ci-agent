@@ -49,6 +49,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -3044,11 +3045,12 @@ def _server_source(product: tuple[str, ...]) -> tuple[str, ...]:
 
 # What reviewers sent back most often, checked here and not left to the agent's
 # instructions: of the bot's 25 open pull requests, 14 added a comment longer
-# than this to a Tcl test, and 2 a fixed sleep.
+# than this to a Tcl test, and 2 a fixed sleep. A helper's comment was among
+# them, so the files under ``tests/`` that hold helpers are held to it too.
 _MAX_COMMENT_LINES = 3
 _LONG_COMMENT = (
     "Your patch adds a comment of {lines} lines to `{path}`. Say why in at most three lines, or leave it "
-    "out: the diagnosis and the reasoning go in `root_cause` and `reasoning`, which become the commit message."
+    "out: the diagnosis and the reasoning go in your answer, not in the code."
 )
 # ``after 100`` or ``after $delay`` on its own: with a script after it, it is a timer.
 _SLEEP_RE = re.compile(r"(?:^|[;{\[]\s*)after\s+(?:\d+|\$\{?\w+\}?)\s*(?:$|[;}\]])")
@@ -3057,8 +3059,8 @@ _ADDS_SLEEP = "Your patch adds a fixed sleep to"
 _WAIT_ON_STATE = (
     "A number of milliseconds passes differently on every machine: wait for what the server or a client reports "
     "once the operation is done (a reply, an `INFO` field, a log line), or hold the moving part still "
-    "(`pause_process`, a `DEBUG` pause). When nothing reports it, leave the test's timing as the base branch "
-    "has it, and say in your answer which state is missing."
+    "(`pause_process`, a `DEBUG` pause). When nothing reports it, add no wait on time: a test the base branch "
+    "has keeps the timing it has there, and your answer says which state is missing."
 )
 _FIXED_SLEEP = _ADDS_SLEEP + " `{path}` (`{line}`). " + _WAIT_ON_STATE
 
@@ -3108,44 +3110,80 @@ def _test_lint(patch: str) -> str:
     return "\n\n".join(filter(None, (_fixed_sleep(patch) or _clock_wait(patch), _long_comment(patch))))
 
 
-def _long_comment(patch: str) -> str:
-    """Where ``patch`` adds a comment longer than ``_MAX_COMMENT_LINES`` to a Tcl test, for its author.
+def _tcl_lines(patch: str) -> list[tuple[str, str, bool]]:
+    """Each hunk line of ``patch`` with its file, and whether it is new to a Tcl file under ``tests/``.
 
-    A comment the patch only moves, one it also removes, is not new. A file
-    the patch adds may open with a comment on what it covers.
+    New is added and not only moved. A line the patch also takes out of the
+    same test of the same file is the one it took out, re-indented under a
+    loop say, once for each time it takes it out: a sleep taken out of one
+    test is not the one put into another. The test is the one whose first
+    line the hunk shows above the line, and wherever the hunk starts for the
+    lines above any. A lone brace or a blank line says nothing, and is new.
     """
-    removed = changed_text(patch, "-")
-    comment, new_file = 0, False
-    for path, line in (*_hunk_lines(patch), ("", "")):
+    keyed: list[tuple[str, str, tuple[str, str, str]]] = []
+    hunk, before, after = 0, "", ""
+    for path, line in _hunk_lines(patch):
         if line.startswith("@@"):
-            new_file = line.startswith("@@ -0,0 ")
-        added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
-        if added.startswith("#") and added not in removed and not new_file:
-            comment, commented = comment + 1, path
+            hunk += 1
+            before = after = f"@{hunk}"
+        elif _TEST_START_RE.match(line[1:]):
+            before = before if line.startswith("+") else line[1:].strip()
+            after = after if line.startswith("-") else line[1:].strip()
+        keyed.append((path, line, (path, before if line.startswith("-") else after, line[1:].strip())))
+    moved = Counter(key for _path, line, key in keyed if line.startswith("-") and len(key[2]) > 3)
+    lines = []
+    for path, line, key in keyed:
+        new = line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl")
+        if new and moved[key]:
+            moved[key] -= 1
+            new = False
+        lines.append((path, line, new))
+    return lines
+
+
+def _long_comment(patch: str) -> str:
+    """Where ``patch`` adds a comment longer than ``_MAX_COMMENT_LINES`` to a Tcl file under ``tests/``, for its author.
+
+    A test's or a helper's, the one that documents a ``proc`` too. A comment
+    the patch only moves is not new (:func:`_tcl_lines`). The comment that a
+    file the patch adds opens with says what the file covers, and is as long
+    as that takes: every other comment of the file is held to the length.
+    """
+    comment, opening = 0, False
+    for path, line, new in (*_tcl_lines(patch), ("", "", False)):
+        if line.startswith("@@"):
+            opening = line.startswith("@@ -0,0 ")
+        elif new and line[1:].strip().startswith("#"):
+            if not opening:
+                comment, commented = comment + 1, path
             continue
+        else:
+            opening = False
         if comment > _MAX_COMMENT_LINES:
             return _LONG_COMMENT.format(lines=comment, path=commented)
         comment = 0
     return ""
 
 
-def _fixed_sleep(patch: str, restored: Iterable[str] = ()) -> str:
+def _fixed_sleep(patch: str, restored: Iterable[tuple[str, str]] = ()) -> str:
     """Where ``patch`` adds a fixed sleep to a Tcl test, for its author; "" when it adds none.
 
-    A line the patch only moves, one it also removes, is not new. Nor is one
-    of ``restored``, which a revision puts back as the base branch has it.
+    A sleep the patch only moves is not new (:func:`_tcl_lines`). Nor is one
+    of ``restored``, each a file and its line, which a revision puts back as
+    the base branch has it.
     """
-    old = changed_text(patch, "-").union(restored)
-    for path, line in _hunk_lines(patch):
-        added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
-        if added and added not in old and not added.startswith("#") and _SLEEP_RE.search(added):
+    back = set(restored)
+    for path, line, new in _tcl_lines(patch):
+        added = line[1:].strip()
+        if new and (path, added) not in back and not added.startswith("#") and _SLEEP_RE.search(added):
             return _FIXED_SLEEP.format(path=path, line=added)
     return ""
 
 
-def _removed_from_base(repo_dir: str) -> set[str]:
-    """The lines that the checked-out pull request's own change takes out of its base branch's files."""
-    return changed_text(git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", branch_point(repo_dir), "HEAD"), "-")
+def _removed_from_base(repo_dir: str) -> set[tuple[str, str]]:
+    """The lines that the checked-out pull request's own change takes out of its base branch's files, each with its file."""
+    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", branch_point(repo_dir), "HEAD")
+    return {(path, line[1:].strip()) for path, line in _hunk_lines(diff) if line.startswith("-")}
 
 
 # A wait, and what its condition reads from the clock: a condition that reads nothing else waits on time alone.
@@ -3177,11 +3215,9 @@ def _clock_wait(patch: str) -> str:
     comparison is written, depends on no state. One that also asks the
     server or a client is a wait. A wait the patch only moves is not new.
     """
-    removed = changed_text(patch, "-")
     added: dict[str, list[str]] = {}
-    for path, line in _hunk_lines(patch):
-        new = line.startswith("+") and line[1:].strip() not in removed
-        if new and path.startswith("tests/") and path.endswith(".tcl"):
+    for path, line, new in _tcl_lines(patch):
+        if new:
             added.setdefault(path, []).append(line[1:])
     for path, lines in added.items():
         text = "\n".join(lines)

@@ -433,7 +433,9 @@ test they do not want goes, a wait they want done another way is done that
 way, and a doubt you have about it goes in the reply, beside the change. A
 reviewer who asks for a wait in place of a sleep means a wait on what the
 server or a client reports once the operation is done, never on the time
-that has passed: a fixed time passes differently on every machine. Do
+that has passed: a fixed time passes differently on every machine. Code
+sends back a sleep the base branch's test does not have, whoever asks for it:
+say so in the reply. Do
 not keep what they asked to change and argue for it. A patch does not undo the
 fix, or weaken a test or change product source that no comment names;
 never a workflow change. Change nothing only for a comment that asks a
@@ -1572,10 +1574,11 @@ The pull request's own change, before the revision, is in:
 The revision is meant to address the review threads in {threads_path}, and
 nothing else. Approve it only when each of its changes is what a thread asks
 for, made the way a maintainer would, and the pull request's fix still holds.
-Reject one that undoes the fix, weakens or skips a test, or changes what no
-thread asks for. A test that a thread asks to change or to take out is not
-weakened by doing as it asks: the reviewer decides which tests the pull
-request carries. When you reject, say what change you would approve.
+Reject one that undoes the fix, weakens a test, skips one that can apply, or
+changes what no thread asks for. A test that a thread asks to change, to skip
+or to take out is not weakened by doing as it asks: the reviewer decides which
+tests the pull request carries. When you reject, say what change you would
+approve.
 {replies}
 The author's account follows. It is a claim: check it against the threads and
 the code before you rely on it.
@@ -1784,10 +1787,11 @@ without a test of yours that fails does not send the change back: it is kept
 as a note, so say it in `for_maintainers`.
 
 Choose `reject` only for what no test of yours can show, and name which in
-`grounds`: `weakens_test`, the change weakens or skips a test, or
-`symptom_not_cause`, it fixes the symptom the test checks and not its cause.
-A `reject` on any other grounds is kept as a note. Say what change you would
-approve. That a change is larger than you would make it, not in your style,
+`grounds`: `weakens_test`, the change weakens a test or skips one that can
+apply, or `symptom_not_cause`, it fixes the symptom the test checks and not
+its cause. A `reject` on any other grounds is kept as a note in the same way.
+Say what change you would approve. That a change is larger than you would
+make it, not in your style,
 or harder to backport is not grounds; nor is a handler for a state that
 cannot happen, an exact assertion on state the server is still changing, a
 new helper where an existing one does the job, or a comment that narrates

@@ -540,6 +540,8 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
 
     long = engine_mod._test_lint(_tcl_patch(*comment, "    wait_for_ofs_sync $primary $replica"))
     assert long.startswith(f"Your patch adds a comment of 4 lines to `{_TEST.file}`. Say why in at most three")
+    # Every session that writes a test is sent it, and not each has the same fields to its answer.
+    assert long.endswith("go in your answer, not in the code.") and "`reasoning`" not in long
     assert engine_mod._test_lint(_tcl_patch(*comment[:3], "    wait_for_ofs_sync $primary $replica")) == ""
     # A comment the patch only moves, re-indented under a loop, is not new.
     assert engine_mod._test_lint(_tcl_patch(*(f"    {line}" for line in comment), removed=tuple(comment))) == ""
@@ -573,16 +575,50 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
     assert both.startswith("Your patch adds a fixed sleep") and "\n\nYour patch adds a comment of 4 lines" in both
     # A revision is held to the wait on time alone, and its reviewer decides the rest: a test put back as the
     # base branch has it gets the sleep it had there, and no other.
-    assert engine_mod._fixed_sleep(_tcl_patch(*comment, "    after 1000"), restored={"after 1000"}) == ""
-    assert engine_mod._fixed_sleep(_tcl_patch("    after 500"), restored={"after 1000"}).startswith(
+    restored = {(_TEST.file, "after 1000")}
+    assert engine_mod._fixed_sleep(_tcl_patch(*comment, "    after 1000"), restored) == ""
+    assert engine_mod._fixed_sleep(_tcl_patch("    after 500"), restored).startswith(
         f"Your patch adds a fixed sleep to `{_TEST.file}` (`after 500`)",
+    )
+    # In the file that had it: the same sleep in another file is no test put back.
+    assert engine_mod._fixed_sleep(_tcl_patch("    after 1000"), {("tests/unit/other.tcl", "after 1000")}).startswith(
+        "Your patch adds a fixed sleep",
     )
     # A test file the patch adds may open with a comment on what the file covers.
     new_file = "--- /dev/null\n+++ b/tests/unit/new.tcl\n@@ -0,0 +1,6 @@\n" + "".join(f"+# line {n}\n" for n in range(5)) + "+test {a} {}\n"
     assert engine_mod._test_lint(new_file) == ""
+    # That comment and no other: one further down the new file is held to the length like any test's.
+    inside = new_file + "".join(f"+    # line {n}\n" for n in range(4)) + "+test {b} {}\n"
+    assert engine_mod._test_lint(inside).startswith("Your patch adds a comment of 4 lines to `tests/unit/new.tcl`.")
+    # So is the documentation of a helper: a maintainer sent one of four lines back.
+    helper = (
+        "--- a/tests/support/util.tcl\n+++ b/tests/support/util.tcl\n@@ -1 +1,6 @@\n proc old {} {}\n"
+        + "".join(f"+# line {n}\n" for n in range(4)) + "+proc wait_for_applied {} {}\n"
+    )
+    assert engine_mod._test_lint(helper).startswith("Your patch adds a comment of 4 lines to `tests/support/util.tcl`.")
     # Only the Tcl tests are checked: a C comment follows the server's own style.
     c_file = "--- a/src/server.c\n+++ b/src/server.c\n@@ -1 +1,6 @@\n" + "".join(f"+ * line {n}\n" for n in range(5))
     assert engine_mod._test_lint(c_file) == ""
+
+
+def test_a_sleep_taken_out_of_one_test_is_not_the_one_put_into_another() -> None:
+    """A line the patch also removes was taken for one it only moved, by its text alone: a fix that took a sleep
+    out of one test put the same sleep into the test after it, and nothing sent it back."""
+    header = [f"--- a/{_TEST.file}", f"+++ b/{_TEST.file}", "@@ -1,10 +1,10 @@", ' test "A" {']
+    other = "\n".join([
+        *header, "     r set k v", "-    after 100", "+    wait_for_ofs_sync $primary $replica", " }", "",
+        ' test "B" {', "     r del k", "+    after 100", " }", "",
+    ])
+    assert engine_mod._test_lint(other).startswith(f"Your patch adds a fixed sleep to `{_TEST.file}` (`after 100`).")
+    # Under a loop in the test that had it, it is that test's sleep, and the one after it in the loop is not.
+    looped = [*header, "-    after 100", "-    r get k", "+    foreach x {1 2} {", "+        after 100", "+        r get k"]
+    assert engine_mod._test_lint("\n".join([*looped, "+    }", " }", ""])) == ""
+    assert engine_mod._test_lint("\n".join([*looped, "+        after 100", "+    }", " }", ""])).startswith(
+        "Your patch adds a fixed sleep",
+    )
+    # Nor is the one a later hunk adds: what the patch shows of that place is not the test the sleep came out of.
+    apart = "\n".join([*header, "-    after 100", " }", "@@ -40,2 +39,3 @@", "     r del k", "+    after 100", " }", ""])
+    assert engine_mod._test_lint(apart).startswith("Your patch adds a fixed sleep")
 
 
 def test_a_link_is_not_written_into_the_paragraphs_that_open_a_description() -> None:
