@@ -1577,8 +1577,9 @@ for, made the way a maintainer would, and the pull request's fix still holds.
 Reject one that undoes the fix, weakens a test, skips one that can apply, or
 changes what no thread asks for. A test that a thread asks to change, to skip
 or to take out is not weakened by doing as it asks: the reviewer decides which
-tests the pull request carries. When you reject, say what change you would
-approve.
+tests the pull request carries. Reject a wait it adds whose condition is only
+that time has passed: that is a sleep, however it is written. When you reject,
+say what change you would approve.
 {replies}
 The author's account follows. It is a claim: check it against the threads and
 the code before you rely on it.
@@ -1796,6 +1797,9 @@ or harder to backport is not grounds; nor is a handler for a state that
 cannot happen, an exact assertion on state the server is still changing, a
 new helper where an existing one does the job, or a comment that narrates
 the fix or its history: say so in `reasoning`, and choose by the rest.
+A test that waits on time where it could wait on a state, however the wait
+is written, is a note for maintainers too: say it in `for_maintainers`. So
+is a cause the author gives as fact that the issue and the code do not show.
 
 Otherwise choose `approve`, and say in `reasoning` which cases you examined
 and why the change holds in each. An approval that names no case is not one.

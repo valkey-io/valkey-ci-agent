@@ -437,7 +437,7 @@ def test_a_fix_written_for_the_default_branch_may_have_its_change_run_as_it_goes
 def test_a_refusal_rounds_after_a_rejected_diagnosis_still_sends_nothing_ahead(tmp_path, _no_isolation) -> None:
     """Whatever came between, the agent never found a cause that held up, and that is not unstable needing no fix."""
     repo, patch = _repo(tmp_path, "before\n")
-    rounds = iter(["patch", "guess", "refuse"])
+    rounds = iter(["patch", "reword", "refuse"])
 
     def agent(task, repo_dir, job_log, *, feedback="", timeout=0, context=None, **_session):
         step = next(rounds)
@@ -445,7 +445,7 @@ def test_a_refusal_rounds_after_a_rejected_diagnosis_still_sends_nothing_ahead(t
             return FixCandidate(action=CandidateAction.REFUSE, summary="The log establishes no cause.")
         with Path(repo_dir, _TEST.file).open("a", encoding="utf-8") as test:
             test.write("wait_for_condition 50 100 {1} else {fail x}\n")
-        cause = "The replica has probably not gossiped yet." if step == "guess" else "It reads early."
+        cause = "The replica has not gossiped yet: see failing_check." if step == "reword" else "It reads early."
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="t", title="Wait", summary="s", root_cause=cause,
             reasoning="wait", changed_paths=(_TEST.file,),
@@ -552,24 +552,6 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
     for fine in ("    after 100 {set done 1}", "    wait_for_condition 50 100 {[s loading] eq 0} else {fail x}",
                  "    # no fixed after 100 here"):
         assert engine_mod._test_lint(_tcl_patch(fine)) == ""
-    # A wait whose whole condition is that time has passed is the sleep, written as a wait: on one line or three.
-    polled = ("    wait_for_condition 100 10 {", "        [clock milliseconds] - $start >= 500", "    } else {",
-              '        fail "too early"', "    }")
-    for clock in (polled, ("    wait_for_condition 50 100 {[clock seconds] - $t0 > $delay} else {fail x}",)):
-        sent = engine_mod._test_lint(_tcl_patch(*clock))
-        assert sent.startswith(f"Your patch adds a fixed sleep to `{_TEST.file}`, written as a `wait_for_condition`")
-        assert engine_mod._clock_wait(_tcl_patch(*clock)) == sent
-    # However the comparison is written: what counts is that the condition calls the clock and nothing else.
-    for spelled in ("[clock clicks -milliseconds] - $::start >= 500", "[expr {[clock milliseconds] - $start}] >= $half",
-                    "[clock milliseconds] >= $deadline", "$start + 500 <= [clock milliseconds]"):
-        wait = f"    wait_for_condition 100 10 {{{spelled}}} else {{fail x}}"
-        assert engine_mod._test_lint(_tcl_patch(wait)).startswith("Your patch adds a fixed sleep"), spelled
-    # A wait that also asks the server, and an assertion on the time a reply took, are not.
-    for fine in ("    wait_for_condition 50 100 {[clock seconds] - $t0 > 2 && [s loading] eq 0} else {fail x}",
-                 "    assert {[clock milliseconds] - $start >= 1000}"):
-        assert engine_mod._test_lint(_tcl_patch(fine)) == ""
-    # A wait on the clock that the patch only moves, here under a loop, is not new.
-    assert engine_mod._clock_wait(_tcl_patch(*(f"    {line}" for line in polled), removed=polled)) == ""
     # A sleep and a long comment are sent back together, the sleep first: it is what costs the round.
     both = engine_mod._test_lint(_tcl_patch(*comment, "    after 1000"))
     assert both.startswith("Your patch adds a fixed sleep") and "\n\nYour patch adds a comment of 4 lines" in both
@@ -634,24 +616,6 @@ def test_a_link_is_not_written_into_the_paragraphs_that_open_a_description() -> 
     plain = FixCandidate(action=CandidateAction.PATCH, summary="`a` failed in `test-sanitizer-address` on `9.0`.")
     assert engine_mod._linked(plain, "summary") == ""
     assert engine_mod._linked(FixCandidate(action=CandidateAction.PATCH, summary=f"See {run}."), "summary", False) == ""
-
-
-def test_a_guess_is_not_published_as_the_cause_or_the_summary() -> None:
-    cause = "The replica buffered 1904 commands, and I estimate the RDB at about 476 KB, which fits four reads a slot."
-    sent_back = engine_mod._guessed(FixCandidate(action=CandidateAction.PATCH, root_cause=cause))
-    assert sent_back.startswith("Your root cause says `I estimate`.") and "put what you infer in `validation`" in sent_back
-    assert engine_mod._guessed(FixCandidate(action=CandidateAction.PATCH, summary="The test probably races.")).startswith(
-        "Your summary says `probably`.",
-    )
-    # What the log shows is said plainly, and the notes are where an inference belongs.
-    shown = FixCandidate(
-        action=CandidateAction.PATCH, root_cause="The primary dropped the link at 06.045 and the replica logged it at 07.948.",
-        summary="The test ends before the server exits.", validation="I think the leak checker hangs on the signal.",
-    )
-    assert engine_mod._guessed(shown) == ""
-    # What the log itself says is quoted, and a quotation is not the author guessing.
-    quoted = FixCandidate(action=CandidateAction.PATCH, root_cause="The server logged 'probably a slow disk' and exited.")
-    assert engine_mod._guessed(quoted) == ""
 
 
 def test_the_check_is_for_a_patch_written_here_and_not_for_a_revision(tmp_path) -> None:

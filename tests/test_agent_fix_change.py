@@ -1349,9 +1349,8 @@ def test_a_labelled_issues_commands_run_off_the_network_and_unlogged_unless_a_te
     ("", [TestRun(True, ""), TestRun(True, "", "[ok]: another test (1 ms)")], "passed without running your test"),
     ("", [TestRun(True, ""), TestRun(False, "", "[exception]: Executing test client: connection refused")],
      "failed, but not on your test's own assertion"),
-    # What every fix's patch is held to, a new test is held to: a wait on time, and a comment over three lines.
+    # What every fix's patch is held to, a new test is held to: a fixed sleep, and a comment over three lines.
     ("    after 100", [], "Your patch adds a fixed sleep to"),
-    ("    wait_for_condition 50 100 {[clock seconds] > $deadline} else {fail x}", [], "reads only the clock"),
     ("    # one\n    # two\n    # three\n    # four\n    assert_equal right [value]", [],
      f"Your patch adds a comment of 4 lines to `{_TEST_FILE}`."),
 ])

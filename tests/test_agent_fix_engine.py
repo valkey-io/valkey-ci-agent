@@ -707,27 +707,27 @@ def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_re
 
 
 def test_a_patch_sent_back_only_for_how_it_is_written_does_not_spend_a_round(tmp_path, monkeypatch, caplog):
-    """A guess given as the cause, like a comment too long, goes back before anything is run or reviewed: two of
-    three rounds went on that, and a fix that needed all three opened nothing."""
+    """A field of the answer named in the cause, like a comment too long, goes back before anything is run or
+    reviewed: two of three rounds went on that, and a fix that needed all three opened nothing."""
     caplog.set_level("INFO")
 
-    def guessing(values, guesses):
+    def naming(values, names):
         def agent(task, repo_dir, job_log, **kwargs):
             made = values(task, repo_dir, job_log, **kwargs)
-            return replace(made, root_cause="I think the value is stale") if next(guesses) else made
+            return replace(made, root_cause="The value in failing_check is stale") if next(names) else made
         return agent
 
     values = _value_agent("almost", "almost", "almost", "almost", "right")
-    candidate = _prepare(tmp_path, monkeypatch, guessing(values, iter([True, False, True, False, False])))
+    candidate = _prepare(tmp_path, monkeypatch, naming(values, iter([True, False, True, False, False])))
 
     assert candidate.action is CandidateAction.PATCH and "accepted, as round 3 of 3" in caplog.text
-    assert [feedback.split(".")[0] for feedback in values.feedback[1::2]] == ["Your root cause says `I think`"] * 2
+    assert [feedback.split(",")[0] for feedback in values.feedback[1::2]] == ["Your `root_cause` names `failing_check`"] * 2
 
     # Twice only: after that each one is a round, so an author that never rewords it still ends.
     (tmp_path / "again").mkdir()
     values = _value_agent(*["right"] * 5)
-    refused = _prepare(tmp_path / "again", monkeypatch, guessing(values, iter([True] * 5)))
-    assert refused.summary.startswith("None of 3 attempts passed its test and review. Last: Your root cause")
+    refused = _prepare(tmp_path / "again", monkeypatch, naming(values, iter([True] * 5)))
+    assert refused.summary.startswith("None of 3 attempts passed its test and review. Last: Your `root_cause` names")
     # Without the line on what the tree holds, which is for the next session and not for a maintainer.
     assert "working tree" not in refused.summary and "working tree" in values.feedback[-1]
     # A cause no check or review ever read, here a guess code would not publish, is not what the rounds found.
@@ -2706,8 +2706,8 @@ def test_a_patchs_notes_that_name_a_field_of_its_answer_go_back_for_the_wording(
     assert isinstance(sent, engine_mod._Reworded)
     assert str(sent).startswith("Your `validation` names `adapts_commit`, a field of this answer.")
     # In any of what is published, and with whatever else is sent back.
-    both = str(_handed_back(tmp_path / "both", plain, summary="See root_cause.", root_cause="It is probably a race", **account))
-    assert "probably" in both and "Your `summary` names `root_cause`" in both
+    both = str(_handed_back(tmp_path / "both", plain, summary="See root_cause."))
+    assert "`server_behaviour` does not say why" in both and "Your `summary` names `root_cause`" in both
     # The same thing said in words is what a maintainer reads; a word the repository uses is no field.
     said = "No upstream commit was found to adapt, and the failing check is the job's own `check allocator` step."
     made = _handed_back(tmp_path / "said", plain, validation=said, **account)
@@ -2725,8 +2725,9 @@ def test_a_patch_that_leaves_the_servers_code_alone_owes_an_account_of_it(tmp_pa
     release = _handed_back(tmp_path / "release", tests, release=True)
     assert str(release).endswith("choose `refuse` and say in `needs_upstream` what the default branch needs.")
     # With whatever else is sent back, so that one answer can put both right.
-    both = str(_handed_back(tmp_path / "both", tests, root_cause="It is probably a race"))
-    assert "probably" in both and "`server_behaviour` does not say why" in both
+    commented = {"tests/unit/t.tcl": 'test "A" {\n    # one\n    # two\n    # three\n    # four\n    good\n}\n\n'}
+    both = str(_handed_back(tmp_path / "both", commented))
+    assert "adds a comment of 4 lines" in both and "`server_behaviour` does not say why" in both
 
     # Given, it is kept for the reviewer; and a patch that changes the server has none to read.
     assert _handed_back(tmp_path / "said", tests, server_behaviour=_SERVER_IS_RIGHT).server_behaviour == _SERVER_IS_RIGHT
@@ -4906,38 +4907,9 @@ def test_a_reply_that_relies_on_an_edit_the_answer_does_not_give_goes_back_to_it
     assert seen[1].startswith("The reply for `T1` sets `depends_on_pr_edit`, and `title` and `opening` give no new title")
 
 
-def test_a_revision_asked_for_a_wait_does_not_answer_with_a_wait_on_the_clock(tmp_path, monkeypatch):
-    """A reviewer asked for a wait_for_condition in place of a fixed sleep, and the revision polled the clock until
-    the same half second had passed. A revision is held to its reviewer's words, and to this."""
-    from scripts.agent_fix.models import ThreadReply
-
-    task = _reviewed_pr(tmp_path, monkeypatch)
-    seen: list[str] = []
-
-    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
-        seen.append(feedback)
-        path = Path(repo_dir) / _REVISED_TEST
-        text = path.read_text(encoding="utf-8")
-        if not feedback:
-            path.write_text(text.replace("    wait_for_child", (
-                "    wait_for_condition 100 10 {\n        [clock milliseconds] - $start >= 500\n    } else {\n"
-                '        fail "too early"\n    }\n    wait_for_child'
-            )), encoding="utf-8")
-            return FixCandidate(action=CandidateAction.PATCH, changed_paths=(_REVISED_TEST,),
-                                replies=(ThreadReply("T1", True, "It waits on a condition now."),))
-        git(Path(repo_dir), "checkout", "--", _REVISED_TEST)
-        return FixCandidate(action=CandidateAction.REFUSE, summary="The sleep is what the test measures.",
-                            replies=(ThreadReply("T1", False, "The test needs half the timeout to pass first."),))
-
-    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran)
-
-    assert seen[1].startswith(f"Your patch adds a fixed sleep to `{_REVISED_TEST}`, written as a `wait_for_condition`")
-    assert candidate.action is CandidateAction.REFUSE and not candidate.patch
-
-
 def test_a_revision_does_not_put_a_sleep_where_the_wait_was(tmp_path, monkeypatch):
-    """Told that its wait on the clock was a sleep, a revision took the wait out and wrote a longer sleep than the
-    base branch has. The sleep the base branch's test had is the one a reviewer can ask to have back."""
+    """A revision took a wait out and wrote a longer sleep than the base branch has. The sleep the base branch's
+    test had is the one a reviewer can ask to have back."""
     from scripts.agent_fix.models import ThreadReply
 
     task = _reviewed_pr(tmp_path, monkeypatch)

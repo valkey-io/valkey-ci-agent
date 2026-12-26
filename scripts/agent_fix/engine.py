@@ -140,7 +140,7 @@ logger = logging.getLogger(__name__)
 # the result, this many times in all.
 MAX_ROUNDS = 3
 # Besides those, the times a patch goes back only for how it is written: a
-# comment too long, a guess given as the cause; or for the copies of the
+# comment too long, a link in the summary; or for the copies of the
 # fault that it leaves. Nothing was run or reviewed, so no round is spent.
 MAX_REWORDINGS = 2
 # The whole preparation, review included. It must end inside the model's AWS
@@ -2975,20 +2975,20 @@ def _checked_candidate(
     product = tuple(path for path in changed_paths if not is_test_path(path))
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
-    # A reviewer's own words decide a revision, and a merged commit is not written here. A wait on time
-    # is the one thing a revision is held to as well: asked for a wait in place of a sleep, a wait on the
-    # clock is the same sleep, and so is another sleep in its place. Not a sleep the base branch's test
+    # A reviewer's own words decide a revision, and a merged commit is not written here. A fixed sleep
+    # is the one thing a revision is held to as well: asked for a wait in place of a sleep, another
+    # sleep in its place is the same sleep. Not a sleep the base branch's test
     # had: a reviewer who asks for a test to go back to what it was gets it. The summary opens the
     # description of a pull request the fix opens (``agent._OPENING``), whoever wrote its change. Sent
     # back together, so that one answer can put all of it right.
     opens = task.target.kind is TargetKind.DRAFT_PR
     if task.revision is not None:
         sleep = _fixed_sleep(patch) and _fixed_sleep(patch, _removed_from_base(repo_dir))
-        found: tuple[str, ...] = (sleep or _clock_wait(patch), linked)
+        found: tuple[str, ...] = (sleep, linked)
     elif adapts:
         found = (_linked(candidate, "summary", opens),)
     else:
-        found = (_test_lint(patch), _guessed(candidate), _linked(candidate, "summary", opens))
+        found = (_test_lint(patch), _linked(candidate, "summary", opens))
     sent_back = "\n\n".join(filter(None, (*found, _names_a_field(candidate))))
     # A fix for the default branch is to reach every test that has the fault, where a release branch takes as
     # little as the failure allows. Its first answer is asked about the copies it leaves, with whatever else
@@ -3055,7 +3055,7 @@ _LONG_COMMENT = (
 # ``after 100`` or ``after $delay`` on its own: with a script after it, it is a timer.
 _SLEEP_RE = re.compile(r"(?:^|[;{\[]\s*)after\s+(?:\d+|\$\{?\w+\}?)\s*(?:$|[;}\]])")
 _ADDS_SLEEP = "Your patch adds a fixed sleep to"
-# What a wait on time is sent back with, however it is written: the repository's own ways to do without one.
+# What a fixed sleep is sent back with: the repository's own ways to do without one.
 _WAIT_ON_STATE = (
     "A number of milliseconds passes differently on every machine: wait for what the server or a client reports "
     "once the operation is done (a reply, an `INFO` field, a log line), or hold the moving part still "
@@ -3065,24 +3065,8 @@ _WAIT_ON_STATE = (
 _FIXED_SLEEP = _ADDS_SLEEP + " `{path}` (`{line}`). " + _WAIT_ON_STATE
 
 
-# The cause and the summary are published as what the log and the code show. A
-# guess in the author's own voice is not that, and its place is the notes.
-_GUESS_RE = re.compile(r"\bI (?:estimate|assume|guess|think|believe|suspect)\b|\b(?:probably|presumably)\b", re.IGNORECASE)
 # What the author quotes, from a log or the code, is not the author's own voice.
 _QUOTED_RE = re.compile(r"`[^`]*`|\"[^\"]*\"|(?<![A-Za-z])'[^']*'(?![A-Za-z])")
-_GUESSED = (
-    "Your {field} says `{words}`. It is published as what the log and the code show: keep it to that, and put "
-    "what you infer in `validation`, out of the summary and out of the comments in the code."
-)
-
-
-def _guessed(candidate: FixCandidate) -> str:
-    """Where ``candidate`` states a guess as its cause or its summary, for its author; "" when it does not."""
-    for field in ("root_cause", "summary"):
-        guess = _GUESS_RE.search(_QUOTED_RE.sub("", getattr(candidate, field)))
-        if guess:
-            return _GUESSED.format(field=field.replace("_", " "), words=guess.group(0))
-    return ""
 
 
 # What a patch's author writes is published under the patch, for people who never saw the answer it was a field of.
@@ -3105,9 +3089,9 @@ def _names_a_field(candidate: FixCandidate) -> str:
 def _test_lint(patch: str) -> str:
     """What ``patch`` adds to the Tcl tests that is sent back to its author, all of it together; "" when nothing.
 
-    A wait on time first: it is what the fix does, and a comment is how it is written.
+    A fixed sleep first: it is what the fix does, and a comment is how it is written.
     """
-    return "\n\n".join(filter(None, (_fixed_sleep(patch) or _clock_wait(patch), _long_comment(patch))))
+    return "\n\n".join(filter(None, (_fixed_sleep(patch), _long_comment(patch))))
 
 
 def _tcl_lines(patch: str) -> list[tuple[str, str, bool]]:
@@ -3184,48 +3168,6 @@ def _removed_from_base(repo_dir: str) -> set[tuple[str, str]]:
     """The lines that the checked-out pull request's own change takes out of its base branch's files, each with its file."""
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", branch_point(repo_dir), "HEAD")
     return {(path, line[1:].strip()) for path, line in _hunk_lines(diff) if line.startswith("-")}
-
-
-# A wait, and what its condition reads from the clock: a condition that reads nothing else waits on time alone.
-_WAIT_RE = re.compile(r"\bwait_for_condition\s+\S+\s+\S+\s*\{")
-_CLOCK_RE = re.compile(r"\[clock\b[^\]]*\]")
-_CLOCK_WAIT = (
-    _ADDS_SLEEP + " `{path}`, written as a `wait_for_condition` whose condition reads only the clock. " + _WAIT_ON_STATE
-)
-
-
-def _braced(text: str, start: int) -> str:
-    """What ``text`` holds from ``start``, just past an opening brace, to the brace that closes it."""
-    depth = 1
-    for at in range(start, len(text)):
-        depth += {"{": 1, "}": -1}.get(text[at], 0)
-        if not depth:
-            return text[start:at]
-    return text[start:]
-
-
-def _clock_wait(patch: str) -> str:
-    """Where ``patch`` adds a ``wait_for_condition`` to a Tcl test that waits on the clock alone, for its author.
-
-    Asked for a wait in place of a fixed sleep, a revision polled the clock
-    until the same half second had passed: the request's letter, and the
-    same sleep. A wait is asked for because a fixed time passes differently
-    on each machine, so it has to be on a state. The condition is read for
-    what it calls: one that calls nothing but the clock, however the
-    comparison is written, depends on no state. One that also asks the
-    server or a client is a wait. A wait the patch only moves is not new.
-    """
-    added: dict[str, list[str]] = {}
-    for path, line, new in _tcl_lines(patch):
-        if new:
-            added.setdefault(path, []).append(line[1:])
-    for path, lines in added.items():
-        text = "\n".join(lines)
-        for wait in _WAIT_RE.finditer(text):
-            condition = _braced(text, wait.end())
-            if _CLOCK_RE.search(condition) and "[" not in _CLOCK_RE.sub("", condition).replace("[expr", ""):
-                return _CLOCK_WAIT.format(path=path)
-    return ""
 
 
 # What reviewers asked of the bot's fixes more often than anything else: the same fix in the tests beside the
