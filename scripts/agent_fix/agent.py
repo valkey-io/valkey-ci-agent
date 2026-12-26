@@ -1349,11 +1349,12 @@ that makes a test or the harness ignore an error, a warning or a finding it
 reports, or accept an outcome it rejected, unless the author shows that every
 outcome it would then accept is correct behaviour: the fix to approve removes
 why the report happens. {rules}
-The checks may say how the loops the fix passed did without it. A flaky test
-rarely fails on demand, so loops that did not fail there either are the
-normal case. They are no evidence for the fix either: they show only that it
-breaks nothing. Approve then only when the log and the code establish the
-diagnosis, whichever of the test and the server the patch changes; or when the
+The checks say what code ran on the patch before you read it. Where they show
+a test run once, code goes on to loop it where it can, with the patch and
+without it, unless you reject, and a patch that fails there goes back to its
+author: do not ask for that. One passing run is no evidence for the fix,
+since a flaky test rarely fails on demand. Approve only when the log and the
+code establish the diagnosis, whichever of the test and the server the patch changes; or when the
 fix is correct under every cause they leave open and its author says what is
 not established. When you reject, say what change you
 would approve.""".format(rules=_REVIEW_RULES)

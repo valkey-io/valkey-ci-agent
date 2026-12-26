@@ -230,6 +230,13 @@ in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
 when one loop is slow. The test has to run and pass every loop. A whole-file
 run is not looped.
 
+For a fix to a failed CI job the loops come after the review, described
+below, and not at all for a fix it turned down. Most fixes that do not get
+through are turned down by the review, for what it reads in the patch and
+the log, and their loops had shown it nothing. So each test is first run
+once, the review reads the fix, and the loops follow. A fix that then fails
+a loop goes back to Claude like any other.
+
 A test that fails once in hundreds of runs passes 40 loops with no fix at
 all, so the loops the fix passed are then run without it. The fix is taken
 out of the code, and the same command builds and runs once more, this time to
@@ -242,12 +249,12 @@ says only that the loops did not pass without the fix.
 When no loop fails without the fix either, the report says so, and that
 passing them does not show that the fix works. That never holds a fix back.
 The failed job is still the evidence that the test fails, and a flaky test
-rarely fails on demand. It tells the reviewer how much the loops prove.
+rarely fails on demand. It tells the reader how much the loops prove.
 
 The run without the fix takes the loop count the fix passed: 40, or 4 under
 valgrind, or the fewer that fit when one loop is slow, as under a sanitizer.
 It may take the same 45 minutes, but never the last 30 minutes of the fix's
-time budget, which are kept for the review. When that leaves time for fewer
+time budget where the review is still to come, which are kept for it. When that leaves time for fewer
 loops, fewer run, and the report gives the number that ran. When it leaves
 no time for one loop, or the run does not finish, the report says that and
 gives no figure. The run is made once for a fix, and a later round that
@@ -278,9 +285,14 @@ rule before it starts. It is not asked of a port or an adaptation of a merged
 upstream commit, which was reviewed where it merged, of a revision, of a
 labelled issue's change, or of a fix whose check is the job's build.
 
-Finally a second Claude session, which can read the code but not change it,
+A second Claude session, which can read the code but not change it,
 reviews the fix with the same conventions and the test results in front of
-it, and has to approve. It is told to check Claude's diagnosis against the
+it, and has to approve. It reads a fix to a failed CI job once each of its
+tests has run once, before they are looped, and the reviewer of a fix
+written here is told so. The loops' 45 minutes are kept back for them out of
+what is left, as long as that leaves the review 30. A revision and a
+labelled issue's change are reviewed last, after
+their loops. It is told to check Claude's diagnosis against the
 log rather than take it as given, and to reject a longer timeout or a looser
 threshold that comes without a reason, and any change made so that a test can
 run alone. A port is reviewed differently: its commit is already merged
@@ -311,7 +323,8 @@ passed its own tests. The last round that did is then opened as a draft pull
 request, whose details say first what it did not get past: **Not approved by
 the bot's reviewer**, with the reviewer's objection, or **Not proven**, for a
 change to the server with no test that fails without it. That last case is
-still reviewed on its last round. One draft is unreviewed: a fix whose tests
+still reviewed on its last round. A draft the reviewer turned down carries
+one run of each of its tests and no loops. One draft is unreviewed: a fix whose tests
 passed and whose review then used all the time that was left. Its details say
 that nobody has read the change, and no round follows it. No draft is kept
 once the review has turned a diagnosis down. Where the fix would go onto a

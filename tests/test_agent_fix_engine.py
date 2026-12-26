@@ -876,8 +876,8 @@ def test_the_fix_is_verified_with_the_jobs_command(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH
     assert seen["tests"] == (FailedTest("value is right", "tests/unit/value.tcl"),)
-    # With the fix once, then looped; then the same loops with the fix taken out.
-    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
+    # With the fix once, for the reviewer. Approved, once more and looped; then the same loops with the fix taken out.
+    assert runs == [("right", "1"), ("right", "1"), ("right", "40"), ("before", "40")]
     assert contexts[0].verification.startswith("Code checks your change with")
     assert contexts[0].verified_by_code
     # The agent is told before it starts what a change to product source has to bring.
@@ -931,7 +931,7 @@ def test_a_detector_issue_for_a_c_unit_test_is_verified_with_gtest(tmp_path, mon
     candidate = engine_mod.prepare_fix(task, _LOG, agent_func=recording_agent, test_func=gtest_runner)
 
     assert candidate.action is CandidateAction.PATCH
-    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
+    assert runs == [("right", "1"), ("right", "1"), ("right", "40"), ("before", "40")]
     assert "--repeat=40 --gtest_filter=Crc64Test.TestCrc64)`" in contexts[0].verification
     assert "passed 40 loop(s)" in candidate.verification
     # The one failing line stands for a run that stopped there.
@@ -953,7 +953,7 @@ def test_a_flaky_fix_is_verified_with_a_flakes_loops(tmp_path, monkeypatch):
     )
 
     assert candidate.action is CandidateAction.PATCH
-    assert runs == [("right", "1"), ("right", "40"), ("before", "40")]
+    assert runs == [("right", "1"), ("right", "1"), ("right", "40"), ("before", "40")]
 
 
 def test_a_fix_that_does_not_stop_the_failure_goes_back(tmp_path, monkeypatch):
@@ -1004,11 +1004,14 @@ def test_a_fix_is_run_without_it_too_and_both_counts_are_reported(tmp_path, monk
         test_func=_fails_without_the_fix(runs),
     )
 
-    assert runs == [("right", 1), ("right", 40), ("before", 40)]
+    assert runs == [("right", 1), ("right", 1), ("right", 40), ("before", 40)]
     # The fix is put back: the patch is still the one that was checked.
     assert candidate.action is CandidateAction.PATCH and "+right" in candidate.patch
     counts = "Without the fix, the test failed 3 of 40 loop(s); with it, 0 of 40."
-    assert counts in candidate.verification.splitlines() and counts in reviewed[0].splitlines()
+    assert counts in candidate.verification.splitlines()
+    # The reviewer read the fix after one run of its test: the loops followed its approval.
+    assert "passed 1 loop(s)." in reviewed[0] and "Without the fix" not in reviewed[0]
+    assert "passed 1 loop(s)." not in candidate.verification
 
 
 def test_a_test_that_does_not_fail_without_the_fix_either_is_said_so_and_the_fix_stands(tmp_path, monkeypatch):
@@ -1026,18 +1029,131 @@ def test_a_test_that_does_not_fail_without_the_fix_either_is_said_so_and_the_fix
     )
 
 
-def test_the_run_without_the_fix_is_made_once_for_all_rounds(tmp_path, monkeypatch):
+def test_the_run_without_the_fix_is_made_once_for_all_rounds(tmp_path):
     """The code without the fix is the same in every round, and so is what its loops show."""
+    repo, candidate = _fixed_checkout(tmp_path)
+    runs, unfixed = [], {}
+
+    def run(repo_dir, command, _timeout):
+        if command != "make":
+            runs.append(((Path(repo_dir) / "value.txt").read_text().strip(), command.rsplit(" ", 1)[-1]))
+        return TestRun(True, "", "\n".join(["[ok]: t (1 ms)"] * 40))
+
+    for _round in range(2):
+        checks: list[str] = []
+        assert engine_mod._verify(candidate, repo, _LOOPED, run, time.monotonic() + 7200, checks, unfixed=unfixed) == ""
+        assert sum(line.startswith("Without the fix") for line in checks) == 1
+
+    assert runs == [("right", "1"), ("right", "40"), ("before", "40"), ("right", "1"), ("right", "40")]
+
+
+def test_a_candidate_the_review_turns_down_is_not_looped(tmp_path, monkeypatch):
+    """Three rounds each looped their test for the fix and without it, and the review turned each down for what
+    it read in the patch: the loops showed it nothing."""
     verdicts = iter([(False, "skips the assertion"), (True, "fixes the cause")])
-    runs = []
+    runs, timeouts = [], []
+
+    def review(*_args, timeout, **_kwargs):
+        timeouts.append(timeout)
+        return next(verdicts)
+
     candidate = _prepare(
-        tmp_path, monkeypatch, _value_agent("right", "right"), review=lambda *a, **k: next(verdicts),
+        tmp_path, monkeypatch, _value_agent("right", "right"), review=review,
         test=_fails_without_the_fix(runs, failed=0), log=_LOG_WITH_FAILURE,
     )
 
     assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
-    assert runs == [("right", 1), ("right", 40), ("before", 40), ("right", 1), ("right", 40)]
+    # The first round ran its test once. The second, approved, ran it once more, looped, and without the fix.
+    assert runs == [("right", 1), ("right", 1), ("right", 1), ("right", 40), ("before", 40)]
     assert candidate.verification.count("Without the fix") == 1
+    # The loops that follow a review keep their time through it.
+    assert max(timeouts) <= engine_mod.PREPARE_BUDGET_S - engine_mod._LOOP_BUDGET_S
+
+
+def test_a_candidate_whose_loops_fail_after_its_approval_goes_back(tmp_path, monkeypatch):
+    """The review reads a candidate that passed once. One that then fails a loop is not accepted on that word."""
+    runs, reviews = [], []
+
+    def run(repo_dir, command, _timeout):
+        if "loops=" not in command:
+            return TestRun(True, "")
+        loops = int(command.split("loops=", 1)[-1].split()[0])
+        runs.append(loops)
+        # The first candidate passes one run and fails in its loops; the second passes them.
+        flaky = loops > 1 and runs.count(40) == 1
+        report = ["[err]: value is right in tests/unit/value.tcl"] if flaky else ["[ok]: value is right (1 ms)"] * loops
+        return TestRun(not flaky, "", "\n".join(report))
+
+    def review(candidate, *_args, **_kwargs):  # noqa: ARG001
+        reviews.append(candidate.verification)
+        return True, "fixes the cause"
+
+    agent = _value_agent("right", "right")
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=review, test=run, log=_LOG_WITH_FAILURE)
+
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
+    assert agent.feedback[1].startswith("With your change, the failing test still fails within 40 loop(s)")
+    # Each round was read before its loops, and the report carries one review: the round's that passed them.
+    assert len(reviews) == 2 and candidate.verification.count("Review: ") == 1
+
+
+def _loops_failing_once(runs):
+    """A runner whose test passes every single run, and fails the first looped run made of it."""
+    def run(repo_dir, command, _timeout):  # noqa: ARG001
+        if "loops=" not in command:
+            return TestRun(True, "")
+        loops = int(command.split("loops=", 1)[-1].split()[0])
+        runs.append(loops)
+        flaky = loops > 1 and runs.count(40) == 1
+        report = ["[err]: value is right in tests/unit/value.tcl"] if flaky else ["[ok]: value is right (1 ms)"] * loops
+        return TestRun(not flaky, "", "\n".join(report))
+
+    return run
+
+
+def test_a_candidate_nobody_read_whose_loops_fail_goes_back_too(tmp_path, monkeypatch):
+    """A review that runs out of time leaves a candidate to loop for its draft. Loops that fail are no draft,
+    and no end of the attempt either: the author is told of them."""
+    answers = iter([AgentTimeout("the review agent failed (exit 1): timeout after 900s"), (True, "fixes the cause")])
+
+    def review(*_args, **_kwargs):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    agent = _value_agent("right", "right")
+    candidate = _prepare(
+        tmp_path, monkeypatch, agent, kind=TargetKind.DRAFT_PR, review=review, test=_loops_failing_once([]),
+        log=_LOG_WITH_FAILURE,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and candidate.draft_why == ""
+    assert agent.feedback[1].startswith("With your change, the failing test still fails within 40 loop(s)")
+
+
+def test_loops_that_cannot_finish_after_an_approval_fail_the_attempt(tmp_path, monkeypatch):
+    """Nothing is known of the candidate's loops: it is not accepted on its one run and its review."""
+    def run(repo_dir, command, _timeout):  # noqa: ARG001
+        looped = "loops=40" in command
+        return TestRun(not looped, "killed" if looped else "", "[ok]: value is right (1 ms)", timed_out=looped)
+
+    with pytest.raises(RuntimeError, match="did not finish in the time left"):
+        _prepare(tmp_path, monkeypatch, _value_agent("right"), test=run, log=_LOG_WITH_FAILURE)
+
+
+def test_a_review_leaves_the_loops_their_time_and_is_never_cut_short_for_them():
+    budget, reserve = engine_mod._LOOP_BUDGET_S, engine_mod._REVIEW_RESERVE_S
+
+    def given(left, loops_follow=True):
+        return engine_mod._review_time(time.monotonic() + left, loops_follow)
+
+    # With room for both, the loops keep their budget and the review has the rest.
+    assert abs(given(budget + 2 * reserve) - 2 * reserve) <= 1
+    # With less, the review keeps its own time, and the loops what is over.
+    assert abs(given(reserve + 600) - reserve) <= 1 and abs(given(reserve - 600) - (reserve - 600)) <= 1
+    # Where no loops follow, the review may use all of it.
+    assert abs(given(budget + 2 * reserve, loops_follow=False) - (budget + 2 * reserve)) <= 1
 
 
 # --- a fix to product source: a test has to fail without it -------------------------
@@ -1064,8 +1180,14 @@ def test_a_product_fix_whose_failing_test_fails_every_run_without_it_needs_no_ot
     )
 
     assert candidate.action is CandidateAction.PATCH
-    # Once with the patch, then every run of the evidence without its product change.
-    assert runs[-4:] == [("right", "1")] + [("before", "1")] * engine_mod.EVIDENCE_RUNS
+    # After the one run for the reviewer: once with the patch, then every run of the evidence without its
+    # product change. The loops follow the review.
+    assert runs[1:2 + engine_mod.EVIDENCE_RUNS] == [("right", "1")] + [("before", "1")] * engine_mod.EVIDENCE_RUNS
+    assert runs[-2:] == [("right", "40"), ("before", "40")]
+    # In the report the loops still come first, as they did when they ran first.
+    lines = candidate.verification.splitlines()
+    assert next(at for at, line in enumerate(lines) if "passed 40 loop(s)" in line) < next(
+        at for at, line in enumerate(lines) if "fails without the change" in line)
     assert (
         "The failing test, `value is right`, fails without the change to `value.txt` (3 of 3 runs) and passes with it."
         in candidate.verification.splitlines()
@@ -1125,7 +1247,7 @@ def test_a_product_fix_brings_a_test_that_fails_without_it_and_passes_with_it(tm
     assert candidate.action is CandidateAction.PATCH and agent.feedback == [""]
     assert candidate.changed_paths == (_ADDED_TEST, "value.txt")
     # Only the product change is left out: the patch's own test stays, and fails every run there.
-    assert seen[-engine_mod.EVIDENCE_RUNS:] == [(False, True)] * engine_mod.EVIDENCE_RUNS
+    assert [run for run in seen if run == (False, True)] == [(False, True)] * engine_mod.EVIDENCE_RUNS
     assert (
         "A test the patch adds, `value is fixed`, fails without the change to `value.txt` (3 of 3 runs) and passes with it."
         in candidate.verification.splitlines()
@@ -1472,6 +1594,7 @@ def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):
     built, ran = TestRun(True, ""), TestRun(True, "", "[ok]: value is right (1 ms)")
     calls = iter([
         built, TestRun(True, "", ""),  # with the fix: nothing ran
+        built, ran,  # once, for the reviewer
         built, ran, ran,
         ran,  # the loops again, without the fix
     ])
@@ -1493,6 +1616,7 @@ def test_a_harness_error_with_the_fix_is_not_reported_as_the_same_failure(tmp_pa
     built, ran = TestRun(True, ""), TestRun(True, "", "[ok]: value is right (1 ms)")
     calls = iter([
         built, TestRun(False, "", "[exception]: Executing test client: broken pipe"),
+        built, ran,  # once, for the reviewer
         built, ran, ran,
         ran,  # the loops again, without the fix
     ])
@@ -1597,9 +1721,11 @@ def test_the_review_reads_what_the_checks_found(tmp_path, monkeypatch):
         reviewed.append(candidate.verification)
         return True, "ok"
 
-    _prepare(tmp_path, monkeypatch, _value_agent("right"), review=review)
+    candidate = _prepare(tmp_path, monkeypatch, _value_agent("right"), review=review)
 
-    assert "passed, but its output does not count completed loops" in reviewed[0]
+    # One run of the test, before the review; what its loops showed after it is in the report.
+    assert reviewed[0].endswith("passed 1 loop(s).")
+    assert "passed, but its output does not count completed loops" in candidate.verification
 
 
 # --- where a change already merged upstream comes first ------------------------
@@ -2505,8 +2631,8 @@ def test_a_fix_that_passed_its_tests_is_a_draft_when_its_rounds_run_out(tmp_path
 
     assert candidate.action is CandidateAction.PATCH and len(reviews) == 3
     assert candidate.draft_why == "Not approved by the bot's reviewer: It waits on the log, not on the state."
-    # The last round's patch, with what its tests showed.
-    assert "+# round 3" in candidate.patch and "passed 40 loop(s)" in candidate.verification
+    # The last round's patch, with what was run on it: a candidate the review turns down is not looped.
+    assert "+# round 3" in candidate.patch and "passed 1 loop(s)" in candidate.verification
 
     # A reviewer that gives no reason still names what stopped it.
     silent, _ = _rounds_of_a_fix(tmp_path / "silent", monkeypatch, [(False, "")] * 3)
@@ -2609,7 +2735,7 @@ def test_a_session_has_its_change_run_as_it_goes_and_answers_once_it_has_seen_it
     # What a round's feedback would have said of the first, and what the final verification runs of the second.
     assert runs[1]["checked"].startswith("With your change, the failing test still fails within 1 loop(s): `make")
     assert "Its output:\n[err]: A in tests/unit/t.tcl" in runs[1]["checked"]
-    assert "--only A --loops 1" in runs[2]["checked"] and runs[2]["checked"].endswith("` passed once.")
+    assert "--only A --loops 1" in runs[2]["checked"] and runs[2]["checked"].endswith("` passed 1 loop(s).")
     # The time each has left is the session's and its runs' together.
     assert runs[0]["timeout"] >= runs[1]["timeout"] >= runs[2]["timeout"]
     # The loops and the review come after, as for any patch.
@@ -2654,7 +2780,7 @@ def test_a_check_leaves_the_tree_as_the_session_left_it(tmp_path):
 
     shown = engine_mod._shown(_LOOPED, repo, touching, time.monotonic() + 600)
 
-    assert shown == "With your change, `make && only --fastfail --loops 1` passed once."
+    assert shown == "With the fix, `make && only --fastfail --loops 1` passed 1 loop(s)."
     assert engine_mod.tree_patch(repo) == written and "added-by-the-session.txt" in written
     assert not (Path(repo) / "left-by-the-test.txt").exists()
 
@@ -2686,7 +2812,11 @@ def test_a_check_runs_the_test_once_whichever_plan_runs_it(tmp_path):
     shown = engine_mod._shown(plan, repo, run, time.monotonic() + 600)
 
     assert ran == ["make", "make && only --fastfail --loops 1", "make && block --loops 1"]
-    assert shown == "With your change, `make && only --fastfail --loops 1` failed, and `make && block --loops 1` passed once."
+    assert shown == (
+        "Run without the rest of its file, the test failed with the fix: `make && only --fastfail --loops 1`. "
+        "Check that it cannot run without the rest.\n"
+        "With the fix, `make && block --loops 1` passed 1 loop(s)."
+    )
 
 
 def test_a_change_that_a_patch_does_not_carry_whole_is_not_run_before_the_answer(tmp_path):
