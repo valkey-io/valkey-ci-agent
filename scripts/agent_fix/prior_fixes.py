@@ -10,9 +10,10 @@ not a GitHub API one.
 Valkey squash-merges, so a fix's commit message carries its PR title and
 description. Deflake commits name the test, its file, or the issue they fix
 (``Fixes #N``), and a backport keeps the original subject and usually adds
-``(cherry picked from commit <sha>)``. Those are the signals used here. The
-result is evidence for the fix agent, never a decision: the agent reads the
-candidates' diffs and chooses whether to port one.
+``(cherry picked from commit <sha>)``. Those are what is searched for here.
+The result is a list for the fix agent, unranked, never a decision: the agent
+reads it, with the diffs of the commits whose message names the test or the
+issue, and chooses whether to port one.
 """
 
 from __future__ import annotations
@@ -31,7 +32,9 @@ from scripts.common.proc import default_branch_ref, git_output, is_ancestor
 
 logger = logging.getLogger(__name__)
 
-MAX_CANDIDATES = 5
+# How many of the listed commits are shown in full: the newest with their diff
+# to the agent, and by name in a new issue of the detector.
+MAX_SHOWN = 5
 # How much of each diff the agent is shown.
 _DIFF_CHARS = 40_000
 _LOG_LIMIT = "200"
@@ -41,16 +44,8 @@ _PREFIX_CHARS = 40
 # Valkey's squash-merge subject ends with its PR number, which makes an
 # identical subject on another branch a backport of the same PR.
 _PR_SUBJECT_RE = re.compile(r"\(#\d+\)\s*$")
-# How much each kind of match says about a commit; a subject with a fix word
-# adds 1, and a candidate needs ``_MIN_SCORE``.
-_REFERENCES_ISSUE = 5
-_NAMES_TEST = 4
-_CHANGES_FILE = 2
-_NAMES_TEST_START = 2
-_MIN_SCORE = 3
-_FIX_WORDS_RE = re.compile(r"\b(?:flak\w*|deflake\w*|fix\w*|race|timing|timeout|unstable test)\b", re.IGNORECASE)
-# "Fix typos" fixes no failure: such a commit changes many files and would
-# rank as a fix for every one of them.
+# "Fix typos" fixes no failure: such a commit changes many files, and is not
+# why any one of them behaves as it does.
 _NOT_A_FIX_RE = re.compile(r"\b(?:typos?|spelling)\b", re.IGNORECASE)
 
 
@@ -60,7 +55,13 @@ class PriorFix:
     subject: str
     date: str
     reasons: tuple[str, ...]
-    score: int
+    # What put it on the list. Its message names the failing test or its
+    # issue (``named``), or only the first words of the test's name, which
+    # the tests beside it may share (``started``); it changes a file the
+    # failure names (``changed``). One listed for a file alone has no diff shown.
+    named: bool = False
+    started: bool = False
+    changed: bool = False
     # Already in the commit the candidate is prepared on: it landed after the
     # failing run, or it was ported here (``ported_as``).
     on_target: bool = False
@@ -74,19 +75,21 @@ def find_prior_fixes(
     tested_sha: str = "",
     issue_number: int = 0,
     paths: tuple[str, ...] = (),
-) -> tuple[PriorFix, ...] | None:
-    """Best candidates, strongest first; None when no search could run.
+) -> tuple[PriorFix, ...]:
+    """Every merged change the search finds, newest first; none when no search could run.
 
-    ``paths`` are other repository files the failure names (a compile error's
-    source file), for a failure that is not a test's.
+    Nothing is ranked or left out for what its subject says: which of them
+    fixes the failure, if any does, is for whoever reads the list. ``paths``
+    are other repository files the failure names (a compile error's source
+    file), for a failure that is not a test's.
     """
     if not tests and not issue_number and not paths:
-        return None
+        return ()
     try:
         return _find(repo_dir, tests, tested_sha=tested_sha, issue_number=issue_number, paths=paths)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("Searching for an existing fix failed: %s", exc)
-        return None
+        return ()
 
 
 def _find(
@@ -96,7 +99,7 @@ def _find(
     tested_sha: str,
     issue_number: int,
     paths: tuple[str, ...],
-) -> tuple[PriorFix, ...] | None:
+) -> tuple[PriorFix, ...]:
     head = git_output(repo_dir, "rev-parse", "HEAD").strip()
     ranges: list[tuple[str, bool]] = []
     if is_full_sha(tested_sha) and tested_sha.lower() != head.lower() and is_ancestor(repo_dir, tested_sha, head) is True:
@@ -106,26 +109,19 @@ def _find(
     if default_ref:
         # On the default branch but not here: what a port would bring.
         ranges.append((f"{head}..{default_ref}", False))
-    if not ranges:
-        return None
 
     found: dict[str, PriorFix] = {}
     for revision_range, on_target in ranges:
         for sha, reasons in _matches(repo_dir, revision_range, tests, issue_number, paths).items():
             subject, date = _subject_and_date(repo_dir, sha)
-            fixes = _FIX_WORDS_RE.search(subject) and not _NOT_A_FIX_RE.search(subject)
-            score = sum(weight for weight, _text in reasons) + (1 if fixes else 0)
-            if score < _MIN_SCORE:
-                continue
             ported_as = "" if on_target else _ported_as(repo_dir, sha, subject, head)
+            how = {how for how, _text in reasons}
             found.setdefault(sha, PriorFix(
-                sha=sha, subject=subject, date=date, reasons=tuple(sorted(text for _weight, text in reasons)),
-                score=score, on_target=on_target or bool(ported_as), ported_as=ported_as,
+                sha=sha, subject=subject, date=date, reasons=tuple(sorted(text for _how, text in reasons)),
+                named="named" in how, started="started" in how, changed="changed" in how,
+                on_target=on_target or bool(ported_as), ported_as=ported_as,
             ))
-    # Strongest first; among equals, the newest.
-    ranked = sorted(found.values(), key=lambda fix: fix.date, reverse=True)
-    ranked.sort(key=lambda fix: fix.score, reverse=True)
-    return tuple(ranked[:MAX_CANDIDATES])
+    return tuple(sorted(found.values(), key=lambda fix: fix.date, reverse=True))
 
 
 def _matches(
@@ -134,31 +130,35 @@ def _matches(
     tests: tuple[FailedTest, ...],
     issue_number: int,
     paths: tuple[str, ...],
-) -> dict[str, set[tuple[int, str]]]:
-    """Each matching commit's ``(weight, reason)`` pairs."""
-    reasons: dict[str, set[tuple[int, str]]] = {}
+) -> dict[str, set[tuple[str, str]]]:
+    """Each matching commit's reasons, each with what it is of ``PriorFix``'s three: named, started or changed.
 
-    def add(shas: list[str], weight: int, reason: str) -> None:
+    Of the commits to one file, the newest ``_UNPORTED_COMMITS``, as the list
+    by file beside this one has (:func:`unported_changes`): a release branch
+    lacks hundreds to one file.
+    """
+    reasons: dict[str, set[tuple[str, str]]] = {}
+
+    def add(shas: list[str], how: str, reason: str) -> None:
         for sha in shas:
-            reasons.setdefault(sha, set()).add((weight, reason))
+            reasons.setdefault(sha, set()).add((how, reason))
 
     files = dict.fromkeys([test.file for test in tests if test.file] + list(paths))
     for path in files:
-        add(_log(repo_dir, revision_range, "--", path), _CHANGES_FILE, f"changes `{path}`")
+        add(_log(repo_dir, revision_range, f"--max-count={_UNPORTED_COMMITS}", "--", path), "changed", f"changes `{path}`")
     for test in tests:
         name = test.name.strip()
         if len(name) < _MIN_NAME_CHARS:
             continue
         whole = _log(repo_dir, revision_range, "--fixed-strings", f"--grep={name}")
-        add(whole, _NAMES_TEST, f"names the test `{name}`")
+        add(whole, "named", f"names the test `{name}`")
         prefix = _wrapped_prefix(name)
         if prefix:
             started = _log(repo_dir, revision_range, "--fixed-strings", f"--grep={prefix}")
-            add([sha for sha in started if sha not in whole], _NAMES_TEST_START,
-                f"names the start of the test, `{prefix}`")
+            add([sha for sha in started if sha not in whole], "started", f"names the start of the test, `{prefix}`")
     if issue_number > 0:
         add(_log(repo_dir, revision_range, "--extended-regexp", f"--grep=#{issue_number}([^0-9]|$)"),
-            _REFERENCES_ISSUE, f"references #{issue_number}")
+            "named", f"references #{issue_number}")
     return reasons
 
 
@@ -167,7 +167,7 @@ def _wrapped_prefix(name: str) -> str:
 
     A commit message wraps at ~72 columns, so a long test name quoted in it
     is often split across lines, where a whole-name grep cannot match. Many
-    tests share a long prefix, so a prefix match is weaker evidence.
+    tests share a long prefix, so a prefix match says so in its reason.
     """
     if len(name) <= _PREFIX_CHARS:
         return ""
@@ -262,16 +262,26 @@ def _ported_as(repo_dir: str, sha: str, subject: str, head: str) -> str:
 
 
 def render_prior_fixes(repo_dir: str, fixes: tuple[PriorFix, ...]) -> str:
-    """Markdown for the agent: every candidate, and the diffs of the best ones."""
+    """Markdown for the agent: every one of ``fixes``, and the diffs of the newest that name the test or the issue.
+
+    ``MAX_SHOWN`` of them at most: a test whose name starts as the names of
+    the tests beside it do is named by every commit that names one of those,
+    and each diff is a commit's whole change. The list says how many more
+    there are.
+    """
     if not fixes:
         return ""
+    shown = [fix for fix in fixes if (fix.named or fix.started) and not fix.on_target]
     lines = [
-        "# Merged changes that may already fix this failure",
+        "# Merged changes that name the failing test, its files or its issue",
         "",
         "Found by searching history for the failing test's name, its file, the",
-        "files the log names, and the issue number. They are leads, not",
-        "conclusions: read each diff and decide whether it addresses the root",
-        "cause in the job log.",
+        f"files the log names, and the issue number: the newest {_UNPORTED_COMMITS} commits to",
+        "each file, and every commit whose message names the test or the issue.",
+        "Newest first, and unranked: nothing has checked that any of them fixes",
+        f"this failure. The diffs of the newest {MAX_SHOWN} that name the test or the issue,",
+        "and that the working commit lacks, follow the list: read each against",
+        "the root cause in the job log.",
         "",
     ]
     for fix in fixes:
@@ -283,9 +293,9 @@ def render_prior_fixes(repo_dir: str, fixes: tuple[PriorFix, ...]) -> str:
             where = "on the default branch, NOT on the working commit (a port candidate)"
         lines.append(f"- `{fix.sha}` {fix.date} {fix.subject}")
         lines.append(f"  - {where}; {'; '.join(fix.reasons)}")
-    for fix in fixes:
-        if fix.on_target:
-            continue
+    if len(shown) > MAX_SHOWN:
+        lines += ["", f"{len(shown) - MAX_SHOWN} more of them name the test or the issue: their diffs are left out."]
+    for fix in shown[:MAX_SHOWN]:
         try:
             diff = git_output(repo_dir, "show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", fix.sha)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
@@ -303,12 +313,12 @@ _UNPORTED_COMMITS = 30
 def unported_changes(repo_dir: str, paths: tuple[str, ...]) -> str:
     """Markdown: the default branch's newest commits that change ``paths`` and this checkout lacks.
 
-    For a failure only an upstream change may fix. The search above ranks
-    commits by what their message says; the fix for a failure that names no
-    test (a sanitizer report) says nothing it can match, but its subject
-    tells the agent, which cannot run git, what it is. Each commit's diff to
-    the path follows the list: a subject alone left the agent unable to tell
-    whether a commit that sounded right was the fix.
+    For a failure only an upstream change may fix. The search above shows
+    the diff of a commit whose message names the test; the fix for a failure
+    that names no test (a sanitizer report) says nothing it can match, but
+    its subject tells the agent, which cannot run git, what it is. Each
+    commit's diff to the path follows the list: a subject alone left the
+    agent unable to tell whether a commit that sounded right was the fix.
     """
     default_ref = default_branch_ref(repo_dir)
     if not default_ref or not paths:
@@ -633,19 +643,6 @@ def pending_fixes(repo_dir: str, fix_branch: str) -> str:
     if not lines:
         return ""
     return "\n".join([f"# `{fix_branch}`", "", *lines, *diffs]) + "\n"
-
-
-def summarize_prior_fixes(fixes: tuple[PriorFix, ...]) -> str:
-    """One line per candidate, for the prompt and the maintainer report."""
-    lines = []
-    for fix in fixes:
-        state = (
-            f"already ported as {fix.ported_as[:12]}" if fix.ported_as
-            else "already on the working commit" if fix.on_target
-            else "port candidate"
-        )
-        lines.append(f"`{fix.sha[:12]}` {fix.subject} ({state})")
-    return "\n".join(lines)
 
 
 # How much of a failing test file's history the agent is shown.

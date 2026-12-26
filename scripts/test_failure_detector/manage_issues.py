@@ -22,6 +22,7 @@ of that pull request that the failure came back.
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -32,7 +33,7 @@ from github import Github
 
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import FailedTest
-from scripts.agent_fix.prior_fixes import find_prior_fixes
+from scripts.agent_fix.prior_fixes import _NOT_A_FIX_RE, MAX_SHOWN, find_prior_fixes
 from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_BOT_LOGIN
@@ -246,19 +247,35 @@ def _add_notes(renderer: Any, failure: UniqueFailure, known: _Known) -> None:
         logger.warning("Could not look for a fix of %s", failure.display_name, exc_info=True)
 
 
+# What a commit's subject calls itself when it fixes a failure.
+_FIX_WORDS_RE = re.compile(r"\b(?:flak\w*|deflake\w*|fix\w*|race|timing|timeout|unstable test)\b", re.IGNORECASE)
+
+
 def possible_fixes(repo_dir: str, failure: UniqueFailure) -> tuple[tuple[str, str], ...]:
     """The commits that may fix ``failure``'s test, merged after the commit checked out in ``repo_dir``.
 
-    They are what the fix bot's search for an existing fix
-    (:mod:`scripts.agent_fix.prior_fixes`) finds in the commits the default
-    branch has gained: one that names the test, or that changes its file and
-    calls itself a fix. Each is its short id and subject. None is known to
+    They are among what the fix bot's search of history
+    (:mod:`scripts.agent_fix.prior_fixes`) lists of the commits the default
+    branch has gained: one whose message names the test, or that changes its
+    file and calls itself a fix. The fix bot's agent reads that whole list;
+    a new issue has no reader to choose from it, so only these are named,
+    ``MAX_SHOWN`` at most: the ones that name the test, then the newest. Not
+    one that names only the first words of the test's name, which the test
+    beside it may share. Each is its short id and subject. None is known to
     fix the failure: a commit that names the test may be the revert of its
     fix, and one that changes its file may be for another test.
     """
     test = FailedTest.from_report(failure.test_name, failure.test_file)
-    fixes = find_prior_fixes(repo_dir, (test,)) or ()
-    return tuple((fix.sha[:12], fix.subject) for fix in fixes if not fix.on_target)
+    fixes = [
+        fix for fix in find_prior_fixes(repo_dir, (test,))
+        if not fix.on_target and (fix.named or (fix.changed and _calls_itself_a_fix(fix.subject)))
+    ]
+    return tuple((fix.sha[:12], fix.subject) for fix in sorted(fixes, key=lambda fix: not fix.named)[:MAX_SHOWN])
+
+
+def _calls_itself_a_fix(subject: str) -> bool:
+    """Whether a commit's subject says it fixes a failure, and not typos."""
+    return bool(_FIX_WORDS_RE.search(subject)) and not _NOT_A_FIX_RE.search(subject)
 
 
 def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int, bot_login: str) -> None:

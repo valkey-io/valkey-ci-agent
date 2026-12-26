@@ -583,29 +583,27 @@ _CONTEXT = """
 
 def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -> str:
     sections: list[str] = []
-    if context.prior_fixes:
+    if context.prior_fixes_detail:
         detail = context_dir / "prior-fixes.md"
         detail.write_text(context.prior_fixes_detail, encoding="utf-8")
         advice = (
-            "If one of the port candidates fixes the root cause in the log, "
+            "If one that the working commit lacks fixes the root cause in the log, "
             "choose `port` with its full SHA rather than writing a new fix; "
             "if it does not apply cleanly, make the smallest adaptation as a "
             "`patch` and say which commit it adapts. "
             if allows_port else ""
         )
         sections.append(
-            "### Existing fixes\n"
-            "Merged changes that may already fix this failure (diffs in "
-            f"{detail}):\n{context.prior_fixes}\n\n"
+            "### Merged changes near this failure\n"
+            f"{detail} lists the merged changes that name the failing test, its "
+            "files or its issue, newest first: each with why it is listed and "
+            "whether the working commit has it, and the newest whose message "
+            "names the test or the issue with their diffs. It is a list, not a finding: "
+            "nothing has checked that any of them fixes this failure, and the "
+            "fix may be a change that is not on it.\n\n"
             f"{advice}A change already on the working commit means the "
             "failure may already be fixed: verify that before changing "
             "anything, and refuse if it is."
-        )
-    elif context.prior_fixes_searched:
-        sections.append(
-            "### Existing fixes\nA search of history for the failing test's "
-            "name and file, the files the log names, and the issue found no "
-            "merged change that looks like a fix."
         )
     if context.test_history:
         history = context_dir / "test-history.md"

@@ -335,7 +335,6 @@ def test_the_agent_is_told_what_code_established_and_shown_ports_first(tmp_path,
 
     monkeypatch.setattr(agent_mod, "run_agent", fake_run_agent)
     context = FixContext(
-        prior_fixes="`cccccccccccc` Deflake the test (#9) (port candidate)",
         prior_fixes_detail="# detail with the diff",
         verification="Code checks your change with `./runtest ...` (40 loop(s)).",
         verified_by_code=True,
@@ -345,7 +344,9 @@ def test_the_agent_is_told_what_code_established_and_shown_ports_first(tmp_path,
     agent_mod.run_fix_agent(_task(), str(tmp_path), "log", context=context)
 
     prompt = seen["prompt"]
-    assert "Deflake the test (#9) (port candidate)" in prompt
+    # The list is in its file, and the prompt calls it no more than a list.
+    assert "prior-fixes.md lists the merged changes that name the failing test, its files or its issue" in prompt
+    assert "It is a list, not a finding" in prompt and "Existing fixes" not in prompt
     assert "choose `port` with its full SHA rather than writing a new fix" in prompt
     assert "### Verification\nCode checks your change with `./runtest ...`" in prompt
     assert "CI job log is your evidence" in prompt

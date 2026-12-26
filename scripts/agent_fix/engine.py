@@ -95,7 +95,6 @@ from scripts.agent_fix.prior_fixes import (
     render_function_changes,
     render_prior_fixes,
     sibling_branch_changes,
-    summarize_prior_fixes,
     unported_changes,
     unported_index,
 )
@@ -1001,21 +1000,21 @@ def _establish(
             *([_PRODUCT_NEEDS_TEST] if task.policy is FixPolicy.GENERAL and not plan.build_only else []),
         ])
     history = failing_test_history(repo_dir, tests)
-    found = find_prior_fixes(
+    fixes = find_prior_fixes(
         repo_dir, tests, tested_sha=task.failure.head_sha, issue_number=task.failure.issue_number,
         paths=paths,
     )
-    fixes = found or ()
     if fixes:
-        logger.info("Existing-fix candidates: %s", "; ".join(f"{f.sha[:12]} {f.subject}" for f in fixes))
+        logger.info(
+            "Merged changes listed for the agent: %d, %d of them for what their message names",
+            len(fixes), sum(fix.named or fix.started for fix in fixes),
+        )
     guide = full_guide(task, repo_dir, failed_job=True)
     named_paths = tuple(dict.fromkeys([*(test.file for test in tests if test.file), *paths]))
     context = FixContext(
         # The branch the fix is for: a release branch's failure is also fixed on the default branch.
         failed_job=f"`{task.failure.job_name}`. The fix is for `{task.failure.base_branch or 'an unknown branch'}`.",
-        prior_fixes=summarize_prior_fixes(fixes),
         prior_fixes_detail=render_prior_fixes(repo_dir, fixes),
-        prior_fixes_searched=found is not None,
         test_history=history,
         unported_changes=unported_changes(repo_dir, named_paths) if upstream_first else "",
         unported_index=unported_index(repo_dir) if upstream_first else "",
@@ -2001,10 +2000,6 @@ def _established_checks(context: FixContext) -> list[str]:
     checks = []
     if context.evidence_check:
         checks.append(context.evidence_check)
-    if context.prior_fixes:
-        checks.append("Existing fixes found: " + "; ".join(context.prior_fixes.splitlines()))
-    elif context.prior_fixes_searched:
-        checks.append("No merged change that looks like a fix was found.")
     # A plan is the agent's instructions; what it ran is published instead (``_verify``).
     if context.verification and not context.verified_by_code:
         checks.append(context.verification)

@@ -1626,7 +1626,7 @@ def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_pa
     def find(repo_dir, tests, *, tested_sha, issue_number, paths):
         searched.update(tests=tests, tested_sha=tested_sha, issue_number=issue_number, paths=paths)
         return (PriorFix(sha="c" * 40, subject="Deflake value test (#9)", date="2026-10-01",
-                         reasons=("names the test `value is right`",), score=5),)
+                         reasons=("names the test `value is right`",), named=True),)
 
     monkeypatch.setattr(engine_mod, "find_prior_fixes", find)
     monkeypatch.setattr(engine_mod, "render_prior_fixes", lambda repo_dir, fixes: "full detail")
@@ -1651,10 +1651,11 @@ def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_pa
         "paths": (),
     }
     context = contexts[0]
-    assert "Deflake value test (#9)" in context.prior_fixes and context.prior_fixes_detail == "full detail"
+    assert context.prior_fixes_detail == "full detail"
     assert "tests/README.md" in context.guide  # points the agent at the checkout's own docs
     assert candidate.action is CandidateAction.REFUSE
-    assert "Existing fixes found" in candidate.verification
+    # The list is the agent's to read: nothing in it is a finding, and the report says nothing of it.
+    assert "Deflake value test" not in candidate.verification and "fixes found" not in candidate.verification
 
 
 def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):
@@ -2189,7 +2190,7 @@ def test_a_failure_with_nothing_to_search_for_does_not_claim_a_search(tmp_path, 
     candidate = engine_mod.prepare_fix(_task(head_sha), "Process completed with exit code 2.",
                                        agent_func=agent)
 
-    assert not contexts[0].prior_fixes_searched
+    assert not contexts[0].prior_fixes_detail
     assert "No merged change" not in candidate.verification
 
 
