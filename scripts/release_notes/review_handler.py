@@ -84,12 +84,10 @@ def load_batch(
 ) -> LiveBatch:
     repo = retry_github_call(
         lambda: gh.get_repo(request.repo_full_name),
-        retries=3,
         description=f"get release-review repository {request.repo_full_name}",
     )
     pr = retry_github_call(
         lambda: repo.get_pull(request.pr_number),
-        retries=3,
         description=f"get release PR {request.repo_full_name}#{request.pr_number}",
     )
     release = validate_release_pr(pr, request.repo_full_name)
@@ -97,9 +95,7 @@ def load_batch(
         raise StaleReview("release PR head changed")
 
     status = retry_github_call(
-        lambda: pr.get_issue_comment(request.status_comment_id),
-        retries=3,
-        description="get release-review status comment",
+        lambda: pr.get_issue_comment(request.status_comment_id), description="get release-review status comment",
     )
     marker = parse_status(status, bot_login)
     if (
@@ -397,11 +393,7 @@ def _set_status(
         repo_full_name=batch.release.repo_full_name,
         targets=review_targets(batch.reviews),
     )
-    retry_github_call(
-        lambda: batch.status_comment.edit(body),
-        retries=3,
-        description="update release-review status",
-    )
+    retry_github_call(lambda: batch.status_comment.edit(body), description="update release-review status")
 
 
 def _set_failure(
@@ -421,7 +413,6 @@ def _set_failure(
                         lambda: gh.get_repo(request.repo_full_name).get_pull(
                             request.pr_number
                         ),
-                        retries=3,
                         description="check release-review head after push failure",
                     )
                 except Exception as exc:  # noqa: BLE001 - preserve recovery marker

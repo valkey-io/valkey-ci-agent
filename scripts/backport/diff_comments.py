@@ -228,23 +228,15 @@ def _comment_sha(body: str) -> str | None:
 
 
 def _delete_comment(comment: Any) -> None:
-    retry_github_call(
-        lambda: comment.delete(), retries=3, description="delete AI-diff comment",
-    )
+    retry_github_call(lambda: comment.delete(), description="delete AI-diff comment")
 
 
 def _edit_comment(comment: Any, body: str) -> None:
-    retry_github_call(
-        lambda: comment.edit(body), retries=3, description="edit AI-diff comment",
-    )
+    retry_github_call(lambda: comment.edit(body), description="edit AI-diff comment")
 
 
 def _create_comment(pr: Any, body: str) -> Any:
-    return retry_github_call(
-        lambda: pr.create_issue_comment(body),
-        retries=3,
-        description="post AI-diff comment",
-    )
+    return retry_github_call(lambda: pr.create_issue_comment(body), description="post AI-diff comment")
 
 
 def _comment_author(comment: Any) -> str | None:
@@ -288,9 +280,7 @@ def reconcile_diff_comments(
     repo_html_url = _repo_html_url(pr_html_url)
     desired_results = _commentable_results(resolution_results)
     existing = retry_github_call(
-        lambda: list(pr.get_issue_comments()),
-        retries=3,
-        description="list PR comments for AI-diff reconcile",
+        lambda: list(pr.get_issue_comments()), description="list PR comments for AI-diff reconcile",
     )
     ours = _owned_marked_comments(existing, source_pr, bot_login=bot_login)
 
@@ -342,9 +332,7 @@ def marked_source_pr_urls(pr: Any, *, bot_login: str | None = None) -> dict[int,
     destination after migration.
     """
     existing = retry_github_call(
-        lambda: list(pr.get_issue_comments()),
-        retries=3,
-        description="list PR comments for AI-diff source-PR scan",
+        lambda: list(pr.get_issue_comments()), description="list PR comments for AI-diff source-PR scan",
     )
     found: dict[int, str] = {}
     for comment in existing:

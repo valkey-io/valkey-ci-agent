@@ -118,7 +118,6 @@ def bot_pulls(
     for _page in range(_MAX_SEARCH_PAGES):
         _headers, answer = retry_github_call(
             lambda: repo.requester.graphql_query(_PULLS_QUERY, {"search": search, "after": after}),
-            retries=2,
             description=f"list the bot's open PRs into {branch}",
         )
         # Read as it is: an answer without them must not pass for the bot having none.
@@ -166,7 +165,7 @@ def open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[O
             continue
         numbers.update(dict.fromkeys(int(item.number) for item in retry_github_call(
             lambda: list(islice(gh.search_issues(query), _MAX_OPEN_FIXES)),
-            retries=2, description=f"search open PRs naming {phrase}",
+            description=f"search open PRs naming {phrase}",
         )))
     repo = gh.get_repo(repo_full_name)
     for issue, parsed in _open_detector_issues(repo):
@@ -175,12 +174,12 @@ def open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[O
     named = {test.file for test in tests}
     fixes = []
     for number in islice(numbers, _MAX_OPEN_FIXES):
-        pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get #{number}")
+        pull = retry_github_call(lambda: repo.get_pull(number), description=f"get #{number}")
         if str(getattr(pull, "state", "") or "") != "open" or str(pull.base.ref) != branch:
             continue
         if task.target.branch and str(getattr(getattr(pull, "head", None), "ref", "") or "") == task.target.branch:
             continue
-        files = retry_github_call(lambda: list(pull.get_files()), retries=2, description=f"list #{number}'s files")
+        files = retry_github_call(lambda: list(pull.get_files()), description=f"list #{number}'s files")
         chosen = [file for file in files if file.filename in named] or files
         diff = "\n".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}" for file in chosen)
         fixes.append(OpenFix(number=number, title=str(pull.title), diff=diff[:_MAX_DIFF_CHARS]))
@@ -252,15 +251,15 @@ def _change_to_a_test(repo: Any, number: int, names: dict[str, list[str]]) -> Op
     # Imported here: the engine imports this module, for the test a fix branch was made for.
     from scripts.agent_fix.engine import built_titles, changed_lines, named_blocks
 
-    pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get #{number}")
-    files = retry_github_call(lambda: list(pull.get_files()), retries=2, description=f"list #{number}'s files")
+    pull = retry_github_call(lambda: repo.get_pull(number), description=f"get #{number}")
+    files = retry_github_call(lambda: list(pull.get_files()), description=f"list #{number}'s files")
     diffs = []
     for file in files:
         path = str(file.filename)
         if path not in names or not file.patch:
             continue
         theirs = retry_github_call(
-            lambda: repo.get_contents(path, ref=pull.head.sha), retries=2, description=f"read #{number}'s {path}",
+            lambda: repo.get_contents(path, ref=pull.head.sha), description=f"read #{number}'s {path}",
         )
         source = theirs.decoded_content.decode("utf-8", errors="replace").splitlines()
         blocks = [
@@ -403,7 +402,7 @@ def _open_changes(
         for pull in sharing[:_MAX_SHARING_A_FILE]:
             number = int(pull["number"])
             files = retry_github_call(
-                lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
+                lambda: list(repo.get_pull(number).get_files()), description=f"list #{number}'s files",
             )
             diffs = {file.filename: _file_diff(file) for file in files if in_file(file.filename)}
             places = sorted(
@@ -442,7 +441,7 @@ def _sharing_a_file(
             lambda: repo.requester.graphql_query(
                 _OPEN_PULLS_QUERY, {"owner": owner, "name": name, "branch": branch, "after": after},
             ),
-            retries=2, description=f"list the open PRs into {branch}",
+            description=f"list the open PRs into {branch}",
         )
         # Read as it is: an answer without them must not pass for there being none.
         found = answer["data"]["repository"]["pullRequests"]
@@ -538,7 +537,7 @@ def open_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head
             sharing = _sharing_a_file(repo, branch, files.__contains__, counts)
         for number in sorted(int(pull["number"]) for pull in sharing):
             theirs = retry_github_call(
-                lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
+                lambda: list(repo.get_pull(number).get_files()), description=f"list #{number}'s files",
             )
             shared = sorted(
                 line[0] for file in theirs if file.filename in files
@@ -627,7 +626,7 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
                 title=commit_message(on_upstream(candidate)).splitlines()[0], body=_body(task, candidate),
                 head_branch=head, base_branch=branch, draft=bool(run.draft_why),
             ),
-            retries=2, description=f"open the PR from {head}",
+            description=f"open the PR from {head}",
         )
     except Exception as exc:  # noqa: BLE001 - the next attempt pushes the branch again
         return FixResult(kind=ResultKind.FAILED, task=task, candidate=candidate, commit_sha=commit_sha,
@@ -702,8 +701,7 @@ def _earlier(task: FixTask, candidate: FixCandidate, pull: Any) -> FixResult:
 def _pull_from(repo: Any, head: str) -> Any | None:
     """The pull request from ``head`` (``owner:branch``), whatever its state, or None."""
     found = retry_github_call(
-        lambda: list(islice(repo.get_pulls(state="all", head=head), 1)),
-        retries=2, description=f"find the PR from {head}",
+        lambda: list(islice(repo.get_pulls(state="all", head=head), 1)), description=f"find the PR from {head}",
     )
     return found[0] if found else None
 

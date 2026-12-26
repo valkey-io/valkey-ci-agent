@@ -1103,9 +1103,7 @@ def run(
     # PRs named by hand are judged afresh: that is why someone named them.
     prior = {} if pr_numbers else (prior or {})
     gh = Github(auth=Auth.Token(token))
-    repo = retry_github_call(
-        lambda: gh.get_repo(repo_entry.repo), retries=3, description="repository lookup",
-    )
+    repo = retry_github_call(lambda: gh.get_repo(repo_entry.repo), description="repository lookup")
     base_branch = repo.default_branch
     branches = sorted((b.branch for b in repo_entry.branches), key=_branch_sort_key, reverse=True)
     projects = {b.branch: b.project_number for b in repo_entry.branches}
@@ -1371,12 +1369,8 @@ def _publish(
             continue
         body = render_comment(repo_entry, verdict.branches, verdict.reason, dict(verdict.why))
         try:
-            issue = retry_github_call(
-                lambda: repo.get_issue(number), retries=3, description=f"issue #{number}",
-            )
-            retry_github_call(
-                lambda: issue.create_comment(body), retries=3, description=f"comment on #{number}",
-            )
+            issue = retry_github_call(lambda: repo.get_issue(number), description=f"issue #{number}")
+            retry_github_call(lambda: issue.create_comment(body), description=f"comment on #{number}")
         except Exception as exc:
             logger.exception("Could not comment on #%d", number)
             result["action"] = "error"

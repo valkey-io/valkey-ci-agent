@@ -23,7 +23,7 @@ def find_existing_pr(
     head_ref = build_pull_search_head_ref(base_repo, push_repo, branch)
     pulls = retry_github_call(
         lambda: list(repo.get_pulls(state="open", head=head_ref, base=base_branch)),
-        retries=3, description=f"search open PR for {head_ref} into {base_branch}",
+        description=f"search open PR for {head_ref} into {base_branch}",
     )
     return pulls[0] if pulls else None
 
@@ -54,17 +54,14 @@ def _ensure_owner_notification(pr: Any, release_owner: str) -> None:
     """
     if not release_owner:
         return
-    comments = retry_github_call(
-        lambda: list(pr.get_issue_comments()),
-        retries=3, description=f"list PR #{pr.number} comments",
-    )
+    comments = retry_github_call(lambda: list(pr.get_issue_comments()), description=f"list PR #{pr.number} comments")
     if any(_OWNER_NOTIFICATION_MARKER in (comment.body or "") for comment in comments):
         return
     retry_github_call(
         lambda: pr.create_issue_comment(
             f"{_OWNER_NOTIFICATION_MARKER}\n@{release_owner}, please review this automated release PR."
         ),
-        retries=3, description=f"notify release owner on PR #{pr.number}",
+        description=f"notify release owner on PR #{pr.number}",
     )
 
 
@@ -88,8 +85,7 @@ def open_or_update_pr(
     """
     if existing is not None:
         retry_github_call(
-            lambda: existing.edit(title=title, body=clamp_body(body)),
-            retries=3, description=f"update PR #{existing.number}",
+            lambda: existing.edit(title=title, body=clamp_body(body)), description=f"update PR #{existing.number}",
         )
         reconcile_draft(existing, draft)
         _ensure_owner_notification(existing, release_owner)
@@ -100,7 +96,7 @@ def open_or_update_pr(
         lambda: repo.create_pull(
             title=title, body=clamp_body(body), head=head_ref, base=base_branch, draft=draft
         ),
-        retries=3, description="create release PR",
+        description="create release PR",
     )
     _ensure_owner_notification(pr, release_owner)
     logger.info("Opened release PR #%s (draft=%s)", pr.number, draft)
@@ -112,15 +108,9 @@ def reconcile_draft(existing: Any, draft: bool) -> None:
     if bool(existing.draft) == draft:
         return
     if draft:
-        retry_github_call(
-            lambda: existing.convert_to_draft(),
-            retries=3, description=f"convert PR #{existing.number} to draft",
-        )
+        retry_github_call(lambda: existing.convert_to_draft(), description=f"convert PR #{existing.number} to draft")
     else:
-        retry_github_call(
-            lambda: existing.mark_ready_for_review(),
-            retries=3, description=f"mark PR #{existing.number} ready",
-        )
+        retry_github_call(lambda: existing.mark_ready_for_review(), description=f"mark PR #{existing.number} ready")
 
 
 _LINEBREAK_RE = re.compile(r"[\r\n]+")

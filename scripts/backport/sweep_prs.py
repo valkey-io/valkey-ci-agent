@@ -25,12 +25,9 @@ logger = logging.getLogger(__name__)
 
 
 def find_existing_pr(gh: Any, base_repo: str, push_repo: str, branch: str) -> Any | None:
-    repo = retry_github_call(lambda: gh.get_repo(base_repo), retries=2, description=f"get {base_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(base_repo), description=f"get {base_repo}")
     head_ref = build_pull_search_head_ref(base_repo, push_repo, branch)
-    pulls = retry_github_call(
-        lambda: list(repo.get_pulls(state="open", head=head_ref)),
-        retries=2, description="list PRs",
-    )
+    pulls = retry_github_call(lambda: list(repo.get_pulls(state="open", head=head_ref)), description="list PRs")
     for pull in pulls:
         if pull_matches_push_repo(pull, push_repo):
             return pull
@@ -38,7 +35,7 @@ def find_existing_pr(gh: Any, base_repo: str, push_repo: str, branch: str) -> An
 
 
 def delete_stale_backport_branch(gh: Any, push_repo: str, branch: str) -> None:
-    repo = retry_github_call(lambda: gh.get_repo(push_repo), retries=2, description=f"get {push_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(push_repo), description=f"get {push_repo}")
     try:
         ref = retry_github_call(
             lambda: repo.get_git_ref(f"heads/{branch}"),
@@ -51,7 +48,7 @@ def delete_stale_backport_branch(gh: Any, push_repo: str, branch: str) -> None:
         logger.warning("Could not prune stale backport branch %s: %s", branch, exc)
         return
     logger.info("Deleting stale backport branch %s on %s (no open PR)", branch, push_repo)
-    retry_github_call(lambda: ref.delete(), retries=2, description=f"delete ref {branch}")
+    retry_github_call(lambda: ref.delete(), description=f"delete ref {branch}")
 
 
 def upsert_pr(
@@ -67,7 +64,7 @@ def upsert_pr(
     backport_label: str = "backport",
     llm_conflict_label: str = "ai-resolved-conflicts",
 ) -> str:
-    repo = retry_github_call(lambda: gh.get_repo(base_repo), retries=2, description=f"get {base_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(base_repo), description=f"get {base_repo}")
     previous_body = getattr(existing_pr, "body", None) if existing_pr else None
     body = build_pr_body(
         result,
@@ -88,7 +85,7 @@ def upsert_pr(
         labels.append(llm_conflict_label)
 
     if existing_pr:
-        retry_github_call(lambda: existing_pr.edit(title=title, body=body), retries=2, description="update PR")
+        retry_github_call(lambda: existing_pr.edit(title=title, body=body), description="update PR")
         _apply_labels(repo, existing_pr, labels)
         # The sweep branch is always green, so any PR we update is ready for
         # review. Promote a leftover draft (e.g. from an older sweep) back to
@@ -121,7 +118,6 @@ def upsert_pr(
             base_branch=target_branch,
             draft=False,
         ),
-        retries=2,
         description="create PR",
     )
     logger.info("Created PR #%d on %s", pr.number, base_repo)
@@ -143,11 +139,7 @@ def _apply_labels(repo: Any, pr: Any, labels: list[str]) -> None:
         _ensure_label_exists(repo, label)
     try:
         logger.info("Applying labels %s to PR #%d", labels, pr.number)
-        retry_github_call(
-            lambda: pr.add_to_labels(*labels),
-            retries=3,
-            description="apply labels to sweep PR",
-        )
+        retry_github_call(lambda: pr.add_to_labels(*labels), description="apply labels to sweep PR")
     except Exception as exc:  # noqa: BLE001 - labeling must not fail the sweep
         logger.warning("Failed to apply labels to PR #%d: %s", pr.number, exc)
 
@@ -155,11 +147,7 @@ def _apply_labels(repo: Any, pr: Any, labels: list[str]) -> None:
 def _ensure_label_exists(repo: Any, label: str) -> None:
     """Create *label* on *repo* if it does not already exist. Best-effort."""
     try:
-        retry_github_call(
-            lambda: repo.get_label(label),
-            retries=3,
-            description=f"check label {label!r}",
-        )
+        retry_github_call(lambda: repo.get_label(label), description=f"check label {label!r}")
         return
     except GithubException as exc:
         if exc.status != 404:
@@ -176,7 +164,6 @@ def _ensure_label_exists(repo: Any, label: str) -> None:
         logger.info("Creating missing label %r", label)
         retry_github_call(
             lambda: repo.create_label(name=label, color=color, description=description),
-            retries=3,
             description=f"create label {label!r}",
         )
     except GithubException as exc:
@@ -207,9 +194,7 @@ def _relink_body_to_comments(
             previous_body=getattr(pr, "body", None) if isinstance(getattr(pr, "body", None), str) else None,
             comment_urls=comment_urls,
         )
-        retry_github_call(
-            lambda: pr.edit(body=linked), retries=2, description="relink PR body to comments",
-        )
+        retry_github_call(lambda: pr.edit(body=linked), description="relink PR body to comments")
     except Exception as exc:
         logger.warning("Failed to relink sweep PR body to comments: %s", exc)
 

@@ -69,7 +69,7 @@ def poll_once(
     ``gh`` and ``gql`` read the target repository; ``agent_gh`` reads the
     review workflow's runs in the agent repository.
     """
-    repo = retry_github_call(lambda: gh.get_repo(target_repo), retries=3, description=f"get {target_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(target_repo), description=f"get {target_repo}")
     # Not its pull requests for labelled issues: those are revised when a committer asks (``@valkeyrie-ops address``).
     # The first page of the search is enough here: a review comment updates its pull request, which puts it first.
     numbers = [
@@ -81,7 +81,7 @@ def poll_once(
     asking: list[tuple[int, tuple[ReviewThread, ...]]] = []
     for number in numbers:
         try:
-            pr = retry_github_call(lambda: repo.get_pull(number), retries=3, description=f"get PR #{number}")
+            pr = retry_github_call(lambda: repo.get_pull(number), description=f"get PR #{number}")
             if review.not_revisable(pr, repo):
                 continue
             threads = review.unanswered_threads(gql, target_repo, pr, authorized)
@@ -142,7 +142,6 @@ def dispatch_review(agent_gh: Any, *, agent_repo: str, ref: str) -> DispatchFn:
         workflow = agent_gh.get_repo(agent_repo).get_workflow(REVIEW_WORKFLOW)
         dispatched = retry_github_call(
             lambda: workflow.create_dispatch(ref, {"repo": repo_full_name, "pr": str(pr_number)}),
-            retries=2,
             description=f"dispatch {REVIEW_WORKFLOW} for {repo_full_name}#{pr_number}",
         )
         if not dispatched:
@@ -172,7 +171,6 @@ def _recent_runs(agent_gh: Any, agent_repo: str, *, since: str) -> tuple[list[An
     """
     workflow = retry_github_call(
         lambda: agent_gh.get_repo(agent_repo).get_workflow(REVIEW_WORKFLOW),
-        retries=3,
         description=f"get workflow {REVIEW_WORKFLOW}",
     )
     start = _window_start(since)
@@ -181,7 +179,6 @@ def _recent_runs(agent_gh: Any, agent_repo: str, *, since: str) -> tuple[list[An
         lambda: list(
             itertools.islice(workflow.get_runs(created=f">={created}") if created else workflow.get_runs(), _MAX_RUNS + 1)
         ),
-        retries=3,
         description="list review runs",
     )
     if len(runs) > _MAX_RUNS:

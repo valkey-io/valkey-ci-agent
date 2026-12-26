@@ -163,7 +163,7 @@ def unanswered_summaries(
     If the reviewer repeated it inline, the reply belongs in that thread.
     """
     head = str(pr.head.sha)
-    reviews = retry_github_call(lambda: list(pr.get_reviews()), retries=2, description=f"list PR #{pr.number} reviews")
+    reviews = retry_github_call(lambda: list(pr.get_reviews()), description=f"list PR #{pr.number} reviews")
     approved: dict[str, datetime] = {}
     for review in reviews:
         if str(getattr(review, "state", "") or "") == "APPROVED":
@@ -178,9 +178,7 @@ def unanswered_summaries(
     ]
     if not asking:
         return ()
-    comments = retry_github_call(
-        lambda: list(pr.get_issue_comments()), retries=2, description=f"read PR #{pr.number} comments",
-    )
+    comments = retry_github_call(lambda: list(pr.get_issue_comments()), description=f"read PR #{pr.number} comments")
     answered = {
         int(number)
         for comment in comments if is_bot_author(_login(comment))
@@ -203,9 +201,7 @@ def unanswered_summaries(
             continue
         reviewed = str(getattr(review, "commit_id", "") or "")
         if reviewed != head and commits is None:
-            commits = retry_github_call(
-                lambda: list(pr.get_commits()), retries=2, description=f"list PR #{pr.number} commits",
-            )
+            commits = retry_github_call(lambda: list(pr.get_commits()), description=f"list PR #{pr.number} commits")
         related = {thread.node_id: thread for thread, _ in inline.get(review.id, ())}
         summaries.append(ReviewThread(
             node_id=f"{SUMMARY_THREAD}{int(review.id)}", comment_id=0, path="", line=0, diff_hunk="",
@@ -366,7 +362,7 @@ def _issue_request(repo: Any, pr: Any) -> IssueRequest | None:
     number, label_event = labelled.issue_of(pr)
     if not number:
         return None
-    issue = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get issue #{number}")
+    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
     title = str(getattr(issue, "title", "") or "")
     body = str(getattr(issue, "body", "") or "")[:_BODY_CHARS]
     return IssueRequest(
@@ -396,16 +392,14 @@ def plan_request(
         raise ValueError(f"agent-fix-review.yml is scoped to {SCOPE} (got {repo_full_name!r})")
     if pr_number <= 0:
         raise ValueError("a review request needs a positive PR number")
-    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-    pr = retry_github_call(lambda: repo.get_pull(pr_number), retries=2, description=f"get PR #{pr_number}")
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+    pr = retry_github_call(lambda: repo.get_pull(pr_number), description=f"get PR #{pr_number}")
     task, reason = revision_task(gh, repo, pr, gql=gql, authorize=authorize)
     if task is None or task.revision is None:
         return {"repo": repo_full_name, "pr": pr_number, "action": "skipped", "reason": reason}
     count = comment_count(task.revision.threads)
     status = retry_github_call(
-        lambda: repo.get_issue(pr_number).create_comment(_addressing(count)),
-        retries=3,
-        description=f"comment on PR #{pr_number}",
+        lambda: repo.get_issue(pr_number).create_comment(_addressing(count)), description=f"comment on PR #{pr_number}",
     )
     return FixPlan(front_door=FrontDoor.REVIEW, task=task, comment_id=int(status.id))
 
@@ -428,7 +422,7 @@ def answer_threads(gh: Any, task: FixTask, result: FixResult) -> None:
     # A request with no place in the diff is answered in the pull request's own comment (``report_body``).
     threads = [thread for thread in revision.threads if thread.comment_id]
     pr = retry_github_call(
-        lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number), retries=3,
+        lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number),
         description=f"get PR #{failure.pr_number}",
     )
     unanswered: list[int] = []
@@ -436,7 +430,6 @@ def answer_threads(gh: Any, task: FixTask, result: FixResult) -> None:
         try:
             retry_github_call(
                 lambda: pr.create_review_comment_reply(thread.comment_id, thread_reply(thread, result)),
-                retries=3,
                 description=f"reply to review comment {thread.comment_id}",
             )
         except Exception as exc:  # noqa: BLE001 - the other threads are still answered
@@ -494,7 +487,6 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
     issue = gh.get_repo(failure.repo_full_name).get_issue(failure.pr_number)
     retry_github_call(
         lambda: issue.get_comment(plan.comment_id).edit(body) if plan.comment_id else issue.create_comment(body),
-        retries=3,
         description=f"report on PR #{failure.pr_number}",
     )
     answer_threads(gh, plan.task, result)

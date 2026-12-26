@@ -320,9 +320,7 @@ def _run_cut(
     profile: projects_mod.ProjectProfile,
 ) -> int:
     gh = Github(auth=Auth.Token(token))
-    repo = retry_github_call(
-        lambda: gh.get_repo(repo_full_name), retries=3, description=f"get repo {repo_full_name}",
-    )
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get repo {repo_full_name}")
     resolved_date = date or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     baseline_unanchored = False
     with GitAuth(token, prefix="release-cut-git-askpass-") as auth:

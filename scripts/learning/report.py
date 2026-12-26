@@ -458,7 +458,7 @@ def _propose(
     default branch.
     """
     filed: dict[str, tuple[str, str]] = {}
-    repo = retry_github_call(lambda: gh.get_repo(agent_repo), retries=2, description=f"get {agent_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(agent_repo), description=f"get {agent_repo}")
     is_open = pull is not None and pull.open
     committed: dict[str, str] = {}
     head = ""
@@ -484,11 +484,11 @@ def _propose(
             lambda: repo.create_pull(
                 title=PULL_TITLE, body=body, head=LEARNING_BRANCH, base=repo.default_branch, draft=True,
             ),
-            retries=2, description=f"open a pull request from {LEARNING_BRANCH}",
+            description=f"open a pull request from {LEARNING_BRANCH}",
         )
         filed.update({fingerprint(point): ("opened", str(opened.html_url)) for point, _, _ in added})
         return filed
-    issue = retry_github_call(lambda: repo.get_issue(pull.number), retries=2, description=f"get #{pull.number}")
+    issue = retry_github_call(lambda: repo.get_issue(pull.number), description=f"get #{pull.number}")
     body = str(issue.body or "")
     new_sections, lines = [], [f"The week of {week}:"]
     for point, tried, commit in added:
@@ -508,10 +508,10 @@ def _propose(
         if fresh and name not in committed:
             lines += ["", _heading(point), "", _again(point, fresh, feedback, week)]
     if new_sections:
-        retry_github_call(lambda: issue.edit(body=_pull_body(body, new_sections)), retries=2,
+        retry_github_call(lambda: issue.edit(body=_pull_body(body, new_sections)),
                           description=f"edit the body of #{pull.number}")
     if len(lines) > 1:
-        retry_github_call(lambda: issue.create_comment(_capped("\n".join(lines), "")), retries=2,
+        retry_github_call(lambda: issue.create_comment(_capped("\n".join(lines), "")),
                           description=f"comment on #{pull.number}")
     return filed
 
@@ -586,10 +586,9 @@ def _commit_message(tried: Attempt) -> str:
 
 
 def _comment(gh: Any, agent_repo: str, filed: FiledPoint, body: str) -> None:
-    repo = retry_github_call(lambda: gh.get_repo(agent_repo), retries=2, description=f"get {agent_repo}")
-    issue = retry_github_call(lambda: repo.get_issue(filed.number), retries=2, description=f"get #{filed.number}")
-    retry_github_call(lambda: issue.create_comment(_capped(body, "")), retries=2,
-                      description=f"comment on #{filed.number}")
+    repo = retry_github_call(lambda: gh.get_repo(agent_repo), description=f"get {agent_repo}")
+    issue = retry_github_call(lambda: repo.get_issue(filed.number), description=f"get #{filed.number}")
+    retry_github_call(lambda: issue.create_comment(_capped(body, "")), description=f"comment on #{filed.number}")
 
 
 def _point_body(point: Point, feedback: _Feedback, marker: str) -> str:

@@ -122,19 +122,11 @@ def run_backport(
 
     gh = Github(auth=Auth.Token(github_token))
     try:
-        repo = retry_github_call(
-            lambda: gh.get_repo(repo_full_name),
-            retries=3,
-            description=f"get repo {repo_full_name}",
-        )
+        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get repo {repo_full_name}")
 
         logger.info("Validating target branch %s exists.", target_branch)
         try:
-            retry_github_call(
-                lambda: repo.get_branch(target_branch),
-                retries=3,
-                description=f"get branch {target_branch}",
-            )
+            retry_github_call(lambda: repo.get_branch(target_branch), description=f"get branch {target_branch}")
         except GithubException as exc:
             if exc.status == 404:
                 msg = f"Target branch `{target_branch}` does not exist."
@@ -164,9 +156,7 @@ def run_backport(
         logger.info("Fetching source PR #%d metadata.", source_pr_number)
         try:
             source_pr = retry_github_call(
-                lambda: repo.get_pull(source_pr_number),
-                retries=3,
-                description=f"get PR #{source_pr_number}",
+                lambda: repo.get_pull(source_pr_number), description=f"get PR #{source_pr_number}",
             )
         except GithubException as exc:
             msg = f"Failed to fetch source PR #{source_pr_number}: {exc}"
@@ -183,9 +173,7 @@ def run_backport(
         commits = [
             c.sha
             for c in retry_github_call(
-                lambda: list(source_pr.get_commits()),
-                retries=3,
-                description=f"get commits for PR #{source_pr_number}",
+                lambda: list(source_pr.get_commits()), description=f"get commits for PR #{source_pr_number}",
             )
         ]
         merge_commit_sha = source_pr.merge_commit_sha
@@ -195,9 +183,7 @@ def run_backport(
             # PyGithub doesn't have a direct diff method, but we can get
             # the patch/diff from the PR's files
             pr_files = retry_github_call(
-                lambda: list(source_pr.get_files()),
-                retries=3,
-                description=f"get files for PR #{source_pr_number}",
+                lambda: list(source_pr.get_files()), description=f"get files for PR #{source_pr_number}",
             )
             diff_parts = []
             for f in pr_files:
@@ -504,12 +490,10 @@ def _post_comment(repo: object, pr_number: int, body: str) -> None:
     try:
         pr = retry_github_call(
             lambda: repo.get_pull(pr_number),  # type: ignore[attr-defined]
-            retries=3,
             description=f"get PR #{pr_number} for comment",
         )
         retry_github_call(
             lambda: pr.create_issue_comment(f"{body}\n\n{RESULT_MARKER}"),
-            retries=3,
             description=f"post comment on PR #{pr_number}",
         )
         logger.info("Posted comment on PR #%d.", pr_number)
@@ -541,7 +525,6 @@ def _reconcile_diff_comments_best_effort(
     try:
         pr = retry_github_call(
             lambda: repo.get_pull(pr_number),  # type: ignore[attr-defined]
-            retries=3,
             description=f"get backport PR #{pr_number} for diff comments",
         )
         # Key the comment markers on the source PR (not the backport PR), so the
@@ -575,9 +558,7 @@ def _reconcile_diff_comments_best_effort(
             ai_summary=ai_summary,
         )
         retry_github_call(
-            lambda: pr.edit(body=linked_body),
-            retries=3,
-            description=f"link AI-diff comments in PR #{pr_number} body",
+            lambda: pr.edit(body=linked_body), description=f"link AI-diff comments in PR #{pr_number} body",
         )
         logger.info("Linked AI-diff comments in PR #%d body.", pr_number)
     except Exception as exc:

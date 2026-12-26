@@ -315,23 +315,17 @@ def _diff_is_nonempty(repo_dir: str, *revs: str) -> bool:
 def sync_target_branch_to_source(
     gh: Any, push_repo: str, source_repo: str, target_branch: str,
 ) -> None:
-    source_repo_obj = retry_github_call(
-        lambda: gh.get_repo(source_repo),
-        retries=2, description=f"get {source_repo}",
-    )
-    push_repo_obj = retry_github_call(
-        lambda: gh.get_repo(push_repo),
-        retries=2, description=f"get {push_repo}",
-    )
+    source_repo_obj = retry_github_call(lambda: gh.get_repo(source_repo), description=f"get {source_repo}")
+    push_repo_obj = retry_github_call(lambda: gh.get_repo(push_repo), description=f"get {push_repo}")
     source_sha = retry_github_call(
         lambda: source_repo_obj.get_branch(target_branch).commit.sha,
-        retries=2, description=f"get {source_repo}:{target_branch} head",
+        description=f"get {source_repo}:{target_branch} head",
     )
 
     try:
         push_sha = retry_github_call(
             lambda: push_repo_obj.get_branch(target_branch).commit.sha,
-            retries=2, description=f"get {push_repo}:{target_branch} head",
+            description=f"get {push_repo}:{target_branch} head",
         )
     except GithubException as exc:
         if exc.status != 404:
@@ -345,7 +339,6 @@ def sync_target_branch_to_source(
                 ref=f"refs/heads/{target_branch}",
                 sha=source_sha,
             ),
-            retries=2,
             description=f"create {push_repo}:{target_branch}",
         )
         return
@@ -356,7 +349,7 @@ def sync_target_branch_to_source(
 
     compare = retry_github_call(
         lambda: gh.get_repo(source_repo).compare(push_sha, source_sha),
-        retries=2, description=f"compare {push_sha[:8]}..{source_sha[:8]}",
+        description=f"compare {push_sha[:8]}..{source_sha[:8]}",
     )
 
     if compare.status in ("identical", "ahead"):
@@ -366,12 +359,9 @@ def sync_target_branch_to_source(
         )
         ref = retry_github_call(
             lambda: gh.get_repo(push_repo).get_git_ref(f"heads/{target_branch}"),
-            retries=2, description=f"get ref {target_branch}",
+            description=f"get ref {target_branch}",
         )
-        retry_github_call(
-            lambda: ref.edit(source_sha, force=False),
-            retries=2, description=f"fast-forward {target_branch}",
-        )
+        retry_github_call(lambda: ref.edit(source_sha, force=False), description=f"fast-forward {target_branch}")
     elif compare.status in ("diverged", "behind"):
         raise RuntimeError(
             f"{push_repo}:{target_branch} has diverged from "
