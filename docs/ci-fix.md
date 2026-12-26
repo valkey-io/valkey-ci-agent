@@ -216,6 +216,12 @@ credentials, and the conversation is kept where the account the tests run
 as cannot reach it. A labelled issue's change and a revision for a review
 are written without checks.
 
+The rounds of a fix to a failed CI job share one conversation. A session
+whose answer is sent back, by one of the bot's rules or by the review, is
+taken up where it ended and told why: a new session read the log, the guide
+and the code again from the start. A diagnosis the review turns down starts
+a conversation of its own, on a clean tree.
+
 In each round, a port is first cherry-picked into the code. If it conflicts,
 Claude can adapt it into a patch instead. The fix is then built, and a build
 that breaks goes straight back to Claude. A fix under `deps/` makes the build
