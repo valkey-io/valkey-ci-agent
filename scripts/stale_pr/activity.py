@@ -21,12 +21,12 @@ from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
-from scripts.common.identity import APP_LOGIN, BOT_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN, APP_LOGIN, BOT_LOGIN, BOT_NAME
 from scripts.stale_pr.models import CommentActivity, PRActivity
 
 # The agent's own accounts. GitHub reports their comments with type "Bot",
 # but the logins are listed too in case a comment reaches us without a type.
-AGENT_LOGINS = frozenset({BOT_LOGIN, f"{BOT_LOGIN}[bot]", APP_LOGIN, f"{APP_LOGIN}[bot]"})
+AGENT_LOGINS = frozenset({BOT_LOGIN, BOT_NAME, APP_LOGIN, APP_BOT_LOGIN})
 _AGENT_KEYS = frozenset(login.casefold() for login in AGENT_LOGINS)
 MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 

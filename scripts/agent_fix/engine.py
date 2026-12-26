@@ -66,6 +66,7 @@ from scripts.agent_fix.agent import (
     writing_session,
 )
 from scripts.agent_fix.models import (
+    MAX_TESTS,
     CandidateAction,
     FailedTest,
     FixCandidate,
@@ -137,19 +138,19 @@ MAX_ROUNDS = 3
 # comment too long, a guess given as the cause. Nothing was run or reviewed,
 # and what is sent back is a line or two to change, so no round is spent.
 MAX_REWORDINGS = 2
-TEST_TIMEOUT_S = 30 * 60
-# The model's AWS session (agent-fix-run.yml's role-duration-seconds). The whole
-# preparation, review included, must end inside it, so rounds stop when the
+# The whole preparation, review included. It must end inside the model's AWS
+# session (agent-fix-job.yml's role-duration-seconds), so rounds stop when the
 # budget runs low.
-AWS_SESSION_S = 5 * 60 * 60
 PREPARE_BUDGET_S = 4 * 60 * 60 + 30 * 60
 _MIN_ROUND_S = 8 * 60
+# The least time anything is started with, a session, a command or a review: less is no time to do it in.
+_LEAST_S = 60
 # Of each round's time, what the agent may not use: the candidate's
 # verification (looped tests, possibly under valgrind) and review come after it.
 _VERIFY_RESERVE_S = 75 * 60
-# The same for a fix that is reviewed but not run, and what the loops without the fix and of the tests a
-# patch adds leave for the review. A review of a patch with its log and its results has taken more than a
-# quarter of an hour.
+# The same for a fix that is reviewed but not run, what the loops of the tests a patch adds leave for a
+# review that follows them, and what a review that comes first keeps of the time the loops would take from
+# it. A review of a patch with its log and its results has taken more than a quarter of an hour.
 _REVIEW_RESERVE_S = 30 * 60
 # One agent session's share of the budget, so that a first round cannot use
 # all of it: a candidate that fails its test still gets a second round.
@@ -161,8 +162,6 @@ _LOOP_BUDGET_S = 45 * 60
 # own loops and before the review, and are not what a fix is for: a little of the round, never its rest.
 _ADDED_LOOPS_S = 10 * 60
 _TEST_OUTPUT_CHARS = 40_000
-# At most this many of a job's failing tests are searched for and verified.
-_MAX_TESTS = 3
 
 # Where the bot's guide for each repository lives.
 _GUIDES_DIR = Path(__file__).resolve().parent / "guides"
@@ -239,7 +238,6 @@ def prepare_fix(
             task, repo_dir, original_head, job_log, context, plan,
             agent_func=agent_func, review=review_func or review_candidate,
             run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject, logged_tests=tests,
-            resumable=True, review_first=True,
         )
 
 
@@ -407,7 +405,7 @@ def _made_upstream(
         task, repo_dir, sha, job_log,
         replace(context, release_fix=shown, function_changes=render_function_changes(changes)), plan,
         agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
-        min_loops=UPSTREAM_MIN_LOOPS, logged_tests=tests, resumable=True, review_first=True,
+        min_loops=UPSTREAM_MIN_LOOPS, logged_tests=tests,
     )
 
 
@@ -481,7 +479,7 @@ def revise(
     base = branch_point(repo_dir)
     diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
     own = _pull_request_tests(repo_dir, base)
-    tests = own[:_MAX_TESTS]
+    tests = own[:MAX_TESTS]
     plan = plan_for(repo_dir, tests, scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
     replan: Callable[[], VerifyPlan | None] | None = None
@@ -498,7 +496,7 @@ def revise(
             repo_dir, task.failure.failed_tests or upstream.fixed_tests(task.target.branch, checkout_tests(repo_dir)),
         )
         if made_for:
-            plan, what = plan_for(repo_dir, made_for[:_MAX_TESTS], scheduled=False, job=_REVISION_JOB), "fixes"
+            plan, what = plan_for(repo_dir, made_for[:MAX_TESTS], scheduled=False, job=_REVISION_JOB), "fixes"
     if plan is None:
         # A change that was not run is never pushed, but a reviewer is still answered.
         checked = _UNCHECKED_REVISION
@@ -587,7 +585,7 @@ def round_tests(repo_dir: str, before: tuple[FailedTest, ...], now: tuple[Failed
         now = tuple(test for test in now if test in kept or test.whole_file or _changed_since_head(repo_dir, test))
         if all(test.whole_file for test in (*kept, *now)):
             return ()
-    return tuple(dict.fromkeys((*kept, *now)))[:_MAX_TESTS]
+    return tuple(dict.fromkeys((*kept, *now)))[:MAX_TESTS]
 
 
 def _changed_since_head(repo_dir: str, test: FailedTest) -> bool:
@@ -694,7 +692,7 @@ def _capped_diff(diff: str) -> str:
     )
 
 
-def changed_tests(repo_dir: str, patch: str, *, limit: int | None = _MAX_TESTS) -> tuple[FailedTest, ...]:
+def changed_tests(repo_dir: str, patch: str, *, limit: int | None = MAX_TESTS) -> tuple[FailedTest, ...]:
     """The Tcl tests under ``tests/`` whose own blocks ``patch`` changes, as the checkout names them.
 
     A change none of a file's named tests holds, in a test whose name is built
@@ -899,7 +897,7 @@ def failed_tests(task: FixTask, job_log: str) -> tuple[FailedTest, ...]:
         # runs it, but its name still finds the upstream change that fixes it.
         tests = [FailedTest(name, "") for name in failed_instance_tests_in_log(job_log)]
     # A log or issue names the file; one named with ".." would leave the checkout.
-    return tuple(test for test in tests if ".." not in Path(test.file).parts)[:_MAX_TESTS]
+    return tuple(test for test in tests if ".." not in Path(test.file).parts)[:MAX_TESTS]
 
 
 def locate_unit_tests(repo_dir: str, tests: tuple[FailedTest, ...]) -> tuple[FailedTest, ...]:
@@ -1146,16 +1144,17 @@ def _fix_loop(
     also: Callable[[FixCandidate, list[str]], str] | None = None,
     replan: Callable[[], VerifyPlan | None] | None = None,
     logged_tests: tuple[FailedTest, ...] = (),
-    resumable: bool = False,
-    review_first: bool = False,
 ) -> FixCandidate:
     """The rounds of one fix: the agent, then the checks and the review, until a candidate passes them all.
 
-    With ``review_first``, for a review that only reads, the tests are run
-    once before the review and looped after it, unless it turned the
-    candidate down: most candidates that do not get through are turned down
-    by the review, whatever their loops showed, and a reviewer judges by the
-    log and the code. A draft of one it turned down carries its one run.
+    A fix to a failed CI job is neither a revision nor a labelled issue's
+    work. The session that writes
+    it can be taken up again, so it may have its change run as it goes. And
+    its review only reads, so the tests are run once before the review and
+    looped after it, unless it turned the candidate down: most candidates
+    that do not get through are turned down by the review, whatever their
+    loops showed, and a reviewer judges by the log and the code. A draft of
+    one it turned down carries its one run.
 
     A caller with rules of its own for the candidate passes them in:
     ``reject`` for what it may not be, before anything runs, and ``also``
@@ -1182,20 +1181,20 @@ def _fix_loop(
     # The cause the last patch that code checked was written for: what rounds that end with no fix still
     # found, unless a review rejected a diagnosis on the way.
     found = ""
-    # What the failing test's loops do without the fix, run once for every
-    # round. Not for a revision, whose patch is a change to the fix and not
-    # the fix, nor for a labelled issue's change, whose test was seen to fail
-    # before it was made.
-    unfixed: dict[str, TestRun] | None = {} if task.revision is None and task.request is None else None
+    # A fix to a failed CI job: not a revision, whose patch is a change to the
+    # fix and not the fix, nor a labelled issue's work, whose test was seen to
+    # fail before its change was made.
+    ci_fix = task.revision is None and task.request is None
+    # What the failing test's loops do without the fix, run once for every round.
+    unfixed: dict[str, TestRun] | None = {} if ci_fix else None
     attempt = reworded = 0
     # Whether a round of this run answered with a patch: a refusal after one keeps the pull request's text.
     patched = False
     # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
     best: FixCandidate | None = None
-    # The session that writes a fix may have its change run as it goes, where code has a command for that.
-    # Not one that revises a pull request, whose answer is its replies.
+    # The session that writes such a fix may have its change run as it goes, where code has a command for that.
     check: CheckFunc | None = None
-    if resumable and run_test is not None and plan is not None and task.revision is None:
+    if ci_fix and run_test is not None and plan is not None:
         check = partial(_shown, plan, repo_dir, run_test)
     while attempt - reworded < MAX_ROUNDS:
         attempt += 1
@@ -1216,7 +1215,7 @@ def _fix_loop(
                     attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject, check=check,
                 ),
                 repo_dir, feedback,
-                lambda: max(60, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
+                lambda: max(_LEAST_S, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
                 f"Agent-fix round {attempt}",
             )
         except AgentTimeout:
@@ -1312,7 +1311,7 @@ def _fix_loop(
             lacking: _NoProof | None = None
             last_round = attempt - reworded >= MAX_ROUNDS and task.revision is None
             # Whether the tests are looped after the review and not before it. A build has no loops.
-            loops_follow = review_first and round_plan is not None and not round_plan.build_only
+            loops_follow = ci_fix and round_plan is not None and not round_plan.build_only
             # Where the lines of the tests' runs begin and end: looped, they are written again.
             ran = held = len(checks)
             if replan is not None and round_plan is None:
@@ -1456,11 +1455,10 @@ def _passes(
     Looped, and the failing test's loops then run without the candidate. With
     ``once``, each is run once and no more: what a reviewer that only reads
     is shown, before the loops that follow it. With ``reviewed``, the review
-    is over, and the loops keep none of the time back for it.
+    is over, and the loops of the added tests keep none of the time back for it.
     """
     failed = _verify(
-        candidate, repo_dir, plan, run_test, deadline, checks,
-        min_loops=min_loops, unfixed=unfixed, once=once, reviewed=reviewed,
+        candidate, repo_dir, plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed, once=once,
     )
     return failed or _verify_added_tests(
         task, candidate, repo_dir, run_test, deadline, checks, job, plan.tests, once=once, reviewed=reviewed,
@@ -1521,10 +1519,6 @@ def _review_time(deadline: float, loops_follow: bool) -> int:
     return _timeout(deadline - kept)
 
 
-# The least time a session is taken up again with: less is no time to read what its run showed.
-_MIN_SESSION_S = 60
-
-
 def _written_with_checks(
     session_run: Callable[..., FixCandidate], repo_dir: str, timeout: int, check: CheckFunc,
 ) -> FixCandidate:
@@ -1543,7 +1537,7 @@ def _written_with_checks(
         while candidate.action is CandidateAction.CHECK:
             shown = check(time.monotonic() + (until - time.monotonic()) / 2)
             left = int(until - time.monotonic())
-            if left < _MIN_SESSION_S:
+            if left < _LEAST_S:
                 raise AgentTimeout("The fix agent's session and the runs it asked for used all of its time")
             logger.info("Agent-fix: the session asked for a run of its change; %d minutes are left to it", left // 60)
             candidate = session_run(timeout=left, session=session, checked=shown)
@@ -2087,7 +2081,7 @@ _ADDED_TEST_RE = re.compile(r'^\+\s*test\s+(?:"([^"$\[]+)"|\{([^}$\[]+)\})')
 _ADDED_UNIT_TEST_RE = re.compile(r"^\+\s*TEST(?:_F)?\(\s*(\w+)\s*,\s*(\w+)\s*\)")
 
 
-def added_tests(patch: str, *, limit: int | None = _MAX_TESTS) -> tuple[FailedTest, ...]:
+def added_tests(patch: str, *, limit: int | None = MAX_TESTS) -> tuple[FailedTest, ...]:
     """The tests ``patch`` adds, by name and file: Tcl tests under ``tests/``, C unit tests under ``src/unit/``."""
     tests: list[FailedTest] = []
     for path, line in _hunk_lines(patch):
@@ -2183,7 +2177,7 @@ def _verify_product_change(
     added = added_tests(candidate.patch)
     # A change outside every named test is no test of the defect.
     brought = (*added, *(test for test in changed_tests(repo_dir, candidate.patch) if test.name))
-    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*brought, *plan.tests)))[:_MAX_TESTS])
+    tests = locate_unit_tests(repo_dir, tuple(dict.fromkeys((*brought, *plan.tests)))[:MAX_TESTS])
     own = plan_for(repo_dir, tests, scheduled=task.failure.scheduled, job=job) if tests else None
     if own is None:
         return _NoProof(_UNTESTED_PRODUCT_CHANGE.format(paths=paths, seen="no command here can run a test it adds or changes"))
@@ -2413,7 +2407,6 @@ def _verify(
     min_loops: int = 1,
     unfixed: dict[str, TestRun] | None = None,
     once: bool = False,
-    reviewed: bool = False,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
@@ -2428,7 +2421,7 @@ def _verify(
     _from_source(repo_dir, candidate.patch)
     return _verify_with_plan(
         plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
-        patch=candidate.patch, unfixed=None if once else unfixed, once=once, reviewed=reviewed,
+        patch=candidate.patch, unfixed=None if once else unfixed, once=once,
     )
 
 
@@ -2463,7 +2456,6 @@ def _verify_with_plan(
     passed: list[VerifyPlan] | None = None,
     loop_until: float | None = None,
     once: bool = False,
-    reviewed: bool = False,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -2555,9 +2547,7 @@ def _verify_with_plan(
         checks.append(f"One loop takes {first.seconds:.0f}s, so the command requested {loops} of {current.loops} loop(s).")
     if unfixed is not None:
         # The initial one-loop invocation passed even if the later batch reported no count.
-        checks.append(_without_fix(
-            patch, repo_dir, current, seen or 1, first.seconds, run_test, deadline, unfixed, reviewed=reviewed,
-        ))
+        checks.append(_without_fix(patch, repo_dir, current, seen or 1, first.seconds, run_test, deadline, unfixed))
     if passed is not None:
         passed.append(current)
     return ""
@@ -2579,8 +2569,6 @@ def _without_fix(
     run_test: TestFunc,
     deadline: float,
     unfixed: dict[str, TestRun],
-    *,
-    reviewed: bool = False,
 ) -> str:
     """What the ``passed`` loops of ``plan`` do with ``patch`` taken out of the tree, as a line of the report.
 
@@ -2589,17 +2577,15 @@ def _without_fix(
     runs once more without the patch, to the end of its loops and not to the
     first that fails, so that each failing loop is counted. As many loops as
     the fix passed, when one took ``seconds``, or as many as fit in the time
-    a looped run may take: never the review's, where it comes after it and
-    not, with ``reviewed``, before. No
+    a looped run may take. The review has read the fix by then. No
     result sends the fix back, since a flaky test rarely fails on demand: the
     line says what was seen. ``unfixed`` keeps each run for the later rounds,
     where the code without the fix is the same.
     """
-    limit = deadline if reviewed else deadline - _REVIEW_RESERVE_S
-    available = min(_LOOP_BUDGET_S, limit - time.monotonic())
-    if available < max(seconds, 60.0):
+    available = min(_LOOP_BUDGET_S, deadline - time.monotonic())
+    if available < max(seconds, _LEAST_S):
         return "No time was left to run the same loops without the fix."
-    loops = min(passed, _loops_that_fit(plan, seconds, limit))
+    loops = min(passed, _loops_that_fit(plan, seconds, deadline))
     command = plan.command(loops)
     if command not in unfixed:
         try:
@@ -2749,7 +2735,7 @@ def _timeout(deadline: float) -> int:
     A looped verification (40 loops of a flaky test, or valgrind) can need
     more than one test command's default; the deadline already bounds it.
     """
-    return max(60, int(deadline - time.monotonic()))
+    return max(_LEAST_S, int(deadline - time.monotonic()))
 
 
 def _checked_candidate(
@@ -3074,7 +3060,7 @@ def changed_text(diff: str, sign: str) -> set[str]:
 
 
 def run_test_command(
-    repo_dir: str, command: str, timeout: int = TEST_TIMEOUT_S, *, offline: bool = False, quiet: bool = False,
+    repo_dir: str, command: str, timeout: int, *, offline: bool = False, quiet: bool = False,
 ) -> TestRun:
     """Run ``command`` in ``repo_dir`` as the isolated account.
 

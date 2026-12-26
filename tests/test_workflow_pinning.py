@@ -582,7 +582,7 @@ _FIX_JOBS = ("fix-in-job", "fix-in-container", "fix-local")
 
 
 def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
-    from scripts.agent_fix.engine import AWS_SESSION_S
+    from scripts.agent_fix.engine import PREPARE_BUDGET_S
 
     jobs = _fix_jobs()
     in_job, in_container, local = (jobs[job_id] for job_id in _FIX_JOBS)
@@ -607,7 +607,8 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         assert setup["run"].endswith('scripts/agent_fix/job.sh" setup')
     assert "AGENT_FIX_IN_JOB" not in str(local)
     assert local["runs-on"] == "ubuntu-24.04"
-    assert local["timeout-minutes"] * 60 == AWS_SESSION_S
+    # The job outlasts the engine's whole budget for a fix.
+    assert local["timeout-minutes"] * 60 > PREPARE_BUDGET_S
     for job_id in _FIX_JOBS:
         assert jobs[job_id]["permissions"] == {"contents": "read", "id-token": "write"}, job_id
         steps = jobs[job_id]["steps"]
@@ -672,7 +673,7 @@ def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():
 
 
 def test_every_fix_job_uses_the_same_isolated_lifecycle():
-    from scripts.agent_fix.engine import AWS_SESSION_S
+    from scripts.agent_fix.engine import PREPARE_BUDGET_S
 
     jobs = _fix_jobs()
     for job_id in _FIX_JOBS:
@@ -703,7 +704,8 @@ def test_every_fix_job_uses_the_same_isolated_lifecycle():
         )
         assert upload["with"]["if-no-files-found"] == "error"
         aws = next(step for step in steps if "configure-aws-credentials@" in step.get("uses", ""))
-        assert aws["with"]["role-duration-seconds"] == AWS_SESSION_S
+        # The model's session outlasts the engine's whole budget for a fix.
+        assert aws["with"]["role-duration-seconds"] > PREPARE_BUDGET_S
 
     container_setup = next(
         step for step in jobs["fix-in-container"]["steps"]

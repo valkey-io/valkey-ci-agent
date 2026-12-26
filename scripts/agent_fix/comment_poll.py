@@ -34,7 +34,7 @@ from scripts.agent_fix.policy import AUTH_TEAM, ORG
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging, log_outcome
-from scripts.common.polling import env_int, env_seconds, run_poll_loop
+from scripts.common.polling import MAX_POLL_SECONDS, env_int, env_seconds, run_poll_loop
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +51,6 @@ _MAX_LOOKBACK_MINUTES = 7 * 24 * 60
 # and is never seen. The reaction marker prevents reprocessing, so a generous
 # window only costs a slightly larger comment listing.
 _DEFAULT_LOOKBACK_MINUTES = 180
-# GitHub App installation tokens are short-lived. Sustained polling is capped
-# below an hour so a job does not keep sleeping past token expiry.
-_MAX_LOOP_SECONDS = 55 * 60
 
 class ClaimedDispatchFailed(Exception):
     """Dispatch failed after this run claimed the comment.
@@ -346,7 +343,7 @@ def _poll_duration_seconds() -> int:
         "AGENT_FIX_POLL_DURATION_SECONDS",
         0,
         minimum=0,
-        maximum=_MAX_LOOP_SECONDS,
+        maximum=MAX_POLL_SECONDS,
     )
 
 

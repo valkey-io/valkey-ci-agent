@@ -43,7 +43,7 @@ from scripts.agent_fix.agent import (
 from scripts.agent_fix.engine import (
     _COMMITTED,
     _KEPT_TREE,
-    _MAX_TESTS,
+    _LEAST_S,
     _MIN_ROUND_S,
     _RESET_TREE,
     _TEST_OUTPUT_CHARS,
@@ -87,6 +87,7 @@ from scripts.agent_fix.engine import (
     tree_patch,
 )
 from scripts.agent_fix.models import (
+    MAX_TESTS,
     CandidateAction,
     FailedTest,
     FixCandidate,
@@ -266,7 +267,7 @@ def prepare_review(
         run_test, stopping_at_crash = _runners(task, test_func)
         start = git_output(repo_dir, "merge-base", revision.base_sha, "HEAD").strip()
         own = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start), limit=None))
-        tests = own[:_MAX_TESTS]
+        tests = own[:MAX_TESTS]
         plan = plan_for(repo_dir, tests, scheduled=False) if tests else None
         if plan is None:
             return _refusal(
@@ -513,7 +514,7 @@ def _establish_evidence(
                     task, repo_dir, "", feedback=feedback, context=context, timeout=timeout,
                 ),
                 repo_dir, feedback,
-                lambda: max(60, min(int(until - time.monotonic()) // 2, _MAX_EVIDENCE_SESSION_S)),
+                lambda: max(_LEAST_S, min(int(until - time.monotonic()) // 2, _MAX_EVIDENCE_SESSION_S)),
                 f"Evidence attempt {attempt}",
             )
         except AgentTimeout:
@@ -577,14 +578,14 @@ def _evidence_of(
         return None, f"Your test is too large to show on the issue ({len(patch)} > {limit} characters). Write a shorter one."
     # The tests the patch adds, as code reads them; else the ones the agent says it changed.
     added = added_tests(patch, limit=None)
-    if len(added) > _MAX_TESTS:
+    if len(added) > MAX_TESTS:
         return None, (
-            f"You wrote {len(added)} tests, and code runs at most {_MAX_TESTS}, each of which has to fail: "
+            f"You wrote {len(added)} tests, and code runs at most {MAX_TESTS}, each of which has to fail: "
             "write fewer, each checking more."
         )
     tests = locate_unit_tests(repo_dir, added or tuple(
         test for test in written.failing_tests if test.name and test.file in paths
-    )[:_MAX_TESTS])
+    )[:MAX_TESTS])
     plan = plan_for(repo_dir, tests, scheduled=False, job=job) if tests else None
     if plan is None:
         return None, (
@@ -909,7 +910,7 @@ def _trim_timeout(timeout: object, deadline: float) -> int:
     still needs its reserve after the correction.
     """
     rounds = int(timeout) if isinstance(timeout, int) else _TRIM_S
-    return max(60, min(rounds, _TRIM_S, int(deadline - time.monotonic()) // 2))
+    return max(_LEAST_S, min(rounds, _TRIM_S, int(deadline - time.monotonic()) // 2))
 
 
 def _tidy(repo_dir: str, run_test: TestFunc) -> None:

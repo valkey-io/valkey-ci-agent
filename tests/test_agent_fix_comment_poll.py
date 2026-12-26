@@ -254,7 +254,7 @@ def test_bot_login_override_and_app_slug(monkeypatch):
 
 def test_poll_loop_env_clamped_below_token_ttl(monkeypatch):
     from scripts.agent_fix.comment_poll import (
-        _MAX_LOOP_SECONDS,
+        MAX_POLL_SECONDS,
         _poll_duration_seconds,
         _poll_interval_seconds,
     )
@@ -265,9 +265,9 @@ def test_poll_loop_env_clamped_below_token_ttl(monkeypatch):
     assert _poll_duration_seconds() == 0
 
     monkeypatch.setenv("AGENT_FIX_POLL_INTERVAL_SECONDS", "1800")
-    monkeypatch.setenv("AGENT_FIX_POLL_DURATION_SECONDS", str(_MAX_LOOP_SECONDS * 10))
+    monkeypatch.setenv("AGENT_FIX_POLL_DURATION_SECONDS", str(MAX_POLL_SECONDS * 10))
     assert _poll_interval_seconds() == 1800
-    assert _poll_duration_seconds() == _MAX_LOOP_SECONDS
+    assert _poll_duration_seconds() == MAX_POLL_SECONDS
 
 
 def test_dispatch_failure_after_claim_fails_the_tick_and_keeps_going(caplog):

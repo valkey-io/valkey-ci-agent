@@ -19,12 +19,14 @@ BOT_LOGIN = "valkeyrie-bot"
 APP_LOGIN = "valkeyrie-ops"
 
 BOT_NAME = f"{BOT_LOGIN}[bot]"
+# The App's login as the REST API gives it: the author of what the bot opens, writes and commits.
+APP_BOT_LOGIN = f"{APP_LOGIN}[bot]"
 
 # Commit identity (``proc.commit_env``): the App is the author of a
 # commit the agent writes and the committer of one it cherry-picks, reverts
 # or rebases.
-COMMIT_NAME = f"{APP_LOGIN}[bot]"
-COMMIT_EMAIL = f"284117741+{APP_LOGIN}[bot]@users.noreply.github.com"
+COMMIT_NAME = APP_BOT_LOGIN
+COMMIT_EMAIL = f"284117741+{APP_BOT_LOGIN}@users.noreply.github.com"
 
 # The committer of everything the agent pushed before it had the App's identity: still the bot's own
 # commits while those pull requests are open. Remove once none is, 2027-03-01 at the latest.

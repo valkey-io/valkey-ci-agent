@@ -62,16 +62,15 @@ from github.GithubException import GithubException
 from urllib3.util.retry import Retry
 
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
-from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, number_from_env
+from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, ORG, number_from_env
 from scripts.agent_fix.publish import secret_in
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.logging_utils import configure_logging
 from scripts.common.text_utils import defused, unlinked
 
 logger = logging.getLogger(__name__)
 
-ORG = "valkey-io"
 BUG_LABEL = "impact:bug"
 SECURITY_LABEL = "impact:security"
 _REPO_LABEL = "repo:"
@@ -526,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
         auth=Auth.Token(os.environ["PROMOTE_TOKEN"]), retry=GithubRetry(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS),
     )
     decisions = promote(
-        client.get_repo(args.source), client, labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]",
+        client.get_repo(args.source), client, labelled=args.labelled, bot_login=APP_BOT_LOGIN,
         max_per_day=number_from_env(MAX_PER_DAY_ENV, MAX_PER_DAY), dry_run=args.dry_run,
     )
     print(json.dumps([public_decision(decision) for decision in decisions], indent=2))

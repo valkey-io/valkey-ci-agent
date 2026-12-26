@@ -30,13 +30,12 @@ from scripts.agent_fix.gate import (
     parse_run_url,
 )
 from scripts.agent_fix.models import FixPlan, FixResult, FrontDoor, ResultKind, ThreadComment
+from scripts.agent_fix.policy import SCOPE
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import log_outcome
 
 logger = logging.getLogger(__name__)
 
-# agent-fix.yml's App token covers this repository only.
-_SCOPE = "valkey-io/valkey"
 # Ends the bot's answer to a command on a pull request.
 COMMAND_MARKER = "<!-- valkey-ci-agent:ci-fix-command -->"
 
@@ -60,8 +59,8 @@ def plan_request(
     actor = os.environ.get("GITHUB_ACTOR", "")
     commenter = str(request.get("commenter") or "") if actor in ("", bot_login) else actor
     comment_id = int(request.get("comment_id") or 0)
-    if repo_full_name != _SCOPE:
-        raise ValueError(f"agent-fix.yml is scoped to {_SCOPE} (got {repo_full_name!r})")
+    if repo_full_name != SCOPE:
+        raise ValueError(f"agent-fix.yml is scoped to {SCOPE} (got {repo_full_name!r})")
     if not (pr_number > 0 and commenter):
         raise ValueError("an agent-fix request needs a positive PR number and a commenter")
     hint = str(request.get("hint") or "").strip()

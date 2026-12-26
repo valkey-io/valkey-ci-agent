@@ -33,10 +33,10 @@ from scripts.common.proc import git_output, run_git
 from scripts.release_notes import discover as discover_mod
 from scripts.release_notes import projects as projects_mod
 from scripts.release_notes import release_cut as cut_mod
+from scripts.release_notes.release_format import VALID_URGENCIES
 
 logger = logging.getLogger(__name__)
 
-_VALID_URGENCIES = ("LOW", "MODERATE", "HIGH", "CRITICAL", "SECURITY")
 
 _DEFAULT_REPO = "valkey-io/valkey"
 
@@ -162,8 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
     urgency = args.urgency.strip().upper()
-    if urgency not in _VALID_URGENCIES:
-        parser.error(f"--urgency must be one of {', '.join(_VALID_URGENCIES)}, got {args.urgency!r}")
+    if urgency not in VALID_URGENCIES:
+        parser.error(f"--urgency must be one of {', '.join(VALID_URGENCIES)}, got {args.urgency!r}")
     if args.date and not _is_iso_date(args.date):
         parser.error(f"--date must be ISO YYYY-MM-DD (e.g. 2026-06-30), got {args.date!r}")
     release_owner = args.release_owner.strip()

@@ -264,6 +264,8 @@ class UpstreamRun:
 
 # One revision answers at most this many review threads; the rest wait for the next.
 MAX_REVIEW_THREADS = 20
+# At most this many of a job's failing tests are read from an answer, searched for and verified.
+MAX_TESTS = 3
 
 
 @dataclass(frozen=True)

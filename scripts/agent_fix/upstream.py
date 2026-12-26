@@ -41,7 +41,7 @@ from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push
 from scripts.ai.claude_code import assisted_by
 from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
+from scripts.common.identity import APP_BOT_LOGIN, SIGN_BEFORE_MERGE
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ BRANCH_PREFIX = f"{FIX_BRANCH_PREFIX}upstream/"
 # from there still answers for its test: open, merged or turned down.
 _EARLIER_BRANCH_PREFIX = "agent/ci-fix/upstream/"
 # Whose pull requests ``bot_pulls`` lists.
-BOT_LOGIN = f"{APP_LOGIN}[bot]"
+BOT_LOGIN = APP_BOT_LOGIN
 
 # Open pull requests the fix agent is shown, and how much of each diff.
 _MAX_OPEN_FIXES = 5

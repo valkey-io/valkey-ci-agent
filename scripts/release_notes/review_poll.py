@@ -24,7 +24,7 @@ from scripts.agent_fix.policy import AUTH_TEAM, ORG
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging
-from scripts.common.polling import LIVE, env_int, env_seconds, lined_up, run_poll_loop
+from scripts.common.polling import LIVE, MAX_POLL_SECONDS, env_int, env_seconds, lined_up, run_poll_loop
 from scripts.release_notes.review import (
     REPOSITORIES,
     BatchMarker,
@@ -44,7 +44,6 @@ from scripts.release_notes.review import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_LOOP_SECONDS = 55 * 60
 _ADDRESSING_LEASE = timedelta(minutes=90)
 DispatchFn = Callable[[ReleasePR, int], None]
 
@@ -565,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     agent_gh = gh if agent_token == token else Github(auth=Auth.Token(agent_token))
     interval = env_seconds("RELEASE_NOTES_REVIEW_POLL_INTERVAL_SECONDS", 0, minimum=0)
     duration = env_seconds(
-        "RELEASE_NOTES_REVIEW_POLL_DURATION_SECONDS", 0, minimum=0, maximum=_MAX_LOOP_SECONDS
+        "RELEASE_NOTES_REVIEW_POLL_DURATION_SECONDS", 0, minimum=0, maximum=MAX_POLL_SECONDS
     )
 
     if args.restart_missing:
