@@ -196,6 +196,7 @@ already merged, so a build that fails there follows the rule like any other
 failure of the branch, whatever broke it.
 
 On every branch Claude first decides which is wrong, the server or the test,
+where the server is every program built from `src/`, its command-line tools too,
 from what the test is entitled to expect of the server and where the server
 implements it; it is not told to start from either. On `unstable`, when the
 server itself is wrong it fixes the server and keeps the test as its coverage,

@@ -22,7 +22,10 @@ broke it from a test that assumed more than the server promises.
 
 A C change is necessary when the log shows the server breaking a promise a
 user could see (a crash, a wrong or lost reply, lost data, a state it never
-leaves). Then the test is right: where your policy lets you change `src/`,
+leaves). The server here is every program built from `src/`, a command-line
+tool that a test runs as much as the server itself: one that never returns
+has not left its state, and a defect of one is fixed there, not left to the
+maintainers in a note. Then the test is right: where your policy lets you change `src/`,
 fix the server and leave the test as its coverage, and do not rewrite the
 test so that it no longer meets the defect. When the failing test meets the
 defect only some of the time, bring a test that reaches it on purpose: code

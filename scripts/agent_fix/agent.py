@@ -1555,7 +1555,9 @@ Check it against the code under `src/`. Reject the diagnosis when the log
 shows the server breaking what a user could see (a crash, a wrong or lost
 reply, lost data, a state it never leaves), when the code does not do what
 the account says, or when the change only stops the test from meeting what
-the server did.
+the server did. The server here is every program built from `src/`: one of
+those that the author says did so, and leaves for maintainers to decide, is
+a reason to reject, and you say which change to it you would approve.
 """
 
 _REVIEW_A_PORT = """\
