@@ -201,6 +201,17 @@ saw that answer. A revision is held to the wait on time, the link and the
 field's name only, and may put back a sleep the base branch's test had: for
 the rest, a reviewer's own words decide it.
 
+What reviewers asked for most often is the same fix in the tests beside the
+one that failed, which were copied from it. So a fix for the default branch
+is sent back once more: when a line it replaces in a test file still stands
+somewhere else in the tests, next to the same line it stood next to where it
+was replaced. Claude gets each place, with its file, line and test, and
+either makes the fix there too or says in its notes why that test is
+different. What it leaves after that is named in the checks, and the
+reviewer judges it against those notes. Only lines a patch takes out are
+looked for: a fix that only adds lines, a wait after a command, say, is left
+to the reviewer.
+
 ## How the fix is tested
 
 A fix for a bot PR or a detector issue has to pass a feedback loop before it
