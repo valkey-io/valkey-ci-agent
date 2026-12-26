@@ -139,8 +139,8 @@ logger = logging.getLogger(__name__)
 # the result, this many times in all.
 MAX_ROUNDS = 3
 # Besides those, the times a patch goes back only for how it is written: a
-# comment too long, a guess given as the cause. Nothing was run or reviewed,
-# and what is sent back is a line or two to change, so no round is spent.
+# comment too long, a guess given as the cause; or for the copies of the
+# fault that it leaves. Nothing was run or reviewed, so no round is spent.
 MAX_REWORDINGS = 2
 # The whole preparation, review included. It must end inside the model's AWS
 # session (agent-fix-job.yml's role-duration-seconds), so rounds stop when the
@@ -1342,6 +1342,9 @@ def _fix_loop(
                     "The patch also changes " + ", ".join(f"`{path}`" for path in outcome.undeclared)
                     + ", which its author did not list: check that it belongs to the fix."
                 )
+            if candidate.verification:
+                # What code found in the patch before it ran anything: the places it leaves as they were.
+                checks.append(candidate.verification)
             reviewed = replace(candidate, patch=outcome.applied)
             # What the tree holds now is what the candidate is: the build and the
             # test commands run as the account that owns the tree, and could
@@ -1704,7 +1707,8 @@ def agent_round(
     The caller undoes a port with :func:`restore` once it is done with it.
     With ``check`` and the fix's ``session``, the session is taken up where
     an earlier round left it, and may have its change run as it goes
-    (:func:`_written_with_checks`).
+    (:func:`_written_with_checks`). The fix's first answer is the one asked
+    about the copies its patch leaves (:func:`_left_standing`).
     """
     if check is None or session is None:
         candidate = agent_func(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
@@ -1721,6 +1725,7 @@ def agent_round(
         declared = set(candidate.changed_paths)
         candidate = _checked_candidate(
             task, repo_dir, original_head, candidate, upstream_first=context.upstream_first, reject=reject,
+            asked=attempt > 1,
         )
     except _Rejected as exc:
         tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
@@ -2879,7 +2884,7 @@ def _timeout(deadline: float) -> int:
 
 def _checked_candidate(
     task: FixTask, repo_dir: str, original_head: str, candidate: FixCandidate, *,
-    upstream_first: bool = False, reject: RejectFunc | None = None,
+    upstream_first: bool = False, reject: RejectFunc | None = None, asked: bool = False,
 ) -> FixCandidate:
     """``candidate`` with its patch built from the checkout, or a refusal.
 
@@ -2890,6 +2895,10 @@ def _checked_candidate(
     kept only when code finds it does; otherwise the patch is the bot's own,
     which on a backport branch may change tests and the harness only.
     ``reject`` is the caller's own rule for what the candidate may not be.
+    A fix written here for the default branch also goes back, once, with the
+    places that still hold what it replaces (:func:`_left_standing`): with
+    ``asked``, its author has answered a round before this one, and what the
+    patch leaves is said in its ``verification``, for the reviewer.
 
     The patch is what the working tree holds, not what the agent listed: a
     file it changed and did not list is published with the rest and pointed
@@ -2980,6 +2989,18 @@ def _checked_candidate(
     else:
         found = (_test_lint(patch), _guessed(candidate), _linked(candidate, "summary", opens))
     sent_back = "\n\n".join(filter(None, (*found, _names_a_field(candidate))))
+    # A fix for the default branch is to reach every test that has the fault, where a release branch takes as
+    # little as the failure allows. Its first answer is asked about the copies it leaves, with whatever else
+    # is sent back; what a later one leaves, its author has been asked or a review has read, and the next
+    # review judges it with the author's notes.
+    left = (
+        _left_standing(repo_dir, patch)
+        if not adapts and task.revision is None and task.request is None and task.policy is FixPolicy.GENERAL else []
+    )
+    if left and not asked:
+        sent_back = "\n\n".join(filter(None, (sent_back, _STILL_STANDS.format(places="\n".join(
+            f"- `{file}` line {number}{f', in `{test}`' if test else ''}: `{text}`" for file, number, test, text in left
+        )))))
     # A change that leaves the server's code alone says the server is right: its author says why, for the
     # reviewer. Asked of the sessions whose prompt has the field, and not of a commit merged upstream.
     owes_account = not adapts and task.revision is None and task.request is None and not _server_source(product)
@@ -2990,7 +3011,8 @@ def _checked_candidate(
             sent_back, _SERVER_IS_RIGHT + (_SERVER_FIX_UPSTREAM if release else _SERVER_FIX_HERE),
         )))
     if sent_back:
-        # A sleep is what the fix does, and costs its round. How a comment or the cause is written does not.
+        # A sleep is what the fix does, and costs its round. How a comment or the cause is written does not,
+        # nor does what the patch leaves as it was: nothing has been run on it.
         raise (_Rejected if sent_back.startswith(_ADDS_SLEEP) else _Reworded)(sent_back)
     patch_limit = capabilities.patch_limit
     if len(patch) > patch_limit:
@@ -3007,6 +3029,11 @@ def _checked_candidate(
         adapts=adapts,
         # The reviewer reads it for a patch that owes it, and for no other.
         server_behaviour=candidate.server_behaviour if owes_account else "",
+        # What the patch leaves as it was: code's own finding, which the reviewer reads beside what the
+        # author says of it.
+        verification=_LEFT_STANDING.format(
+            places=", ".join(f"`{file}:{number}`" for file, number, *_ in left),
+        ) if left else candidate.verification,
     )
 
 
@@ -3163,6 +3190,87 @@ def _clock_wait(patch: str) -> str:
             if _CLOCK_RE.search(condition) and "[" not in _CLOCK_RE.sub("", condition).replace("[expr", ""):
                 return _CLOCK_WAIT.format(path=path)
     return ""
+
+
+# What reviewers asked of the bot's fixes more often than anything else: the same fix in the tests beside the
+# one that failed, which were copied from it or it from them. The guide, the prompt and the reviewer's
+# instructions all ask for it, and a fix still left them in two replays of three. A line shorter than
+# ``_SAYS_ENOUGH`` (``} else {``, ``r flushall``) stands next to anything, and two lines that stand together
+# in more than ``_MAX_COPIES`` places are how the suite writes a thing, not one test copied. Of 83 patches
+# the bot pushed, 8 leave such a place: in 3 a maintainer asked for it on the pull request, in 4 the place
+# holds the same lines for the same purpose and nobody asked, and 1 is another wait altogether. Shorter
+# lines add 4 patches, each for a line beside ``} else {`` (a ``fail`` under another wait, a helper's own
+# body), and no limit on the places adds one for the two ``set`` lines that open a hundred tests.
+_SAYS_ENOUGH = 12
+_MAX_COPIES = 10
+_STILL_STANDS = (
+    "Your patch replaces lines that still stand, next to the same line as where you replaced them, in other "
+    "places:\n{places}\nA test copied from the one that failed makes the same assumption. Make the same fix "
+    "in each of these that has the fault, in this patch, and say in `validation` why each one you leave is "
+    "different."
+)
+_LEFT_STANDING = (
+    "The patch replaces lines that still stand, next to the same line, at {places}: check whether each has "
+    "the fault the patch fixes, and what the author's notes say of it."
+)
+
+
+def _left_standing(repo_dir: str, patch: str) -> list[tuple[str, int, str, str]]:
+    """Where test code still holds a line that ``patch`` replaces: its file, line number, test and text.
+
+    What to look for comes from the patch and from nothing else: a line of
+    code it takes out of a test file and does not put back, together with
+    the line that stood next to it, above or below. Alone, a line is in the
+    tests many times over; where the two still stand together, one test was
+    copied from the other, and the fault with it. The tests are read under
+    the patched files' own top directory, since a reviewer has named such a
+    place in another directory. A place inside a test the patch changes is
+    not one: its author has just rewritten that test. Nothing is found for a
+    patch that only adds lines: what it adds them next to is any code at all.
+    """
+    added = changed_text(patch, "+")
+    # Two lines that stood together before the patch: which of them, the first or the second, it replaces.
+    pairs: dict[tuple[str, str], int] = {}
+    trees: set[tuple[str, str]] = set()
+    base: list[tuple[str, bool]] = []
+    for path, line in (*_hunk_lines(patch), ("", "@@")):
+        if line.startswith("@@"):
+            for (above, replaced), (below, also) in zip(base, base[1:]):
+                if (replaced or also) and min(len(above), len(below)) >= _SAYS_ENOUGH:
+                    pairs.setdefault((above, below), 0 if replaced else 1)
+            base.clear()
+        elif line[:1] in (" ", "-") and line[1:].strip() and is_test_path(path):
+            text = line[1:].strip()
+            base.append((text, line[0] == "-" and text not in added and not _only_a_comment(text, path)))
+            if Path(path).suffix:
+                # The files of its kind, by their extension: with none, every file under the tests would be read.
+                trees.add((Path(path).parts[0], Path(path).suffix))
+    changed = changed_lines(patch)
+    # Each place the two stand together: None for one inside a test the patch changes.
+    found: dict[tuple[str, str], list[tuple[str, int, str, str] | None]] = {}
+    for top, suffix in sorted(trees):
+        for tested in sorted(Path(repo_dir, top).rglob(f"*{suffix}")):
+            file = tested.relative_to(repo_dir).as_posix()
+            if not is_test_path(file) or not _inside_checkout(repo_dir, tested) or not tested.is_file():
+                continue
+            source = tested.read_text(encoding="utf-8", errors="replace").splitlines()
+            starts = [number for number, text in enumerate(source, 1) if _TEST_START_RE.match(text)]
+            code = [(number, text.strip()) for number, text in enumerate(source, 1) if text.strip()]
+            for upper, lower in zip(code, code[1:]):
+                which = pairs.get((upper[1], lower[1]))
+                if which is None:
+                    continue
+                number, text = (upper, lower)[which]
+                # The test whose block holds the line, when one does.
+                begin = max((start for start in starts if start <= number), default=0)
+                until = min((start for start in starts if start > number), default=len(source) + 1)
+                end = _block_end(source, begin, until) if begin else 0
+                own = number <= end and any(begin <= at <= end for at in changed.get(file, ()))
+                test = source[begin - 1].strip().rstrip("{").strip() if number <= end else ""
+                found.setdefault((upper[1], lower[1]), []).append(None if own else (file, number, test, text))
+    left = sorted({place for places in found.values() if len(places) <= _MAX_COPIES for place in places if place})
+    # In all, too: a patch that takes a test or a file out whole leaves each of its lines standing in every copy.
+    return left if len(left) <= _MAX_COPIES else []
 
 
 # A link in the paragraphs that open a description. They are the squash commit's message, where a link is
@@ -3344,4 +3452,4 @@ class _Rejected(Exception):
 
 
 class _Reworded(_Rejected):
-    """Only how the patch or its account is written goes back: what it changes was not looked at yet."""
+    """How the patch or its account is written goes back, or what it leaves: what it changes was not looked at yet."""

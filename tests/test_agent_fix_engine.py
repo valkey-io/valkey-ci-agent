@@ -2731,6 +2731,144 @@ def test_a_patch_that_leaves_the_servers_code_alone_owes_an_account_of_it(tmp_pa
     assert server.action is CandidateAction.PATCH and server.server_behaviour == ""
 
 
+def _waits(*names: str, state: str = "good", wait: str = "wait_for_condition 50 100 {") -> str:
+    """A Tcl file whose tests each wait for a save the same way, as tests copied from one another do."""
+    return "".join(
+        f'test "{name}" {{\n    {state}\n    {wait}\n        [s rdb_bgsave_in_progress] == 0\n    }} else {{\n'
+        '        fail "the save did not end"\n    }\n}\n\n' for name in names
+    )
+
+
+def _rewritten(tmp_path, before, after):
+    """A checkout that holds the files of ``before``, with a fix that leaves them as ``after``: it, its head and the fix."""
+    tmp_path.mkdir()
+    repo, _head = _two_test_repo(tmp_path)
+    for files, commit in ((before, True), (after, False)):
+        for path, text in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(text, encoding="utf-8")
+        if commit:
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "tests that wait the same way")
+    return str(repo), git(repo, "rev-parse", "HEAD"), engine_mod.tree_patch(str(repo))
+
+
+def test_a_fix_that_leaves_what_it_replaces_in_the_tests_beside_it_goes_back_once_with_each_place(tmp_path):
+    """What reviewers asked for most: the fix for the test that failed, in the tests copied from it too. Asked
+    for in the guide and the prompt, a fix still left them."""
+    before = {"tests/unit/t.tcl": _waits("A", "B"), "tests/integration/o.tcl": _waits("C")}
+    one = {"tests/unit/t.tcl": _waits("A", wait="wait_for_condition 500 100 {") + _waits("B")}
+    fix = FixCandidate(
+        action=CandidateAction.PATCH, failing_check="A", root_cause="A waits too short a time", reasoning="wait longer",
+        changed_paths=("tests/unit/t.tcl",), server_behaviour=_SERVER_IS_RIGHT,
+    )
+
+    def handed_back(name, after, task=None, **asked):
+        repo, head, _patch = _rewritten(tmp_path / name, before, after)
+        try:
+            return engine_mod._checked_candidate(task or _task(head, kind=TargetKind.DRAFT_PR), repo, head, fix, **asked)
+        except engine_mod._Rejected as sent_back:
+            return sent_back
+
+    sent = handed_back("first", one)
+    # Before anything is run, so no round is spent; each place by its file, its line and its test, in any directory.
+    assert isinstance(sent, engine_mod._Reworded)
+    assert str(sent) == (
+        "Your patch replaces lines that still stand, next to the same line as where you replaced them, in other "
+        "places:\n"
+        '- `tests/integration/o.tcl` line 3, in `test "C"`: `wait_for_condition 50 100 {`\n'
+        '- `tests/unit/t.tcl` line 12, in `test "B"`: `wait_for_condition 50 100 {`\n'
+        "A test copied from the one that failed makes the same assumption. Make the same fix in each of these that "
+        "has the fault, in this patch, and say in `validation` why each one you leave is different."
+    )
+    # Once: what a later answer leaves is the reviewer's to judge, told where it stands.
+    left = handed_back("asked", one, asked=True)
+    assert left.action is CandidateAction.PATCH and left.verification == (
+        "The patch replaces lines that still stand, next to the same line, at `tests/integration/o.tcl:3`, "
+        "`tests/unit/t.tcl:12`: check whether each has the fault the patch fixes, and what the author's notes say "
+        "of it."
+    )
+    # A fix that reaches each of them leaves nothing to ask about.
+    every = {path: text.replace("50 100", "500 100") for path, text in before.items()}
+    assert handed_back("every", every).verification == ""
+    # A release branch takes as little as the failure allows: there the copies are not the fix's to change.
+    release = handed_back("release", one, task=_backport(_task("", kind=TargetKind.DRAFT_PR)))
+    assert release.action is CandidateAction.PATCH and release.verification == ""
+
+
+def test_what_a_fix_replaces_is_looked_for_with_the_line_that_stood_beside_it(tmp_path):
+    """A needless question costs a turn: a line alone is in the tests many times over, and so is what the whole
+    suite writes the same way."""
+    def left(name, before, after):
+        repo, _head, patch = _rewritten(tmp_path / name, {"tests/unit/t.tcl": before}, {"tests/unit/t.tcl": after})
+        return [(number, text) for _file, number, _test, text in engine_mod._left_standing(repo, patch)]
+
+    copies = _waits("A", "B")
+    # The line that stood beside it still stands beside it in B, the header of whose wait is named.
+    assert left("copied", copies, _waits("A", wait="wait_for_log_messages 0 {saved} 0 50 100 {") + _waits("B")) == [
+        (12, "wait_for_condition 50 100 {"),
+    ]
+    # The same line with nothing beside it that says anything: a brace, an `else`.
+    assert left("alone", copies, copies.replace('fail "the save did not end"', 'fail "A did not save"', 1)) == []
+    # A patch that only adds lines replaces nothing, and one that moves a line has put it back.
+    assert left("added", copies, copies.replace("    good\n", "    good\n    r bgsave\n", 1)) == []
+    saved = _waits("A", "B", state="good\n    r config set appendonly yes")
+    moved = saved.replace("    r config set appendonly yes\n", "", 1).replace(
+        "    }\n}\n", "    }\n    r config set appendonly yes\n}\n", 1,
+    )
+    assert left("moved", saved, moved) == []
+    # A comment is not what a test runs, whatever stands beside it.
+    said = copies.replace("    good\n", "    # Wait for the save to end.\n")
+    assert left("comment", said, said.replace("# Wait for the save to end.", "# Wait for the child.", 1)) == []
+    # What stands together in more places than a copy accounts for is how the suite writes a wait.
+    many = _waits(*(f"T{at}" for at in range(engine_mod._MAX_COPIES + 2)))
+    assert left("idiom", many, many.replace("50 100", "500 100", 1)) == []
+    # Nor is a patch asked about a test it takes out whole: each of its lines stands in every copy of it.
+    state = "r config set appendonly yes\n    r config set appendfsync always"
+    assert left("removed", _waits(*"ABCDEFG", state=state), _waits(*"BCDEFG", state=state)) == []
+    # A place inside the test the patch changes is not another test: its author has just rewritten that one.
+    wait = "".join(_waits("A").splitlines(keepends=True)[2:7])
+    twice = _waits("A").replace("}\n\n", wait + "}\n\n") + _waits("B")
+    assert left("own", twice, twice.replace("50 100", "500 100", 1)) == [(17, "wait_for_condition 50 100 {")]
+
+
+def test_what_a_fix_was_asked_about_and_left_reaches_its_reviewer_with_its_answer(tmp_path, monkeypatch):
+    """The author says why a copy is different, and the reviewer judges that: asked once, in the conversation
+    that wrote the fix, and no round is spent on it."""
+    source, _head = _two_test_repo(tmp_path)
+    (source / "tests" / "unit" / "t.tcl").write_text(_waits("A", state="bad") + _waits("B"), encoding="utf-8")
+    git(source, "commit", "-qam", "tests that wait the same way")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    task = _task(git(source, "rev-parse", "HEAD"), kind=TargetKind.DRAFT_PR)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
+    told, reviews = [], []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        told.append(feedback)
+        (Path(repo_dir) / "tests" / "unit" / "t.tcl").write_text(
+            _waits("A", wait="wait_for_condition 500 100 {") + _waits("B"), encoding="utf-8",
+        )
+        return FixCandidate(
+            action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
+            changed_paths=("tests/unit/t.tcl",), server_behaviour=_SERVER_IS_RIGHT,
+            validation="B saves an empty dataset, which ends at once." if feedback else "",
+        )
+
+    candidate = engine_mod.prepare_fix(
+        task, _LOG, agent_func=agent, test_func=_blocks_pass,
+        review_func=lambda candidate, *_a, **_k: reviews.append(candidate) or (True, "fixes A"),
+    )
+
+    assert len(told) == 2 and told[1].startswith("Your patch replaces lines that still stand")
+    assert '`tests/unit/t.tcl` line 12, in `test "B"`' in told[1]
+    # The one review reads where the lines stand, from code, and why its author left them, from its notes.
+    assert len(reviews) == 1 and reviews[0].validation == "B saves an empty dataset, which ends at once."
+    assert "still stand, next to the same line, at `tests/unit/t.tcl:12`: check" in reviews[0].verification
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round" not in candidate.verification
+    assert "still stand, next to the same line, at `tests/unit/t.tcl:12`" in candidate.verification
+
+
 def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof=""):
     """A fix for test A that passes its test every round, reviewed as ``verdicts`` say in turn: the candidate and the reviews made."""
     tmp_path.mkdir(exist_ok=True)
