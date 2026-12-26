@@ -16,6 +16,7 @@ import pytest
 from scripts.agent_fix import agent as agent_mod
 from scripts.agent_fix import change as change_mod
 from scripts.agent_fix import engine as engine_mod
+from scripts.agent_fix import verification as verification_mod
 from scripts.agent_fix.agent import AgentTimeout
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
@@ -1873,6 +1874,60 @@ def test_a_test_the_command_does_not_run_is_not_evidence(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH and other not in candidate.test_patch
     assert f"does not run the test you wrote in `{other}`" in writer.feedback[1]
+
+
+def _large_memory_test(tmp_path, monkeypatch, gib):
+    """A checkout with a test of the issue written under the large-memory tag, on a machine with ``gib`` GiB: what
+    code makes of it as evidence, and the commands it ran. runtest skips the test unless it is given the option."""
+    source, head_sha = _source_repo(tmp_path)
+    (source / "runtest").write_text("#!/bin/sh\n", encoding="utf-8")
+    git(source, "add", "runtest")
+    git(source, "commit", "-m", "the test runner")
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / _TEST_FILE).write_text(
+        'run_solo {value-large-memory} {\nstart_server [list overrides [list save ""] tags {"large-memory"}] {\n'
+        f'    test "{_TEST_NAME}" {{\n        assert_equal right [value]\n    }}\n}}\n}}\n', encoding="utf-8",
+    )
+    monkeypatch.setattr(change_mod, "plan_for", verification_mod.plan_for)
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: gib)
+    commands = []
+
+    def run(_repo_dir, command, _timeout):
+        commands.append(command)
+        if "runtest" not in command:
+            return TestRun(True, "built")
+        ran = "--large-memory" in command
+        report = f"[err]: {_TEST_NAME} in {_TEST_FILE}" if ran else "[ok]: another test (1 ms)"
+        return TestRun(not ran, report, report)
+
+    written = FixCandidate(action=CandidateAction.PATCH, changed_paths=(_TEST_FILE,))
+    made = change_mod._evidence_of(
+        str(source), git(source, "rev-parse", "HEAD"), written, run_test=run, deadline=time.monotonic() + 600, job=None,
+    )
+    return made, commands
+
+
+def test_a_test_under_the_large_memory_tag_is_seen_failing_by_a_command_that_runs_it(tmp_path, monkeypatch):
+    """A bug that shows only with a member over 4 GiB was refused: its test, tagged as the repository's tests of
+    that size are, was skipped by the command that was to see it fail, and sent back as a name no command selects."""
+    (evidence, problem), commands = _large_memory_test(tmp_path, monkeypatch, 15.6)
+
+    assert not problem and evidence.check.endswith("--timeout 600 --large-memory --clients 1` failed 3 of 3 runs.")
+    assert all("--large-memory" in command for command in commands if "runtest" in command)
+    # The change is then checked by that command.
+    assert "--large-memory" in evidence.plan.command(evidence.plan.loops)
+
+
+def test_a_test_this_machine_has_no_memory_to_run_is_never_taken_for_one_it_saw_fail(tmp_path, monkeypatch):
+    """Nothing unrun is evidence: the session is told why code did not run its test, and no change is made from it."""
+    (evidence, problem), commands = _large_memory_test(tmp_path, monkeypatch, 7.0)
+
+    assert evidence is None and not commands
+    assert problem.startswith(
+        f"`{_TEST_NAME}` runs only with `--large-memory`, and this machine has 7 GiB of memory, less than the 15 GiB"
+    )
+    assert "A change is made only from a test that code saw fail." in problem
+    assert "No command here can run the test you wrote" not in problem
 
 
 def test_code_formats_what_the_agent_wrote_the_test_too(tmp_path, monkeypatch):
