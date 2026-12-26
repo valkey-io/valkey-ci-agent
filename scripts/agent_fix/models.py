@@ -467,6 +467,11 @@ class FixCandidate:
     # The test that code saw fail before any change, as a patch: on a
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
+    # For a labelled issue's change its session gave up for its test (its
+    # ``retest``): the test code saw fail does not show what the issue
+    # reports. A refusal, whose summary says what is wrong with the test: it
+    # goes back to the session that wrote it (``change.prepare_change``).
+    retest: bool = False
 
     def with_pr_edit_result(self, message: str, *, complete: bool = False) -> FixCandidate:
         """Say in each reply that relies on a title or description edit what became of it, beside the reply's own
