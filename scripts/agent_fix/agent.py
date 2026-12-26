@@ -235,6 +235,11 @@ Choose exactly one action:
 
 - `patch`: edit the working tree with the change. You may add tests.
 - `refuse`: make no edits, and say what a person should do.
+- `retest`: make no edits, when the test is what is wrong: it fails for
+  another reason than what the issue reports, or no correct change could make
+  it pass. Say in `summary` what is wrong with it, by what its failing run
+  shows, and what a test of the issue has to do instead. Its author corrects
+  it, and the change is then made from the corrected test.
 
 Never commit, push, create a branch, or modify `.git`.
 
@@ -243,7 +248,7 @@ Never commit, push, create a branch, or modify `.git`.
 {opening}
 Finish with only this JSON object:
 {{
-  "action": "patch|refuse{check}",
+  "action": "patch|refuse|retest{check}",
   "summary": "{summary}",
   "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
@@ -309,7 +314,7 @@ The test:
 - Is the smallest test that shows the issue, and not under a `slow` tag,
   which the check skips.
 {context}
-Code owns running it: do not claim to have run anything.
+Code owns running it: do not claim to have run anything.{as_it_goes}
 {feedback}
 Choose exactly one action:
 
@@ -322,7 +327,7 @@ Never commit, push, create a branch, or modify `.git`.
 
 Finish with only this JSON object:
 {{
-  "action": "test|refuse",
+  "action": "test|refuse{check}",
   "kind": "bug|feature",
   "summary": "{summary}",
   "root_cause": "what the issue reports, and where in the code it comes from as far as you can tell",
@@ -532,6 +537,14 @@ tree as you have left it, and gives you the output as the next message of this
 session. Check a change before you answer `patch`: the result is what tells
 you whether it does what you think. A check takes as long as the command
 takes."""
+
+# For the session that writes a labelled issue's test, which has no change to run: its test is run.
+_CAN_CHECK_TEST = """You cannot run anything yourself, but code runs your test for you, on the
+unchanged code. Answer with only `{"action": "check"}`: code runs the test as
+it is in the working tree, and gives you what it did as the next message of
+this session. Check the test before you answer `test`: its output is what
+tells you whether it fails, and whether it fails on what the issue reports
+and not on something else. A check takes as long as the test takes."""
 
 # The next message of a session whose answer was sent back, which a new session is told in its briefing.
 _SENT_BACK = """{feedback}
@@ -853,7 +866,7 @@ def write_change(
     context = context or FixContext()
     payload = _taken_up("agent_fix_edit", session, repo_dir, feedback, checked, timeout)
     if payload is not None:
-        return _with_opening(_candidate_from_payload(payload), payload)
+        return _change(payload)
     with _session_files(session, repo_dir, "agent-fix-issue-") as log_dir:
         log_path = Path(log_dir) / "failing-run.log"
         log_path.write_text(job_log, encoding="utf-8")
@@ -875,7 +888,19 @@ def write_change(
             readers=_READERS,
         )
         payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, session=session)
-        return _with_opening(_candidate_from_payload(payload), payload)
+        return _change(payload)
+
+
+def _change(payload: dict[str, Any]) -> FixCandidate:
+    """What a labelled issue's change session answered.
+
+    Giving the test up changes nothing, as a refusal does: it is one, which
+    sends the test back to its author (``FixCandidate.retest``).
+    """
+    retest = _text(payload.get("action"), 32).lower() == "retest"
+    if retest:
+        payload = {**payload, "action": CandidateAction.REFUSE.value}
+    return replace(_with_opening(_candidate_from_payload(payload), payload), retest=retest)
 
 
 def write_revision(
@@ -1093,6 +1118,8 @@ def write_failing_test(
     feedback: str = "",
     timeout: int | None = None,
     context: FixContext | None = None,
+    session: WritingSession | None = None,
+    checked: str = "",
 ) -> FixCandidate:
     """One session that writes the test showing what a labelled issue reports, or says why there is none.
 
@@ -1102,25 +1129,32 @@ def write_failing_test(
     settle, lists the questions. A test whose session named a use that works
     today and its fix would end, and nothing a committer wrote that decides
     it, is a refusal too, whatever the session chose: that use is its one
-    question.
+    question. With ``session``, it may ask for its test to be run on the
+    unchanged code, and is taken up where it ended with what that showed
+    (``checked``) or with why its test was sent back (``feedback``).
     """
     request = task.request
     context = context or FixContext()
-    with _log_dir(repo_dir, "agent-fix-issue-") as log_dir:
-        prompt = _EVIDENCE_PROMPT.format(
-            issue=_issue_prompt(request, Path(log_dir)),
-            repo=task.failure.repo_full_name,
-            working_sha=task.target.expected_sha or task.failure.head_sha,
-            base_branch=task.failure.base_branch or "(unknown)",
-            vouched=_PROMOTED if request is not None and request.promoted else _LABELLED,
-            crash=_CRASH_REPORT if request is not None and request.crash_report else "",
-            decision=_DECISION_APPROVED if request is not None and request.decision_approved else "",
-            context=_context_prompt(context, Path(log_dir), False),
-            feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
-            summary=_RESULT_FIELD,
-            readers=_READERS,
-        )
-        payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, quiet=_may_find_a_crash(request))
+    quiet = _may_find_a_crash(request)
+    payload = _taken_up("agent_fix_edit", session, repo_dir, feedback, checked, timeout, quiet=quiet)
+    if payload is None:
+        with _session_files(session, repo_dir, "agent-fix-issue-") as log_dir:
+            prompt = _EVIDENCE_PROMPT.format(
+                issue=_issue_prompt(request, Path(log_dir)),
+                repo=task.failure.repo_full_name,
+                working_sha=task.target.expected_sha or task.failure.head_sha,
+                base_branch=task.failure.base_branch or "(unknown)",
+                vouched=_PROMOTED if request is not None and request.promoted else _LABELLED,
+                crash=_CRASH_REPORT if request is not None and request.crash_report else "",
+                decision=_DECISION_APPROVED if request is not None and request.decision_approved else "",
+                context=_context_prompt(context, Path(log_dir), False),
+                as_it_goes=_as_it_goes(session, timeout, _CAN_CHECK_TEST),
+                feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
+                check=_check_value(session),
+                summary=_RESULT_FIELD,
+                readers=_READERS,
+            )
+            payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, quiet=quiet, session=session)
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
     candidate = _candidate_from_payload(payload)
@@ -1173,9 +1207,9 @@ def _session_files(session: WritingSession | None, repo_dir: str, prefix: str) -
     return nullcontext(session.files) if session is not None else _log_dir(repo_dir, prefix)
 
 
-def _as_it_goes(session: WritingSession | None, timeout: int | None) -> str:
-    """What a session's briefing says of the check it may ask for, and of its time."""
-    return (f"\n\n{_CAN_CHECK}" if session is not None else "") + (
+def _as_it_goes(session: WritingSession | None, timeout: int | None, offer: str = _CAN_CHECK) -> str:
+    """What a session's briefing says of the check it may ask for (``offer``), and of its time."""
+    return (f"\n\n{offer}" if session is not None else "") + (
         f"\n\n{_TIME.format(minutes=timeout // 60)}" if timeout else ""
     )
 
@@ -1187,7 +1221,7 @@ def _check_value(session: WritingSession | None) -> str:
 
 def _taken_up(
     profile: AgentProfileName, session: WritingSession | None, repo_dir: str, feedback: str, checked: str,
-    timeout: int | None,
+    timeout: int | None, *, quiet: bool = False,
 ) -> dict[str, Any] | None:
     """The answer of ``session`` taken up where it ended, or None for a session that has yet to start.
 
@@ -1200,7 +1234,7 @@ def _taken_up(
     said = _CHECKED.format(minutes=minutes, result=checked.strip()) if checked else _SENT_BACK.format(
         minutes=minutes, feedback=_FEEDBACK.format(feedback=feedback.strip()).strip(),
     )
-    return _session_result(profile, said, repo_dir, session.files, timeout, session=session)
+    return _session_result(profile, said, repo_dir, session.files, timeout, quiet=quiet, session=session)
 
 
 def _action_prompt(allows_port: bool) -> tuple[str, str, str]:

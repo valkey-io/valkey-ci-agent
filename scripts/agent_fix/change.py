@@ -34,11 +34,13 @@ from scripts.agent_fix.agent import (
     AgentTimeout,
     ModelUnavailable,
     Review,
+    WritingSession,
     find_counterexample,
     run_fix_agent,
     write_change,
     write_failing_test,
     write_revision,
+    writing_session,
 )
 from scripts.agent_fix.engine import (
     _COMMITTED,
@@ -60,6 +62,7 @@ from scripts.agent_fix.engine import (
     _earlier_diagnosis,
     _fix_loop,
     _fixed_sleep,
+    _from_source,
     _hunk_lines,
     _ignore_generated_copies,
     _in_tree,
@@ -72,9 +75,11 @@ from scripts.agent_fix.engine import (
     _shows_failure,
     _taken_out,
     _verify_with_plan,
+    _written_with_checks,
     added_tests,
     branch_point,
     changed_lines,
+    changed_tests,
     checkout,
     failing_without,
     full_guide,
@@ -124,7 +129,8 @@ logger = logging.getLogger(__name__)
 
 # A labelled issue's evidence is a test written first. It has to fail
 # ``EVIDENCE_RUNS`` runs in a row on the unchanged code, and the agent gets
-# this many attempts at writing one.
+# this many attempts at writing one, those at a test that the change then
+# could not be made from among them.
 EVIDENCE_ATTEMPTS = 5
 
 
@@ -203,6 +209,13 @@ def prepare_change(
     :func:`_counterexample_review`). The candidate's patch is the test and
     the change together, on the base commit.
 
+    Code sees that the test fails, not what it fails on. The session that
+    makes the change reads its failing run, and may answer that the test
+    does not show the issue (``FixCandidate.retest``): the test then goes
+    back to the session that wrote it, as one that did not qualify does,
+    within the attempts and the time there are, and the change is made from
+    the test that comes back.
+
     A server that crashes on the unchanged code, where the issue says nothing
     of a crash, ends the attempt with nothing said about the crash
     (:class:`UnexpectedCrash`, which the caller answers the request with).
@@ -216,25 +229,34 @@ def prepare_change(
     carries the crash report, the stack trace or a sanitizer's output
     (:func:`verification.without_crash_lines`); the test is in the change.
     """
-    with checkout(task, repo_dir) as (repo_dir, base), _ending_at_a_crash():
+    with checkout(task, repo_dir) as (repo_dir, base), _ending_at_a_crash(), writing_session(repo_dir) as author:
         deadline = time.monotonic() + PREPARE_BUDGET_S
         request = _request(task)
-        run_test, stopping_at_crash = _runners(task, test_func)
         guide = full_guide(task, repo_dir)
-        evidence = _establish_evidence(
-            task, repo_dir, base, guide, evidence_func=evidence_func,
-            run_test=_runners(task, test_func, reported=True)[1] if request.reports_crash else stopping_at_crash,
-            deadline=deadline, job=job,
-        )
-        if isinstance(evidence, FixCandidate):
-            return evidence
-        if evidence.crashed and not request.crash_report:
-            task = replace(task, request=replace(request, crash_report=True))
+        attempts, sent_back = iter(range(1, EVIDENCE_ATTEMPTS + 1)), ""
+        while True:
             run_test, stopping_at_crash = _runners(task, test_func)
-        made = _make_change(
-            task, repo_dir, guide, evidence, agent_func=agent_func, review_func=review_func,
-            run_test=run_test, stopping_at_crash=stopping_at_crash, deadline=deadline, job=job,
-        )
+            evidence = _establish_evidence(
+                task, repo_dir, base, guide, author, attempts, sent_back, evidence_func=evidence_func,
+                run_test=_runners(task, test_func, reported=True)[1] if request.reports_crash else stopping_at_crash,
+                deadline=deadline, job=job,
+            )
+            if isinstance(evidence, FixCandidate):
+                return evidence
+            reported = task
+            if evidence.crashed and not request.crash_report:
+                reported = replace(task, request=replace(request, crash_report=True))
+                run_test, stopping_at_crash = _runners(reported, test_func)
+            made = _make_change(
+                reported, repo_dir, guide, evidence, agent_func=agent_func, review_func=review_func,
+                run_test=run_test, stopping_at_crash=stopping_at_crash, deadline=deadline, job=job,
+            )
+            if not made.retest:
+                break
+            # The session that was to make the change found that the test does not show the issue, which
+            # code cannot see: a test can fail every run on an assertion of its own that is not the issue's.
+            sent_back = _back_to_its_author(repo_dir, base, evidence, made)
+            logger.info("The test goes back to its author: %s", made.summary)
         if made.action is not CandidateAction.PATCH:
             return made
         paths = tuple(sorted({*evidence.paths, *made.changed_paths}))
@@ -374,6 +396,10 @@ def _make_change(
     HEAD holds the tests already (the evidence is a commit of the checkout's
     own), so that every round's patch is the change alone.
     """
+    # The test may have used the time there was, as one sent back to its author late does. Running out of time
+    # says nothing about the issue: it is a failed attempt, which is retried, and not a session that found no fix.
+    if deadline - time.monotonic() < _MIN_ROUND_S:
+        raise RuntimeError("Ran out of time before the change could be made: its test took the time there was.")
     _ignore_generated_copies(repo_dir)
     head = git_output(repo_dir, "rev-parse", "HEAD").strip()
     sanitized = _with_sanitizer(job)
@@ -411,17 +437,27 @@ def _make_change(
             decision_approved=_request(task).decision_approved,
         ) or _unasked_documentation(repo_dir, changed_paths, _request(task), evidence.written.feature)
 
+    def run(repo_dir: str, command: str, timeout: int) -> TestRun:
+        """A run of the tree as it is: the change's own check only once the tree changes the product.
+
+        A session may ask for a run before it has changed anything, and a
+        change to tests alone leaves the server as it was: a crash there is
+        the unchanged code's, as in the test's first runs.
+        """
+        changed = any(not is_test_path(path) for path in worktree_changed_paths(repo_dir, strict=True))
+        return (run_test if changed else stopping_at_crash)(repo_dir, command, timeout)
+
     def checks(candidate: FixCandidate, found: list[str]) -> str:
-        return _fails_as_it_was(candidate, repo_dir, plan, run_test, deadline) or _change_checks(
+        return _fails_as_it_was(candidate, repo_dir, plan, run, deadline) or _change_checks(
             candidate, repo_dir, evidence.tests, evidence.paths, found,
-            run_test=run_test, deadline=deadline, job=job, sanitized=sanitized,
+            run_test=run, deadline=deadline, job=job, sanitized=sanitized,
         )
 
     made = _fix_loop(
         task, repo_dir, head, evidence.output, context, plan,
         agent_func=_tidied(agent_func, run_test, deadline),
         review=review_func or _counterexample_review(task, run_test, stopping_at_crash, deadline, sanitized),
-        run_test=run_test, deadline=deadline, job=job, min_loops=CHANGE_MIN_LOOPS, reject=reject, also=checks,
+        run_test=run, deadline=deadline, job=job, min_loops=CHANGE_MIN_LOOPS, reject=reject, also=checks,
     )
     return replace(
         made, feature=evidence.written.feature, criteria=evidence.written.criteria, test_patch=evidence.patch,
@@ -477,11 +513,17 @@ def _ending_at_a_crash() -> Iterator[None]:
 
     The sessions kept with the run's evidence records go: one of them wrote
     the test that crashes the server. The exception goes on as it is, without a cause, so
-    that the caller can tell this ending from an error.
+    that the caller can tell this ending from an error. A round after the
+    first reports whatever stopped its session as that session failing
+    (:func:`scripts.agent_fix.engine._fix_loop`): a crash in a run the
+    session asked for is under such an error, and ends the attempt the same.
     """
     try:
         yield
-    except UnexpectedCrash as crash:
+    except (UnexpectedCrash, RuntimeError) as stopped:
+        crash = stopped if isinstance(stopped, UnexpectedCrash) else stopped.__cause__
+        if not isinstance(crash, UnexpectedCrash):
+            raise
         discard_kept_sessions()
         raise crash from None
 
@@ -491,6 +533,9 @@ def _establish_evidence(
     repo_dir: str,
     base: str,
     guide: str,
+    session: WritingSession,
+    attempts: Iterator[int],
+    sent_back: str = "",
     *,
     evidence_func: AgentFunc,
     run_test: TestFunc,
@@ -501,23 +546,36 @@ def _establish_evidence(
 
     A refusal is the agent's own (a feature whose requirements the issue
     does not settle, an issue that is not a bug), or code's after
-    ``EVIDENCE_ATTEMPTS`` tests that did not qualify.
+    ``EVIDENCE_ATTEMPTS`` tests that did not qualify. ``attempts`` are the
+    ones that are left, and ``sent_back`` is why the last test, which did
+    qualify, is in the working tree again (:func:`_back_to_its_author`).
+
+    The attempts are one conversation (``session``): a test that does not
+    qualify goes back to the session that wrote it, with what its run
+    printed. That session may also have its test run before it answers
+    (:func:`_test_shown`), and reads in the output what the test fails on.
     """
     context = FixContext(guide=guide)
-    until = min(deadline, time.monotonic() + _EVIDENCE_BUDGET_S)
-    feedback, last = "", "no test was written"
-    for attempt in range(1, EVIDENCE_ATTEMPTS + 1):
+    # Within the attempt's time, whenever the step starts, and less what a round of the change needs after it.
+    until = min(deadline - _MIN_ROUND_S, time.monotonic() + _EVIDENCE_BUDGET_S)
+    feedback, last = f"{sent_back}\n\n{_KEPT_TREE}" if sent_back else "", sent_back or "no test was written"
+
+    def afresh() -> None:
+        session.id = ""
+
+    for attempt in attempts:
         # Running out of time says nothing about the issue: it is a failed attempt, which is retried.
         if until - time.monotonic() < _MIN_ROUND_S:
-            raise RuntimeError(f"Ran out of time after {attempt - 1} attempt(s) at the test. Last: {last}")
+            raise RuntimeError(f"Ran out of time after {attempt - 1} attempt(s) at the test. Last: {last.splitlines()[0]}")
         try:
             written = _retried(
-                lambda feedback, timeout: evidence_func(
-                    task, repo_dir, "", feedback=feedback, context=context, timeout=timeout,
+                lambda feedback, timeout: _written_with_checks(
+                    lambda **run: evidence_func(task, repo_dir, "", feedback=feedback, context=context, **run),
+                    session, timeout, partial(_test_shown, repo_dir, base, run_test, job),
                 ),
                 repo_dir, feedback,
                 lambda: max(_LEAST_S, min(int(until - time.monotonic()) // 2, _MAX_EVIDENCE_SESSION_S)),
-                f"Evidence attempt {attempt}",
+                f"Evidence attempt {attempt}", afresh,
             )
         except AgentTimeout:
             return _refusal(
@@ -531,14 +589,48 @@ def _establish_evidence(
         evidence, problem = _evidence_of(repo_dir, base, written, run_test=run_test, deadline=deadline, job=job)
         if evidence is not None:
             return evidence
-        last = problem.splitlines()[0]
+        last = problem
         tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
         feedback = f"{problem}\n\n{tree}"
-        logger.info("Evidence attempt %d: %s", attempt, last)
+        logger.info("Evidence attempt %d: %s", attempt, last.splitlines()[0])
+    # What the last test was sent back with, and its run's output with it: what a maintainer can act on.
     return _refusal(
-        f"No test that fails on the unchanged code was written in {EVIDENCE_ATTEMPTS} attempts, so no change was "
-        f"made. Last: {last}"
+        f"No test that shows the issue on the unchanged code was written in {EVIDENCE_ATTEMPTS} attempts, so no "
+        f"change was made. Last: {last}"
     )
+
+
+def _back_to_its_author(repo_dir: str, base: str, evidence: _Evidence, made: FixCandidate) -> str:
+    """Take ``evidence``'s commit back, its test left in the working tree: what its author is sent back with.
+
+    ``made`` is the answer of the session that was to make the change
+    (``FixCandidate.retest``), whose summary says what is wrong with the
+    test. Whatever that session left in the tree goes.
+    """
+    restore(repo_dir)
+    run_git(repo_dir, "reset", "--quiet", "--mixed", base)
+    # The change's checks left a build with a sanitizer: the test is next run from source, as it first was.
+    _from_source(repo_dir, "")
+    return (
+        "The test failed on the unchanged code, and the session that was to make the change from it found that it "
+        f"does not show the issue: {made.summary}\n\nIts output:\n{evidence.output}"
+    )
+
+
+def _test_shown(repo_dir: str, base: str, run_test: TestFunc, job: JobCommands | None, until: float) -> str:
+    """What the test in the working tree does on the unchanged code, for the session that is still writing it.
+
+    What its answer would be sent back with, or the failing run that would
+    make it the evidence, with its output: the session reads there whether
+    the test fails on what the issue reports. Nothing is committed.
+    """
+    try:
+        evidence, problem = _evidence_of(
+            repo_dir, base, FixCandidate(CandidateAction.CHECK), run_test=run_test, deadline=until, job=job, commit=False,
+        )
+    except RuntimeError as exc:
+        return f"The run did not finish: {exc}"
+    return problem if evidence is None else f"{evidence.check}\n\nIts output:\n{evidence.output}"
 
 
 def _evidence_of(
@@ -549,6 +641,7 @@ def _evidence_of(
     run_test: TestFunc,
     deadline: float,
     job: JobCommands | None,
+    commit: bool = True,
 ) -> tuple[_Evidence | None, str]:
     """The test in the working tree as evidence, committed: (the evidence, ""), or (None, what is wrong with it).
 
@@ -556,7 +649,8 @@ def _evidence_of(
     on its own assertion: a build that breaks, a command that is missing or
     a server that does not start shows nothing about the issue. A test may
     fail by the server crashing: the issue reports the crash, or the run
-    would have stopped at it (:func:`_runners`).
+    would have stopped at it (:func:`_runners`). Without ``commit``, the
+    test stays as it is in the working tree: its author asked what it does.
     """
     paths = worktree_changed_paths(repo_dir, strict=True)
     product = [path for path in paths if not is_test_path(path)]
@@ -565,8 +659,10 @@ def _evidence_of(
             "This step writes the test alone, and you changed " + ", ".join(f"`{path}`" for path in product)
             + ": undo that. The change comes after code has seen the test fail."
         )
-    # Formatted now, as the change will be: the change may not rewrite these lines later.
-    _tidy(repo_dir, run_test)
+    # Formatted now, as the change will be: the change may not rewrite these lines later. Not for a check,
+    # whose session is still writing the file and would find it other than it left it.
+    if commit:
+        _tidy(repo_dir, run_test)
     try:
         patch = build_approved_patch(repo_dir, paths, strict=True)
     except EmptyPatch:
@@ -585,8 +681,11 @@ def _evidence_of(
             f"You wrote {len(added)} tests, and code runs at most {MAX_TESTS}, each of which has to fail: "
             "write fewer, each checking more."
         )
-    tests = locate_unit_tests(repo_dir, added or tuple(
-        test for test in written.failing_tests if test.name and test.file in paths
+    # Else the ones whose own blocks the patch changes: a test written into one that was there adds no
+    # name, and a check has no answer to name it in.
+    tests = locate_unit_tests(repo_dir, added or (
+        tuple(test for test in written.failing_tests if test.name and test.file in paths)
+        or tuple(test for test in changed_tests(repo_dir, patch, limit=None) if test.name)
     )[:MAX_TESTS])
     plan = plan_for(repo_dir, tests, scheduled=False, job=job) if tests else None
     if plan is None:
@@ -610,11 +709,12 @@ def _evidence_of(
         return None, problem
     if tree_patch(repo_dir) != patch:
         return None, _TREE_CHANGED
-    run_git(repo_dir, "add", "--", *paths)
-    run_git(
-        repo_dir, "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify",
-        "-m", "Add the test that shows the issue",
-    )
+    if commit:
+        run_git(repo_dir, "add", "--", *paths)
+        run_git(
+            repo_dir, "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify",
+            "-m", "Add the test that shows the issue",
+        )
     crashed = any(run.crashed for run in runs)
     command = plan.quoted(1)
     return _Evidence(
@@ -883,18 +983,25 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
                 # The author has no shell to count with (one tallied by hand, and lost two rounds to the
                 # cap): code tells it the number once, in the same round, before change_rejection costs it the round.
                 logger.info("Agent-fix correction: %s", too_large.splitlines()[0])
+                trimmed: FixCandidate | None = None
                 try:
-                    candidate = agent_func(task, repo_dir, job_log, **{
+                    trimmed = agent_func(task, repo_dir, job_log, **{
                         # Not what a run it asked for showed: its session is taken up with the count.
                         **{name: value for name, value in options.items() if name != "checked"},
                         "feedback": "\n\n".join(part for part in (too_large, _earlier_diagnosis(candidate), _KEPT_TREE) if part),
                         "timeout": _trim_timeout(options.get("timeout"), deadline),
                     })
                 except AgentTimeout:
-                    # The trim ran out: the change goes back as it was, and the rule costs the round as before.
                     logger.info("Agent-fix correction: the session ran out; the change goes back as it is")
+                if trimmed is not None and trimmed.action is CandidateAction.CHECK:
+                    # The trim has time of its own, and none of the round's for a run to be made in.
+                    logger.info("Agent-fix correction: the session asked for a run; the change goes back as it is")
+                    trimmed = None
+                if trimmed is None:
+                    # No answer: the change goes back as it was, and the rule costs the round as before.
                     _reset_to(repo_dir, checked)
                 else:
+                    candidate = trimmed
                     if candidate.action is CandidateAction.PATCH:
                         _tidy(repo_dir, run_test)
         return candidate if candidate.failing_check else replace(candidate, failing_check=f"issue #{_request(task).number}")
