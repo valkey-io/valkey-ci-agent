@@ -103,11 +103,7 @@ POLL_DURATION_ENV = "AGENT_FIX_DISPATCH_DURATION_SECONDS"
 
 def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: int = 0) -> list[int]:
     """The issue of each queued or running run of ``workflow`` (0 when unnamed), started before run ``before`` if set."""
-    runs = retry_github_call(
-        lambda: list(islice(workflow.get_runs(), _RECENT_RUNS)),
-        retries=2,
-        description="list workflow runs",
-    )
+    runs = retry_github_call(lambda: list(islice(workflow.get_runs(), _RECENT_RUNS)), description="list workflow runs")
     active = []
     for run in runs:
         if str(getattr(run, "status", "") or "") not in LIVE:
@@ -141,7 +137,6 @@ def failed_attempts(workflow: Any, run_name: re.Pattern[str] = RUN_NAME) -> Coun
     """
     runs = retry_github_call(
         lambda: list(islice(workflow.get_runs(status="failure"), _RECENT_RUNS)),
-        retries=2,
         description="list failed workflow runs",
     )
     counts: Counter[tuple[int, int]] = Counter()
@@ -270,7 +265,7 @@ def queue_next(dispatcher: Any, ref: str) -> bool:
     that broke.
     """
     runs = retry_github_call(
-        lambda: list(islice(dispatcher.get_runs(), _RECENT_RUNS)), retries=2, description="list dispatcher runs",
+        lambda: list(islice(dispatcher.get_runs(), _RECENT_RUNS)), description="list dispatcher runs",
     )
     waiting = lined_up(
         [run for run in runs if str(getattr(run, "status", "") or "") in LIVE], successor=True,
@@ -280,7 +275,6 @@ def queue_next(dispatcher: Any, ref: str) -> bool:
         return False
     queued = retry_github_call(
         lambda: dispatcher.create_dispatch(ref, {"sustained": "true", "dry_run": "false"}),
-        retries=2,
         description=f"queue the next {DISPATCH_WORKFLOW} run",
     )
     if not queued:
@@ -317,7 +311,6 @@ def main(argv: list[str] | None = None) -> int:
             return
         dispatched = retry_github_call(
             lambda: workflow.create_dispatch(ref, {"issue": str(issue), **inputs}),
-            retries=2,
             description=f"dispatch {name} for issue #{issue}",
         )
         if not dispatched:

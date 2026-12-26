@@ -189,11 +189,7 @@ def validate_release_pr(pr: Any, repo_full_name: str) -> ReleasePR:
         raise ReviewRefused("release PR targets the wrong release line")
 
     files = list(
-        retry_github_call(
-            lambda: pr.get_files(),
-            retries=3,
-            description=f"list files for {repo_full_name}#{pr.number}",
-        )
+        retry_github_call(lambda: pr.get_files(), description=f"list files for {repo_full_name}#{pr.number}")
     )
     paths = [str(getattr(item, "filename", "")) for item in files]
     allowed = {profile.notes_file, profile.bumper.version_file}

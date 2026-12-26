@@ -204,11 +204,11 @@ class _Known:
     def open_failures(self) -> list[tuple[int, str, str]]:
         if self._open_failures is None:
             repo = retry_github_call(
-                lambda: self._gh.get_repo(self._repo_full_name), retries=2, description=f"get {self._repo_full_name}",
+                lambda: self._gh.get_repo(self._repo_full_name), description=f"get {self._repo_full_name}",
             )
             issues = retry_github_call(
                 lambda: list(repo.get_issues(state="open", labels=[issue_renderer.LABEL_NAME])),
-                retries=2, description="list open test-failure issues",
+                description="list open test-failure issues",
             )
             self._open_failures = [
                 (int(issue.number), *issue_renderer.recorded_failure(str(issue.body or ""))) for issue in issues
@@ -288,17 +288,13 @@ def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int
     no more: the issue is updated, which is what the detector is for.
     """
     try:
-        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-        issue = retry_github_call(
-            lambda: repo.get_issue(issue_number), retries=2, description=f"get issue #{issue_number}",
-        )
+        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+        issue = retry_github_call(lambda: repo.get_issue(issue_number), description=f"get issue #{issue_number}")
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         for number in open_linked_prs(issue, by=bot_login):
             # A pull request's comments are an issue's, to the API.
-            pull = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get #{number}")
-            comments = retry_github_call(
-                lambda: list(pull.get_comments()), retries=2, description=f"read #{number}'s comments",
-            )
+            pull = retry_github_call(lambda: repo.get_issue(number), description=f"get #{number}")
+            comments = retry_github_call(lambda: list(pull.get_comments()), description=f"read #{number}'s comments")
             if any(
                 str(getattr(getattr(comment, "user", None), "login", "") or "") == bot_login
                 and str(getattr(comment, "body", "") or "").rstrip().endswith(SEEN_AGAIN_MARKER)
@@ -310,7 +306,7 @@ def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int
                 f"[run {run_id}](https://github.com/{repo_full_name}/actions/runs/{run_id}). "
                 "This pull request is still the open fix for it.\n\n" + SEEN_AGAIN_MARKER
             )
-            retry_github_call(lambda: pull.create_comment(body), retries=2, description=f"note the recurrence on #{number}")
+            retry_github_call(lambda: pull.create_comment(body), description=f"note the recurrence on #{number}")
             logger.info("Noted run %d on #%d, the open fix for issue #%d", run_id, number, issue_number)
     except Exception:  # noqa: BLE001 - the issue is updated; the note on the pull request is a courtesy
         logger.warning("Could not note run %d on the open fix for issue #%d", run_id, issue_number, exc_info=True)

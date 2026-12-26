@@ -151,9 +151,7 @@ def run(
     else:
         logger.info("Using specified run ID: %d", run_id)
         source_run = retry_github_call(
-            lambda: gh.get_repo(repo_full_name).get_workflow_run(run_id),
-            retries=3,
-            description=f"get run {run_id}",
+            lambda: gh.get_repo(repo_full_name).get_workflow_run(run_id), description=f"get run {run_id}",
         )
     run_attempt = max(1, int(getattr(source_run, "run_attempt", 1) or 1))
 

@@ -93,8 +93,8 @@ def _plan_review(
 ) -> FixPlan | dict[str, Any]:
     """The plan to revise the bot's own pull request for its review threads, or the answer why not."""
     try:
-        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-        pull = retry_github_call(lambda: repo.get_pull(pr_number), retries=2, description=f"get PR #{pr_number}")
+        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+        pull = retry_github_call(lambda: repo.get_pull(pr_number), description=f"get PR #{pr_number}")
         task, reason = None, review.not_revisable(pull, repo)
         if not reason:
             authorized = review.authorizer(gh, repo, pull)
@@ -161,7 +161,6 @@ def _post_comment(gh: Any, repo_full_name: str, pr_number: int, body: str) -> No
     marked = f"{body}\n\n{COMMAND_MARKER}"
     retry_github_call(
         lambda: gh.get_repo(repo_full_name).get_issue(pr_number).create_comment(marked),
-        retries=3,
         description=f"comment on PR #{pr_number}",
     )
 
@@ -185,10 +184,6 @@ def _react_outcome(
         )
 
     try:
-        retry_github_call(
-            react,
-            retries=2,
-            description=f"react to comment {comment_id}",
-        )
+        retry_github_call(react, description=f"react to comment {comment_id}")
     except Exception:  # noqa: BLE001 - reaction is best effort
         logger.warning("Could not react to triggering comment %s", comment_id, exc_info=True)

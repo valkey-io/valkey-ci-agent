@@ -64,13 +64,10 @@ def ensure_authorized(gh: Any, policy: ReleasePolicy, actor: str) -> None:
         try:
             team = retry_github_call(
                 lambda: gh.get_organization(org_name).get_team_by_slug(team_slug),
-                retries=2,
                 description=f"resolve team {team_full}",
             )
             state = retry_github_call(
-                lambda: _membership_state(team, actor),
-                retries=2,
-                description=f"check {actor} membership in {team_full}",
+                lambda: _membership_state(team, actor), description=f"check {actor} membership in {team_full}",
             )
         except GithubException as exc:
             lookup_failures.append(f"{team_full} (HTTP {exc.status})")

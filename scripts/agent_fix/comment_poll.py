@@ -192,7 +192,6 @@ def _recent_comments(repo: Any, since_epoch: float) -> list[Any]:
     return list(
         retry_github_call(
             lambda: repo.get_issues_comments(sort="updated", direction="desc", since=since),
-            retries=3,
             description=f"list issue comments for {repo.full_name}",
         )
     )
@@ -211,9 +210,7 @@ def _pull_request_number(repo: Any, comment: Any) -> int | None:
     if number is None:
         return None
     issue = retry_github_call(
-        lambda: repo.get_issue(number),
-        retries=3,
-        description=f"get issue {number} for comment {comment.id}",
+        lambda: repo.get_issue(number), description=f"get issue {number} for comment {comment.id}",
     )
     return number if getattr(issue, "pull_request", None) is not None else None
 
@@ -221,9 +218,7 @@ def _pull_request_number(repo: Any, comment: Any) -> int | None:
 def _already_claimed(comment: Any, bot_login: str) -> bool:
     """True if the bot's own App identity already reacted to this comment."""
     reactions = retry_github_call(
-        lambda: comment.get_reactions(),
-        retries=2,
-        description=f"read reactions on comment {comment.id}",
+        lambda: comment.get_reactions(), description=f"read reactions on comment {comment.id}",
     )
     return any(r.content == _CLAIM_REACTION and r.user.login == bot_login for r in reactions)
 
@@ -261,7 +256,6 @@ def claim_via_status(comment: Any) -> bool:
     try:
         status, _headers, _data = retry_github_call(
             lambda: requester.requestJson("POST", url, input={"content": _CLAIM_REACTION}),
-            retries=2,
             description=f"claim reaction on comment {comment.id}",
         )
     except Exception as exc:  # noqa: BLE001 - a failed claim is a clean skip
@@ -303,7 +297,6 @@ def dispatch_agent_fix(
         wf = gh.get_repo(agent_repo).get_workflow(workflow)
         dispatched = retry_github_call(
             lambda: wf.create_dispatch(ref, inputs),
-            retries=2,
             description=f"dispatch {workflow} for {repo_full_name}#{pr_number}",
         )
         if not dispatched:

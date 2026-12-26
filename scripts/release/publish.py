@@ -46,11 +46,7 @@ def prepare_release(
     branch = validate_branch(policy, branch)
     ensure_authorized(gh, policy, actor)
     repo = _repo(gh, policy.repo)
-    tags = retry_github_call(
-        lambda: [tag.name for tag in repo.get_tags()],
-        retries=2,
-        description="list release tags",
-    )
+    tags = retry_github_call(lambda: [tag.name for tag in repo.get_tags()], description="list release tags")
     release = derive_version(branch, intent, tags)
     _require_commits_since_previous_release(repo, branch, release, tags)
     return release
@@ -73,11 +69,7 @@ def _require_commits_since_previous_release(
     previous = _previous_release_tag(release.version, release.stage, set(tags))
     if previous is None:
         return
-    comparison = retry_github_call(
-        lambda: repo.compare(previous, branch),
-        retries=2,
-        description=f"compare {previous}...{branch}",
-    )
+    comparison = retry_github_call(lambda: repo.compare(previous, branch), description=f"compare {previous}...{branch}")
     if getattr(comparison, "total_commits", None) == 0:
         raise ReleaseError(
             f"{branch} has no commits since {previous}, so there is nothing to release as "
@@ -99,11 +91,7 @@ def plan_publication(
         raise ReleaseError("candidate_sha must be a full lowercase 40-character SHA")
     repo = _repo(gh, policy.repo)
 
-    head = retry_github_call(
-        lambda: repo.get_branch(branch).commit.sha,
-        retries=2,
-        description=f"read {branch} head",
-    )
+    head = retry_github_call(lambda: repo.get_branch(branch).commit.sha, description=f"read {branch} head")
     if head != candidate_sha:
         raise ReleaseError(
             f"{branch} is at {head}, not candidate {candidate_sha}; qualify and approve the current head"
@@ -139,11 +127,7 @@ def plan_publication(
             if stage.startswith("rc")
             else ReleaseIntent("ga") if version.endswith(".0") else ReleaseIntent("patch")
         )
-        tag_names = retry_github_call(
-            lambda: [item.name for item in repo.get_tags()],
-            retries=2,
-            description="list release tags",
-        )
+        tag_names = retry_github_call(lambda: [item.name for item in repo.get_tags()], description="list release tags")
         try:
             expected = derive_version(branch, intent, tag_names)
         except ValueError as exc:
@@ -285,11 +269,7 @@ def publish_release(
 
 def resolve_tag_commit(repo: Any, tag: str) -> str:
     try:
-        ref = retry_github_call(
-            lambda: repo.get_git_ref(f"tags/{tag}"),
-            retries=2,
-            description=f"resolve tag {tag}",
-        )
+        ref = retry_github_call(lambda: repo.get_git_ref(f"tags/{tag}"), description=f"resolve tag {tag}")
     except GithubException as exc:
         if exc.status == 404:
             return ""
@@ -299,21 +279,13 @@ def resolve_tag_commit(repo: Any, tag: str) -> str:
         return obj.sha
     if obj.type != "tag":
         return ""
-    annotated = retry_github_call(
-        lambda: repo.get_git_tag(obj.sha),
-        retries=2,
-        description=f"peel tag {tag}",
-    )
+    annotated = retry_github_call(lambda: repo.get_git_tag(obj.sha), description=f"peel tag {tag}")
     return annotated.object.sha if annotated.object.type == "commit" else ""
 
 
 def _ensure_tag(repo: Any, tag: str, sha: str) -> None:
     try:
-        retry_github_call(
-            lambda: repo.create_git_ref(ref=f"refs/tags/{tag}", sha=sha),
-            retries=2,
-            description=f"create tag {tag}",
-        )
+        retry_github_call(lambda: repo.create_git_ref(ref=f"refs/tags/{tag}", sha=sha), description=f"create tag {tag}")
         # The first irreversible write: logged so a later failure in this
         # run still leaves a record that the tag exists.
         logger.info("Created tag %s at %s", tag, sha)
@@ -327,7 +299,7 @@ def _ensure_tag(repo: Any, tag: str, sha: str) -> None:
 
 
 def _repo(gh: Any, name: str) -> Any:
-    return retry_github_call(lambda: gh.get_repo(name), retries=2, description=f"get {name}")
+    return retry_github_call(lambda: gh.get_repo(name), description=f"get {name}")
 
 
 def _require_merged_preparation_pr(
@@ -341,7 +313,6 @@ def _require_merged_preparation_pr(
     prep_branch = f"{PREP_BRANCH_PREFIX}/{version}-{stage}"
     pulls = retry_github_call(
         lambda: list(repo.get_commit(candidate_sha).get_pulls()),
-        retries=2,
         description=f"find PRs associated with candidate {candidate_sha[:12]}",
     )
     matching = next(
@@ -364,18 +335,14 @@ def _require_merged_preparation_pr(
 
 
 def _read_text(repo: Any, path: str, ref: str) -> str:
-    content = retry_github_call(
-        lambda: repo.get_contents(path, ref=ref),
-        retries=2,
-        description=f"read {path} at {ref[:12]}",
-    )
+    content = retry_github_call(lambda: repo.get_contents(path, ref=ref), description=f"read {path} at {ref[:12]}")
     if isinstance(content, list):
         raise ReleaseError(f"{path} is not a file")
     return content.decoded_content.decode("utf-8")
 
 
 def _find_release(repo: Any, tag: str) -> Any | None:
-    releases = retry_github_call(lambda: repo.get_releases(), retries=2, description="list releases")
+    releases = retry_github_call(lambda: repo.get_releases(), description="list releases")
     return next((release for release in releases if release.tag_name == tag), None)
 
 
@@ -415,7 +382,7 @@ def _previous_release_tag(version: str, stage: str, tags: set[str]) -> str | Non
 
 
 def _changelog_footer(repo: Any, repo_name: str, tag: str, version: str, stage: str) -> str:
-    tags = {item.name for item in retry_github_call(lambda: repo.get_tags(), retries=2, description="list tags")}
+    tags = {item.name for item in retry_github_call(lambda: repo.get_tags(), description="list tags")}
     previous = _previous_release_tag(version, stage, tags)
     return f"\n**Full Changelog**: https://github.com/{repo_name}/compare/{previous}...{tag}\n" if previous else ""
 
@@ -424,7 +391,7 @@ def _make_latest(repo: Any, version: str, stage: str) -> str:
     if stage != "ga":
         return "false"
     best: tuple[int, int, int] | None = None
-    for release in retry_github_call(lambda: repo.get_releases(), retries=2, description="list releases"):
+    for release in retry_github_call(lambda: repo.get_releases(), description="list releases"):
         if getattr(release, "draft", False) or getattr(release, "prerelease", False):
             continue
         try:

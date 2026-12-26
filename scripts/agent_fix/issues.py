@@ -312,7 +312,6 @@ def open_detector_issues(repo: Any, bot_login: str, *, limit: int) -> list[tuple
     issues = retry_github_call(
         # islice, not a slice: PyGithub's slice raises IndexError when a page comes back short.
         lambda: list(islice(repo.get_issues(state="open", labels=[LABEL_NAME]), limit)),
-        retries=2,
         description="list open detector issues",
     )
     found = []
@@ -367,11 +366,7 @@ def fixed_tests(repo: Any, branch: str) -> tuple[FailedTest, ...]:
     number = issue_of_branch(branch)
     if not number:
         return ()
-    issue = retry_github_call(
-        lambda: repo.get_issue(number),
-        retries=2,
-        description=f"get issue #{number}",
-    )
+    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
     parsed = parse_issue(issue)
     return parsed.failed_tests if parsed is not None else ()
 
@@ -411,11 +406,7 @@ def fix_reported(issue: Any, failure: IssueFailure, *, repo_full_name: str, bot_
     The next attempt is not shown that comment: it is the sign that someone
     wants another try.
     """
-    comments = retry_github_call(
-        lambda: list(issue.get_comments()),
-        retries=2,
-        description=f"read issue #{issue.number} comments",
-    )
+    comments = retry_github_call(lambda: list(issue.get_comments()), description=f"read issue #{issue.number} comments")
     legacy_source = f"Source: {_run_link(repo_full_name, failure)}"
     done = f"the bot is done with run {failure.run_id}"
     failed = answers = 0
@@ -495,9 +486,7 @@ def _terminal_comment(
     body += "\n\n" + (f"{_ANSWER_MARKER}\n" if candidate is not None or answer else "")
     body += _RESULT_MARKER.format(run=failure.run_id, outcome=action) + again
     retry_github_call(
-        lambda: issue.create_comment(body),
-        retries=2,
-        description=f"record agent-fix result on issue #{issue.number}",
+        lambda: issue.create_comment(body), description=f"record agent-fix result on issue #{issue.number}",
     )
 
 
@@ -527,9 +516,7 @@ def _suggestion_comment(
     ]
     body = "\n".join(lines)
     retry_github_call(
-        lambda: issue.create_comment(body),
-        retries=2,
-        description=f"post the agent-fix patch on issue #{issue.number}",
+        lambda: issue.create_comment(body), description=f"post the agent-fix patch on issue #{issue.number}",
     )
 
 
@@ -582,9 +569,7 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         raise ValueError("an issue fix plan names its issue")
     repo_full_name = task.failure.repo_full_name
     issue = retry_github_call(
-        lambda: gh.get_repo(repo_full_name).get_issue(failure.number),
-        retries=2,
-        description=f"get issue #{failure.number}",
+        lambda: gh.get_repo(repo_full_name).get_issue(failure.number), description=f"get issue #{failure.number}",
     )
     _terminal_comment(
         issue,
@@ -628,16 +613,8 @@ def prepare_issue(
     if issue_number <= 0:
         raise ValueError("an explicit positive issue number is required")
 
-    repo = retry_github_call(
-        lambda: gh.get_repo(repo_full_name),
-        retries=2,
-        description=f"get {repo_full_name}",
-    )
-    issue = retry_github_call(
-        lambda: repo.get_issue(issue_number),
-        retries=2,
-        description=f"get issue #{issue_number}",
-    )
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+    issue = retry_github_call(lambda: repo.get_issue(issue_number), description=f"get issue #{issue_number}")
     failure, rejection = validate_issue(
         issue,
         bot_login=bot_login,
@@ -683,11 +660,7 @@ def _plan_occurrence(
     bot_login: str,
 ) -> FixPlan | dict[str, Any]:
     """The fix plan for a validated issue's occurrence, or the final result."""
-    run = retry_github_call(
-        lambda: repo.get_workflow_run(failure.run_id),
-        retries=2,
-        description=f"get run {failure.run_id}",
-    )
+    run = retry_github_call(lambda: repo.get_workflow_run(failure.run_id), description=f"get run {failure.run_id}")
     source, rejection = _validate_scheduled_run(run, repo_full_name, failure)
     if rejection or source is None:
         return _refuse(issue, failure, repo_full_name, rejection)
@@ -696,11 +669,7 @@ def _plan_occurrence(
     # can recover an earlier attempt's branch even after the logs expire.
     branch = str(run.head_branch)
     try:
-        current = retry_github_call(
-            lambda: repo.get_branch(branch),
-            retries=2,
-            description=f"get {repo_full_name}:{branch}",
-        )
+        current = retry_github_call(lambda: repo.get_branch(branch), description=f"get {repo_full_name}:{branch}")
     except GithubException as exc:
         if exc.status != 404:
             raise

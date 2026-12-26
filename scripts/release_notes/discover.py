@@ -103,8 +103,7 @@ def _canonical_revert_source_pr(repo: Any, subject: str, body: str) -> int | Non
     target_sha = body_match.group(1)
     try:
         target = retry_github_call(
-            lambda: repo.get_commit(target_sha), retries=3,
-            description=f"reverted commit {target_sha[:12]}",
+            lambda: repo.get_commit(target_sha), description=f"reverted commit {target_sha[:12]}",
         )
         message = getattr(getattr(target, "commit", None), "message", None)
     except Exception as exc:  # noqa: BLE001 - failed proof falls through safely
@@ -669,9 +668,7 @@ def _pulls_from_commit_api(
         return list(commit.get_pulls())
 
     try:
-        pulls = retry_github_call(
-            _lookup, retries=3, description=f"PRs for commit {sha[:12]}"
-        )
+        pulls = retry_github_call(_lookup, description=f"PRs for commit {sha[:12]}")
     except Exception as exc:  # noqa: BLE001 - a lookup miss must not abort discovery
         logger.warning("Could not resolve PR for commit %s: %s", sha[:12], exc)
         return None
@@ -689,9 +686,7 @@ def _fetch_pull(repo: Any, number: int, cache: dict[int, Any]) -> Any:
     if number in cache:
         return cache[number]
     try:
-        pull = retry_github_call(
-            lambda: repo.get_pull(number), retries=3, description=f"get PR #{number}"
-        )
+        pull = retry_github_call(lambda: repo.get_pull(number), description=f"get PR #{number}")
     except UnknownObjectException:
         logger.warning("Skipping PR #%s (not found; likely an issue or cross-repo ref)", number)
         pull = None
@@ -822,10 +817,7 @@ def _recover_source_pr(repo: Any, pull: Any) -> int | None:
     if source is not None:
         return source
     try:
-        commits = retry_github_call(
-            lambda: list(pull.get_commits()), retries=3,
-            description=f"commits of PR #{pull.number}",
-        )
+        commits = retry_github_call(lambda: list(pull.get_commits()), description=f"commits of PR #{pull.number}")
         subjects = [c.commit.message.splitlines()[0] for c in commits if c.commit.message]
         numbers = _pr_numbers_from_subjects(subjects)
         # Take the sole number when unambiguous.
@@ -850,8 +842,7 @@ def _recover_multi_source_prs(pull: Any) -> tuple[int, ...]:
         return ()
     try:
         commits = retry_github_call(
-            lambda: list(pull.get_commits()), retries=3,
-            description=f"commits of multi-source PR #{pull.number}",
+            lambda: list(pull.get_commits()), description=f"commits of multi-source PR #{pull.number}",
         )
         subjects = [c.commit.message.splitlines()[0] for c in commits if c.commit.message]
     except Exception as exc:  # noqa: BLE001 - failed proof falls back safely
@@ -884,10 +875,7 @@ def _pull_changed_files(pull: Any) -> tuple[str, ...]:
     test-only guardrail exemption) must treat "unknown" as "not exempt".
     """
     try:
-        files = retry_github_call(
-            lambda: list(pull.get_files()), retries=3,
-            description=f"files of PR #{pull.number}",
-        )
+        files = retry_github_call(lambda: list(pull.get_files()), description=f"files of PR #{pull.number}")
         return tuple(f.filename for f in files if getattr(f, "filename", None))
     except Exception as exc:  # noqa: BLE001 - a lookup miss must not abort discovery
         logger.warning("Could not read files of PR #%s: %s", pull.number, exc)

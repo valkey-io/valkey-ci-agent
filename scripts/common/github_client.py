@@ -66,10 +66,14 @@ def _retry_delay(exc: Exception, attempt: int) -> float:
 def retry_github_call(
     operation: Callable[[], _T],
     *,
-    retries: int,
     description: str,
+    retries: int = 2,
 ) -> _T:
-    """Retry transient GitHub API failures with exponential backoff."""
+    """Retry transient GitHub API failures with exponential backoff.
+
+    ``retries`` counts every attempt, the first included: 1 is for a call that
+    must not be made twice.
+    """
     for attempt in range(retries):
         try:
             return operation()
