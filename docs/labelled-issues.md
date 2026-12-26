@@ -421,9 +421,9 @@ Anyone can write an issue, including text meant to steer the model. The
 design assumes that will sometimes work, and limits what the model can reach
 and what its output can do. Everything in
 [Keeping the bot contained](ci-fix.md#keeping-the-bot-contained) applies: the
-job that runs Claude holds no GitHub token, Claude cannot run commands, commit
-or push, and every build and test runs as a separate account without
-credentials. On top of that:
+job that runs Claude holds no GitHub token, Claude cannot commit or push, what
+its shell runs has no credentials and reaches no host but GitHub, and every
+build and test runs as a separate account without credentials. On top of that:
 
 - Tests written from an issue run without network access. They reach the
   servers they start on the loopback interface, and nothing else.

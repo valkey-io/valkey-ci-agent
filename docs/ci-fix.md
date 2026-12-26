@@ -147,8 +147,8 @@ works in a scratch copy of the code. It can edit files there but cannot commit
 or push.
 
 On a backport branch a change that is merged upstream comes first. Claude
-ports the commit, or adapts it and names it. Claude cannot run git, so
-the bot gives it every commit the branch lacks with the files each changes,
+ports the commit, or adapts it and names it. The bot gives it every commit
+the branch lacks with the files each changes,
 the diffs of the newest ones to the files the failure names, and the diff of
 a port that did not apply. A patch is reported as adapting a commit only when
 the bot finds that it does: the named commit is merged, is not on the branch
@@ -227,8 +227,10 @@ is published. The loop runs at most three rounds within the fix's time
 budget. One Claude session gets at most two hours of it, and 75 minutes are
 kept back for verification and review.
 
-Claude cannot run anything itself. While it writes a fix that the bot has a
-command to check, it can ask for a check: the bot runs
+Claude has a shell in the checkout, where it builds, runs tests and reads the
+history with git (see [Keeping the bot contained](#keeping-the-bot-contained)).
+While it writes a fix that the bot has a
+command to check, it can also ask for a check: the bot runs
 that command once on the tree as Claude has left it, from source as the
 final verification will, then each test the change adds, and the same
 session carries on with the output, of a run that passed as of one that
@@ -236,9 +238,9 @@ did not, and the time it has left. The session and its checks share the session'
 time, and one check gets at most half of what is left, so that a test that
 hangs still leaves time to answer. Whatever the run wrote to the tree is
 taken out again. Claude's process has ended before the command runs, so
-none of the checkout's code runs beside a process that holds the model's
-credentials, and the conversation is kept where the account the tests run
-as cannot reach it. A labelled issue's change and a revision for a review
+a check runs outside the sandbox with no process beside it that holds the
+model's credentials, and the conversation is kept where the account the
+tests run as cannot reach it. A labelled issue's change and a revision for a review
 are written the same way. A revision's check runs the tests its pull request
 has with the patch on, as its round does.
 
@@ -617,6 +619,13 @@ each fix job. That account cannot read the workflow's environment. Claude is
 started with only the AWS credentials it needs for the model, and build and
 test commands get no credentials at all. Valkey's build and test dependencies
 are installed before any credentials exist.
+
+Claude's own shell runs every command in Claude Code's sandbox, or not at
+all. A command there sees no process but its own, gets an environment with
+the model's credentials taken out, and reaches no host but GitHub, which git
+reads older commits from. Where the sandbox cannot start, as in a job's
+container, a command is refused and Claude works from the code and the bot's
+checks alone.
 
 That account owns the code while it works, so the bot is careful when it takes
 the code back. It stops if `.git` was replaced, because a planted git

@@ -538,16 +538,21 @@ _TIME = """You have about {minutes} minutes for this session. Answer inside them
 session that runs out of time counts as having found no fix."""
 
 # For a session that can have its change run (``WritingSession``).
-_CAN_CHECK = """You cannot run anything yourself, but code runs its command (above) for
-you. Answer with only `{"action": "check"}`: code runs it once on the working
-tree as you have left it, then each test your change adds, and gives you the
-output as the next message of this session, whether the run passed or not.
-Check a change before you answer `patch`: the result is what tells
-you whether it does what you think. A check takes as long as the command
+_CAN_CHECK = """You have a shell in this checkout. Use it as you would at your own desk:
+build, run the failing test as often as a failure that comes and goes needs,
+try out what you think happened before you build a fix on it, and read the
+history with `git`. It reaches no network but GitHub, which `git` reads older
+commits from. Code also runs its command (above) for you,
+the way the job ran it. Answer with only `{"action": "check"}`: code runs it
+once on the working tree as you have left it, then each test your change adds,
+and gives you the output as the next message of this session, whether the run
+passed or not. Check a change before you answer `patch`: the result is what
+tells you whether it does what you think. A check takes as long as the command
 takes."""
 
 # For the session that writes a labelled issue's test, which has no change to run: its test is run.
-_CAN_CHECK_TEST = """You cannot run anything yourself, but code runs your test for you, on the
+_CAN_CHECK_TEST = """You have a shell in this checkout, to build and run what you need to and
+to read the history with `git`, and code runs your test for you, on the
 unchanged code. Answer with only `{"action": "check"}`: code runs the test as
 it is in the working tree, and gives you what it did as the next message of
 this session. Check the test before you answer `test`: its output is what
@@ -611,8 +616,7 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
         sections.append(
             "### The failing test's history\n"
             f"The test file's recent commits, and the diff of the newest commit that added or changed the test, are in {history}. "
-            "You cannot run git: read this instead. A test added recently often fails because of what that "
-            "commit assumed."
+            "A test added recently often fails because of what that commit assumed."
         )
     if context.unported_changes:
         unported = context_dir / "upstream-changes.md"
@@ -1188,10 +1192,11 @@ def _log_dir(repo_dir: str, prefix: str) -> tempfile.TemporaryDirectory[str]:
 class WritingSession:
     """One session that writes a fix, over the runs of the CLI it takes.
 
-    A session cannot run anything: it asks for its change to be built and
-    its test run (``CandidateAction.CHECK``), ends, and is taken up again with
-    what that showed. No test, which is the checkout's code and not the
-    bot's, then runs beside a process that holds the model's credentials.
+    Its shell is the CLI's sandbox, where a command reaches neither the
+    network nor the model's credentials. For a run the way the job made it,
+    it asks for its change to be built and its test run
+    (``CandidateAction.CHECK``), ends, and is taken up again with what that
+    showed.
     What the session reads and the conversation the CLI keeps are beside the
     checkout, and outlast one run of the CLI.
     """

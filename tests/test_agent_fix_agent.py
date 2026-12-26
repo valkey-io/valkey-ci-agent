@@ -63,8 +63,8 @@ def test_agent_fix_profiles_match_the_publication_boundary() -> None:
     edit = AGENT_PROFILES["agent_fix_edit"]
     suggest = AGENT_PROFILES["agent_fix_suggest"]
 
-    assert edit.allowed_tools == "Read,Edit,MultiEdit,Write,Grep"
-    assert edit.disallowed_tools == "Bash,Glob"
+    assert edit.allowed_tools == "Read,Edit,MultiEdit,Write,Grep,Glob,Bash"
+    assert edit.disallowed_tools == ""
     assert edit.confined is True
     assert edit.timeout is None and edit.max_turns is None
 
@@ -129,8 +129,8 @@ _PATCH_ANSWER = {
 
 
 def test_a_session_that_asks_for_a_check_is_taken_up_again_with_what_it_showed(tmp_path, monkeypatch) -> None:
-    """A session cannot run anything: a patch that did not build was found after the session had ended, and
-    the next one started from a message about it."""
+    """A patch that did not build the way the job builds was found after the session had ended, and the next
+    one started from a message about it."""
     repo = tmp_path / "repo"
     repo.mkdir()
     runs: list[dict] = []

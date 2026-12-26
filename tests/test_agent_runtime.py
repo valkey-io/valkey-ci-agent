@@ -143,8 +143,8 @@ def test_agent_fix_profiles_match_their_publication_targets() -> None:
 
     assert edit.writes_allowed is True
     assert edit.confined is True
-    assert edit.disallowed_tools == "Bash,Glob"
-    assert "Bash" not in edit.allowed_tools
+    # Its shell is held by the CLI's sandbox, which a confined profile's Bash runs in.
+    assert "Bash" in edit.allowed_tools and edit.disallowed_tools == ""
     # Bounded by the engine's deadline alone: no session timeout or turn cap.
     assert edit.timeout is None and edit.max_turns is None
     assert edit.effort == "xhigh"

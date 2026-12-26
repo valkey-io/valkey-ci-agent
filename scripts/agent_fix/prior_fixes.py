@@ -316,7 +316,7 @@ def unported_changes(repo_dir: str, paths: tuple[str, ...]) -> str:
     For a failure only an upstream change may fix. The search above shows
     the diff of a commit whose message names the test; the fix for a failure
     that names no test (a sanitizer report) says nothing it can match, but
-    its subject tells the agent, which cannot run git, what it is. Each
+    its subject tells the agent what it is. Each
     commit's diff to the path follows the list: a subject alone left the
     agent unable to tell whether a commit that sounded right was the fix.
     """
@@ -527,8 +527,8 @@ def unported_index(repo_dir: str) -> str:
 
     A failure names the test that failed, not the file its fix is in: the
     upstream fix for a coverage job that hung in a replication test is in
-    server.c, which the log never mentions. The agent cannot run git, so it
-    searches this for a file or a word.
+    server.c, which the log never mentions. The agent searches this for a
+    file or a word.
     """
     default_ref = default_branch_ref(repo_dir)
     if not default_ref:
@@ -563,8 +563,8 @@ def sibling_branch_changes(
     One failure shows up on several release branches, and each fix was
     written without sight of the others. Of twenty fixes pushed to six sweep
     PRs, one cluster test got a wait on 9.1, a packet filter on 9.0 and a new
-    debug command on 8.1, and one macOS failure was rewritten five ways. The
-    agent cannot run git, so the sibling branches' commits are given to it.
+    debug command on 8.1, and one macOS failure was rewritten five ways. So
+    the sibling branches' commits are given to the agent.
 
     ``own_branch`` is the branch the fix is pushed to
     (``agent/backport/sweep/8.1`` into ``8.1``); its siblings are the other
@@ -653,7 +653,7 @@ def failing_test_history(repo_dir: str, tests: tuple[FailedTest, ...]) -> str:
     """Markdown: each failing test file's recent commits, and the diff of the newest one that added or changed the test.
 
     The commit that added a test is the best evidence for why it fails, and
-    the edit agent cannot run git. The adding commit is the newest of the
+    the edit agent is handed it. The adding commit is the newest of the
     recent ones whose patch adds a line naming the test; a name built from a
     variable (``$mode``) is matched up to the variable.
     """

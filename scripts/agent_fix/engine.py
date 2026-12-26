@@ -1120,8 +1120,8 @@ def repository_guidelines(repo_dir: str) -> str:
         "\n\n---\n\n# The repository's own guidelines\n\n"
         "As the default branch has them. They are the authority on style and conventions. What the "
         "policy above lets you change still decides what you may change, and a release branch may "
-        "lack a helper or an option they mention: use only what this branch has. You cannot run a "
-        "command or push, which they ask of a contributor: code builds, tests and publishes. What "
+        "lack a helper or an option they mention: use only what this branch has. You cannot "
+        "push, which they ask of a contributor: code publishes. What "
         "`.github/instructions/` asks of the code holds here too; what it tells the repository's automated "
         "review to do on a pull request is not for you.\n\n"
         + "\n".join(sections)
@@ -1577,9 +1577,10 @@ def _written_with_checks(
 ) -> FixCandidate:
     """The session's answer, with each run it asked for on the way made for it.
 
-    A session cannot run anything, so a patch that does not build, or whose
-    test still fails, was found only after the session had ended, and cost a
-    round. It now asks, and is taken up again with the run's output in the
+    A session's own shell has no build the way the job makes it, so a patch
+    that does not build there, or whose test still fails, was found only after
+    the session had ended, and cost a round. It asks, and is taken up again
+    with the run's output in the
     same conversation, as often as it likes inside ``timeout``, which is for
     the session and its runs together. A run gets half of what is left: one
     that hangs then leaves the session the time to answer with what it has.
@@ -1804,7 +1805,7 @@ def _ranges(lines: set[int]) -> list[tuple[int, int]]:
 
 
 def _commit_diff(repo_dir: str, commit: str) -> str:
-    """``commit``'s diff, for an agent that has to adapt it and cannot run git; "" when it cannot be read."""
+    """``commit``'s diff, for an agent that has to adapt it; "" when it cannot be read."""
     try:
         diff = git_output(repo_dir, "show", "--no-ext-diff", "--no-textconv", "--format=", commit)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):

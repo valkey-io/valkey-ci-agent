@@ -131,15 +131,16 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=False,
         output_schema="text",
     ),
+    # Its shell runs in the CLI's sandbox (claude_code._SHELL_SANDBOX): it
+    # builds, runs tests and reads history as a person fixing the job would.
     "agent_fix_edit": AgentProfile(
         name="agent_fix_edit",
-        allowed_tools="Read,Edit,MultiEdit,Write,Grep",
+        allowed_tools="Read,Edit,MultiEdit,Write,Grep,Glob,Bash",
         timeout=None,
         effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         writes_allowed=True,
         output_schema="candidate-json",
-        disallowed_tools="Bash,Glob",
         confined=True,
         isolated=True,
     ),

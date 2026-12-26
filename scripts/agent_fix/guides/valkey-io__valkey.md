@@ -84,8 +84,8 @@ revision's, which its reviewer decides.
 
 ## How your change is run
 
-You cannot run commands. The verification section of your briefing names the
-exact command the bot checks your change with, with the job's own build.
+The verification section of your briefing names the exact command the bot
+checks your change with, with the job's own build.
 `--only` in it is an exact name match (a leading `/` makes it a regexp), and
 a file with a `run_solo` block is looped with `--clients 1`. A C unit test is
 a Google Test in `src/unit/test_*.cpp`, not a Tcl test.

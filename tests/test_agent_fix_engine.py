@@ -292,7 +292,7 @@ def _port_agent(*commits):
 
 
 def test_a_port_that_does_not_apply_comes_back_with_its_diff(tmp_path, monkeypatch) -> None:
-    """The agent cannot run git: without the diff it cannot adapt the commit it found."""
+    """Without the diff the agent cannot adapt the commit it found."""
     source, base_sha = _source_repo(tmp_path)
     commit = _upstream_commit(source, base_sha)
     (source / "value.txt").write_text("changed on this branch\n", encoding="utf-8")
@@ -3278,8 +3278,8 @@ def test_a_patch_that_was_only_built_or_adapts_a_merged_commit_is_no_draft_when_
 
 
 def test_a_server_fix_with_no_test_of_it_is_reviewed_on_its_last_round_and_opened_as_not_proven(tmp_path, monkeypatch):
-    """A session cannot run anything, and a test that fails every run without the fix took it more than three
-    rounds: the fix itself, which passed, was then lost."""
+    """A test that fails every run without the fix took a session more than three rounds: the fix itself, which
+    passed, was then lost."""
     candidate, reviews = _rounds_of_a_fix(
         tmp_path, monkeypatch, [(True, "fine")],
         proof=engine_mod._NoProof("Your patch changes `src/a.c`, and nothing shows that change is the fix."),
@@ -4241,8 +4241,8 @@ def test_only_a_failed_jobs_guide_says_how_to_tell_a_test_bug_from_a_server_bug(
 
     assert change.startswith("# Making a change to Valkey\n")
     assert "## Writing the test" in change and "## How your change is run" in change and "Do not patch `deps/`" in change
-    # A session cannot run anything: the guide gives it no commands to run.
-    assert "You cannot run commands." in change and "```sh" not in change
+    # The briefing names the command code runs: the guide gives none of its own.
+    assert "```sh" not in change
     assert "First decide what failed" not in change and "start from neither" not in change
     # A failed job gets both: what the failure is, then the conventions every change follows.
     assert failed_job.startswith("# Fixing a failed CI job\n") and failed_job.endswith(change)
