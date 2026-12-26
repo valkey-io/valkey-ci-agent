@@ -602,13 +602,13 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
                            verification="With the fix, `make` builds.",
                            reasoning="waits for the save", validation="the log does not show the timer")
     agent_mod.review_candidate(adapted, str(tmp_path), "log", context=context)
-    # The reviewer reads why the author chose the change and what it ruled out, takes loops that
-    # did not fail without the fix as no evidence either way (a flaky test rarely fails on demand),
-    # and says what it would approve instead.
+    # The reviewer reads why the author chose the change and what it ruled out, knows that the tests
+    # were run once and are looped after it approves, takes one passing run as no evidence (a flaky
+    # test rarely fails on demand), and says what it would approve instead.
     assert "Why this change: waits for the save" in seen["prompt"]
     assert "The author's notes: the log does not show the timer" in seen["prompt"]
-    assert "how the loops the fix passed did without it" in seen["prompt"]
-    assert "They are no evidence for the fix either" in seen["prompt"] and "no reason to reject" not in seen["prompt"]
+    assert "Where they show\na test run once, code goes on to loop it where it can" in seen["prompt"]
+    assert "One passing run is no evidence for the fix" in seen["prompt"] and "no reason to reject" not in seen["prompt"]
     assert "say what change you\nwould approve" in seen["prompt"]
     assert "What code checked:\nWith the fix, `make` builds." in seen["prompt"]
     assert f"adapts upstream commit {'d' * 40}" in seen["prompt"]
