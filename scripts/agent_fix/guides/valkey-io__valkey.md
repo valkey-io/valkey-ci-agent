@@ -67,15 +67,9 @@ the commit message, never in the code. No narration of the fix, no history
   that failed, or writing out a wait that `tests/support/` has a helper for:
   on the default branch fix every test that has the same fault, and put a
   wait or check that more than one test needs in a helper there.
-- Find those tests from the failing one, starting in its own file: what it
-  expects of the server (to exit, to stay up, to reply) and what cleans up
-  after it (the test itself, or the harness when its block ends). A test that
-  expects the same and is cleaned up the same way has the same fault; one
-  that expects otherwise, such as a server that must stay up, does not. Look
-  in other files only after that.
-- Put shared code where its kind already lives: a helper beside the helpers
-  it resembles. Several of a kind with no such place go in a file of their
-  own, not in the middle of another.
+- A test has the same fault when it makes the same assumption the failing
+  one did. Start with its own file. A shared helper goes beside the helpers
+  it resembles.
 - Do not reorder or rename tests; other tests in a file may depend on state
   that earlier ones leave behind.
 - A tag that skips a test is not a fix for a race. Skipping is right only
@@ -83,9 +77,7 @@ the commit message, never in the code. No narration of the fix, no history
   test needs is missing), with the reason next to the skip.
 - Do not make a test or the harness ignore what it reports (an error, a
   warning, a log line, a sanitizer or valgrind finding) or accept an outcome
-  it rejected. Find why the report happens and remove that: a harness that
-  signals a server during its exit-time leak check is fixed by waiting for
-  the server to exit, not by ignoring the warning that results. A test may
+  it rejected. Find why the report happens and remove that. A test may
   accept more outcomes, or a looser limit, only when every outcome it would
   then accept is correct server behaviour, and the fix says why.
 - Do not change `.github/` unless your policy says a CI change is allowed.
@@ -95,29 +87,10 @@ the commit message, never in the code. No narration of the fix, no history
   is. Change Valkey's own code or test only where it is wrong whatever the
   dependency does.
 
-## Running a test
+## How your change is run
 
-The verification section of your briefing names the exact command the bot
-checks your change with, with the job's own build; prefer it. In general:
-
-```sh
-make -j"$(getconf _NPROCESSORS_ONLN)"
-./runtest --single unit/type/incr --only 'exact test name' --loops 20 --fastfail --dump-logs
-```
-
-`--only` is an exact name match (a leading `/` makes it a regexp). With
-several clients (the default) loop copies run in parallel, and a `run_solo`
-block runs inline, so loop a file with `run_solo` with `--clients 1`. Add
-`--accurate` for what scheduled CI runs, `--valgrind --clients 1` after
-`make valgrind`, `--tls` after `make BUILD_TLS=yes && ./utils/gen-test-certs.sh`.
-
-A C unit test is a Google Test in `src/unit/test_*.cpp`, not a Tcl test:
-
-```sh
-make -j"$(getconf _NPROCESSORS_ONLN)" all-with-unit-tests
-./src/unit/valkey-unit-gtests --gtest_filter='Suite.Test' --gtest_repeat=20
-```
-
-Release branches before the Google Test harness run their unit tests through
-`./src/valkey-unit-tests` (its `--help` lists how to select one); older ones
-through `./src/valkey-server test <name>`.
+You cannot run commands. The verification section of your briefing names the
+exact command the bot checks your change with, with the job's own build.
+`--only` in it is an exact name match (a leading `/` makes it a regexp), and
+a file with a `run_solo` block is looped with `--clients 1`. A C unit test is
+a Google Test in `src/unit/test_*.cpp`, not a Tcl test.

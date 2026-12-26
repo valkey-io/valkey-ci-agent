@@ -513,7 +513,7 @@ def revise(
             *plan.notes,
         ])
     context = FixContext(
-        revision_diff=_capped_diff(diff, base),
+        revision_diff=_capped_diff(diff),
         revision_threads=review_threads_json(revision),
         verification=checked,
         verified_by_code=plan is not None,
@@ -683,14 +683,14 @@ def _no_change(candidate: FixCandidate, *_: object) -> str:
 _REVISION_DIFF_CHARS = 120_000
 
 
-def _capped_diff(diff: str, base_sha: str) -> str:
+def _capped_diff(diff: str) -> str:
     """``diff`` cut to ``_REVISION_DIFF_CHARS``, saying so and where the whole is: the checkout has it."""
     if len(diff) <= _REVISION_DIFF_CHARS:
         return diff
     return (
         diff[:_REVISION_DIFF_CHARS].rsplit("\n", 1)[0]
-        + f"\n\n[cut here: {len(diff) - _REVISION_DIFF_CHARS:,} more characters; `git diff {base_sha[:12]}...HEAD` in the "
-        "checkout shows the whole change]\n"
+        + f"\n\n[cut here: {len(diff) - _REVISION_DIFF_CHARS:,} more characters; the files in the checkout hold the "
+        "whole change]\n"
     )
 
 
