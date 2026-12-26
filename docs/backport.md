@@ -84,16 +84,13 @@ Pull requests the bot opened before this keep the commits they have.
 
 ## Keeping the next pull request coming
 
-If the sweep only ran once a day, a branch would sit idle from the moment its
-backport PR merged until the next morning. To avoid that, a poller runs every
-hour, and again half an hour later, and asks a simple question for each
-branch: is there an open sweep PR? If there is, a human is still reviewing it
-and the poller leaves the branch alone. If there isn't, it runs the sweep
-straight away and opens a new one.
+The sweep runs once a day, so a branch sits idle from the moment its backport
+PR merges until the next morning's sweep. To open the next one sooner, start
+the Backport Sweep workflow by hand.
 
-That open PR is the only state the system keeps. The sweep, the poller and
-the CI follow-up described below all share one lock per branch, so they never
-work on the same branch at once.
+That open PR is the only state the system keeps. The sweep and the CI
+follow-up described below share one lock per branch, so they never work on
+the same branch at once.
 
 ## What gets checked before a backport is kept
 
@@ -482,8 +479,8 @@ repair and test-adaptation passes and the run without the fix, and
 modules handle git, the GitHub API and the PR description. What a backport
 leans on upstream is read in `eligibility_evidence.py`.
 
-The other workflows each have their own entry point: `poller.py` for the
-hourly poll, `mark_done.py` for the boards, `ci_followup.py` for the CI
+The other workflows each have their own entry point: `mark_done.py` for the
+boards, `ci_followup.py` for the CI
 follow-up, `eligibility.py` and `eligibility_evidence.py` for suggestions,
 `main.py` for a single-PR backport, and `revert_commit.py` for reverts.
 `registry.py` loads and validates `repos.yml`, and `matrix.py` turns it into

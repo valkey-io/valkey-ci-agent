@@ -191,7 +191,6 @@ def test_push_capable_app_tokens_can_update_workflows():
     """Push tokens need workflows:write for commits touching .github/workflows."""
     required_steps = {
         ".github/workflows/backport.yml": "Generate GitHub App token",
-        ".github/workflows/backport-poll.yml": "Generate publication token",
         ".github/workflows/backport-sweep.yml": "Generate publication token",
         ".github/workflows/manual-revert-commit.yml": "Generate GitHub App token",
     }
@@ -219,7 +218,6 @@ def test_push_capable_app_tokens_can_update_workflows():
 def test_backport_workflows_refresh_credentials_after_validation():
     for filename, job_name in (
         ("backport-sweep.yml", "sweep"),
-        ("backport-poll.yml", "poll"),
     ):
         text = (Path(".github/workflows") / filename).read_text(encoding="utf-8")
         assert (
@@ -244,20 +242,11 @@ def test_backport_workflows_refresh_credentials_after_validation():
             int(job["timeout-minutes"]) * 60
         )
 
-    poll = (Path(".github/workflows") / "backport-poll.yml").read_text()
-    assert 'cron: "0 * * * *"' in poll
-    assert "'1800'" in poll and "'3300'" in poll
-    assert "poll_started=${SECONDS}" in poll
-    assert 'sleep "${wait}"' in poll
-    assert "if action=$(poll_once); then" in poll
-    assert 'echo "had_error=${poll_had_error}"' in poll
-    assert "steps.poll.outputs.had_error == 'true'" in poll
 
 
 def test_backport_workflows_remove_container_owned_prepared_worktrees():
     for filename, job_name in (
         ("backport-sweep.yml", "sweep"),
-        ("backport-poll.yml", "poll"),
     ):
         workflow = yaml.load(
             (Path(".github/workflows") / filename).read_text(encoding="utf-8"),
@@ -274,7 +263,6 @@ def test_backport_workflows_remove_container_owned_prepared_worktrees():
 def test_backport_branch_mutations_share_one_concurrency_group():
     groups = []
     for filename, job_name in (
-        ("backport-poll.yml", "poll"),
         ("backport-sweep.yml", "sweep"),
         ("backport-ci-followup.yml", "follow-up"),
     ):
@@ -288,7 +276,6 @@ def test_backport_branch_mutations_share_one_concurrency_group():
         assert concurrency["queue"] == "max"
 
     assert groups == [
-        "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
         "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
         "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
     ]

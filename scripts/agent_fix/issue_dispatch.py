@@ -87,7 +87,7 @@ LABELLED_RUN_NAME = re.compile(r"^Agent fix issue #(?P<issue>\d+)(?: \(label (?P
 # 60 on Team. A run's jobs (plan, fix, publish, and the default branch's fix
 # for a release branch's) follow one another, so a run holds one runner at a
 # time: ten runs hold half of the smallest pool, whatever the mix of labelled
-# and detector work, and the backport poller, the release-notes watchers,
+# and detector work, and the release-notes watchers,
 # the dispatchers and valkey's CI keep the rest. Each dispatcher counts the
 # other queue's live runs with its own, and a labelled run started by hand
 # keeps to the bound as well (``deferral``, by the ``dispatched`` input).
