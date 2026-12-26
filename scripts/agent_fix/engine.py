@@ -49,7 +49,6 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from functools import partial
 from pathlib import Path
 from typing import Callable, Protocol, TypeVar
 
@@ -1174,14 +1173,14 @@ def _fix_loop(
 ) -> FixCandidate:
     """The rounds of one fix: the agent, then the checks and the review, until a candidate passes them all.
 
-    A fix to a failed CI job is neither a revision nor a labelled issue's
-    work. The session that writes
-    it can be taken up again, so it may have its change run as it goes. And
-    its review only reads, so the tests are run once before the review and
-    looped after it, unless it turned the candidate down: most candidates
-    that do not get through are turned down by the review, whatever their
-    loops showed, and a reviewer judges by the log and the code. A draft of
-    one it turned down carries its one run.
+    The session that writes a fix can be taken up again: it may have its
+    change run as it goes, and an answer that is sent back goes on in its
+    conversation. A fix to a failed CI job is neither a revision nor a
+    labelled issue's work: its review only reads, so the tests are run once
+    before the review and looped after it, unless it turned the candidate
+    down: most candidates that do not get through are turned down by the
+    review, whatever their loops showed, and a reviewer judges by the log
+    and the code. A draft of one it turned down carries its one run.
 
     A caller with rules of its own for the candidate passes them in:
     ``reject`` for what it may not be, before anything runs, and ``also``
@@ -1219,10 +1218,15 @@ def _fix_loop(
     patched = False
     # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
     best: FixCandidate | None = None
-    # The session that writes such a fix may have its change run as it goes, where code has a command for that.
+    # The session that writes the fix may have its change run as it goes, where code has a command for that.
     check: CheckFunc | None = None
-    if ci_fix and run_test is not None and plan is not None:
-        check = partial(_shown, plan, repo_dir, run_test)
+    if run_test is not None and plan is not None:
+        def shown(until: float) -> str:
+            # By the plan its round is checked by: a revision's, the tests the pull request has with the patch on.
+            now = replan() if replan is not None else plan
+            return NO_TEST_LEFT if now is None else _shown(now, repo_dir, run_test, until)
+
+        check = shown
     with ExitStack() as kept:
         # One conversation for the rounds of the fix, where its writer can be taken up again: a session
         # sent back for a comment's length read the log, the guide and the code again from the start.

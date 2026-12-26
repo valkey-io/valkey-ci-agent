@@ -4154,6 +4154,64 @@ def test_a_revision_that_never_answers_a_thread_is_not_pushed(tmp_path, monkeypa
     assert candidate.summary.endswith("Last: Every review thread needs a reply, and `replies` has none for `T1`.")
 
 
+def _checking_revision(tmp_path, monkeypatch, edit, verdicts=((True, "fine"),)):
+    """A revision by a session that makes ``edit`` to the pull request's test file and asks for a check before it
+    answers: the candidate, and for each of its runs the conversation it took up, what a check showed it, and
+    whether it was sent feedback."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(
+        build="true", test="run " + ", ".join(test.name or test.file for test in tests), tests=tests,
+    ))
+    runs, answers = [], iter(verdicts)
+
+    def run(repo_dir, command, _timeout=None):
+        """Every test the file names passes."""
+        source = (Path(repo_dir) / _REVISED_TEST).read_text(encoding="utf-8")
+        report = "\n".join(f"[ok]: {name} (1 ms)" for name in re.findall(r'test "([^"]+)"', source) * 40)
+        return TestRun(True, report, report)
+
+    def agent(task, repo_dir, job_log, *, session=None, checked="", feedback="", **_kwargs):  # noqa: ARG001
+        runs.append((session.id, checked, bool(feedback)))
+        session.id = session.id or "s-1"
+        if len(runs) == 1:
+            path = Path(repo_dir) / _REVISED_TEST
+            path.write_text(edit(path.read_text(encoding="utf-8")), encoding="utf-8")
+            return FixCandidate(action=CandidateAction.CHECK)
+        return FixCandidate(action=CandidateAction.PATCH, title="t", reasoning="r", changed_paths=(_REVISED_TEST,),
+                            replies=(ThreadReply("T1", True, "Done."),))
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=agent, test_func=run, review_func=lambda *a, **k: next(answers),
+    )
+    return candidate, runs
+
+
+def test_a_revision_has_its_change_run_and_is_taken_up_when_sent_back_as_a_ci_fix_is(tmp_path, monkeypatch):
+    """A revision sent back by its review went to a new session, which read the threads and the change again."""
+    candidate, runs = _checking_revision(
+        tmp_path, monkeypatch, lambda source: source.replace('"child is killed"', '"child is reaped"'),
+        verdicts=[(False, "The reply names no reason."), (True, "fine")],
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "Review: fine" in candidate.verification
+    asked, answered, sent_back = runs
+    assert asked == ("", "", False)
+    # The check runs the tests the pull request has with the patch on, as the round does: here the one it renamed.
+    assert answered[0] == "s-1" and answered[1] == "With the fix, `true && run child is reaped` passed 1 loop(s)."
+    assert sent_back == ("s-1", "", True)
+
+
+def test_a_revisions_check_says_when_its_patch_leaves_no_test_to_run(tmp_path, monkeypatch):
+    """A round that left none was sent back for it; the session that asks first is told the same."""
+    _candidate, runs = _checking_revision(
+        tmp_path, monkeypatch, lambda source: source.partition('test "child is killed"')[0],
+    )
+
+    assert runs[1][1] == engine_mod.NO_TEST_LEFT
+
+
 def test_only_the_tests_a_patch_changes_are_the_ones_to_run(tmp_path):
     (tmp_path / "tests" / "unit").mkdir(parents=True)
     (tmp_path / _REVISED_TEST).write_text(

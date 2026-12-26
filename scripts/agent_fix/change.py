@@ -885,7 +885,8 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
                 logger.info("Agent-fix correction: %s", too_large.splitlines()[0])
                 try:
                     candidate = agent_func(task, repo_dir, job_log, **{
-                        **options,
+                        # Not what a run it asked for showed: its session is taken up with the count.
+                        **{name: value for name, value in options.items() if name != "checked"},
                         "feedback": "\n\n".join(part for part in (too_large, _earlier_diagnosis(candidate), _KEPT_TREE) if part),
                         "timeout": _trim_timeout(options.get("timeout"), deadline),
                     })

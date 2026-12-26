@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -229,7 +229,7 @@ Publication:
 {context}
 Code verifies the change with its own commands (above), and only that
 counts: do not claim to have run anything. Change no test only so that code's
-command can run it, alone or under a particular test selection.
+command can run it, alone or under a particular test selection.{as_it_goes}
 {feedback}
 Choose exactly one action:
 
@@ -243,7 +243,7 @@ Never commit, push, create a branch, or modify `.git`.
 {opening}
 Finish with only this JSON object:
 {{
-  "action": "patch|refuse",
+  "action": "patch|refuse{check}",
   "summary": "{summary}",
   "title": "the commit subject: what the change does, imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
   "root_cause": "concise cause of what the issue reports, backed by the code",
@@ -482,7 +482,7 @@ Never commit, push, create a branch, or modify `.git`.
 
 Finish with only this JSON object, with a reply for every thread:
 {{
-  "action": "patch|refuse|withdraw",
+  "action": "patch|refuse|withdraw{check}",
   "summary": "{summary}",
   "instead": "for a withdraw: what should happen in this pull request's place, in one sentence; otherwise empty",
   "title": "imperative, sentence case, no type prefix such as fix:, no final period, at most 72 characters",
@@ -791,19 +791,14 @@ def run_fix_agent(
     profile: AgentProfileName = capabilities.agent_profile
     allows_port = CandidateAction.PORT in capabilities.allowed_actions
     opens_pr = task.target.kind is TargetKind.DRAFT_PR
-    if session is not None and session.id:
-        minutes = (timeout or 0) // 60
-        said = _CHECKED.format(minutes=minutes, result=checked.strip()) if checked else _SENT_BACK.format(
-            minutes=minutes, feedback=_FEEDBACK.format(feedback=feedback.strip()).strip(),
-        )
-        payload = _session_result(profile, said, repo_dir, session.files, timeout, session=session)
+    payload = _taken_up(profile, session, repo_dir, feedback, checked, timeout)
+    if payload is not None:
         candidate = _candidate_from_payload(payload)
         return _with_opening(candidate, payload) if opens_pr else candidate
     action_guidance, action_values, port_instruction = _action_prompt(allows_port)
-    if session is not None:
-        action_values += "|check"
+    action_values += _check_value(session)
     context = context or FixContext()
-    with nullcontext(session.files) if session is not None else _log_dir(repo_dir, "agent-fix-job-log-") as log_dir:
+    with _session_files(session, repo_dir, "agent-fix-job-log-") as log_dir:
         log_path = Path(log_dir) / f"job-{task.failure.job_id}.log"
         log_path.write_text(job_log, encoding="utf-8")
         prompt = _PROMPT.format(
@@ -824,8 +819,7 @@ def run_fix_agent(
             test_guidance=(
                 _VERIFIED_BY_CODE if context.verified_by_code
                 else _REVIEWED_ONLY if context.reviewed_only else _NOT_VERIFIED
-            ) + (f"\n\n{_CAN_CHECK}" if session is not None else "")
-            + (f"\n\n{_TIME.format(minutes=timeout // 60)}" if timeout else ""),
+            ) + _as_it_goes(session, timeout),
             action_guidance=action_guidance,
             action_values=action_values,
             port_instruction=port_instruction,
@@ -848,10 +842,19 @@ def write_change(
     feedback: str = "",
     timeout: int | None = None,
     context: FixContext | None = None,
+    session: WritingSession | None = None,
+    checked: str = "",
 ) -> FixCandidate:
-    """One session that makes a labelled issue's change, with the failing run of its test as ``job_log``."""
+    """One session that makes a labelled issue's change, with the failing run of its test as ``job_log``.
+
+    With ``session``, it may ask for its change to be run and is taken up
+    where it ended, as a CI fix's is (:func:`run_fix_agent`).
+    """
     context = context or FixContext()
-    with _log_dir(repo_dir, "agent-fix-issue-") as log_dir:
+    payload = _taken_up("agent_fix_edit", session, repo_dir, feedback, checked, timeout)
+    if payload is not None:
+        return _with_opening(_candidate_from_payload(payload), payload)
+    with _session_files(session, repo_dir, "agent-fix-issue-") as log_dir:
         log_path = Path(log_dir) / "failing-run.log"
         log_path.write_text(job_log, encoding="utf-8")
         prompt = _CHANGE_PROMPT.format(
@@ -864,12 +867,14 @@ def write_change(
             target=target_capabilities(task.target.kind).publication_guidance,
             # Written here: nothing upstream has the change to port.
             context=_context_prompt(context, Path(log_dir), False),
+            as_it_goes=_as_it_goes(session, timeout),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
+            check=_check_value(session),
             opening=_OPENING,
             summary=_OPENING_FIELD,
             readers=_READERS,
         )
-        payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout)
+        payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, session=session)
         return _with_opening(_candidate_from_payload(payload), payload)
 
 
@@ -880,14 +885,23 @@ def write_revision(
     feedback: str = "",
     timeout: int | None = None,
     context: FixContext | None = None,
+    session: WritingSession | None = None,
+    checked: str = "",
 ) -> FixCandidate:
-    """One session that revises the bot's own pull request for its review threads (``task.revision``)."""
+    """One session that revises the bot's own pull request for its review threads (``task.revision``).
+
+    With ``session``, as a CI fix's (:func:`run_fix_agent`).
+    """
     if task.revision is None:
         raise ValueError("only a task with review comments is a revision")
-    with _log_dir(repo_dir, "agent-fix-review-") as log_dir:
-        prompt = _revision_prompt(task, task.revision, context or FixContext(), Path(log_dir), feedback)
-        profile = target_capabilities(task.target.kind).agent_profile
-        payload = _session_result(profile, prompt, repo_dir, log_dir, timeout)
+    profile = target_capabilities(task.target.kind).agent_profile
+    payload = _taken_up(profile, session, repo_dir, feedback, checked, timeout)
+    if payload is None:
+        with _session_files(session, repo_dir, "agent-fix-review-") as log_dir:
+            prompt = _revision_prompt(
+                task, task.revision, context or FixContext(), Path(log_dir), feedback, session, timeout,
+            )
+            payload = _session_result(profile, prompt, repo_dir, log_dir, timeout, session=session)
     # Giving the pull request up changes nothing, as a refusal does: it is one, with what should happen instead.
     # A revision's own action: the pull request is given up, and nothing is changed.
     withdrawn = _text(payload.get("action"), 32).lower() == "withdraw"
@@ -906,7 +920,10 @@ def write_revision(
     )
 
 
-def _revision_prompt(task: FixTask, revision: Revision, context: FixContext, directory: Path, feedback: str) -> str:
+def _revision_prompt(
+    task: FixTask, revision: Revision, context: FixContext, directory: Path, feedback: str,
+    session: WritingSession | None, timeout: int | None,
+) -> str:
     description = directory / "pull-request.md"
     description.write_text(f"# {revision.title}\n\n{revision.body}\n", encoding="utf-8")
     diff_path, threads_path = _revision_files(context, directory)
@@ -920,10 +937,11 @@ def _revision_prompt(task: FixTask, revision: Revision, context: FixContext, dir
         threads_path=threads_path,
         target=target_capabilities(task.target.kind).publication_guidance,
         context=_context_prompt(context, directory, allows_port=False),
-        test_guidance=_NOT_VERIFIED,
+        test_guidance=_NOT_VERIFIED + _as_it_goes(session, timeout),
         feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         summary=_RESULT_FIELD,
         readers=_READERS,
+        check=_check_value(session),
     )
 
 
@@ -1148,6 +1166,41 @@ class WritingSession:
 def writing_session(repo_dir: str) -> Iterator[WritingSession]:
     with _log_dir(repo_dir, "agent-fix-job-log-") as files, _log_dir(repo_dir, "agent-fix-session-") as config:
         yield WritingSession(files, config)
+
+
+def _session_files(session: WritingSession | None, repo_dir: str, prefix: str) -> AbstractContextManager[str]:
+    """Where a session's briefing puts what it reads: with its conversation, or for this one run of the CLI."""
+    return nullcontext(session.files) if session is not None else _log_dir(repo_dir, prefix)
+
+
+def _as_it_goes(session: WritingSession | None, timeout: int | None) -> str:
+    """What a session's briefing says of the check it may ask for, and of its time."""
+    return (f"\n\n{_CAN_CHECK}" if session is not None else "") + (
+        f"\n\n{_TIME.format(minutes=timeout // 60)}" if timeout else ""
+    )
+
+
+def _check_value(session: WritingSession | None) -> str:
+    """The action that asks for a check, after the others a briefing lists, where the session can be taken up again."""
+    return f"|{CandidateAction.CHECK.value}" if session is not None else ""
+
+
+def _taken_up(
+    profile: AgentProfileName, session: WritingSession | None, repo_dir: str, feedback: str, checked: str,
+    timeout: int | None,
+) -> dict[str, Any] | None:
+    """The answer of ``session`` taken up where it ended, or None for a session that has yet to start.
+
+    Its next message is what the run it asked for showed (``checked``), or
+    why its answer was sent back (``feedback``): no second briefing.
+    """
+    if session is None or not session.id:
+        return None
+    minutes = (timeout or 0) // 60
+    said = _CHECKED.format(minutes=minutes, result=checked.strip()) if checked else _SENT_BACK.format(
+        minutes=minutes, feedback=_FEEDBACK.format(feedback=feedback.strip()).strip(),
+    )
+    return _session_result(profile, said, repo_dir, session.files, timeout, session=session)
 
 
 def _action_prompt(allows_port: bool) -> tuple[str, str, str]:

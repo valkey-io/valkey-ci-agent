@@ -291,9 +291,11 @@ def run_agent(
     )
     if result.cost_usd is not None:
         # A session taken up again reports what it has cost since it started: only the rise is this run's.
-        _spent.append(result.cost_usd - _kept_cost.get(resume, 0.0))
+        # A run that could not take it up reports a cost of its own, of nothing: no less was spent for that.
+        kept = _kept_cost.get(resume, 0.0)
+        _spent.append(max(0.0, result.cost_usd - kept))
         if config_dir:
-            _kept_cost[session_id(stdout) or resume] = result.cost_usd
+            _kept_cost[session_id(stdout) or resume] = max(kept, result.cost_usd)
     _write_evidence(
         profile_name, result.started_at, result.stdout, result.stderr,
         {
