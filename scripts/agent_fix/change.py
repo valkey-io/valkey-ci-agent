@@ -688,11 +688,13 @@ def _evidence_of(
     if plan is None:
         memory = lacks_memory(repo_dir, tests)
         return None, (
-            f"{memory} A change is made only from a test that code saw fail. If the issue shows with less memory, "
-            "write that test, without the tag; if it does not, refuse, and say what memory a test of it needs."
+            f"{memory} A change is made only from a test that code saw fail. If the issue shows with a test small "
+            "enough to need no tag, 100MB or less by the repository's rule, write that; if it does not, refuse, "
+            "and say what memory a test of it needs."
             if memory else
             "No command here can run the test you wrote. Write a Tcl test with a literal name under `tests/unit/` "
-            "or `tests/integration/`, or a C unit test under `src/unit/`, and name it in `failing_tests`."
+            "or `tests/integration/`, or a C unit test under `src/unit/`"
+            + (", and name it in `failing_tests`." if commit else ".")
         )
     unrun = sorted({test.file for test in tests} - {test.file for test in plan.tests})
     if unrun:
@@ -1302,8 +1304,9 @@ def _unasked_documentation(
         return ""
     return (
         "The change edits documentation the issue does not name (" + ", ".join(f"`{path}`" for path in pages) + "). "
-        "Documentation changes only where it is wrong: leave it as it is, and say in `validation` what a person "
-        "should correct in it, if anything."
+        "A bug's fix brings the code to what is documented, and code cannot tell a page the fix makes wrong from "
+        "one reworded to be more precise, which maintainers send back: leave it as it is, and say in `validation` "
+        "what a person should correct in it, if anything."
     )
 
 

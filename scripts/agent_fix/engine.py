@@ -1231,7 +1231,7 @@ def _fix_loop(
         def shown(until: float) -> str:
             # By the plan its round is checked by: a revision's, the tests the pull request has with the patch on.
             now = replan() if replan is not None else plan
-            return NO_TEST_LEFT if now is None else _shown(now, repo_dir, run_test, until)
+            return NO_TEST_LEFT if now is None else _shown(task, now, repo_dir, run_test, until, job=job)
 
         check = shown
     with ExitStack() as kept:
@@ -1611,11 +1611,19 @@ _NOT_CHECKABLE = (
 )
 
 
-def _shown(plan: VerifyPlan, repo_dir: str, run_test: TestFunc, until: float) -> str:
+def _shown(
+    task: FixTask, plan: VerifyPlan, repo_dir: str, run_test: TestFunc, until: float, *, job: JobCommands | None,
+) -> str:
     """What one run of ``plan`` shows of the tree as it is: what a round's feedback would have said of it.
 
     The build, then the test once, by the plans and their fallbacks that the
     final verification uses, from source as it does, and none of its loops.
+    Then each test the change adds, once, as that verification finds and
+    runs them: a session that wrote a test with its fix saw it run only
+    after it had answered. A run that passed is shown with the end of what
+    it printed, as one that failed is: told only that its test passed, a
+    session wrote what it wanted to see into the test, had it checked, and
+    took it out again.
     What the run wrote to the tree is not the session's change, which the
     session has no tool to take out again: the tree is put back as it was.
     A change that a patch does not carry whole (a carriage return in a line
@@ -1629,8 +1637,20 @@ def _shown(plan: VerifyPlan, repo_dir: str, run_test: TestFunc, until: float) ->
             return _NOT_CHECKABLE
     _from_source(repo_dir, before)
     notes: list[str] = []
+    # What each run that passed and gave a test's result printed: not a build's.
+    printed: list[str] = []
+
+    def run(repo_dir: str, command: str, timeout: int) -> TestRun:
+        result = run_test(repo_dir, command, timeout)
+        if result.passed and result.report and result.output.strip():
+            printed.append(result.output)
+        return result
+
     try:
-        failed = _verify_with_plan(plan, repo_dir, run_test, until, notes, once=True)
+        failed = _verify_with_plan(plan, repo_dir, run, until, notes, once=True) or _verify_added_tests(
+            task, FixCandidate(CandidateAction.PATCH, patch=before), repo_dir, run, until, notes, job, plan.tests,
+            once=True,
+        )
     except RuntimeError as exc:
         failed = f"The run did not finish: {exc}"
     if tree_patch(repo_dir) != before:
@@ -1638,7 +1658,11 @@ def _shown(plan: VerifyPlan, repo_dir: str, run_test: TestFunc, until: float) ->
         restore(repo_dir)
         if before:
             run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=before)
-    return failed or "\n".join(notes) or "It passed."
+    if failed:
+        return failed
+    # After what code says, as a failing run's is: the output is the checkout's, and could be written to read
+    # as more of it.
+    return "\n\n".join(["\n".join(notes) or "It passed.", *(f"Its output:\n{output}" for output in printed)])
 
 
 @dataclass(frozen=True)

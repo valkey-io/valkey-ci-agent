@@ -2873,7 +2873,9 @@ def test_a_session_has_its_change_run_as_it_goes_and_answers_once_it_has_seen_it
     # What a round's feedback would have said of the first, and what the final verification runs of the second.
     assert runs[1]["checked"].startswith("With your change, the failing test still fails within 1 loop(s): `make")
     assert "Its output:\n[err]: A in tests/unit/t.tcl" in runs[1]["checked"]
-    assert "--only A --loops 1" in runs[2]["checked"] and runs[2]["checked"].endswith("` passed 1 loop(s).")
+    assert "--only A --loops 1" in runs[2]["checked"]
+    # With what the passing run printed, after what code says of it.
+    assert runs[2]["checked"].endswith("` passed 1 loop(s).\n\nIts output:\n[ok]: A (1 ms)")
     # The time each has left is the session's and its runs' together.
     assert runs[0]["timeout"] >= runs[1]["timeout"] >= runs[2]["timeout"]
     # The loops and the review come after, as for any patch.
@@ -2943,7 +2945,7 @@ def test_a_check_leaves_the_tree_as_the_session_left_it(tmp_path):
         (Path(repo_dir) / "left-by-the-test.txt").write_text("and a file of its own\n", encoding="utf-8")
         return TestRun(True, "", "[ok]: t (1 ms)\n")
 
-    shown = engine_mod._shown(_LOOPED, repo, touching, time.monotonic() + 600)
+    shown = engine_mod._shown(_task(""), _LOOPED, repo, touching, time.monotonic() + 600, job=None)
 
     assert shown == "With the fix, `make && only --fastfail --loops 1` passed 1 loop(s)."
     assert engine_mod.tree_patch(repo) == written and "added-by-the-session.txt" in written
@@ -2957,7 +2959,8 @@ def test_a_check_that_does_not_finish_is_shown_to_the_session(tmp_path):
         (Path(repo_dir) / "value.txt").write_text("written before it hung\n", encoding="utf-8")
         return TestRun(False, "killed", "", timed_out=True)
 
-    assert engine_mod._shown(_LOOPED, repo, stuck, time.monotonic() + 600).startswith("The run did not finish:")
+    shown = engine_mod._shown(_task(""), _LOOPED, repo, stuck, time.monotonic() + 600, job=None)
+    assert shown.startswith("The run did not finish:")
     assert engine_mod.tree_patch(repo) == candidate.patch
 
 
@@ -2974,7 +2977,7 @@ def test_a_check_runs_the_test_once_whichever_plan_runs_it(tmp_path):
             return TestRun(False, "", "[err]: t in tests/unit/a.tcl\n")
         return TestRun(True, "", "[ok]: t (1 ms)\n")
 
-    shown = engine_mod._shown(plan, repo, run, time.monotonic() + 600)
+    shown = engine_mod._shown(_task(""), plan, repo, run, time.monotonic() + 600, job=None)
 
     assert ran == ["make", "make && only --fastfail --loops 1", "make && block --loops 1"]
     assert shown == (
@@ -2984,13 +2987,65 @@ def test_a_check_runs_the_test_once_whichever_plan_runs_it(tmp_path):
     )
 
 
+def test_a_check_runs_the_tests_the_change_adds(tmp_path, monkeypatch):
+    """A session that wrote a test with its fix saw that test run only after it had answered."""
+    repo, _candidate = _fixed_checkout(tmp_path, "tests/unit/a.tcl")
+    (Path(repo) / "tests" / "unit" / "a.tcl").write_text('right\ntest "New one" {\n    waits\n}\n', encoding="utf-8")
+    written = engine_mod.tree_patch(repo)
+    monkeypatch.setattr(
+        engine_mod, "plan_for",
+        lambda _repo, tests, **_kwargs: VerifyPlan(build="make", test=f"only {tests[0].name} --loops {LOOPS}", tests=tests),
+    )
+    ran: list[str] = []
+    new_one = iter([TestRun(True, "", "[ok]: New one (1 ms)\n"), TestRun(False, "", "[err]: New one in tests/unit/a.tcl\n")])
+
+    def run(repo_dir, command, timeout):  # noqa: ARG001
+        ran.append(command)
+        return next(new_one) if "New one" in command else TestRun(True, "", "[ok]: t (1 ms)\n")
+
+    shown = engine_mod._shown(_task(""), _LOOPED, repo, run, time.monotonic() + 600, job=None)
+
+    # The failing test first, then the new one, each once: by the verification that finds it after the answer.
+    assert ran == ["make", "make && only --fastfail --loops 1", "make", "make && only New one --loops 1"]
+    assert shown == (
+        "With the fix, `make && only --fastfail --loops 1` passed 1 loop(s).\n"
+        "With the fix, `make && only New one --loops 1` passed 1 loop(s)."
+    )
+    # One that does not pass is what the session is shown, as a round's feedback would have said it.
+    shown = engine_mod._shown(_task(""), _LOOPED, repo, run, time.monotonic() + 600, job=None)
+    assert shown.startswith("Your patch adds `New one` in `tests/unit/a.tcl`, which does not pass.")
+    assert engine_mod.tree_patch(repo) == written
+
+
+def test_a_check_that_passes_shows_what_the_test_run_printed(tmp_path):
+    """Told only that its test passed, a session wrote what it wanted to see into the test, had it checked, and
+    took it out again: seven checks."""
+    repo, _candidate = _fixed_checkout(tmp_path)
+
+    def run(repo_dir, command, timeout):  # noqa: ARG001
+        if command == "make":
+            return TestRun(True, "cc -o valkey-server\n")
+        return TestRun(True, "the value is 3\n[ok]: t (1 ms)\n", "[ok]: t (1 ms)\n")
+
+    shown = engine_mod._shown(_task(""), _LOOPED, repo, run, time.monotonic() + 600, job=None)
+
+    # What code says comes first: the output is the checkout's, and could be written to read as more of it.
+    # The build's is not a test's, and is left out.
+    assert shown == (
+        "With the fix, `make && only --fastfail --loops 1` passed 1 loop(s).\n\n"
+        "Its output:\nthe value is 3\n[ok]: t (1 ms)\n"
+    )
+
+
 def test_a_change_that_a_patch_does_not_carry_whole_is_not_run_before_the_answer(tmp_path):
     """The put-back would have lost it: a carriage return does not survive the patch that is kept of the tree."""
     repo, _candidate = _fixed_checkout(tmp_path)
     (Path(repo) / "value.txt").write_bytes(b"right\r\n")
     ran: list[str] = []
 
-    shown = engine_mod._shown(_LOOPED, repo, lambda *run: ran.append(run[1]) or TestRun(True, ""), time.monotonic() + 600)
+    shown = engine_mod._shown(
+        _task(""), _LOOPED, repo, lambda *run: ran.append(run[1]) or TestRun(True, ""), time.monotonic() + 600, job=None,
+    )
 
     assert shown == engine_mod._NOT_CHECKABLE and not ran
     assert (Path(repo) / "value.txt").read_bytes() == b"right\r\n"
@@ -3007,7 +3062,7 @@ def test_a_check_builds_from_source_as_the_verification_does(tmp_path, monkeypat
         done.append(command.split()[0])
         return TestRun(True, "", "[ok]: t (1 ms)\n")
 
-    engine_mod._shown(_LOOPED, repo, run, time.monotonic() + 600)
+    engine_mod._shown(_task(""), _LOOPED, repo, run, time.monotonic() + 600, job=None)
     assert done[:3] == ["ignored files removed", "deps rebuilt", "make"]
 
 
@@ -4225,7 +4280,8 @@ def test_a_revision_has_its_change_run_and_is_taken_up_when_sent_back_as_a_ci_fi
     asked, answered, sent_back = runs
     assert asked == ("", "", False)
     # The check runs the tests the pull request has with the patch on, as the round does: here the one it renamed.
-    assert answered[0] == "s-1" and answered[1] == "With the fix, `true && run child is reaped` passed 1 loop(s)."
+    # What the run printed follows the line: a session reads there what its test did.
+    assert answered[0] == "s-1" and answered[1].startswith("With the fix, `true && run child is reaped` passed 1 loop(s).")
     assert sent_back == ("s-1", "", True)
 
 

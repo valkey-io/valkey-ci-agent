@@ -152,7 +152,8 @@ A bug that shows only with a lot of memory gets its test like any other,
 under Valkey's `large-memory` tag: the bot runs a test under that tag with
 `--large-memory` ([How the fix is tested](ci-fix.md#how-the-fix-is-tested)).
 On a machine without the memory the test is not run, and a test nobody saw
-fail is not evidence: Claude is told why, and no change is made from it.
+fail is not evidence: Claude is told why, and to write a test small enough to
+need no tag if the issue shows with one, and no change is made from it.
 
 **Claude makes the change.** It gets the failing run's output, the test, and
 the bot's guide for a change, which ends with Valkey's own guidelines. The
@@ -210,9 +211,11 @@ Some changes are sent back before they are run:
   that only polls the clock, instead of on a condition
 - for a bug, an edit to documentation (a `.md` file, or anything under
   `docs/`) that the issue does not name, in its text or in a committer's
-  comment. Documentation changes where it is wrong, not where it could be more
-  precise, and Claude is told to say in its notes what a person should correct
-  instead. A page the change adds is its own. A feature changes behaviour, and
+  comment. A bug's fix brings the code to what is documented, and code cannot
+  tell a page the fix makes wrong from one reworded to be more precise, which
+  maintainers send back: Claude is told so, and to say in its notes what a
+  person should correct instead. A page the change adds is its own. A feature
+  changes behaviour, and
   Valkey asks for its documentation in the same pull request, so its change
   updates the pages for what it changes.
 
