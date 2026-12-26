@@ -189,19 +189,20 @@ port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
 A patch Claude wrote is also sent back when it adds a comment longer than
 three lines to a Tcl file under `tests/`, a helper's documentation too and
-all but the one a new file opens with, a fixed `after N` sleep, or a
-`wait_for_condition` that only polls the clock, which is the same sleep: what
+all but the one a new file opens with, or a fixed `after N` sleep: what
 reviewers sent back most often is checked in code, not left to Claude's
-instructions. So is
-a guess in Claude's own voice ("I estimate", "probably") in the root cause or
-the summary, which are published as what the log and the code show: what it
-infers goes in its notes. And so is a link in the paragraphs that open a
+instructions. So is a link in the paragraphs that open a
 pull request's description, which become the commit message, and the name of
 a field of Claude's own answer (`adapts_commit`, say) in the summary, the
 cause, the reasoning or the notes, which are published for people who never
-saw that answer. A revision is held to the wait on time, the link and the
+saw that answer. A revision is held to the fixed sleep, the link and the
 field's name only, and may put back a sleep the base branch's test had: for
-the rest, a reviewer's own words decide it.
+the rest, a reviewer's own words decide it. A `wait_for_condition` that only
+polls the clock is the same sleep written another way, and no pattern looks
+for it: the review of a fix and of a revision is told to reject it. Nor does
+one look for a guess given as the cause: the root cause and the summary are
+published as what the log and the code show, and the review rejects a patch
+that states as fact what they do not.
 
 What reviewers asked for most often is the same fix in the tests beside the
 one that failed, which were copied from it. So a fix for the default branch

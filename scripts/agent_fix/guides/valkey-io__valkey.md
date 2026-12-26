@@ -17,11 +17,11 @@ reviewer holds a test to. With it:
 
 - A wait is on what the server or a client reports once the operation is
   done, never on time, which passes differently on every machine. Code sends
-  back a fixed `after` and a `wait_for_condition` that reads only the clock;
-  a revision may put back a sleep the base branch's test had, and no other.
-  Time added on the server's side (a `DEBUG SLEEP`, a delay that is never
-  released) so that an operation lasts long enough to be caught is the same
-  sleep.
+  back a fixed `after`; a revision may put back a sleep the base branch's
+  test had, and no other. A `wait_for_condition` whose condition reads only
+  the clock is the same sleep, and so is time added on the server's side (a
+  `DEBUG SLEEP`, a delay that is never released) so that an operation lasts
+  long enough to be caught.
 - Where a command reports the state (a reply, an `INFO` field), wait on
   that. Where none does, a log line and the `DEBUG` commands the checklist
   names are its ordinary tools.

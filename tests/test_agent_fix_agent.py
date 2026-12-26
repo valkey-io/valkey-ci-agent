@@ -1156,6 +1156,9 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
     assert "name which in\n`grounds`: `weakens_test`" in prompt and '"grounds": "weakens_test|symptom_not_cause' in prompt
     assert "the change weakens a test or skips one that can\napply" in prompt
     assert "A `reject` on any other grounds is kept as a note in the same way." in prompt
+    # The test is written before any review reads it: a wait on time in it is said to maintainers.
+    assert "A test that waits on time where it could wait on a state, however the wait\nis written" in prompt
+    assert "So\nis a cause the author gives as fact that the issue and the code do not show." in prompt
     # The shared review rules are style, which is no grounds here: they are named as what to say in `reasoning`.
     assert "an exact assertion on state the server is still changing" in prompt
     assert " ".join(agent_mod._REVIEW_RULES.split()) not in prompt and "Reject a handler" not in prompt
@@ -1586,6 +1589,8 @@ def test_a_revisions_review_judges_it_against_the_threads(tmp_path, monkeypatch)
     assert "each of its changes is what a thread asks\nfor" in seen["prompt"]
     # A skip is right for a test that cannot apply, and a reviewer may ask for one: neither is a rejection.
     assert "Reject one that undoes the fix, weakens a test, skips one that can apply, or\nchanges what no thread asks for" in seen["prompt"]
+    # No pattern looks for a sleep written as a wait: the review is what stops one.
+    assert "Reject a wait it adds whose condition is only\nthat time has passed" in seen["prompt"]
     assert "A test that a thread asks to change, to skip\nor to take out is not weakened by doing as it asks" in seen["prompt"]
     assert "Why this change: adds the reason" in seen["prompt"]
     assert "What code checked:\nWith the fix, `make` passed 40 loop(s)." in seen["prompt"]
