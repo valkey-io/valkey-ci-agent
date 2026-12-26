@@ -656,66 +656,116 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
 
 
 _CHECK = "tests/unit/memefficiency.tcl"
-_BOT = {"__typename": "Bot", "login": upstream.BOT_LOGIN.removesuffix("[bot]")}
 
 
 def _hunk(start: int, old: str, new: str) -> str:
     return f"@@ -{start},3 +{start},3 @@ run_solo {{defrag}} {{\n     before\n-    {old}\n+    {new}\n     after\n"
 
 
-def test_the_lines_a_patch_rewrites_are_numbered_as_its_base_has_them() -> None:
+def test_a_line_a_patch_rewrites_is_known_by_its_text_and_the_lines_around_it() -> None:
     patch = _patch(
-        (_CHECK, _hunk(246, "validate_latency 5", "validate_latency 30") + "@@ -700,2 +700,3 @@\n kept\n+added\n kept\n"),
+        (_CHECK, _hunk(246, "validate_latency 5", "validate_latency 30") + "@@ -700,3 +700,3 @@\n kept\n+added\n-    }\n kept\n"),
         ("src/a.c", "@@ -10,2 +10,1 @@ void a(void) {\n-    gone();\n     kept();\n\\ No newline at end of file\n"),
     )
 
-    # A line only added between two others rewrites none of them.
-    assert upstream.rewritten_lines(patch) == {(_CHECK, 247), ("src/a.c", 10)}
+    # Not a line only added between two others, and not a lone brace, which says nothing of what is rewritten.
+    assert upstream.rewritten_lines(patch) == {
+        (_CHECK, "before", "validate_latency 5", "after"), ("src/a.c", "", "gone();", "kept();"),
+    }
+    # The same line on another commit, where its number is another; and not another copy of its text, which a
+    # test file has many of: nearly half the lines of this project's tests are in their own file again.
+    moved = upstream.rewritten_lines(_patch((_CHECK, _hunk(230, "validate_latency 5", "validate_work"))))
+    copy = _patch((_CHECK, "@@ -90,3 +90,3 @@\n     set a 1\n-    validate_latency 5\n+    validate_work\n     set b 2\n"))
+    assert moved & upstream.rewritten_lines(patch) and not upstream.rewritten_lines(copy) & upstream.rewritten_lines(patch)
+    # A line at the top of its file has one neighbour, and a blank line is nobody's neighbour.
+    top = "@@ -1,3 +1,3 @@\n-source tests/support/old.tcl\n+source tests/support/new.tcl\n \n start_server {} {\n"
+    assert upstream.rewritten_lines(_patch((_CHECK, top))) == {(_CHECK, "", "source tests/support/old.tcl", "start_server {} {")}
+    # Lines taken out one after another are each other's neighbours, whichever of them another change keeps.
+    run = "@@ -5,4 +5,3 @@\n     above\n-    first line\n-    second line\n+    one line\n     below\n"
+    assert upstream.rewritten_lines(_patch((_CHECK, run))) == {
+        (_CHECK, "above", "first line", "second line"), (_CHECK, "first line", "second line", "below"),
+    }
 
 
-def _overlapping(*pulls, authors):
+def _overlapping(*pulls, authors=None, states=None):
+    """``_open_pulls`` for a fix made for the default branch; ``states`` gives a pull request what GitHub says of it."""
     gh, repo = _open_pulls(*pulls, authors=authors)
+    for node in repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"]:
+        node.update({"isDraft": False, "mergeable": "MERGEABLE", **(states or {}).get(node["number"], {})})
     repo.get_pulls.return_value = []
     repo.get_git_ref.side_effect = GithubException(404, {"message": "Not Found"})
     return gh, repo
 
 
-def test_a_fix_for_lines_the_bots_open_pull_request_rewrites_opens_no_second_one(monkeypatch) -> None:
-    """Two tests failed on one check of a helper they share. Each fix was named for its own test, so the
-    second was opened beside the first, which a reviewer had already turned down."""
+_BOUND = {_CHECK: _hunk(230, "validate_latency 5", "validate_latency 30")}
+
+
+def _fix_of_the_check(monkeypatch):
     pushed = MagicMock(return_value="d" * 40)
     monkeypatch.setattr(upstream, "push_candidate", pushed)
     monkeypatch.setattr(upstream, "create_pull_from_push_repo", MagicMock(return_value=SimpleNamespace(number=9, html_url="")))
     run = replace(_candidate().upstream, patch=_patch((_CHECK, _hunk(246, "validate_latency 5", "validate_work"))),
                   changed_paths=(_CHECK,))
-    candidate = _candidate(upstream=run)
-    bound = {_CHECK: _hunk(246, "validate_latency 5", "validate_latency 30")}
+    return _candidate(upstream=run), pushed
 
-    gh, _repo = _overlapping((6037, "agent/fix/upstream/other-test", bound), authors={6037: _BOT})
+
+def test_a_fix_for_lines_an_open_pull_request_rewrites_opens_no_second_one(monkeypatch) -> None:
+    """Two tests failed on one check of a helper they share. Each fix was found by its own test's name, so the
+    second was opened beside the first: of thirty such fixes, eleven beside one already open, ten a person's."""
+    candidate, pushed = _fix_of_the_check(monkeypatch)
+
+    # A person's, made on an older commit, and a later one of the bot's: the earliest is the one named.
+    gh, _repo = _overlapping((6140, "agent/fix/ci-issue-1-2", _BOUND), (4179, "deflake-defrag", _BOUND))
     result = publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
 
-    # The sweep waits for that pull request's backport, as for the bot's pull request for the same test, and
-    # is not told that it fixes the job: nobody compared the two.
-    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 6037 and result.open_upstream
+    # The sweep leaves the failure to that pull request, and is not told that it fixes the job or is to be
+    # backported: nobody compared the two.
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4179 and result.open_upstream
     assert not pushed.called and result.same_lines == _CHECK
-    assert result.summary.startswith(f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}`")
+    assert result.summary.startswith(f"#4179, open into `unstable`, already rewrites lines of `{_CHECK}`")
     assert render_result(result) == (
-        f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
+        f"#4179, open into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
         "`test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)) rewrites, so no second "
-        "one was opened. Backport it to `8.0` once it merges."
+        "one was opened."
     )
 
-    # Not a stranger's, not one of the bot's that rewrites other lines or only adds some, not the change a
-    # labelled issue asked for, and not this fix's own.
-    gh, _repo = _overlapping(
-        (5001, "theirs", bound),
-        (6140, "agent/fix/ci-issue-1-2", {_CHECK: _hunk(400, "validate_latency 5", "validate_latency 30")}),
-        (6141, "agent/fix/ci-issue-3-4", {_CHECK: "@@ -245,2 +245,3 @@\n     before\n+    added\n     validate_latency 5\n"}),
-        (6056, "agent/fix/issue-6054-39695726316", bound),
-        (6142, upstream.branch_for(run.tests), bound),
-        authors={6140: _BOT, 6141: _BOT, 6056: _BOT, 6142: _BOT},
+
+def test_a_fix_is_opened_beside_a_pull_request_that_rewrites_other_lines_or_cannot_merge(monkeypatch) -> None:
+    candidate, pushed = _fix_of_the_check(monkeypatch)
+    bot = {"__typename": "Bot", "login": upstream.BOT_LOGIN.removesuffix("[bot]")}
+    others = (
+        # Other lines of the file, another copy of the line's text, and lines only added.
+        (6140, "agent/fix/ci-issue-1-2", {_CHECK: _hunk(246, "validate_memory 5", "validate_memory 30")}),
+        (6141, "theirs", {_CHECK: "@@ -90,3 +90,3 @@\n     set a 1\n-    validate_latency 5\n+    validate_work\n     set b 2\n"}),
+        (6142, "theirs-too", {_CHECK: "@@ -245,2 +245,3 @@\n     before\n+    added\n     validate_latency 5\n"}),
+        # This fix's own, and a person's with conflicts or in draft: nothing waits for those.
+        (6143, upstream.branch_for(candidate.upstream.tests), _BOUND),
+        (2638, "stale", _BOUND),
+        (5000, "unfinished", _BOUND),
     )
+    states = {2638: {"mergeable": "CONFLICTING"}, 5000: {"isDraft": True}}
+
+    gh, _repo = _overlapping(*others, states=states)
     assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED
+
+    # GitHub had not worked out yet that the one with conflicts has them: it is asked once more.
+    gh, repo = _overlapping(*others, states={**states, 2638: {"mergeable": "UNKNOWN"}})
+    unknown = repo.requester.graphql_query.return_value
+    _gh, known = _overlapping(*others, states=states)
+    repo.requester.graphql_query.side_effect = [unknown, known.requester.graphql_query.return_value]
+    assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED
+
+    # The bot's own is its pull request for the fix whatever its state.
+    for state in ({"isDraft": True}, {"mergeable": "CONFLICTING"}):
+        gh, _repo = _overlapping(*others, (6165, "agent/fix/upstream/another-test", _BOUND),
+                                 authors={6165: bot}, states={**states, 6165: state})
+        assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).pr_number == 6165
+
+    # When the pull requests cannot be read, the fix is opened as it was before the check.
+    gh, repo = _overlapping((4179, "deflake-defrag", _BOUND))
+    repo.get_pull.side_effect = GithubException(502, {"message": "Bad Gateway"})
+    pushed.reset_mock()
+    assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED and pushed.called
 
 
 def test_a_fix_made_only_on_unstable_shows_no_release_branch_patch(monkeypatch) -> None:

@@ -635,12 +635,12 @@ def test_a_draft_is_opened_even_if_the_base_branch_moved(
     pushed.assert_called_once()
 
 
-def test_a_draft_for_lines_the_bots_open_pull_request_rewrites_is_not_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_draft_for_lines_an_open_pull_request_rewrites_is_not_opened(monkeypatch: pytest.MonkeyPatch) -> None:
     task = _task(TargetKind.DRAFT_PR, issue=9)
     gh, _repo = _gh()
     monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
     asked = {}
-    monkeypatch.setattr(publish_mod.upstream, "own_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
         asked.update(branch=branch, patch=patch, head=head) or (6037, "tests/unit/a.tcl")
     ))
     pushed = MagicMock()
@@ -650,7 +650,7 @@ def test_a_draft_for_lines_the_bots_open_pull_request_rewrites_is_not_opened(mon
     result = publish_candidate(gh, task, candidate, git_env={})
 
     assert result.kind is ResultKind.REFUSED and not pushed.called
-    assert result.summary.startswith("#6037, the bot's open pull request into `unstable`, already rewrites lines of")
+    assert result.summary.startswith("#6037, open into `unstable`, already rewrites lines of")
     assert asked == {"branch": "unstable", "patch": candidate.patch, "head": task.target.branch}
 
 
