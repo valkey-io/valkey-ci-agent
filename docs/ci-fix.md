@@ -211,8 +211,9 @@ kept back for verification and review.
 Claude cannot run anything itself. While it writes a fix that the bot has a
 command to check, it can ask for a check: the bot runs
 that command once on the tree as Claude has left it, from source as the
-final verification will, and the same session carries on with the output
-and the time it has left. The session and its checks share the session's
+final verification will, then each test the change adds, and the same
+session carries on with the output, of a run that passed as of one that
+did not, and the time it has left. The session and its checks share the session's
 time, and one check gets at most half of what is left, so that a test that
 hangs still leaves time to answer. Whatever the run wrote to the tree is
 taken out again. Claude's process has ended before the command runs, so
