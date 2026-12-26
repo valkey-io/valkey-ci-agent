@@ -89,8 +89,8 @@ glance; acting on it would cost a report.
   as a bare timeout or a helper's fixed message, because the harness prints
   those for any number of faults, or for one that only names the test.
 - **Possible fix** lists the commits `unstable` has gained since the commit
-  the run tested that may already fix the failure, found the way the CI fix
-  bot [looks for an existing fix](ci-fix.md#what-the-bot-does-with-a-failure):
+  the run tested that may already fix the failure, taken from what the CI fix
+  bot's [search of history](ci-fix.md#what-the-bot-does-with-a-failure) lists:
   a commit that names the test, or that changes the test's file and calls
   itself a fix. A run tests one commit, and the fix may have been merged by
   the time the run is read. The commit may just as well be for another test

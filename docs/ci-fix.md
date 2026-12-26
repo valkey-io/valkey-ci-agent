@@ -97,7 +97,12 @@ change its file or a source file the error points at, or reference its issue.
 On a release branch, the answer is often a fix that already landed on
 `unstable` and was never backported, and porting it is better than writing a
 new one. On `unstable`, a matching commit newer than the failure suggests the
-problem may already be fixed.
+problem may already be fixed. Claude gets what the search finds as a plain
+list, newest first, with why each commit is on it and the diffs of the
+newest five whose message names the test or the issue. Code does not rank
+the list or say that any commit on it is the fix, and the bot's report says
+nothing of the search: which commit fixes a failure is Claude's to say, and
+the reviewer's to check.
 
 **It works out how the fix will be checked.** The job's log is the evidence
 of what fails. The bot works out the command that will verify a fix (the

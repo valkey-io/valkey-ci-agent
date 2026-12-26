@@ -681,6 +681,25 @@ class TestANewIssueNamesWhatMayHaveFixedIt:
 
         assert result["created"] == 1 and _POSSIBLE_FIX not in created[0].body
 
+    def test_a_commit_that_names_only_the_first_words_of_the_test_is_not_named(self, tmp_path) -> None:
+        """The test beside it starts the same way: the note says the commit names this one, or changes its file."""
+        upstream, tested = _target(tmp_path)
+        sibling = "The test `Replica reconnects after the primary restarts twice` was slow."
+        commit(upstream, "src/other.c", "x\n", f"Speed up replication\n\n{sibling}")
+        commit(upstream, "src/other.c", "y\n", f"Fix a race in replication\n\n{sibling}")
+        long = _make_failure("Replica reconnects after the primary restarts once and keeps its offset", _RDB, "x")
+
+        assert possible_fixes(_checkout(tmp_path, upstream, tested), long) == ()
+
+    def test_at_most_five_commits_are_named_and_one_that_names_the_test_is_first(self, tmp_path) -> None:
+        upstream, tested = _target(tmp_path)
+        named = commit(upstream, "src/rdb.c", "x\n", f"Expire keys earlier\n\n`{_TTL.test_name}` saw them too early.")
+        fixes = [commit(upstream, _RDB, f"test v{at}\n", f"Fix flaky snapshot test {at}") for at in range(2, 9)]
+
+        found = possible_fixes(_checkout(tmp_path, upstream, tested), _TTL)
+
+        assert [sha for sha, _subject in found] == [named[:12], *(fix[:12] for fix in fixes[:-5:-1])]
+
     def test_a_fix_the_run_already_tested_is_not_named(self, tmp_path) -> None:
         upstream, _ = _target(tmp_path)
         tested = commit(upstream, _RDB, "test v2\n", "Deflake the TTL-expiration tests (#4673)")

@@ -501,11 +501,9 @@ class FixCandidate:
 class FixContext:
     """What code established before the agent starts, for it and the reviewer."""
 
-    # Merged changes that may already fix the failure (``prior_fixes``), and
-    # whether the failure gave the search anything to look for.
-    prior_fixes: str = ""
+    # The merged changes that name the failing test, its files or its issue
+    # (``prior_fixes``), as a list for the agent: nothing ranks them.
     prior_fixes_detail: str = ""
-    prior_fixes_searched: bool = False
     # The failing test file's recent commits, with the diff of the one that
     # added the test (the edit agent has no git).
     test_history: str = ""
