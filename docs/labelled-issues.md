@@ -187,12 +187,15 @@ Some changes are sent back before they are run:
   in one sitting (tests are not counted). Claude has no `git diff` to count
   with, so code tells it the number once, in the same round, and only a
   change still over the cap after that costs the round.
-- a test that sleeps for a fixed time instead of waiting for a condition
-- an edit to documentation (a `.md` file, or anything under `docs/`) that the
-  issue does not name, in its text or in a committer's comment. Documentation
-  changes where it is wrong, not where it could be more precise, and Claude
-  is told to say in its notes what a person should correct instead. A page
-  the change adds is its own.
+- a test that waits on time, with a fixed sleep or a `wait_for_condition`
+  that only polls the clock, instead of on a condition
+- for a bug, an edit to documentation (a `.md` file, or anything under
+  `docs/`) that the issue does not name, in its text or in a committer's
+  comment. Documentation changes where it is wrong, not where it could be more
+  precise, and Claude is told to say in its notes what a person should correct
+  instead. A page the change adds is its own. A feature changes behaviour, and
+  Valkey asks for its documentation in the same pull request, so its change
+  updates the pages for what it changes.
 
 **A second session looks for a counterexample.** Its job is not to approve
 the change but to find a case it still gets wrong. If the issue reports a

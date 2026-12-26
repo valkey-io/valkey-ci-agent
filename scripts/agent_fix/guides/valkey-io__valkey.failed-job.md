@@ -45,5 +45,3 @@ does it, and why that is so: a reviewer checks it against the code.
 
 A test that fails once in many runs is still a bug. Find the race in the log
 (`--dump-logs` prints each server's log after a failure) before editing.
-Valgrind and sanitizer builds are many times slower; scale a wait with
-`$::valgrind` rather than hard-coding a longer one everywhere.

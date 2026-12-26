@@ -350,7 +350,7 @@ def test_the_agent_is_told_what_code_established_and_shown_ports_first(tmp_path,
     assert "the repository's own guidelines for code and tests" in prompt
     # Code verifies with its own command, and the test is never bent to it.
     assert "only that counts: do not claim to have run anything" in prompt
-    assert "never change a test so that it can run alone" in prompt
+    assert "change no test only so that code's command can run it" in prompt
     assert "test_command" not in prompt and "Only a change already merged" not in prompt
     assert prompt.index("- `port`:") < prompt.index("- `patch`:")
     assert seen["files"]["prior-fixes.md"] == "# detail with the diff"
@@ -662,12 +662,17 @@ def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) 
     assert "others with the same fault that the patch leaves, and name them" in seen["prompt"]
     assert "or when the\nfix is correct under every cause they leave open" in seen["prompt"]
     assert "ignore an error, a warning or a finding it\nreports" in seen["prompt"]
-    assert "a looser threshold unless" in seen["prompt"] and "do not judge its design again" not in seen["prompt"]
-    # Written fixes are also held to the test-quality rules in the bot's guide.
+    assert "do not judge its design again" not in seen["prompt"]
+    # As the repository's test guide has it: a larger budget for a wait on state is right, and time in place of
+    # the state is not; a skip is for a test that cannot apply.
+    assert "Reject time where the test could wait on a state: a sleep, in the test or on\na server made to take one" in seen["prompt"]
+    assert "A\nlarger budget for a wait on state is not that." in seen["prompt"] and "a longer timeout" not in seen["prompt"]
+    assert "skips one that can apply" in seen["prompt"]
+    # Written fixes are also held to the test-quality rules in the bot's guide, which says the rest once.
     assert "for a state that cannot happen" in seen["prompt"]
-    assert "comments that narrate the fix" in seen["prompt"] and "a comment\nlonger than three lines" in seen["prompt"]
+    assert "comments\nthat narrate the fix" in seen["prompt"] and "three lines" not in seen["prompt"]
     assert "state as fact what its author's notes say is not\nestablished" in seen["prompt"]
-    assert "a skip tag instead of a fix, is a rejection" in seen["prompt"]
+    assert "own guidelines for code and tests.\n" in seen["prompt"] and "a skip tag" not in seen["prompt"]
 
 
 @pytest.mark.parametrize("result", [
@@ -923,7 +928,8 @@ def test_the_change_is_made_from_the_failing_test_and_never_ported(tmp_path, mon
     assert "Fix one exact failed GitHub Actions job" not in prompt and "actions/runs" not in prompt
     assert "never add a command" in prompt and "### The test that shows the issue" in prompt
     # What code sends a change back for (change._unasked_documentation), said before the first round.
-    assert "Leave documentation the issue\ndoes not name as it is: it changes only where it is wrong." in prompt
+    assert "for a feature, update the pages that\ndocument what it changes, in the same change" in prompt
+    assert "for a bug leave\ndocumentation the issue does not name as it is." in prompt
     assert "`port`" not in prompt and "port_commit" not in prompt and '"action": "patch|refuse"' in prompt
     assert seen["files"]["failing-run.log"] == "[err]: the failing run"
     assert seen["files"]["failing-test.md"] == "Before any change it failed 3 of 3 runs."
@@ -1421,6 +1427,6 @@ def test_a_revisions_review_judges_it_against_the_threads(tmp_path, monkeypatch)
     assert "A test that a thread asks to change or to take out is not\nweakened by doing as it asks" in seen["prompt"]
     assert "Why this change: adds the reason" in seen["prompt"]
     assert "What code checked:\nWith the fix, `make` passed 40 loop(s)." in seen["prompt"]
-    assert "a skip tag instead of a fix, is a rejection" in seen["prompt"]
+    assert "Judge the change against" in seen["prompt"] and "a skip tag" not in seen["prompt"]
     assert "failed-job log" not in seen["prompt"]
     assert {"pull-request.diff", "review-threads.json"} <= seen["files"]

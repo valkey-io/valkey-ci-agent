@@ -201,17 +201,19 @@ Policy:
 Make the smallest coherent change to the source that makes the test pass,
 the change a maintainer would make: remove the cause, not only the symptom
 the test happens to check. Follow the code around it: its naming, its error
-replies, its helpers. Never change CI configuration or code under `deps/`{commands}. Do not weaken a test. Leave documentation the issue
-does not name as it is: it changes only where it is wrong. If the right
-change is larger than a reviewer reads in one sitting, or is not this
-repository's to make, choose `refuse` and say what a person should do.
+replies, its helpers. Never change CI configuration or code under `deps/`{commands}. Do not weaken a test. Documentation changes only
+where the change makes it wrong: for a feature, update the pages that
+document what it changes, in the same change, and for a bug leave
+documentation the issue does not name as it is. If the right change is larger
+than a reviewer reads in one sitting, or is not this repository's to make,
+choose `refuse` and say what a person should do.
 
 Publication:
 {target}
 {context}
 Code verifies the change with its own commands (above), and only that
-counts: do not claim to have run anything. Never change a test so that it can
-run alone or under a particular test selection.
+counts: do not claim to have run anything. Change no test only so that code's
+command can run it, alone or under a particular test selection.
 {feedback}
 Choose exactly one action:
 
@@ -256,8 +258,8 @@ First decide what the issue asks for.
   to guess a behaviour to write one (a reply, an error, a default, a limit, a
   name), do not guess: choose `refuse`, and list in `questions` what a
   committer has to answer. Otherwise write tests for the criteria, at most
-  three, each of which fails now because the behaviour is not there. One
-  test may check several criteria.
+  three, each of which fails now because the behaviour is not there. Code
+  runs no more than that, so one test may check several criteria.
 - Neither: a question, a discussion, a new command, a breaking change, a
   refactor, or work whose outcome nobody has agreed on. Choose `refuse` and
   say which.
@@ -495,7 +497,7 @@ and only that counts: do not claim to have run anything, and do not write
 that you ran nothing either, which reads as if nothing was run at all.
 The CI job log is your evidence of what fails and why. When the failing test
 cannot run alone, code runs its own block of the file, then the whole file:
-never change a test so that it can run alone or under a particular selection."""
+change no test only so that code's command can run it."""
 
 
 # The one limit a session was held to and never told: it found the time out by running out of it.
@@ -1338,8 +1340,8 @@ def _default_summary(action: CandidateAction) -> str:
 _REVIEW_RULES = """\
 Reject a handler
 for a state that cannot happen, an exact assertion on state the server is
-still changing, a new helper where an existing one does the job, a comment
-longer than three lines, and comments that narrate the fix or its history."""
+still changing, a new helper where an existing one does the job, and comments
+that narrate the fix or its history."""
 
 # A fix written here is judged on its merits. A port is not: its commit is
 # merged on the default branch, whose maintainers reviewed it, and a reviewer
@@ -1347,17 +1349,19 @@ longer than three lines, and comments that narrate the fix or its history."""
 # an exact value) leaves the release branch with no fix at all.
 _REVIEW_A_PATCH = """\
 Be skeptical: approve only a
-change that fixes the root cause the log shows. Reject one that weakens or
-skips a test, hides a product defect, or changes more than the failure needs;
+change that fixes the root cause the log shows. Reject one that weakens a
+test, skips one that can apply, hides a product defect, or changes more than
+the failure needs;
 the same fix in other tests that have the same fault is not more, nor is a
 new approach for a test whose own approach is what races. Reject a patch
 whose comments, title or summary state as fact what its author's notes say is not
 established, or what the log and the code do not show.
 Reject a fix made for one test or one caller when the
 code shows others with the same fault that the patch leaves, and name them.
-Reject a longer timeout, more retries or a looser threshold unless the patch's
-author shows why the old value was wrong; and any change whose purpose is to
-let a test run alone or under a particular test selection. Reject a change
+Reject time where the test could wait on a state: a sleep, in the test or on
+a server made to take one, more retries, or a wider bound on elapsed time. A
+larger budget for a wait on state is not that. Reject any change made only so
+that code's command can run a test. Reject a change
 that makes a test or the harness ignore an error, a warning or a finding it
 reports, or accept an outcome it rejected, unless the author shows that every
 outcome it would then accept is correct behaviour: the fix to approve removes
@@ -1528,8 +1532,7 @@ def review_candidate(
             guide_path.write_text(context.guide, encoding="utf-8")
             guide = (
                 f"Judge the change against {guide_path}: the bot's policy for a fix, then the repository's "
-                "own guidelines for code and tests. A fixed sleep replacing a race, or a skip tag instead "
-                "of a fix, is a rejection.\n"
+                "own guidelines for code and tests.\n"
             )
         open_fixes = ""
         # A fix written beside an open pull request for its test is judged knowing of it; a port is merged already.

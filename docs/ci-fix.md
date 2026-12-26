@@ -128,10 +128,12 @@ conventions: the bot's own guide in `scripts/agent_fix/guides/` (how to tell
 what a failed job is in `valkey-io__valkey.failed-job.md`, then what every
 change follows in `valkey-io__valkey.md`),
 which ends with Valkey's own guidelines (`AGENTS.md`, `DEVELOPMENT_GUIDE.md`,
-`tests/README.md` and `src/unit/README.md`). Those are taken from the default
-branch, so an older release branch gets the current ones and a pull request
-cannot change the rules its fix is judged by. The reviewer reads the same
-file. Claude then does one of three things: ports an existing fix (preferred
+`tests/README.md`, `src/unit/README.md` and what `.github/instructions/` tells
+Valkey's automated review to hold a pull request to). Those are taken from the
+default branch, so an older release branch gets the current ones and a pull
+request cannot change the rules its fix is judged by. They decide style and
+conventions: the bot's guide holds only what the bot adds, and says why where
+it is stricter. The reviewer reads the same file. Claude then does one of three things: ports an existing fix (preferred
 when one fits), writes a small patch, or declines. It is told to aim for the
 fix a maintainer would write. Where the evidence leaves a few possible causes
 and one change is right under each of them, it makes that change and says what
@@ -193,8 +195,8 @@ a guess in Claude's own voice ("I estimate", "probably") in the root cause or
 the summary, which are published as what the log and the code show: what it
 infers goes in its notes. And so is a link in the paragraphs that open a
 pull request's description, which become the commit message. A revision is
-held to the wait on the clock and the link only: for the rest, a reviewer's
-own words decide it.
+held to the wait on time and the link only, and may put back a sleep the base
+branch's test had: for the rest, a reviewer's own words decide it.
 
 ## How the fix is tested
 
