@@ -393,12 +393,28 @@ def test_a_refusal_after_a_rejected_diagnosis_does_not_send_the_release_branchs_
     )
 
 
+def test_a_fix_written_for_the_default_branch_may_have_its_change_run_as_it_goes(tmp_path, _no_isolation) -> None:
+    repo, patch = _repo(tmp_path, "before\n")
+    offered: list[bool] = []
+
+    def agent(task, repo_dir, job_log, **options):
+        offered.append(options.get("session") is not None)
+        return FixCandidate(action=CandidateAction.REFUSE, summary="The log establishes no cause.")
+
+    engine_mod.prepare_upstream(
+        _task(), _FAILED, _candidate(upstream=None, patch=patch), agent, lambda *_a, **_k: (True, "fine"), _passing,
+        sha=git(Path(repo), "rev-parse", "HEAD"), repo_dir=repo,
+    )
+
+    assert offered == [True]
+
+
 def test_a_refusal_rounds_after_a_rejected_diagnosis_still_sends_nothing_ahead(tmp_path, _no_isolation) -> None:
     """Whatever came between, the agent never found a cause that held up, and that is not unstable needing no fix."""
     repo, patch = _repo(tmp_path, "before\n")
     rounds = iter(["patch", "guess", "refuse"])
 
-    def agent(task, repo_dir, job_log, *, feedback="", timeout=0, context=None):
+    def agent(task, repo_dir, job_log, *, feedback="", timeout=0, context=None, **_session):
         step = next(rounds)
         if step == "refuse":
             return FixCandidate(action=CandidateAction.REFUSE, summary="The log establishes no cause.")

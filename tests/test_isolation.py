@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -464,6 +465,61 @@ def test_every_root_command_ends_its_options_before_its_first_operand(monkeypatc
         if "--" in argv:
             options = argv[1:argv.index("--")]
             assert all(option.startswith("-") for option in options), argv
+
+
+def _kept_handover(monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(isolation, "_as_root", lambda *argv: calls.append(argv))
+    me = isolation.pwd.getpwuid(os.getuid())
+    monkeypatch.setattr(isolation.pwd, "getpwnam", lambda user: me)
+    monkeypatch.setattr(isolation, "kill_all", lambda user: None)
+    monkeypatch.setattr(isolation, "_remove_files_of", lambda user: calls.append(("sweep",)))
+    work = Path(tempfile.mkdtemp(prefix="agent-fix-test-", dir="/tmp")).resolve()
+    work.chmod(0o711)
+    (work / "repo").mkdir()
+    (work / "session").mkdir()
+    return calls, me, work
+
+
+def test_a_kept_directory_is_the_accounts_for_the_command_and_the_runners_again_after(monkeypatch):
+    """A session is taken up again by a later command. What it left has to outlast the home it ran in, and
+    nothing the account runs in between, a test of the checkout's, may read or change it."""
+    calls, me, work = _kept_handover(monkeypatch)
+    session = str(work / "session")
+
+    with isolation.handed_to("agent", work / "repo", kept=(work / "session",)):
+        during = len(calls)
+        # Closed to everyone but its owner, whoever made it and however.
+        assert stat.S_IMODE((work / "session").stat().st_mode) == 0o700
+    shutil.rmtree(work)
+
+    handed = next(argv for argv in calls[:during] if argv[0] == "chown")
+    assert f"{me.pw_uid}:{me.pw_gid}" in handed and session in handed
+    after = calls[during:]
+    # Its hard links go, and it is the runner's again, before the sweep of what the account still owns.
+    assert ("find", session, "-xdev") == next(argv for argv in after if argv[0] == "find" and session in argv)[:3]
+    taken_back = next(at for at, argv in enumerate(after) if argv[0] == "chown" and session in argv)
+    assert f"{os.getuid()}:{os.getgid()}" in after[taken_back] and taken_back < after.index(("sweep",))
+
+
+def test_a_kept_directory_with_a_hard_link_is_not_handed_over(monkeypatch):
+    """The chown would reach the file the link names, wherever that is."""
+    calls, _me, work = _kept_handover(monkeypatch)
+    (work / "theirs").write_text("the runner's\n")
+    os.link(work / "theirs", work / "session" / "linked")
+
+    with pytest.raises(OSError, match="holds hard links"):
+        with isolation.handed_to("agent", work / "repo", kept=(work / "session",)):
+            pytest.fail("the command must not run")
+    # Nor one under a ``.git`` of its own: only the checkout's stays the runner's, and is left aside.
+    (work / "session" / "linked").unlink()
+    (work / "session" / ".git").mkdir()
+    os.link(work / "theirs", work / "session" / ".git" / "linked")
+    with pytest.raises(OSError, match="holds hard links"):
+        with isolation.handed_to("agent", work / "repo", kept=(work / "session",)):
+            pytest.fail("the command must not run")
+    shutil.rmtree(work)
+    assert not [argv for argv in calls if argv[0] == "chown"]
 
 
 @pytest.mark.parametrize("listing, live", [

@@ -130,6 +130,19 @@ def _prepare_change(tmp_path, monkeypatch, *, test_writer, agent=None, review=_a
     ), head_sha
 
 
+def test_the_session_that_makes_a_labelled_issues_change_is_not_offered_a_check(tmp_path, monkeypatch):
+    """Its writer cannot be taken up again, and was handed a session all the same."""
+    author = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, *, feedback="", timeout=None, context=None):
+        return author(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
+
+    writer = _test_writer("assert_equal right [value]", feature=True, criteria=("It says right.",))
+    candidate, _head_sha = _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=agent)
+
+    assert candidate.action is CandidateAction.PATCH
+
+
 def test_a_labelled_issue_gets_its_test_first_and_then_the_change(tmp_path, monkeypatch):
     seen = {}
     author = _value_agent("right")

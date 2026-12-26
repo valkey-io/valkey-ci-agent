@@ -64,6 +64,23 @@ def test_run_agent_reads_what_the_session_cost_and_adds_it_to_the_processs_total
     assert agent_runtime.spent_usd() - before == 1.75
 
 
+def test_a_session_taken_up_again_is_counted_for_what_each_run_added(monkeypatch) -> None:
+    """The CLI reports a resumed session's cost from its start: summed as it came, the first run counted twice."""
+    streams = iter([
+        '{"type":"system","subtype":"init","session_id":"s-1"}\n{"type":"result","total_cost_usd":0.25}\n',
+        '{"type":"system","subtype":"init","session_id":"s-1"}\n{"type":"result","total_cost_usd":0.375}\n',
+        '{"type":"system","subtype":"init","session_id":"s-2"}\n{"type":"result","total_cost_usd":0.5}\n',
+    ])
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (next(streams), "", 0))
+    before = agent_runtime.spent_usd()
+
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept", resume="s-1")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/other")
+
+    assert round(agent_runtime.spent_usd() - before, 4) == 0.875
+
+
 def test_run_agent_writes_default_github_actions_evidence(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
