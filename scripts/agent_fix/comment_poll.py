@@ -34,7 +34,7 @@ from scripts.agent_fix.policy import AUTH_TEAM, ORG
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
 from scripts.common.logging_utils import configure_logging, log_outcome
-from scripts.common.polling import env_int, env_seconds, run_poll_loop
+from scripts.common.polling import MAX_POLL_SECONDS, env_int, env_seconds, run_poll_loop
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +51,6 @@ _MAX_LOOKBACK_MINUTES = 7 * 24 * 60
 # and is never seen. The reaction marker prevents reprocessing, so a generous
 # window only costs a slightly larger comment listing.
 _DEFAULT_LOOKBACK_MINUTES = 180
-# GitHub App installation tokens are short-lived. Sustained polling is capped
-# below an hour so a job does not keep sleeping past token expiry.
-_MAX_LOOP_SECONDS = 55 * 60
 
 class ClaimedDispatchFailed(Exception):
     """Dispatch failed after this run claimed the comment.
@@ -195,7 +192,6 @@ def _recent_comments(repo: Any, since_epoch: float) -> list[Any]:
     return list(
         retry_github_call(
             lambda: repo.get_issues_comments(sort="updated", direction="desc", since=since),
-            retries=3,
             description=f"list issue comments for {repo.full_name}",
         )
     )
@@ -214,9 +210,7 @@ def _pull_request_number(repo: Any, comment: Any) -> int | None:
     if number is None:
         return None
     issue = retry_github_call(
-        lambda: repo.get_issue(number),
-        retries=3,
-        description=f"get issue {number} for comment {comment.id}",
+        lambda: repo.get_issue(number), description=f"get issue {number} for comment {comment.id}",
     )
     return number if getattr(issue, "pull_request", None) is not None else None
 
@@ -224,9 +218,7 @@ def _pull_request_number(repo: Any, comment: Any) -> int | None:
 def _already_claimed(comment: Any, bot_login: str) -> bool:
     """True if the bot's own App identity already reacted to this comment."""
     reactions = retry_github_call(
-        lambda: comment.get_reactions(),
-        retries=2,
-        description=f"read reactions on comment {comment.id}",
+        lambda: comment.get_reactions(), description=f"read reactions on comment {comment.id}",
     )
     return any(r.content == _CLAIM_REACTION and r.user.login == bot_login for r in reactions)
 
@@ -264,7 +256,6 @@ def claim_via_status(comment: Any) -> bool:
     try:
         status, _headers, _data = retry_github_call(
             lambda: requester.requestJson("POST", url, input={"content": _CLAIM_REACTION}),
-            retries=2,
             description=f"claim reaction on comment {comment.id}",
         )
     except Exception as exc:  # noqa: BLE001 - a failed claim is a clean skip
@@ -306,7 +297,6 @@ def dispatch_agent_fix(
         wf = gh.get_repo(agent_repo).get_workflow(workflow)
         dispatched = retry_github_call(
             lambda: wf.create_dispatch(ref, inputs),
-            retries=2,
             description=f"dispatch {workflow} for {repo_full_name}#{pr_number}",
         )
         if not dispatched:
@@ -346,7 +336,7 @@ def _poll_duration_seconds() -> int:
         "AGENT_FIX_POLL_DURATION_SECONDS",
         0,
         minimum=0,
-        maximum=_MAX_LOOP_SECONDS,
+        maximum=MAX_POLL_SECONDS,
     )
 
 

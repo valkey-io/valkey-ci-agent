@@ -92,6 +92,24 @@ runs:
         claude --version >/dev/null 2>&1 || node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
         claude --version
 
+    # What Claude Code runs a session's shell commands in. Ubuntu lets no
+    # program make the user namespace bubblewrap needs unless a profile says
+    # it may: this one names bubblewrap alone. Where it still cannot make one,
+    # as in a job's container, the session gets no shell.
+    - name: Install the sandbox for a session's shell
+      if: ${{ inputs['install-claude'] == 'true' && inputs['system-packages'] != 'true' && runner.os == 'Linux' }}
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends bubblewrap socat
+        if ! bwrap --unshare-user --ro-bind / / true 2>/dev/null && [[ -d /etc/apparmor.d ]]; then
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+            'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' \
+            | sudo tee /etc/apparmor.d/bwrap >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+        fi
+        bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc true
+
     # Without it the change is published unformatted and the pull request's
     # own formatting check says so: not a reason to fail the job.
     - name: Install clang-format

@@ -88,7 +88,7 @@ def plan_request(
     """The plan for the first thing one of ``request``'s (``{"repo"}``) pull requests needs, or that none does."""
     repo_full_name = str(request["repo"])
     entry = load_registry(registry).get_repo(repo_full_name)
-    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
     branch = str(repo.default_branch)
     reasons: dict[str, str] = {}
     pulls: list[tuple[str, Any]] = []
@@ -106,7 +106,7 @@ def plan_request(
             continue
         try:
             # The pull request itself, not its list entry, says whether it merges cleanly.
-            pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get {name}")
+            pull = retry_github_call(lambda: repo.get_pull(number), description=f"get {name}")
             if taken_over(repo, pull):
                 reasons[name] = "a committer has reviewed it or pushed to it"
             elif name not in ci_fixes and str(pull.head.repo.full_name) != (push_repo() or repo_full_name):
@@ -137,7 +137,7 @@ def plan_request(
             continue
         try:
             if _ci_is_green(gh, repo, pull, left_alone=left_alone(), ignored=entry.ci_followup_ignored_jobs):
-                retry_github_call(pull.mark_ready_for_review, retries=2, description=f"mark {name} ready for review")
+                retry_github_call(pull.mark_ready_for_review, description=f"mark {name} ready for review")
                 reasons[name] = "its CI is green: marked ready for review"
         except Exception as exc:  # noqa: BLE001 - the pull requests after it are still looked after
             logger.warning("Could not look after %s: %s", name, exc)
@@ -169,7 +169,7 @@ def plan_request(
 
 def taken_over(repo: Any, pull: Any) -> bool:
     """Whether a committer has reviewed ``pull`` or anyone but the bot has pushed to it."""
-    commits = retry_github_call(lambda: list(pull.get_commits()), retries=2, description=f"list #{pull.number}'s commits")
+    commits = retry_github_call(lambda: list(pull.get_commits()), description=f"list #{pull.number}'s commits")
     for commit in commits:
         # The bot is the committer of everything it pushes, its port of somebody else's commit included, under
         # the App's identity or, before it had one, the bot's own. A commit of its own that somebody amended or
@@ -177,7 +177,7 @@ def taken_over(repo: Any, pull: Any) -> bool:
         committer = getattr(getattr(commit, "commit", None), "committer", None)
         if str(getattr(committer, "email", "") or "") not in (COMMIT_EMAIL, LEGACY_COMMIT_EMAIL):
             return True
-    reviews = retry_github_call(lambda: list(pull.get_reviews()), retries=2, description=f"list #{pull.number}'s reviews")
+    reviews = retry_github_call(lambda: list(pull.get_reviews()), description=f"list #{pull.number}'s reviews")
     is_committer = labelled.committer_check(repo)
     return any(is_committer(str(getattr(getattr(review, "user", None), "login", "") or "")) for review in reviews)
 
@@ -192,9 +192,7 @@ def _base_failures(gh: Any, repo: Any, branch: str) -> frozenset[str]:
     runs count (``_BASE_EVENTS``, from this repository): a pull request from
     a fork's branch of the same name is listed under it too.
     """
-    workflows = retry_github_call(
-        lambda: list(repo.get_workflows()), retries=2, description=f"list {repo.full_name}'s workflows",
-    )
+    workflows = retry_github_call(lambda: list(repo.get_workflows()), description=f"list {repo.full_name}'s workflows")
     runs = []
     for workflow in workflows:
         for event in _BASE_EVENTS:
@@ -204,7 +202,6 @@ def _base_failures(gh: Any, repo: Any, branch: str) -> frozenset[str]:
                      if _is_branchs_own(run, repo, branch)),
                     None,
                 ),
-                retries=2,
                 description=f"read {branch}'s newest {event} run of {workflow.path}",
             )
             if newest is not None:
@@ -253,8 +250,7 @@ def _ci_is_green(gh: Any, repo: Any, pull: Any, *, left_alone: frozenset[str], i
         if not failed or not all(job.name in left_alone or job_is_ignored(job.name, ignored) for job in failed):
             return False
     checks = retry_github_call(
-        lambda: list(repo.get_commit(head_sha).get_check_runs()), retries=2,
-        description=f"list #{pull.number}'s check runs",
+        lambda: list(repo.get_commit(head_sha).get_check_runs()), description=f"list #{pull.number}'s check runs",
     )
     return all(
         str(getattr(check, "status", "") or "") == "completed" and str(getattr(check, "conclusion", "") or "") in _GREEN
@@ -296,9 +292,7 @@ def _ci_fix(repo_full_name: str, branch: str, pull: Any, target: ci_followup.Fol
 def _made_again(repo: Any, pull: Any, bot_login: str, prior_plans: tuple[FixPlan, ...]) -> tuple[FixPlan | None, str]:
     """The plan to make a conflicting pull request's change again on its base branch's tip, or why not."""
     head = str(pull.head.sha)
-    comments = retry_github_call(
-        lambda: list(pull.get_issue_comments()), retries=2, description=f"read #{pull.number}'s comments",
-    )
+    comments = retry_github_call(lambda: list(pull.get_issue_comments()), description=f"read #{pull.number}'s comments")
     if any(match.group("head") == head for match in labelled.bot_markers(comments, bot_login, _REBASE_MARKER_RE)):
         return None, "it conflicts, and the bot already answered for this head"
     attempts = [plan for plan in prior_plans if plan.task.target.replaces == head]
@@ -312,7 +306,7 @@ def _made_again(repo: Any, pull: Any, bot_login: str, prior_plans: tuple[FixPlan
     if request is None:
         return None, "it conflicts, and its issue is closed or was edited since it was labelled"
     branch = str(pull.base.ref)
-    sha = str(retry_github_call(lambda: repo.get_branch(branch), retries=2, description=f"get {branch}").commit.sha)
+    sha = str(retry_github_call(lambda: repo.get_branch(branch), description=f"get {branch}").commit.sha)
     target = FixTarget(
         kind=TargetKind.UPDATE_PR, repo_full_name=str(pull.head.repo.full_name),
         base_repo_full_name=str(repo.full_name), branch=str(pull.head.ref), expected_sha=sha, replaces=head,
@@ -328,14 +322,14 @@ def request_again(repo: Any, pull: Any, bot_login: str) -> IssueRequest | None:
     request answers: the text is then not the one a committer vouched for.
     """
     number, label_event = labelled.issue_of(pull)
-    issue = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get issue #{number}")
+    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
     if str(getattr(issue, "state", "") or "") != "open":
         return None
-    events = retry_github_call(lambda: list(issue.get_events()), retries=2, description=f"read issue #{number} events")
+    events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{number} events")
     applied = next((event for event in events if int(event.id) == label_event), None)
     if applied is None or labelled.edited_since(repo, issue, applied.created_at):
         return None
-    files = retry_github_call(lambda: list(pull.get_files()), retries=2, description=f"read #{pull.number}'s diff")
+    files = retry_github_call(lambda: list(pull.get_files()), description=f"read #{pull.number}'s diff")
     return replace(
         labelled.issue_request(repo, issue, label_event, bot_login),
         pr_number=int(pull.number),
@@ -350,8 +344,8 @@ def taken_over_since(gh: Any, plan: FixPlan) -> str:
     to it meanwhile has taken it over, and the bot acts only when asked.
     """
     failure = plan.task.failure
-    repo = retry_github_call(lambda: gh.get_repo(failure.repo_full_name), retries=2, description="get the repository")
-    pull = retry_github_call(lambda: repo.get_pull(failure.pr_number), retries=2, description=f"get #{failure.pr_number}")
+    repo = retry_github_call(lambda: gh.get_repo(failure.repo_full_name), description="get the repository")
+    pull = retry_github_call(lambda: repo.get_pull(failure.pr_number), description=f"get #{failure.pr_number}")
     return "A committer has reviewed this pull request or pushed to it since." if taken_over(repo, pull) else ""
 
 
@@ -366,7 +360,6 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         retry_github_call(
             lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number)
             .create_issue_comment(f"{render_change(result)}\n\n{marker}"),
-            retries=3,
             description=f"report on #{failure.pr_number}",
         )
     return {

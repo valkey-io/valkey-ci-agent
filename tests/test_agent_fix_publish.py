@@ -635,12 +635,12 @@ def test_a_draft_is_opened_even_if_the_base_branch_moved(
     pushed.assert_called_once()
 
 
-def test_a_draft_for_lines_the_bots_open_pull_request_rewrites_is_not_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_draft_for_lines_an_open_pull_request_rewrites_is_not_opened(monkeypatch: pytest.MonkeyPatch) -> None:
     task = _task(TargetKind.DRAFT_PR, issue=9)
     gh, _repo = _gh()
     monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
     asked = {}
-    monkeypatch.setattr(publish_mod.upstream, "own_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
         asked.update(branch=branch, patch=patch, head=head) or (6037, "tests/unit/a.tcl")
     ))
     pushed = MagicMock()
@@ -650,7 +650,7 @@ def test_a_draft_for_lines_the_bots_open_pull_request_rewrites_is_not_opened(mon
     result = publish_candidate(gh, task, candidate, git_env={})
 
     assert result.kind is ResultKind.REFUSED and not pushed.called
-    assert result.summary.startswith("#6037, the bot's open pull request into `unstable`, already rewrites lines of")
+    assert result.summary.startswith("#6037, open into `unstable`, already rewrites lines of")
     assert asked == {"branch": "unstable", "patch": candidate.patch, "head": task.target.branch}
 
 
@@ -771,10 +771,10 @@ def test_a_drafts_details_open_with_what_the_checks_showed_and_fold_the_rest():
     assert lead in body and "**What the bot checked**" in body.split("<details><summary>Diagnosis and checks</summary>")[1]
     assert body.count("</details>") == 1 and body.index("</details>") < body.index("---\n\n<sub>")
 
-    # The open pull requests that name the test, looked up again when the fix is published.
+    # The open pull requests that name the test or change it, looked up again when the fix is published.
     open_fixes = (OpenFix(number=11, title="t"), OpenFix(number=14, title="t", where=publish_mod._NOT_SHOWN))
     named = publish_mod._draft_body(replace(task, open_fixes=open_fixes), unproven)
-    assert ("**Open pull requests that name the same test:** #11, #14. The agent was shown #11 and did not find "
+    assert ("**Open pull requests for the same test:** #11, #14. The agent was shown #11 and did not find "
             "this failure's fix there. It was not shown #14.\n") in named
 
     # A draft's own line goes the same way, and what stood in a reviewer's words is not a link to an issue.
@@ -1702,7 +1702,9 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     assert "I updated the description" not in result.summary
     # A reply that answers a question and relies on the edit keeps its answer, and code says which fields changed.
     assert thread_reply(asked, result) == f"{result.described} Written before the edit was tried: It waits 30 seconds."
-    assert thread_reply(other, result) == "Yes: it never waits."
+    # One that says it relies on no edit is left as it is where a review read the revision. No review reads one
+    # that changes no file: there every reply is followed by what was done, whatever it says it relies on.
+    assert thread_reply(other, result) == ("Yes: it never waits." if pushed else f"Yes: it never waits. {result.described}")
     # However a reply words what it took to be done, a paraphrase no check knows included, the reader is told first
     # what was done, and that the reply was written before it.
     assert thread_reply(legacy, result) == (

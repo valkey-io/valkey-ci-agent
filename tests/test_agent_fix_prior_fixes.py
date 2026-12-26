@@ -13,7 +13,6 @@ from scripts.agent_fix.prior_fixes import (
     render_function_changes,
     render_prior_fixes,
     sibling_branch_changes,
-    summarize_prior_fixes,
     unported_changes,
     unported_index,
 )
@@ -65,8 +64,9 @@ def test_a_fix_on_the_default_branch_is_a_port_candidate_for_a_release_branch(tm
         f"names the test `{TEST.name}`",
         "references #4672",
     )
-    assert "port candidate" in summarize_prior_fixes(fixes)
+    # Its message names the test, so its diff is shown.
     rendered = render_prior_fixes(str(clone), fixes)
+    assert fixes[0].named and fixes[0].changed and not fixes[0].started
     assert "+test v2" in rendered and "NOT on the working commit" in rendered
 
 
@@ -81,9 +81,9 @@ def test_a_long_test_name_wrapped_in_the_commit_message_still_matches(tmp_path):
 
     fixes = find_prior_fixes(str(clone), (TEST,))
 
-    # The wrapped name matches by its leading words only: weaker evidence,
-    # which the fix-word subject lifts over the bar.
-    assert [f.sha for f in fixes] == [fix]
+    # The wrapped name matches by its leading words only, and the reason says so: a test beside it may start
+    # the same way, so the commit does not count as naming this one.
+    assert [(f.sha, f.named, f.started) for f in fixes] == [(fix, False, True)]
     assert fixes[0].reasons == ("names the start of the test, `Replica reconnects after the primary`",)
 
 
@@ -99,7 +99,7 @@ def test_a_fix_already_cherry_picked_to_the_release_branch_is_not_a_port(tmp_pat
     fixes = find_prior_fixes(str(clone), (TEST,))
 
     assert [(f.sha, f.on_target, f.ported_as) for f in fixes] == [(fix, True, ported)]
-    assert "already ported" in summarize_prior_fixes(fixes)
+    assert f"already on the working commit as `{ported[:12]}`" in render_prior_fixes(str(clone), fixes)
 
     # A port the release branch reverted carries nothing.
     git(upstream, "checkout", "-q", "9.0")
@@ -117,21 +117,54 @@ def test_a_fix_that_landed_after_the_failing_run_is_reported_as_already_there(tm
     fixes = find_prior_fixes(str(clone), (TEST,), tested_sha=fork_point)
 
     assert [(f.sha, f.on_target) for f in fixes] == [(fix, True)]
-    assert "already on the working commit" in summarize_prior_fixes(fixes)
+    assert "already on the working commit (landed after the failing run)" in render_prior_fixes(str(clone), fixes)
 
 
-def test_an_unrelated_change_to_the_file_alone_is_not_a_candidate(tmp_path):
+def test_every_change_to_the_file_is_listed_and_nothing_ranks_them(tmp_path):
+    """Which commit to a file is the fix is its reader's to say: a subject that calls itself one put five
+    unrelated commits above the change that fixed the test."""
     upstream, clone, _ = _clone_like_the_engine(tmp_path)
-    commit(upstream, TEST_FILE, "test v2\n", "Add another replication test")
+    added = commit(upstream, TEST_FILE, "test v2\n", "Add another replication test")
+    typos = commit(upstream, TEST_FILE, "test v3\n", "Fix various typos around otherwise with a comma")
+    fix = commit(upstream, TEST_FILE, "test v4\n", "Fix the replication test's wait")
     _refresh(clone, "origin/9.0")
 
-    assert find_prior_fixes(str(clone), (TEST,)) == ()
+    fixes = find_prior_fixes(str(clone), (TEST,))
+
+    # Newest first, each for the file it changes and for nothing its subject says.
+    assert [(f.sha, f.named, f.reasons) for f in fixes] == [
+        (sha, False, (f"changes `{TEST_FILE}`",)) for sha in (fix, typos, added)
+    ]
+    rendered = render_prior_fixes(str(clone), fixes)
+    assert "Add another replication test" in rendered and "unranked" in rendered
+    # A diff is shown of a commit that names the test or the issue: these are in the list by file, with theirs.
+    assert "+test v" not in rendered and "+test v4" in unported_changes(str(clone), (TEST_FILE,))
+
+
+def test_only_the_newest_commits_that_name_the_test_have_their_diff_shown(tmp_path):
+    """A diff is a commit's whole change, and a test may be named by any number of commits: every one of forty
+    was shown, in a file of more than a megabyte, where five were before."""
+    from scripts.agent_fix.prior_fixes import MAX_SHOWN
+
+    upstream, clone, _ = _clone_like_the_engine(tmp_path)
+    named = [
+        commit(upstream, f"src/part{at}.c", f"part {at}\n", f"Change part {at}\n\nSee the test `{TEST.name}`.")
+        for at in range(MAX_SHOWN + 2)
+    ]
+    _refresh(clone, "origin/9.0")
+
+    fixes = find_prior_fixes(str(clone), (TEST,))
+    rendered = render_prior_fixes(str(clone), fixes)
+
+    # Every one is listed, newest first, and the list says how many diffs are left out.
+    assert [f.sha for f in fixes] == named[::-1]
+    assert "2 more of them name the test or the issue: their diffs are left out." in rendered
+    assert [f"+part {at}" in rendered for at in range(MAX_SHOWN + 2)] == [False, False] + [True] * MAX_SHOWN
 
 
 def test_the_search_degrades_to_nothing_outside_a_repository(tmp_path):
-    # None: no search ran, which the report must not call "nothing found".
-    assert find_prior_fixes(str(tmp_path), (TEST,)) is None
-    assert find_prior_fixes(str(tmp_path), ()) is None
+    assert find_prior_fixes(str(tmp_path), (TEST,)) == ()
+    assert find_prior_fixes(str(tmp_path), ()) == ()
 
 
 def test_a_generic_subject_on_the_release_branch_is_not_taken_for_the_port(tmp_path):
@@ -185,18 +218,6 @@ def test_a_build_break_is_searched_by_the_files_its_log_names(tmp_path):
     assert [f.sha for f in fixes] == [fix]
 
 
-def test_a_sibling_test_sharing_only_the_name_prefix_is_weak_evidence(tmp_path):
-    upstream, clone, _ = _clone_like_the_engine(tmp_path)
-    commit(
-        upstream, "src/other.c", "x\n",
-        "Speed up replication\n\nThe test `Replica reconnects after the primary restarts twice` was slow.",
-    )
-    _refresh(clone, "origin/9.0")
-
-    # The prefix alone (2) under a subject with no fix words stays below the bar.
-    assert find_prior_fixes(str(clone), (TEST,)) == ()
-
-
 def test_a_log_path_leaving_the_checkout_is_ignored(tmp_path):
     from scripts.agent_fix.prior_fixes import paths_in_log
 
@@ -210,7 +231,7 @@ def test_a_log_path_leaving_the_checkout_is_ignored(tmp_path):
 
 
 def test_the_history_shows_the_commit_that_added_the_failing_test(tmp_path):
-    """The edit agent cannot run git: the commit that added a new test is its best lead."""
+    """The commit that added a new test is the edit agent's best lead."""
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "unstable")
@@ -249,16 +270,6 @@ def test_no_history_outside_a_repository_or_the_checkout(tmp_path):
     assert failing_test_history(str(tmp_path), (FailedTest("x" * 20, "../escape.tcl"),)) == ""
 
 
-def test_a_typo_commit_is_not_ranked_as_a_fix(tmp_path):
-    """"Fix typos" touches many files and fixes no failure (refusals listed two as port candidates)."""
-    upstream, clone, _ = _clone_like_the_engine(tmp_path)
-    commit(upstream, TEST_FILE, "test v2\n", "Fix various typos around otherwise with a comma")
-    fix = commit(upstream, TEST_FILE, "test v3\n", "Fix the replication test's wait")
-    _refresh(clone, "origin/9.0")
-
-    assert [f.sha for f in find_prior_fixes(str(clone), (TEST,))] == [fix]
-
-
 def test_the_upstream_commits_a_branch_lacks_are_listed_by_file(tmp_path):
     """Its subject says what a fix is, even when its message names no test the search can match."""
     upstream, clone, _ = _clone_like_the_engine(tmp_path)
@@ -273,7 +284,7 @@ def test_the_upstream_commits_a_branch_lacks_are_listed_by_file(tmp_path):
     assert listed.startswith("# `src/valkey-cli.c`\n\n")
     assert [line.split("`")[1] for line in listed.splitlines() if line.startswith("- ")] == [leak_fix]
     assert "Free valkey-cli test hint before exiting (#5274)" in listed
-    # With its diff to that file: the agent cannot run git, and a subject does not show what a commit changes.
+    # With its diff to that file: a subject does not show what a commit changes.
     assert f"## `{leak_fix[:12]}` Free valkey-cli test hint" in listed and "-v1\n+v2" in listed
     assert "unrelated" not in listed
     # Nothing to port on the default branch itself, or with no file named.

@@ -112,7 +112,7 @@ def has_write_access(repo: Any, login: str) -> bool:
         return False
     try:
         permission = retry_github_call(
-            lambda: repo.get_collaborator_permission(login), retries=2, description=f"read {login}'s permission",
+            lambda: repo.get_collaborator_permission(login), description=f"read {login}'s permission",
         )
     except GithubException as exc:
         if exc.status == 404:
@@ -149,9 +149,7 @@ def bot_markers(comments: Iterable[Any], bot_login: str, marker: re.Pattern[str]
 
 def answered(issue: Any, label_event: int, bot_login: str) -> bool:
     """Whether the bot has reported on this labelling of ``issue``: a change, a refusal, or its last failure."""
-    comments = retry_github_call(
-        lambda: list(issue.get_comments()), retries=2, description=f"read issue #{issue.number} comments",
-    )
+    comments = retry_github_call(lambda: list(issue.get_comments()), description=f"read issue #{issue.number} comments")
     return any(int(match.group("label")) == label_event for match in bot_markers(comments, bot_login, _MARKER_RE))
 
 
@@ -225,7 +223,6 @@ def open_requests(repo: Any, bot_login: str, *, limit: int) -> list[tuple[Any, L
     issues = retry_github_call(
         # islice, not a slice: PyGithub's slice raises IndexError when a page comes back short.
         lambda: list(islice(repo.get_issues(state="open", labels=[AGENT_LABEL]), limit)),
-        retries=2,
         description="list labelled issues",
     )
     waiting = []
@@ -273,15 +270,15 @@ def plan_request(
         raise ValueError("an explicit positive issue number is required")
     if replay and not is_full_sha(replay):
         raise ValueError(f"a replay names the full commit to make the change on, not {replay!r}")
-    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-    issue = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get issue #{number}")
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
     skipped = {"repo": repo_full_name, "issue": number, "action": "skipped"}
     if getattr(issue, "pull_request", None) is not None:
         return {**skipped, "reason": f"#{number} is a pull request"}
     if replay:
         # The job's setup and build replay with the runner's privileges: only a commit the project merged.
         merged = retry_github_call(
-            lambda: repo.compare(replay, repo.default_branch), retries=2, description=f"compare {replay[:12]}",
+            lambda: repo.compare(replay, repo.default_branch), description=f"compare {replay[:12]}",
         )
         if str(getattr(merged, "status", "") or "") not in ("ahead", "identical"):
             raise ValueError(f"a replay is made on a commit of {repo.default_branch}, which {replay[:12]} is not")
@@ -361,9 +358,7 @@ def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
 
 def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:
     """Whether the issue's title or text changed after ``moment``."""
-    events = retry_github_call(
-        lambda: list(issue.get_events()), retries=2, description=f"read issue #{issue.number} events",
-    )
+    events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{issue.number} events")
     moment = utc(moment)
     if any(str(getattr(event, "event", "") or "") == "renamed" and utc(event.created_at) > moment for event in events):
         return True
@@ -372,7 +367,6 @@ def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:
         lambda: repo.requester.graphql_query(
             _LAST_EDIT_QUERY, {"owner": owner, "name": name, "number": int(issue.number)},
         ),
-        retries=2,
         description=f"read when issue #{issue.number} was last edited",
     )
     # Read as it is: an answer without it must not pass for an issue nobody edited.
@@ -385,7 +379,7 @@ def _task(repo: Any, issue: Any, applied: Labelling, replay: str = "", *, bot_lo
     repo_full_name, number = str(repo.full_name), int(issue.number)
     branch = str(repo.default_branch)
     sha = replay or str(retry_github_call(
-        lambda: repo.get_branch(branch), retries=2, description=f"get {repo_full_name}:{branch}",
+        lambda: repo.get_branch(branch), description=f"get {repo_full_name}:{branch}",
     ).commit.sha)
     request = issue_request(repo, issue, applied.event, bot_login, replay=bool(replay))
     target = FixTarget(
@@ -443,7 +437,7 @@ def committer_comments(repo: Any, issue: Any, bot_login: str) -> tuple[str, ...]
     issue it is the newest comments that are read: what was settled last.
     """
     comments = retry_github_call(
-        lambda: list(islice(issue.get_comments().reversed, _SCANNED_COMMENTS))[::-1], retries=2,
+        lambda: list(islice(issue.get_comments().reversed, _SCANNED_COMMENTS))[::-1],
         description=f"read issue #{issue.number} comments",
     )
     is_committer = committer_check(repo)
@@ -479,7 +473,7 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         logger.info("Issue #%s: the attempt failed; nothing is posted: %s", request.number, result.summary)
         return record
     issue = retry_github_call(
-        lambda: gh.get_repo(task.failure.repo_full_name).get_issue(request.number), retries=2,
+        lambda: gh.get_repo(task.failure.repo_full_name).get_issue(request.number),
         description=f"get issue #{request.number}",
     )
     if result.kind is not ResultKind.OPENED and (
@@ -503,13 +497,12 @@ def _answer(issue: Any, label_event: int, kind: ResultKind, body: str) -> None:
     """Post the bot's answer to one labelling, and take the label off: the request is done."""
     marker = _MARKER.format(label=label_event, outcome=kind.value)
     retry_github_call(
-        lambda: issue.create_comment(f"{body}\n\n{marker}"), retries=2,
+        lambda: issue.create_comment(f"{body}\n\n{marker}"),
         description=f"answer the labelling of issue #{issue.number}",
     )
     try:
         retry_github_call(
-            lambda: issue.remove_from_labels(AGENT_LABEL), retries=2,
-            description=f"remove the label from issue #{issue.number}",
+            lambda: issue.remove_from_labels(AGENT_LABEL), description=f"remove the label from issue #{issue.number}",
         )
     except Exception as exc:  # noqa: BLE001 - the comment's marker already keeps the labelling from another run
         logger.warning("Could not remove `%s` from issue #%s: %s", AGENT_LABEL, issue.number, exc)

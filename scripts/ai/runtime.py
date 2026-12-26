@@ -17,6 +17,7 @@ from scripts.ai.claude_code import (
     DEFAULT_CLAUDE_ENV_ALLOWLIST,
     _resolve_claude_model,
     run_claude_code,
+    session_id,
 )
 from scripts.common.isolation import isolated_user
 
@@ -130,15 +131,16 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=False,
         output_schema="text",
     ),
+    # Its shell runs in the CLI's sandbox (claude_code._SHELL_SANDBOX): it
+    # builds, runs tests and reads history as a person fixing the job would.
     "agent_fix_edit": AgentProfile(
         name="agent_fix_edit",
-        allowed_tools="Read,Edit,MultiEdit,Write,Grep",
+        allowed_tools="Read,Edit,MultiEdit,Write,Grep,Glob,Bash",
         timeout=None,
         effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         writes_allowed=True,
         output_schema="candidate-json",
-        disallowed_tools="Bash,Glob",
         confined=True,
         isolated=True,
     ),
@@ -235,11 +237,15 @@ def run_agent(
     evidence_dir: str | Path | None = None,
     extra_dirs: tuple[str, ...] = (),
     quiet: bool = False,
+    config_dir: str = "",
+    resume: str = "",
 ) -> AgentRunResult:
     """Run Claude Code under a named capability profile.
 
     The profile controls tool permissions, timeout, effort, and audit labels.
     ``extra_dirs`` are directories besides ``cwd`` a confined profile may read.
+    ``config_dir`` keeps the conversation for a later run to take up with
+    ``resume`` (see claude_code.run_claude_code).
     ``quiet`` keeps what the session writes out of the log
     (see claude_code.run_claude_code).
     Optional evidence is written after the process exits so generated files in
@@ -267,6 +273,8 @@ def run_agent(
         extra_dirs=extra_dirs,
         run_as=isolated_user() if profile.isolated else "",
         quiet=quiet,
+        config_dir=config_dir,
+        resume=resume,
     )
     finished_at = datetime.now(timezone.utc).isoformat()
     result = AgentRunResult(
@@ -283,7 +291,12 @@ def run_agent(
         cost_usd=session_cost(stdout),
     )
     if result.cost_usd is not None:
-        _spent.append(result.cost_usd)
+        # A session taken up again reports what it has cost since it started: only the rise is this run's.
+        # A run that could not take it up reports a cost of its own, of nothing: no less was spent for that.
+        kept = _kept_cost.get(resume, 0.0)
+        _spent.append(max(0.0, result.cost_usd - kept))
+        if config_dir:
+            _kept_cost[session_id(stdout) or resume] = max(kept, result.cost_usd)
     _write_evidence(
         profile_name, result.started_at, result.stdout, result.stderr,
         {
@@ -358,6 +371,8 @@ def session_cost(stdout: str) -> float | None:
 
 # What each session run in this process cost: a fix job's sessions, summed for its outcome (``spent_usd``).
 _spent: list[float] = []
+# What each kept session had cost by the end of its last run, by its id.
+_kept_cost: dict[str, float] = {}
 
 
 def spent_usd() -> float:

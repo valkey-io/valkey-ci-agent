@@ -43,6 +43,21 @@ def test_retry_github_call_retries_a_connection_that_timed_out(monkeypatch) -> N
     assert calls["count"] == 2
 
 
+def test_retry_github_call_makes_two_attempts_unless_told_otherwise(monkeypatch) -> None:
+    calls = {"count": 0}
+
+    def operation() -> str:
+        calls["count"] += 1
+        raise GithubException(502, {"message": "bad gateway"})
+
+    monkeypatch.setattr("scripts.common.github_client.time.sleep", lambda _seconds: None)
+
+    with pytest.raises(GithubException):
+        retry_github_call(operation, description="test call")
+
+    assert calls["count"] == 2
+
+
 @pytest.mark.parametrize("status", [401, 404])
 def test_retry_github_call_does_not_retry_permanent_errors(status: int) -> None:
     calls = {"count": 0}

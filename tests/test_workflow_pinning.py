@@ -191,7 +191,6 @@ def test_push_capable_app_tokens_can_update_workflows():
     """Push tokens need workflows:write for commits touching .github/workflows."""
     required_steps = {
         ".github/workflows/backport.yml": "Generate GitHub App token",
-        ".github/workflows/backport-poll.yml": "Generate publication token",
         ".github/workflows/backport-sweep.yml": "Generate publication token",
         ".github/workflows/manual-revert-commit.yml": "Generate GitHub App token",
     }
@@ -219,7 +218,6 @@ def test_push_capable_app_tokens_can_update_workflows():
 def test_backport_workflows_refresh_credentials_after_validation():
     for filename, job_name in (
         ("backport-sweep.yml", "sweep"),
-        ("backport-poll.yml", "poll"),
     ):
         text = (Path(".github/workflows") / filename).read_text(encoding="utf-8")
         assert (
@@ -244,20 +242,11 @@ def test_backport_workflows_refresh_credentials_after_validation():
             int(job["timeout-minutes"]) * 60
         )
 
-    poll = (Path(".github/workflows") / "backport-poll.yml").read_text()
-    assert 'cron: "0 * * * *"' in poll
-    assert "'1800'" in poll and "'3300'" in poll
-    assert "poll_started=${SECONDS}" in poll
-    assert 'sleep "${wait}"' in poll
-    assert "if action=$(poll_once); then" in poll
-    assert 'echo "had_error=${poll_had_error}"' in poll
-    assert "steps.poll.outputs.had_error == 'true'" in poll
 
 
 def test_backport_workflows_remove_container_owned_prepared_worktrees():
     for filename, job_name in (
         ("backport-sweep.yml", "sweep"),
-        ("backport-poll.yml", "poll"),
     ):
         workflow = yaml.load(
             (Path(".github/workflows") / filename).read_text(encoding="utf-8"),
@@ -274,7 +263,6 @@ def test_backport_workflows_remove_container_owned_prepared_worktrees():
 def test_backport_branch_mutations_share_one_concurrency_group():
     groups = []
     for filename, job_name in (
-        ("backport-poll.yml", "poll"),
         ("backport-sweep.yml", "sweep"),
         ("backport-ci-followup.yml", "follow-up"),
     ):
@@ -288,7 +276,6 @@ def test_backport_branch_mutations_share_one_concurrency_group():
         assert concurrency["queue"] == "max"
 
     assert groups == [
-        "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
         "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
         "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
     ]
@@ -582,7 +569,7 @@ _FIX_JOBS = ("fix-in-job", "fix-in-container", "fix-local")
 
 
 def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
-    from scripts.agent_fix.engine import AWS_SESSION_S
+    from scripts.agent_fix.engine import PREPARE_BUDGET_S
 
     jobs = _fix_jobs()
     in_job, in_container, local = (jobs[job_id] for job_id in _FIX_JOBS)
@@ -607,7 +594,8 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         assert setup["run"].endswith('scripts/agent_fix/job.sh" setup')
     assert "AGENT_FIX_IN_JOB" not in str(local)
     assert local["runs-on"] == "ubuntu-24.04"
-    assert local["timeout-minutes"] * 60 == AWS_SESSION_S
+    # The job outlasts the engine's whole budget for a fix.
+    assert local["timeout-minutes"] * 60 > PREPARE_BUDGET_S
     for job_id in _FIX_JOBS:
         assert jobs[job_id]["permissions"] == {"contents": "read", "id-token": "write"}, job_id
         steps = jobs[job_id]["steps"]
@@ -672,7 +660,7 @@ def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():
 
 
 def test_every_fix_job_uses_the_same_isolated_lifecycle():
-    from scripts.agent_fix.engine import AWS_SESSION_S
+    from scripts.agent_fix.engine import PREPARE_BUDGET_S
 
     jobs = _fix_jobs()
     for job_id in _FIX_JOBS:
@@ -703,7 +691,8 @@ def test_every_fix_job_uses_the_same_isolated_lifecycle():
         )
         assert upload["with"]["if-no-files-found"] == "error"
         aws = next(step for step in steps if "configure-aws-credentials@" in step.get("uses", ""))
-        assert aws["with"]["role-duration-seconds"] == AWS_SESSION_S
+        # The model's session outlasts the engine's whole budget for a fix.
+        assert aws["with"]["role-duration-seconds"] > PREPARE_BUDGET_S
 
     container_setup = next(
         step for step in jobs["fix-in-container"]["steps"]
@@ -860,10 +849,10 @@ def test_the_jobs_that_make_a_change_install_the_formatter_valkeys_ci_checks_wit
     assert install["run"] == "python -m pip install clang-format==18.1.8" and install["continue-on-error"] is True
     job_text = _JOB.read_text(encoding="utf-8")
     assert "clang-format==" not in job_text and "clang-format==" not in _RUN.read_text(encoding="utf-8")
-    # A labelled issue's change is made in a job on the runner or on the bot's own, never in a container.
+    # Every fix job: a fix to a failed job may change the server too, and is made in that job's container.
     for job_id, job in yaml.safe_load(job_text)["jobs"].items():
         [setup] = [step for step in job["steps"] if step.get("name") == "Agent fix: set up the agent"]
-        assert (setup["with"].get("install-clang-format") == "true") == (not job.get("container")), job_id
+        assert setup["with"].get("install-clang-format") == "true", job_id
 
 
 def test_enterprise_linux_container_setup_retries_and_upgrades_python(tmp_path):

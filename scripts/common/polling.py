@@ -11,6 +11,10 @@ from typing import Any, TypeVar
 
 T = TypeVar("T")
 
+# GitHub App installation tokens are short-lived. Sustained polling is capped
+# below an hour so a job does not keep sleeping past token expiry.
+MAX_POLL_SECONDS = 55 * 60
+
 _logger = logging.getLogger(__name__)
 
 

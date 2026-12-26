@@ -29,7 +29,8 @@ too, is made for the default branch before it is published:
 job of the same name, and a second ``fix`` job, that one (or the bot's
 runner, when it cannot host a fix), writes the fix there
 (:func:`scripts.agent_fix.engine.prepare_upstream`). Its outcome is the one
-published.
+published. A fix whose test already has a pull request into the default
+branch gets no second job (:func:`scripts.agent_fix.upstream.settled`).
 
 The plan, the resolved job and the fix's outcome pass between the jobs as
 JSON (:mod:`scripts.agent_fix.state`).
@@ -77,7 +78,7 @@ from scripts.agent_fix.state import decode, load, save
 from scripts.ai.runtime import spent_usd
 from scripts.backport import ci_followup
 from scripts.common.git_auth import GitAuth
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.text_utils import counts_unlinked
 from scripts.common.workflow_artifacts import ArtifactClient
 
@@ -234,7 +235,10 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     is then made on the bot's runner. Otherwise the outcome for publish, the
     release branch's as it is, is in ``result_dir``. A refusal that says the
     fix is a product change (``FixCandidate.needs_upstream``) is planned the
-    same way: only the default branch takes such a change.
+    same way: only the default branch takes such a change. A fix whose test
+    already has a pull request into the default branch is not made there
+    again: the outcome in ``result_dir`` says what becomes of it
+    (:func:`scripts.agent_fix.upstream.settled`).
     """
     fix_plan = load(plan_dir / PLAN_FILE, FixPlan)
     source = outcome_dir / OUTCOME_FILE
@@ -254,9 +258,10 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     # The bot's own patch, or its refusal because the fix is a product change, which only the default branch takes.
     own = candidate is not None and (
         candidate.action is CandidateAction.PATCH and not candidate.adapts and not candidate.not_run
-        # Not one that an open pull request already fixes, nor one whose cause no review took.
+        # Not one that an open pull request already fixes. One made after a review turned an earlier
+        # diagnosis down goes on too: the default branch's attempt is diagnosed and reviewed on its own.
         or candidate.action is CandidateAction.REFUSE and bool(candidate.needs_upstream)
-        and not candidate.open_fix and not candidate.undiagnosed
+        and not candidate.open_fix
     )
     if not (candidate and branch and tests and own):
         save(result_dir / OUTCOME_FILE, outcome)
@@ -268,6 +273,12 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     if all("/" in path and not _has_file(repo, path, sha) for path in paths):
         logger.info("%s does not have the failing test: the fix is %s's own", branch, task.failure.base_branch)
         save(result_dir / OUTCOME_FILE, outcome)
+        return {"mode": ""}
+    settled = upstream.settled(gh, task, candidate, tests)
+    if settled is not None:
+        # Its test has a pull request into the branch already: what becomes of the fix is known without making it there.
+        logger.info("%s already has a pull request for the failing test: no fix is made there", branch)
+        save(result_dir / OUTCOME_FILE, replace(outcome, candidate=settled))
         return {"mode": ""}
     outputs = _job_outputs(gh, upstream_task(task, sha), out)
     save(out / PLAN_FILE, fix_plan)
@@ -396,13 +407,6 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
     return outcome
 
 
-def record_failure(out: Path, error: str) -> FixOutcome:
-    """Save a failure that happened before the fix engine could write one."""
-    outcome = FixOutcome(error=error)
-    save(out / OUTCOME_FILE, outcome)
-    return outcome
-
-
 def publish_and_report(
     gh: Any,
     plan_dir: Path,
@@ -507,12 +511,6 @@ def main(argv: list[str] | None = None) -> int:
     fix_.add_argument("--plan", required=True, type=Path)
     fix_.add_argument("--out", required=True, type=Path)
     fix_.add_argument("--repo-dir", default="", help="the failed job's own checkout, if it hosts the fix")
-    failed_ = commands.add_parser(
-        "record-failure",
-        help="record a fix-job failure that happened before the fix engine ran",
-    )
-    failed_.add_argument("--out", required=True, type=Path)
-    failed_.add_argument("--error", required=True)
     publish_ = commands.add_parser("publish", help="publish the fix and report it")
     publish_.add_argument("--plan", required=True, type=Path)
     publish_.add_argument("--outcome", required=True, type=Path)
@@ -523,15 +521,12 @@ def main(argv: list[str] | None = None) -> int:
         outcome = fix(args.plan, args.out, repo_dir=args.repo_dir)
         # An attempt the engine ended is no failure: its outcome is saved, and publish answers the request.
         return 0 if outcome.candidate is not None or outcome.ended else 1
-    if args.command == "record-failure":
-        record_failure(args.out, args.error)
-        return 0
 
     token = os.environ.get("TARGET_TOKEN", "")
     if not token:
         parser.error("TARGET_TOKEN is required")
     gh = Github(auth=Auth.Token(token))
-    bot_login = f"{APP_LOGIN}[bot]"
+    bot_login = APP_BOT_LOGIN
     if args.command == "plan":
         try:
             request = json.loads(args.request)

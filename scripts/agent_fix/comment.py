@@ -44,9 +44,8 @@ def render_result(result: FixResult) -> str:
         if result.open_upstream and result.same_lines:
             # Not said to fix it: the fix made here rewrites the same lines, and no reviewer has compared them.
             return (
-                f"#{result.pr_number}, the bot's open pull request into `{upstream}`, already rewrites lines of "
-                f"`{result.same_lines}` that a fix for {job} rewrites, so no second one was opened. Backport it "
-                f"to `{base}` once it merges."
+                f"#{result.pr_number}, open into `{upstream}`, already rewrites lines of "
+                f"`{result.same_lines}` that a fix for {job} rewrites, so no second one was opened."
             )
         if result.open_upstream:
             return f"#{result.pr_number}, open on `{upstream}`, fixes {job}. Backport it to `{base}` once it merges."
@@ -290,7 +289,7 @@ def refusal_lines(opening: str, summary: str, found: str = "") -> list[str]:
     if found:
         lines += [f"**What the last attempt found:** {sentence(prose(found, 1_000))}", ""]
     first = re.split(r"(?<=[.!?])\s|:\s", paragraphs[0].strip(), maxsplit=1)[0]
-    lines += [f"**Last round:** {sentence(prose(first, 300))}", ""]
+    lines += [f"**The last attempt:** {sentence(prose(first, 300))}", ""]
     folded = [prose(part, _MAX_TOLD_CHARS) for part in paragraphs]
     log = without_crash_lines(output).rstrip().splitlines()
     if log:
@@ -301,7 +300,7 @@ def refusal_lines(opening: str, summary: str, found: str = "") -> list[str]:
     run = run_url()
     where = f"[this run]({run})" if run else "this run"
     return lines + [
-        "<details><summary>What the last round was told</summary>", "",
+        "<details><summary>What the last attempt was sent back with</summary>", "",
         *"\n\n".join(folded).splitlines(), "",
         f"Every word of it is in the `agent-fix-result` artifact of {where}.", "",
         "</details>", "",
@@ -428,8 +427,9 @@ def folded(lines: list[str]) -> list[str]:
     return ["<details><summary>Diagnosis and checks</summary>", "", *lines, "</details>", ""] if lines else []
 
 
-# A check of the bot's that ran a command, which it names in backticks: "`...` passed 40 loop(s)", "`...` failed 3 of 3 runs".
-_RAN_RE = re.compile(r"` (?:passed|failed)\b")
+# A check of the bot's that ran a command, which it names in backticks: "`...` passed 40 loop(s)", "`...` failed 3 of 3
+# runs", and of a build "`...` passes".
+_RAN_RE = re.compile(r"` (?:passed|passes|failed)\b")
 
 
 def candidate_context(
@@ -451,9 +451,9 @@ def candidate_context(
     checks = check_items(candidate.verification)
     if checks:
         lines += ["**What the bot checked**", "", *checks, ""]
-    # The reviewer read the agent's notes and wrote its own grounds: what the
-    # notes say that the body does not already say is what is left of them.
-    notes = own_notes(candidate.validation, " ".join([candidate.root_cause, candidate.reasoning, candidate.verification]))
+    # Whole: their author is asked for what the other fields do not say, and what is not established is
+    # said in the words of the cause it qualifies.
+    notes = prose(candidate.validation, 2_000)
     if notes:
         lines += [
             # The session builds and runs nothing, and its notes say so: beside checks that passed, they
@@ -471,55 +471,25 @@ def candidate_context(
     return lines
 
 
-_WORD_RE = re.compile(r"[a-z0-9]{4,}")
-# The share of a sentence's words the rest of the body has to use for the sentence to repeat it.
-_REPEATED = 0.7
-
-
-def _words(text: str) -> set[str]:
-    """``text``'s words of four letters or more, a plural as its singular."""
-    return {word.rstrip("s") for word in _WORD_RE.findall(text.lower())}
-
-
-def own_notes(validation: str, stated: str) -> str:
-    """The sentences of the agent's notes that ``stated`` (the body's other text) does not already say."""
-    if not validation:
-        return ""
-    known = _words(stated)
-    kept = []
-    for part in re.split(r"(?<=[.!?])\s+", prose(validation, 2_000)):
-        words = _words(part)
-        if words and len(words & known) / len(words) < _REPEATED:
-            kept.append(part)
-    return " ".join(kept)
-
-
 def check_items(verification: str) -> list[str]:
     """``verification``'s lines as Markdown.
 
     Two or more checks that ran a command are one table, with the part every
-    command shares stated once above it. A review that examined cases is a
-    numbered list, its notes (which are not grounds) on a line of their own.
-    Every other line is a list item, a single long command in a block of its own.
+    command shares stated once above it. Every other line is a list item, a
+    single long command in a block of its own.
     """
     checks: list[tuple[str, str]] = []
-    review: list[str] = []
     for line in verification.splitlines():
         if not line.strip():
             continue
         text = _plural(prose(line, 5_000))
-        if text.startswith(_REVIEW) and (_CASE_RE.search(text) or _NOTES in text):
-            review = _review_section(text[len(_REVIEW):])
-            continue
-        command = next((match for match in _CODE_RE.finditer(text)
-                        if len(match.group(1)) > _INLINE_COMMAND_CHARS), None)
+        command = _command(text)
         checks.append((text, command.group(1) if command else ""))
     commands = [(text, command) for text, command in checks if command]
     if len(commands) > 1:
         blocks = [_check_table(commands), [f"- {text}" for text, command in checks if not command]]
     else:
         blocks = [[line for text, command in checks for line in (_check_item(text) if command else [f"- {text}"])]]
-    blocks.append(review)
     items: list[str] = []
     for block in blocks:
         if block:
@@ -529,6 +499,20 @@ def check_items(verification: str) -> list[str]:
 
 _REVIEW = "Review: "
 _CODE_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _command(text: str) -> re.Match[str] | None:
+    """The command of the check ``text``, when it is too long to read inside its sentence; None for any other code.
+
+    By what the sentence says of it, that it ran or that code checks with
+    it: a test's name is in backticks too, and a long one was set out as a
+    command, in a row of the table with no result.
+    """
+    return next((
+        match for match in _CODE_RE.finditer(text)
+        if len(match.group(1)) > _INLINE_COMMAND_CHARS
+        and (_RAN_RE.match(text, match.end() - 1) or text.endswith("with ", 0, match.start()))
+    ), None)
 # A shell word: runs of plain characters and quoted strings, as one token.
 _SHELL_WORD_RE = re.compile(r"""(?:[^\s'"]+|'[^']*'|"[^"]*")+""")
 # How many times a command repeats its tests: runtest's option, gtest-parallel's and the unit-test binary's.
@@ -643,29 +627,9 @@ def _cell(text: str) -> str:
     return text.replace("|", "\\|")
 
 
-_CASE_RE = re.compile(r"\s*\((\d+)\)\s*")
-_NOTES = "Notes, not grounds:"
-
-
-def _review_section(review: str) -> list[str]:
-    """The review's cases as a numbered list, and its notes, which are not grounds, on a line of their own."""
-    grounds, _, notes = review.partition(_NOTES)
-    parts = _CASE_RE.split(grounds)
-    lines = ["**Review**", ""]
-    if parts[0].strip():
-        lines += [parts[0].strip(), ""]
-    cases = [case.strip() for case in parts[2::2] if case.strip()]
-    if cases:
-        lines += [*(f"{index}. {case}" for index, case in enumerate(cases, 1)), ""]
-    if notes.strip():
-        lines += [f"{_NOTES} {notes.strip()}", ""]
-    return lines[:-1]
-
-
 def _check_item(line: str) -> list[str]:
     text = _plural(prose(line, 5_000))
-    command = next((match for match in _CODE_RE.finditer(text)
-                    if len(match.group(1)) > _INLINE_COMMAND_CHARS), None)
+    command = _command(text)
     if command is None:
         return [f"- {text}"]
     before, after = text[:command.start()], text[command.end():]

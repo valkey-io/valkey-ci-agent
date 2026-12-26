@@ -16,6 +16,7 @@ import pytest
 from scripts.agent_fix import agent as agent_mod
 from scripts.agent_fix import change as change_mod
 from scripts.agent_fix import engine as engine_mod
+from scripts.agent_fix import verification as verification_mod
 from scripts.agent_fix.agent import AgentTimeout
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
@@ -130,6 +131,57 @@ def _prepare_change(tmp_path, monkeypatch, *, test_writer, agent=None, review=_a
     ), head_sha
 
 
+def test_the_session_that_makes_a_labelled_issues_change_has_it_run_and_is_taken_up_when_sent_back(tmp_path, monkeypatch):
+    """One issue's change took four rounds and four hours: each round was a session of its own, which read the
+    issue, the guide and the code again, and none could have its change run before it answered."""
+    runs, values = [], iter(["wrong", "right", "right"])
+    verdicts = iter([(False, "It leaves the old value in the comment."), (True, "fine")])
+
+    def agent(task, repo_dir, job_log, *, session=None, checked="", feedback="", **_kwargs):  # noqa: ARG001
+        runs.append({"conversation": session.id, "checked": checked, "feedback": feedback})
+        session.id = session.id or "s-1"
+        (Path(repo_dir) / "value.txt").write_text(f"{next(values)}\n", encoding="utf-8")
+        if len(runs) == 1:
+            return FixCandidate(action=CandidateAction.CHECK)
+        return FixCandidate(action=CandidateAction.PATCH, root_cause="stale value", changed_paths=("value.txt",))
+
+    candidate, _head_sha = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent,
+        review=lambda *a, **k: next(verdicts),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "Review: fine" in candidate.verification
+    first, checked, sent_back = runs
+    # The session starts once. It is shown what its first change does by the command its test failed by.
+    assert (first["conversation"], first["checked"], first["feedback"]) == ("", "", "")
+    assert checked["conversation"] == "s-1"
+    assert checked["checked"].startswith("With your change, the failing test still fails within 1 loop(s): `true && true`.")
+    # And the round the review sent back goes on in that conversation, with what the review said.
+    assert sent_back["conversation"] == "s-1" and not sent_back["checked"]
+    assert "A reviewer rejected the patch: It leaves the old value in the comment." in sent_back["feedback"]
+
+
+def test_the_count_of_a_change_over_the_cap_is_not_taken_for_what_a_run_showed(tmp_path, monkeypatch):
+    """The session that asked for a run and then answered over the cap is told the count, not the run again."""
+    source, head_sha = _source_repo(tmp_path)
+    monkeypatch.setattr(change_mod, "_tidy", lambda *_args: None)
+    monkeypatch.setattr(change_mod, "_too_large", lambda _patch: "The change adds and removes 400 lines.")
+    told = []
+
+    def agent(task, repo_dir, job_log, **options):  # noqa: ARG001
+        told.append(options)
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, changed_paths=("value.txt",))
+
+    author = change_mod._tidied(agent, lambda *_run: TestRun(True, ""), time.monotonic() + 3600)
+    author(_issue_task(head_sha), str(source), "", session="the session", checked="It passed.", feedback="", timeout=600)
+
+    asked, corrected = told
+    assert asked["checked"] == "It passed."
+    assert "checked" not in corrected and corrected["session"] == "the session"
+    assert corrected["feedback"].startswith("The change adds and removes 400 lines.")
+
+
 def test_a_labelled_issue_gets_its_test_first_and_then_the_change(tmp_path, monkeypatch):
     seen = {}
     author = _value_agent("right")
@@ -212,11 +264,197 @@ def test_a_test_that_passes_on_the_unchanged_code_is_no_evidence(tmp_path, monke
     )
 
     assert candidate.action is CandidateAction.REFUSE and not made
-    assert "No test that fails on the unchanged code was written in 5 attempts" in candidate.summary
+    assert "No test that shows the issue on the unchanged code was written in 5 attempts" in candidate.summary
+    # What the last one showed is in the report: a maintainer reads why there is no change, and the run under it.
+    assert "Last: Your test passes on the unchanged code (`true && true`)" in candidate.summary
+    assert f"\n\nIts output:\noutput\n[ok]: {_TEST_NAME}" in candidate.summary
     assert len(writer.feedback) == 5
     assert "passes on the unchanged code" in writer.feedback[1]
     assert engine_mod._KEPT_TREE in writer.feedback[1]
 
+
+def _gives_the_test_up(times, summary="It reads another database than the one it writes to."):
+    """A session that, given the test to make the change from, answers ``retest`` ``times`` times and then makes
+    the change; ``given`` is the failing run each was handed."""
+    author = _value_agent("right")
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        agent.given.append(job_log)
+        if len(agent.given) <= times:
+            return FixCandidate(action=CandidateAction.REFUSE, retest=True, summary=summary)
+        return author(task, repo_dir, job_log, **kwargs)
+
+    agent.given = []
+    return agent
+
+
+def test_a_test_that_does_not_show_the_issue_goes_back_to_the_session_that_wrote_it(tmp_path, monkeypatch):
+    """A test failed every run on an assertion of its own that was not the issue's, which code cannot see. The
+    session that was to make the change saw it, could not touch the frozen test, and refused: the issue was
+    answered with a request that a person correct a test the bot had written."""
+    taken_up = []
+    honest = _test_writer("assert_equal right [other]", "assert_equal right [value]")
+
+    def writer(task, repo_dir, job_log, *, session, **kwargs):
+        test = Path(repo_dir) / _TEST_FILE
+        taken_up.append({
+            "session": session, "head": git(Path(repo_dir), "rev-parse", "HEAD"),
+            "tree": test.read_text(encoding="utf-8") if test.is_file() else "",
+        })
+        return honest(task, repo_dir, job_log, **kwargs)
+
+    candidate, head_sha = _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=_gives_the_test_up(1))
+
+    assert candidate.action is CandidateAction.PATCH and not candidate.retest
+    # Its author is taken up in the conversation it wrote the test in, on the commit it started from, with the
+    # test in the tree to correct, what was found wrong with it and what its run printed.
+    first, second = taken_up
+    assert first["session"] is second["session"] and second["head"] == head_sha
+    assert "assert_equal right [other]" in second["tree"]
+    told = honest.feedback[1]
+    assert "found that it does not show the issue: It reads another database than the one it writes to." in told
+    assert f"\n\nIts output:\noutput\n[err]: {_TEST_NAME}" in told and told.endswith(engine_mod._KEPT_TREE)
+    # The change is made from the test that came back, and is published with that one.
+    assert "assert_equal right [value]" in candidate.test_patch
+    assert "+right" in candidate.patch and "[other]" not in candidate.patch
+
+
+def test_a_test_that_never_shows_the_issue_is_reported_with_what_it_showed(tmp_path, monkeypatch):
+    """Sending a test back is one of the attempts at it, and the report of the last is for a maintainer: what the
+    test showed and why that is not the issue, never a request to correct a test nobody else has seen."""
+    writer = _test_writer(*["assert_equal right [other]"] * change_mod.EVIDENCE_ATTEMPTS)
+    agent = _gives_the_test_up(change_mod.EVIDENCE_ATTEMPTS)
+
+    candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=agent)
+
+    assert candidate.action is CandidateAction.REFUSE and not candidate.agent_refused and not candidate.retest
+    assert len(writer.feedback) == len(agent.given) == change_mod.EVIDENCE_ATTEMPTS
+    assert candidate.summary.startswith(
+        "No test that shows the issue on the unchanged code was written in 5 attempts, so no change was made. "
+        "Last: The test failed on the unchanged code, and the session that was to make the change from it found "
+        "that it does not show the issue: It reads another database than the one it writes to."
+    )
+    assert f"\n\nIts output:\noutput\n[err]: {_TEST_NAME}" in candidate.summary
+    # A test that does not show the issue is not what the next person starts from.
+    assert not candidate.test_patch
+
+
+def test_the_session_that_writes_the_test_may_have_it_run_on_the_unchanged_code(tmp_path, monkeypatch):
+    """A test was frozen as the evidence the moment it failed three runs: the session that wrote it never saw how
+    it failed, and could not have told that it failed before it reached what the issue reports."""
+    runs, formatted = [], []
+    honest = _test_writer("assert_equal right [value]", "assert_equal right [value]")
+    monkeypatch.setattr(change_mod, "_tidy", lambda *_args: formatted.append(len(runs)))
+
+    def writer(task, repo_dir, job_log, *, session, checked="", **kwargs):
+        runs.append({"checked": checked, "commits": git(Path(repo_dir), "rev-list", "--count", "HEAD")})
+        session.id = session.id or "s-1"
+        written = honest(task, repo_dir, job_log, **kwargs)
+        return written if checked else FixCandidate(action=CandidateAction.CHECK)
+
+    candidate, head_sha = _prepare_change(tmp_path, monkeypatch, test_writer=writer)
+
+    assert candidate.action is CandidateAction.PATCH
+    asked, answered = runs
+    assert answered["checked"] == (
+        f"Before any change, on `{head_sha[:12]}`, `true && true` failed 3 of 3 runs.\n\n"
+        f"Its output:\noutput\n[err]: {_TEST_NAME} in {_TEST_FILE}"
+    )
+    # A check commits nothing: the test is the evidence once its author answers with it.
+    assert asked["commits"] == answered["commits"]
+    # Nor does it format the file under the session that is still writing it: the answer is what is formatted.
+    assert formatted and min(formatted) == 2
+
+
+def test_a_test_written_into_one_that_was_there_is_run_by_the_name_the_tree_gives_it(tmp_path, monkeypatch):
+    """The issue's assertion went into a test the file already had, so the patch added no test's name. The answer
+    can name the test and a request for a check names nothing: the check was told that no command here can run
+    the test, and to name it in a field it does not have, while the answer on the same tree was taken."""
+    source, _ = _source_repo(tmp_path)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n    assert_equal before [value]\n}}\n', encoding="utf-8")
+    git(source, "add", _TEST_FILE)
+    git(source, "commit", "-m", "a test that passes")
+    head_sha = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    shown = []
+
+    def writer(task, repo_dir, job_log, *, session, checked="", **_kwargs):  # noqa: ARG001
+        shown.append(checked)
+        session.id = session.id or "s-1"
+        (Path(repo_dir) / _TEST_FILE).write_text(
+            f'test "{_TEST_NAME}" {{\n    assert_equal right [value]\n}}\n', encoding="utf-8",
+        )
+        # Its answer names no test either: the tree says which one it wrote into.
+        return FixCandidate(action=CandidateAction.PATCH if checked else CandidateAction.CHECK, changed_paths=(_TEST_FILE,))
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha), agent_func=_value_agent("right"), review_func=_approves, test_func=_value_test(),
+        evidence_func=writer,
+    )
+
+    assert shown[1].startswith(f"Before any change, on `{head_sha[:12]}`, `true && true` failed 3 of 3 runs.")
+    assert candidate.action is CandidateAction.PATCH and "failed 3 of 3 runs" in candidate.verification
+
+
+def test_a_test_sent_back_late_ends_the_attempt_as_out_of_time(tmp_path, monkeypatch):
+    """A session found its test wrong late in the attempt. The test's author and its runs took most of what was
+    left, and the next change session started with a few minutes, with no look at the time: it ran out of them,
+    and the issue was answered that a session had investigated and found no fix, which is not tried again."""
+    clock = {"now": 10_000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    honest = _test_writer("assert_equal right [other]", "assert_equal right [value]")
+    value = _value_test()
+    given, started = [], []
+
+    def writer(task, repo_dir, job_log, *, timeout, **kwargs):
+        given.append(timeout)
+        clock["now"] += 5 * 60 if honest.feedback else 0
+        return honest(task, repo_dir, job_log, **kwargs)
+
+    def agent(task, repo_dir, job_log, **_kwargs):  # noqa: ARG001
+        started.append(clock["now"])
+        if len(started) > 1:
+            raise AgentTimeout("the session ran out")
+        # All but twenty minutes of the attempt have gone when it finds the test wrong.
+        clock["now"] += engine_mod.PREPARE_BUDGET_S - 20 * 60
+        return FixCandidate(action=CandidateAction.REFUSE, retest=True, summary="It asserts another key.")
+
+    def test(repo_dir, command, timeout):
+        # The second test's runs on the unchanged code take three minutes each.
+        clock["now"] += 3 * 60 if started and command != "true" else 0
+        return value(repo_dir, command, timeout)
+
+    with pytest.raises(RuntimeError, match="^Ran out of time before the change could be made"):
+        _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=agent, test=test)
+
+    # The test's author is given its share of what the attempt has left, less a round of the change.
+    assert given[1] == (20 * 60 - engine_mod._MIN_ROUND_S) // 2
+    # Six minutes are no round: the session that would have made the change is not started on them.
+    assert len(started) == 1
+
+
+def test_a_check_that_runs_nothing_asks_for_nothing_its_answer_cannot_carry(tmp_path):
+    """A session whose change holds no test that code can run asked for a check and was told to name the test in
+    a field of its answer: the answer that asks for a check is that one action and nothing else."""
+    source, head = _source_repo(tmp_path)
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / "tests" / "unit" / "helper.tcl").write_text("proc value_is_right {} {\n    return 1\n}\n", encoding="utf-8")
+    nothing_runs = lambda *_args: pytest.fail("nothing is run")  # noqa: E731
+
+    _evidence, shown = change_mod._evidence_of(
+        str(source), head, FixCandidate(action=CandidateAction.CHECK), run_test=nothing_runs,
+        deadline=time.monotonic() + 600, job=None, commit=False,
+    )
+
+    assert shown.startswith("No command here can run the test you wrote.") and "failing_tests" not in shown
+    assert shown.endswith("or a C unit test under `src/unit/`.")
+    # The final answer has the field, and is asked for it.
+    _evidence, problem = change_mod._evidence_of(
+        str(source), head, FixCandidate(action=CandidateAction.PATCH), run_test=nothing_runs,
+        deadline=time.monotonic() + 600, job=None,
+    )
+    assert problem.endswith("or a C unit test under `src/unit/`, and name it in `failing_tests`.")
 
 def test_a_test_has_to_fail_every_run_on_its_own_assertion(tmp_path, monkeypatch):
     writer = _test_writer("assert_equal right [value]", "assert_equal right [value]", "assert_equal right [value]")
@@ -340,6 +578,43 @@ def test_a_crash_with_the_bots_own_change_goes_back_to_it(tmp_path, monkeypatch)
 
     assert candidate.action is CandidateAction.PATCH
     assert "heap-use-after-free" in agent.feedback[1]
+
+
+@pytest.mark.parametrize("round_asked_in", [1, 2])
+def test_a_crash_in_a_run_the_session_asks_for_of_the_unchanged_code_ends_the_attempt(
+    tmp_path, monkeypatch, caplog, round_asked_in,
+):
+    """A session may ask to see the test run before it has changed anything, or with its change taken back. That
+    run was made as a check of the change, where a crash is the change failing: the crash report was logged and
+    handed to a session that is logged, and the attempt went on to a pull request."""
+    crash = TestRun(False, "=== VALKEY BUG REPORT START", "[exception]: Executing test client", crashed=True)
+    value = _value_test()
+    told = []
+    sent_back = iter([(False, "It fixes the symptom.")] * (round_asked_in - 1))
+
+    def test(repo_dir, command, timeout):
+        unchanged = "before" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        # A race the test's first three runs did not lose.
+        return crash if told and unchanged and command != "true" else value(repo_dir, command, timeout)
+
+    def agent(task, repo_dir, job_log, *, session=None, checked="", **_kwargs):  # noqa: ARG001
+        told.append(checked)
+        session.id = session.id or "s-1"
+        asks = len(told) == round_asked_in
+        (Path(repo_dir) / "value.txt").write_text("before\n" if asks else "right\n", encoding="utf-8")
+        return FixCandidate(
+            action=CandidateAction.CHECK if asks else CandidateAction.PATCH, changed_paths=("value.txt",),
+        )
+
+    with caplog.at_level("INFO"), pytest.raises(change_mod.UnexpectedCrash) as ended:
+        _prepare_change(
+            tmp_path, monkeypatch, test_writer=_test_writer("x"), agent=agent, test=test,
+            review=lambda *a, **k: next(sent_back),
+        )
+
+    # As at the test's first runs: nothing of the run is logged, and no session is handed it.
+    assert ended.value.__cause__ is None and "BUG REPORT" not in caplog.text
+    assert told == [""] * round_asked_in
 
 
 def _crashes_until_fixed(report="=== VALKEY BUG REPORT START"):
@@ -648,7 +923,6 @@ def _change_repo(tmp_path):
     # A file git shows no lines of: none of the checks below would see what it holds.
     ("tests/unit/.gitattributes", "a.tcl -diff", "decides whether git shows a file's lines"),
     ("tests/assets/a.rdb", "REDIS\0", "a binary file"),
-    ("tests/unit/a.tcl", "    after 1000", "sleeps for a fixed time"),
     ("tests/unit/a.tcl", "    wait_for_condition 50 100 {[s rdb_bgsave_in_progress] == 0}", ""),
     ("src/a.c", "\n".join(f"int v{n};" for n in range(change_mod.MAX_PRODUCT_LINES + 1)), "more than a reviewer reads"),
     ("tests/unit/a.tcl", "\n".join(f"# {n}" for n in range(change_mod.MAX_PRODUCT_LINES + 1)), ""),
@@ -673,7 +947,7 @@ def _reviewed_tree(tmp_path):
     return source, task, candidate
 
 
-def _counterexample(verdict, body=None, path="tests/unit/more.tcl", grounds=""):
+def _counterexample(verdict, body=None, path="tests/unit/more.tcl", grounds="", for_maintainers=""):
     from scripts.agent_fix.agent import Review
 
     def reviewer(task, candidate, repo_dir, job_log, *, context, timeout):  # noqa: ARG001
@@ -684,6 +958,7 @@ def _counterexample(verdict, body=None, path="tests/unit/more.tcl", grounds=""):
             target.write_text(f'test "after a restart" {{\n    {body}\n}}\n', encoding="utf-8")
         return Review(
             verdict, "It is wrong after a restart.", (FailedTest("after a restart", path),) if body else (), grounds,
+            for_maintainers,
         )
 
     return reviewer
@@ -756,11 +1031,29 @@ def test_a_reviewer_may_only_write_tests(tmp_path):
     assert (source / "value.txt").read_text() == "right\n"
 
 
+def test_what_is_published_of_a_review_is_what_it_wrote_for_the_pull_requests_readers(tmp_path):
+    """Its reasoning says which cases it examined and what it could not run, to the bot: a maintainer is told neither."""
+    said = "HLEN counts an expired field until the save reaches its hash."
+    assert _review(tmp_path, _counterexample("approve", for_maintainers=said))[1] == (True, said)
+    (tmp_path / "nothing").mkdir()
+    assert _review(tmp_path / "nothing", _counterexample("approve"))[1] == (True, "")
+    # A case with no test that fails is a note, in the words written for them where there are some.
+    (tmp_path / "case").mkdir()
+    assert _review(tmp_path / "case", _counterexample("counterexample", for_maintainers=said))[1] == (
+        True, f"A reviewer named a case and no test that fails on the change, so it is a note: {said}",
+    )
+    # A rejection goes back to the author, with the reasoning written for it.
+    (tmp_path / "rejected").mkdir()
+    assert _review(tmp_path / "rejected", _counterexample("reject", grounds="weakens_test", for_maintainers=said))[1] == (
+        False, "It is wrong after a restart.",
+    )
+
+
 def test_without_a_test_a_case_is_a_note_and_a_rejection_stands(tmp_path):
-    assert _review(tmp_path, _counterexample("approve"))[1] == (True, "It is wrong after a restart.")
     (tmp_path / "case").mkdir()
     assert _review(tmp_path / "case", _counterexample("counterexample"))[1] == (
-        True, "A reviewer named a case and no test that fails on the change, so it is a note: It is wrong after a restart.",
+        True, "A reviewer named a case and no test that fails on the change, so it is a note: the reviewer wrote "
+        "nothing about it for maintainers.",
     )
     # What a rejection is for, a weakened test or a symptom fixed, no test of the reviewer's shows.
     for grounds in ("weakens_test", "symptom_not_cause"):
@@ -775,9 +1068,11 @@ def test_a_rejection_on_any_other_grounds_is_a_note(tmp_path, grounds):
     """In a third round, a reviewer that ran nothing rejected a correct change for its style."""
     approved, reasoning = _review(tmp_path, _counterexample("reject", grounds=grounds))[1]
 
+    # Its reasoning argues with the author and says what it could not run: none of it is published.
     assert approved
     assert reasoning == (
-        "A reviewer named a case and no test that fails on the change, so it is a note: It is wrong after a restart."
+        "A reviewer named a case and no test that fails on the change, so it is a note: the reviewer wrote nothing "
+        "about it for maintainers."
     )
 
 
@@ -845,7 +1140,7 @@ def test_a_review_cut_short_by_an_outage_is_run_once_more_on_the_tree_it_was_giv
 
     source, verdict, _ran = _review(tmp_path, reviewer)
 
-    assert verdict == (True, "It is wrong after a restart.")
+    assert verdict == (True, "")
     # What the first session left is gone before the second starts, and the change is still there.
     assert trees == [False, False]
     assert (source / "value.txt").read_text() == "right\n"
@@ -909,8 +1204,9 @@ def test_a_case_with_no_test_does_not_cost_a_round(tmp_path, monkeypatch):
     assert agent.feedback == [""]
     assert (
         "Review: A reviewer named a case and no test that fails on the change, so it is a note: "
-        "It is wrong after a restart."
+        "the reviewer wrote nothing about it for maintainers."
     ) in candidate.verification
+    assert "It is wrong after a restart." not in candidate.verification
 
 
 def test_a_crash_in_the_reviewers_test_that_nobody_reported_ends_the_attempt(tmp_path, monkeypatch, caplog):
@@ -968,7 +1264,7 @@ def test_a_change_that_never_passes_is_reported_with_the_test_that_shows_the_iss
     )
 
     assert candidate.action is CandidateAction.REFUSE and candidate.patch == ""
-    assert candidate.summary.startswith("No candidate passed its test and review in 3 rounds. Last: ")
+    assert candidate.summary.startswith("None of 3 attempts passed its test and review. Last: ")
     # What the next person starts from.
     assert f"+++ b/{_TEST_FILE}" in candidate.test_patch and "assert_equal right" in candidate.test_patch
 
@@ -1053,7 +1349,10 @@ def test_a_labelled_issues_commands_run_off_the_network_and_unlogged_unless_a_te
     ("", [TestRun(True, ""), TestRun(True, "", "[ok]: another test (1 ms)")], "passed without running your test"),
     ("", [TestRun(True, ""), TestRun(False, "", "[exception]: Executing test client: connection refused")],
      "failed, but not on your test's own assertion"),
-    ("    after 100", [], "The change sleeps for a fixed time in a test."),
+    # What every fix's patch is held to, a new test is held to: a fixed sleep, and a comment over three lines.
+    ("    after 100", [], "Your patch adds a fixed sleep to"),
+    ("    # one\n    # two\n    # three\n    # four\n    assert_equal right [value]", [],
+     f"Your patch adds a comment of 4 lines to `{_TEST_FILE}`."),
 ])
 def test_what_is_not_evidence_goes_back_to_the_agent_with_the_reason(tmp_path, monkeypatch, write, runs, problem):
     forced = iter(runs)
@@ -1249,9 +1548,10 @@ def test_three_hundred_lines_of_product_source_added_and_removed_is_the_most(tmp
     assert allowed or f"adds and removes {added + removed} lines of product source" in rejection
 
 
-def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch):
+def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch, caplog):
     """The author has no git to count with, and lost two of three rounds to the cap. Code counts,
     in the same round; a second change still over it goes back as before, and that one costs the round."""
+    caplog.set_level("INFO")
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
     agent = _value_agent(large, large, "right")
     timeouts = []
@@ -1269,17 +1569,18 @@ def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(
     # Removes "before" and adds 301 lines: 302, which the author is told in the same round, with what it concluded.
     assert agent.feedback[0] == ""
     assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source, by code's count of its diff")
-    assert "Your previous session concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
+    assert "The answer that was sent back concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
     # Still over: the rule costs the round, as before.
     assert agent.feedback[2].startswith("The change adds and removes 302 lines of product source")
-    assert "Accepted on round 2 of 3." in candidate.verification
+    assert "accepted, as round 2 of 3" in caplog.text
     # Trimming a change is bounded, the round's session is not.
     assert timeouts[1] == change_mod._TRIM_S and timeouts[0] > change_mod._TRIM_S and timeouts[2] > change_mod._TRIM_S
 
 
-def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path, monkeypatch):
+def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path, monkeypatch, caplog):
     """The trim is one session inside the round. When it runs out, the change goes back as it was before the trim,
     the cap costs the round as before, and the run goes on to the next round: a timeout there ended the run."""
+    caplog.set_level("INFO")
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
     agent = _value_agent(large, "right")
     seen = []
@@ -1299,11 +1600,37 @@ def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path
     )
 
     assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
-    assert "Accepted on round 2 of 3." in candidate.verification
+    assert "accepted, as round 2 of 3" in caplog.text
     # Round 1 is lost to the cap, as before the correction; round 2 starts from the change as it was before the trim.
     assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source")
     assert engine_mod._KEPT_TREE in agent.feedback[1]
     assert seen == [f"{large}\n", f"{large}\n"]
+
+
+def test_a_correction_that_asks_for_a_run_costs_the_round_not_the_run(tmp_path, monkeypatch, caplog):
+    """The trim has time of its own, and none of the round's. A run it asked for was given a deadline that had
+    passed, the round ended as a session that used all its time, and the issue was told that no fix was found."""
+    caplog.set_level("INFO")
+    large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
+    calls = []
+
+    def author(task, repo_dir, job_log, *, session=None, checked="", feedback="", **_kwargs):  # noqa: ARG001
+        value = Path(repo_dir) / "value.txt"
+        calls.append({"checked": checked, "tree": value.read_text(encoding="utf-8")})
+        session.id = session.id or "s-1"
+        trims = feedback.startswith("The change adds and removes") and len(calls) == 2
+        value.write_text("half trimmed\n" if trims else f"{large}\n" if len(calls) == 1 else "right\n", encoding="utf-8")
+        return FixCandidate(action=CandidateAction.CHECK if trims else CandidateAction.PATCH, changed_paths=("value.txt",))
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=author,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
+    assert "accepted, as round 2 of 3" in caplog.text
+    # No run was made for the trim, and the next round starts from the change as it was before it.
+    assert [call["checked"] for call in calls] == ["", "", ""]
+    assert calls[2]["tree"] == f"{large}\n"
 
 
 def test_the_correction_is_bounded_by_the_time_left(monkeypatch):
@@ -1382,8 +1709,10 @@ def test_a_labelled_issues_change_leaves_documentation_the_issue_does_not_name(t
     assert bool(problem) == sent_back
     if sent_back:
         assert problem == (
-            f"The change edits documentation the issue does not name (`{path}`). Documentation changes only where "
-            "it is wrong: leave it as it is, and say in `validation` what a person should correct in it, if anything."
+            f"The change edits documentation the issue does not name (`{path}`). A bug's fix brings the code to "
+            "what is documented, and code cannot tell a page the fix makes wrong from one reworded to be more "
+            "precise, which maintainers send back: leave it as it is, and say in `validation` what a person should "
+            "correct in it, if anything."
         )
 
 
@@ -1428,6 +1757,22 @@ def test_documentation_the_issue_names_is_changed_with_the_fix(tmp_path, monkeyp
         _issue_task(head_sha, body="It says before, and docs/commands/client-tracking.md says so too."),
         agent_func=agent, review_func=_approves, test_func=_value_test(),
         evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert agent.feedback == [""]
+    assert candidate.changed_paths == ("docs/commands/client-tracking.md", _TEST_FILE, "value.txt")
+
+
+def test_a_features_change_updates_the_page_that_documents_what_it_changes(tmp_path, monkeypatch):
+    """The repository asks for the documentation of changed behaviour in the same pull request. A bug's fix
+    changes none: the code is brought to what the page says."""
+    source, head_sha = _documented_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    agent = _documenting_agent("docs/commands/client-tracking.md")
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha), agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]", feature=True, criteria=("It says right.",)),
     )
 
     assert agent.feedback == [""]
@@ -1499,7 +1844,7 @@ def test_more_tests_than_code_runs_are_sent_back(tmp_path, monkeypatch):
 
 def test_a_test_too_large_for_a_comment_is_written_again(tmp_path, monkeypatch):
     """A refusal shows the test on the issue, and a comment that is too long is never posted."""
-    padding = "\n".join(f"    # line {number} of a very long setup" for number in range(2_000))
+    padding = "\n".join(f'    r set key:{number} "a very long setup"' for number in range(2_000))
     writer = _test_writer(f"{padding}\n    assert_equal right [value]", "assert_equal right [value]")
 
     candidate, _head = _prepare_change(tmp_path, monkeypatch, test_writer=writer)
@@ -1560,8 +1905,65 @@ def test_a_test_the_command_does_not_run_is_not_evidence(tmp_path, monkeypatch):
     assert f"does not run the test you wrote in `{other}`" in writer.feedback[1]
 
 
+def _large_memory_test(tmp_path, monkeypatch, gib):
+    """A checkout with a test of the issue written under the large-memory tag, on a machine with ``gib`` GiB: what
+    code makes of it as evidence, and the commands it ran. runtest skips the test unless it is given the option."""
+    source, head_sha = _source_repo(tmp_path)
+    (source / "runtest").write_text("#!/bin/sh\n", encoding="utf-8")
+    git(source, "add", "runtest")
+    git(source, "commit", "-m", "the test runner")
+    (source / "tests" / "unit").mkdir(parents=True)
+    (source / _TEST_FILE).write_text(
+        'run_solo {value-large-memory} {\nstart_server [list overrides [list save ""] tags {"large-memory"}] {\n'
+        f'    test "{_TEST_NAME}" {{\n        assert_equal right [value]\n    }}\n}}\n}}\n', encoding="utf-8",
+    )
+    monkeypatch.setattr(change_mod, "plan_for", verification_mod.plan_for)
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: gib)
+    commands = []
+
+    def run(_repo_dir, command, _timeout):
+        commands.append(command)
+        if "runtest" not in command:
+            return TestRun(True, "built")
+        ran = "--large-memory" in command
+        report = f"[err]: {_TEST_NAME} in {_TEST_FILE}" if ran else "[ok]: another test (1 ms)"
+        return TestRun(not ran, report, report)
+
+    written = FixCandidate(action=CandidateAction.PATCH, changed_paths=(_TEST_FILE,))
+    made = change_mod._evidence_of(
+        str(source), git(source, "rev-parse", "HEAD"), written, run_test=run, deadline=time.monotonic() + 600, job=None,
+    )
+    return made, commands
+
+
+def test_a_test_under_the_large_memory_tag_is_seen_failing_by_a_command_that_runs_it(tmp_path, monkeypatch):
+    """A bug that shows only with a member over 4 GiB was refused: its test, tagged as the repository's tests of
+    that size are, was skipped by the command that was to see it fail, and sent back as a name no command selects."""
+    (evidence, problem), commands = _large_memory_test(tmp_path, monkeypatch, 15.6)
+
+    assert not problem and evidence.check.endswith("--timeout 600 --large-memory --clients 1` failed 3 of 3 runs.")
+    assert all("--large-memory" in command for command in commands if "runtest" in command)
+    # The change is then checked by that command.
+    assert "--large-memory" in evidence.plan.command(evidence.plan.loops)
+
+
+def test_a_test_this_machine_has_no_memory_to_run_is_never_taken_for_one_it_saw_fail(tmp_path, monkeypatch):
+    """Nothing unrun is evidence: the session is told why code did not run its test, and no change is made from it."""
+    (evidence, problem), commands = _large_memory_test(tmp_path, monkeypatch, 7.0)
+
+    assert evidence is None and not commands
+    assert problem.startswith(
+        f"`{_TEST_NAME}` runs only with `--large-memory`, and this machine has 7 GiB of memory, less than the 15 GiB"
+    )
+    assert "A change is made only from a test that code saw fail." in problem
+    assert "No command here can run the test you wrote" not in problem
+    # The repository tags a test over 100MB: a smaller test of the issue needs no tag, and a large one keeps it.
+    assert "If the issue shows with a test small enough to need no tag, 100MB or less by the repository's rule" in problem
+    assert "without the tag" not in problem and problem.endswith("refuse, and say what memory a test of it needs.")
+
+
 def test_code_formats_what_the_agent_wrote_the_test_too(tmp_path, monkeypatch):
-    monkeypatch.setattr(change_mod.shutil, "which", lambda name: f"/pinned/{name}")
+    monkeypatch.setattr(engine_mod.shutil, "which", lambda name: f"/pinned/{name}")
     source, _head = _source_repo(tmp_path)
     (source / "src" / "unit").mkdir(parents=True)
     (source / "src" / "unit" / "test_value.cpp").write_text("int a;\nint b;\nint c;\nint d;\n", encoding="utf-8")
@@ -1579,7 +1981,7 @@ def test_code_formats_what_the_agent_wrote_the_test_too(tmp_path, monkeypatch):
     # By its path, so that a user switch's PATH cannot pick another release; only the C sources, and of
     # those only the lines that changed.
     assert ran == [
-        "/pinned/clang-format -i --lines=2:2 --lines=5:6 -- src/unit/test_value.cpp",
+        "/pinned/clang-format -i --fallback-style=none --lines=2:2 --lines=5:6 -- src/unit/test_value.cpp",
         "python3 utils/generate-command-code.py",
     ]
 
@@ -1673,6 +2075,44 @@ def test_a_review_round_that_leaves_the_test_passing_without_the_change_goes_bac
 
     assert candidate.action is CandidateAction.PATCH and "skip" not in candidate.patch
     assert "Without the product change, the pull request's tests failed 0 of 3 runs" in author.feedback[1]
+
+
+def test_a_review_round_may_put_back_the_sleep_the_base_branch_had_and_no_other(tmp_path, monkeypatch):
+    """A reviewer who asks for a test to go back to what it was gets it, on a labelled issue's pull request as on
+    any other: the limits on a labelled change ran first and sent the base branch's own sleep back."""
+    source, _initial = _source_repo(tmp_path)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text('test "older" {\n    after 100\n}\n', encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "a test that sleeps")
+    base = git(source, "rev-parse", "HEAD")
+    git(source, "branch", "upstream", base)
+    waits = f'test "older" {{\n    wait_for_value\n}}\ntest "{_TEST_NAME}" {{\n}}\n'
+    (source / _TEST_FILE).write_text(waits, encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    git(source, "commit", "-am", "the pull request")
+    task = _review_task(git(source, "rev-parse", "HEAD"), base)
+    _install_clone(monkeypatch, source)
+    author = _value_agent("right, loudly", "right, loudly")
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        sleep = "after 100" if feedback else "after 500"
+        (Path(repo_dir) / _TEST_FILE).write_text(waits.replace("wait_for_value", sleep), encoding="utf-8")
+        made = author(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        return replace(made, changed_paths=(_TEST_FILE, "value.txt"))
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        report = "\n".join(f"[ok]: {name} (1 ms)" if right else f"[err]: {name} in {_TEST_FILE}" for name in ("older", _TEST_NAME))
+        return TestRun(right, report, report)
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=test)
+
+    assert author.feedback[1].startswith(f"Your patch adds a fixed sleep to `{_TEST_FILE}` (`after 500`).")
+    assert len(author.feedback) == 2 and candidate.action is CandidateAction.PATCH
+    assert "+    after 100" in candidate.patch
 
 
 def test_a_review_round_may_change_the_test_and_the_product_together(tmp_path, monkeypatch):

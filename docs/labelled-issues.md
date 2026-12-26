@@ -142,13 +142,33 @@ that then sees the connection go fails on the drop, unless the test asserts on
 the server log itself, as a test about the drop does. When Claude wrote several
 tests, at most three, each of them has to fail, and one command has to run
 them all. A test that does not qualify
-goes back to Claude with the output, up to five times. After that the bot
-reports that it could not show the issue.
+goes back to Claude with the output, up to five times, in the conversation
+that wrote it. While it writes the test, Claude can also ask the bot to run
+it on the unchanged code, and reads in the output what it fails on. After
+five tests that did not qualify the bot reports that it could not show the
+issue, with what the last one was sent back with and the end of its output.
+
+A bug that shows only with a lot of memory gets its test like any other,
+under Valkey's `large-memory` tag: the bot runs a test under that tag with
+`--large-memory` ([How the fix is tested](ci-fix.md#how-the-fix-is-tested)).
+On a machine without the memory the test is not run, and a test nobody saw
+fail is not evidence: Claude is told why, and to write a test small enough to
+need no tag if the issue shows with one, and no change is made from it.
 
 **Claude makes the change.** It gets the failing run's output, the test, and
 the bot's guide for a change, which ends with Valkey's own guidelines. The
 test is frozen: the change may add tests, to the same file too. It may not
 remove a line of what code saw fail, or change anything inside that test.
+
+Code sees that a test fails, not what it fails on: a test can fail every run
+on an assertion of its own that is not the issue's. When the session that
+makes the change finds that the test does not show the issue, it says what
+is wrong with it and changes nothing. The test then goes back to the session
+that wrote it, with that and the output of its failing run, as one of the
+five attempts at the test, and the change is made from the test that comes
+back. Nobody is asked to correct a test the bot wrote. When that leaves no
+time for a round of the change, the attempt ends as one that ran out of
+time, which is tried again, and not as a refusal.
 
 Claude is also told of the open pull requests, anyone's, that change the code
 the issue is about: a function the issue or a committer's comment names, in a
@@ -187,12 +207,23 @@ Some changes are sent back before they are run:
   in one sitting (tests are not counted). Claude has no `git diff` to count
   with, so code tells it the number once, in the same round, and only a
   change still over the cap after that costs the round.
-- a test that sleeps for a fixed time instead of waiting for a condition
-- an edit to documentation (a `.md` file, or anything under `docs/`) that the
-  issue does not name, in its text or in a committer's comment. Documentation
-  changes where it is wrong, not where it could be more precise, and Claude
-  is told to say in its notes what a person should correct instead. A page
-  the change adds is its own.
+- a test that waits with a fixed sleep instead of on a condition, and a
+  comment of more than three lines in a Tcl test or helper. Every fix is held
+  to both
+  ([What the bot does with a failure](ci-fix.md#what-the-bot-does-with-a-failure)),
+  and so is the test Claude writes first. A review round is held to the fixed
+  sleep alone, as any revision is, and may put back a sleep the base
+  branch's test had. A wait that only polls the clock is the same sleep, and
+  the review says so to maintainers
+- for a bug, an edit to documentation (a `.md` file, or anything under
+  `docs/`) that the issue does not name, in its text or in a committer's
+  comment. A bug's fix brings the code to what is documented, and code cannot
+  tell a page the fix makes wrong from one reworded to be more precise, which
+  maintainers send back: Claude is told so, and to say in its notes what a
+  person should correct instead. A page the change adds is its own. A feature
+  changes behaviour, and
+  Valkey asks for its documentation in the same pull request, so its change
+  updates the pages for what it changes.
 
 **A second session looks for a counterexample.** Its job is not to approve
 the change but to find a case it still gets wrong. If the issue reports a
@@ -208,7 +239,9 @@ its cause. Such a rejection stands whether or not the reviewer also wrote a
 test. A rejection on any other grounds is a note like a case without a test:
 the size of a change, its style and how it would backport are not grounds,
 and code holds the reviewer to that, not the prompt alone. It is asked to say
-which cases it examined when it approves. Each round's reviewer is a new
+which cases it examined when it approves. That is its reasoning, for the bot
+and the next reviewer: what the pull request shows of the review is what the
+reviewer wrote for its readers, apart from that. Each round's reviewer is a new
 session, and is shown what the earlier rounds' reviewers found and asked for:
 the author was sent back with that, so the shape one reviewer asked for is not
 what the next one sends the change back for.
@@ -224,8 +257,9 @@ by the server crashing. An issue is a crash report by its title, `[CRASH]`,
 as Valkey's template writes it and as the committer who labelled it saw it. A
 crash log in the text does not make it one, or text hidden in an issue could
 switch this rule off. For any other issue, a server that crashes on code the
-bot has not changed may be a vulnerability: while the test is first run, or
-when a reviewer's counterexample crashes with the change taken out as well.
+bot has not changed may be a vulnerability: while the test is first run, in
+a run Claude asks for while the server's code is as it was, or when a
+reviewer's counterexample crashes with the change taken out as well.
 The attempt ends there. The sessions it kept are deleted, and the command and
 its output are not logged. The issue gets one comment in fixed words, that
 the attempt ended without a result and a maintainer should look, and loses
@@ -285,8 +319,8 @@ A change the bot could not run here is never pushed: it is posted on the
 issue as a patch instead, with the root cause and what it checked.
 
 When there is no change, the comment says why in a line, and names what
-stopped the last round (a reviewer's rejection, a build that broke). What
-that round was told, and the last 40 lines of its output, are folded below
+stopped the last attempt (a reviewer's rejection, a build that broke). What
+that attempt was sent back with, and the last 40 lines of its output, are folded below
 it; every word of them is in the run's `agent-fix-result` artifact, which
 the comment links.
 
@@ -387,9 +421,9 @@ Anyone can write an issue, including text meant to steer the model. The
 design assumes that will sometimes work, and limits what the model can reach
 and what its output can do. Everything in
 [Keeping the bot contained](ci-fix.md#keeping-the-bot-contained) applies: the
-job that runs Claude holds no GitHub token, Claude cannot run commands, commit
-or push, and every build and test runs as a separate account without
-credentials. On top of that:
+job that runs Claude holds no GitHub token, Claude cannot commit or push, what
+its shell runs has no credentials and reaches no host but GitHub, and every
+build and test runs as a separate account without credentials. On top of that:
 
 - Tests written from an issue run without network access. They reach the
   servers they start on the loopback interface, and nothing else.

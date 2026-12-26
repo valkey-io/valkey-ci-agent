@@ -84,16 +84,13 @@ Pull requests the bot opened before this keep the commits they have.
 
 ## Keeping the next pull request coming
 
-If the sweep only ran once a day, a branch would sit idle from the moment its
-backport PR merged until the next morning. To avoid that, a poller runs every
-hour, and again half an hour later, and asks a simple question for each
-branch: is there an open sweep PR? If there is, a human is still reviewing it
-and the poller leaves the branch alone. If there isn't, it runs the sweep
-straight away and opens a new one.
+The sweep runs once a day, so a branch sits idle from the moment its backport
+PR merges until the next morning's sweep. To open the next one sooner, start
+the Backport Sweep workflow by hand.
 
-That open PR is the only state the system keeps. The sweep, the poller and
-the CI follow-up described below all share one lock per branch, so they never
-work on the same branch at once.
+That open PR is the only state the system keeps. The sweep and the CI
+follow-up described below share one lock per branch, so they never work on
+the same branch at once.
 
 ## What gets checked before a backport is kept
 
@@ -206,14 +203,17 @@ A sweep PR carries only backports, and its failures are fixed on unstable
 first when they can be. When a PR into unstable already fixes the failure, the
 bot says on the sweep PR which one to backport: a merged one, or an open one
 once it merges. The agent is shown the open PRs into unstable that name the
-failing test or close its detector issue. Otherwise the agent writes a fix on
+failing test, close its detector issue or change the test itself. Otherwise
+the agent writes a fix on
 the sweep PR's latest commit. When unstable has the failing test, the fix is
 made there too, in a second fix job: unstable's own CI job of the same name,
 with its setup and build, or the bot's runner when that job cannot host a fix
 (one that builds inside `docker run`). The agent writes that fix for unstable's
 code, with the release branch's as evidence and not as the change to make: the
-release branch's was held to tests and to its own helpers. It is checked and
-reviewed like any other fix. It has to pass at least 10
+release branch's was held to tests and to its own helpers. The agent is shown
+the same open PRs there, and when it finds that one of them is the fix, the
+bot names that one on the sweep PR and opens none of its own. The fix is
+checked and reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
 and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
 committer signs its commit before it merges. The sweep PR is told to backport it once
@@ -229,8 +229,13 @@ agent then made none, nothing is published, and the sweep PR says why: no
 cause found on unstable is not a finding that unstable needs no fix.
 
 There is one such PR per failing test, whichever release branches fail it: a
-test that fails again finds its open PR instead of getting a second one. There
-is no cap on how many of them are open at once.
+test that fails again finds its open PR instead of getting a second one. The
+bot looks for it once the release branch's fix is written and before the
+second fix job, so that job is not run for a test that has its PR: an open
+one is the fix to backport, and one that was closed without merging turned
+the fix down. Only the bot's own PR for the test settles this. Somebody
+else's PR, whatever it says it closes, is shown to the agent and decides
+nothing. There is no cap on how many of them are open at once.
 
 A fix for a test unstable doesn't have is the release branch's own. It is
 prepared and tested on the sweep PR's latest commit like any other, then goes
@@ -474,8 +479,8 @@ repair and test-adaptation passes and the run without the fix, and
 modules handle git, the GitHub API and the PR description. What a backport
 leans on upstream is read in `eligibility_evidence.py`.
 
-The other workflows each have their own entry point: `poller.py` for the
-hourly poll, `mark_done.py` for the boards, `ci_followup.py` for the CI
+The other workflows each have their own entry point: `mark_done.py` for the
+boards, `ci_followup.py` for the CI
 follow-up, `eligibility.py` and `eligibility_evidence.py` for suggestions,
 `main.py` for a single-PR backport, and `revert_commit.py` for reverts.
 `registry.py` loads and validates `repos.yml`, and `matrix.py` turns it into

@@ -336,6 +336,18 @@ def test_a_sweeps_fix_is_made_for_unstable_in_unstables_own_job(workflows, tmp_p
     assert not (tmp_path / "result" / run.OUTCOME_FILE).exists()
 
 
+def test_a_fix_whose_test_has_a_pull_request_into_unstable_gets_no_job_there(workflows, tmp_path, monkeypatch):
+    settled = replace(_RELEASE_FIX, action=CandidateAction.REFUSE, open_fix=9)
+    asked = []
+    monkeypatch.setattr(run.upstream, "settled", lambda _gh, task, candidate, tests: asked.append(tests) or settled)
+
+    outputs = _plan_upstream(tmp_path, _unstable_repo())
+
+    assert outputs == {"mode": ""} and workflows == [] and asked == [(_SHARD_TEST,)]
+    assert load(tmp_path / "result" / run.OUTCOME_FILE, FixOutcome) == FixOutcome(candidate=settled, started=True)
+    assert not (tmp_path / "out" / run.PLAN_FILE).exists()
+
+
 def test_a_fix_for_a_test_unstable_lacks_is_published_as_it_is(workflows, tmp_path):
     outputs = _plan_upstream(tmp_path, _unstable_repo(files=()))
 
@@ -370,9 +382,8 @@ def test_upstream_plans_a_gtest_whose_repo_path_the_log_does_not_establish(workf
 @pytest.mark.parametrize("candidate", [
     None, replace(_RELEASE_FIX, adapts="c" * 40), replace(_RELEASE_FIX, not_run=True),
     replace(_RELEASE_FIX, action=CandidateAction.PORT), FixCandidate(action=CandidateAction.REFUSE),
-    # A product change is needed, but an open pull request already makes it, or no review took the diagnosis.
+    # A product change is needed, but an open pull request already makes it.
     FixCandidate(action=CandidateAction.REFUSE, needs_upstream="Drop it.", failing_tests=(_SHARD_TEST,), open_fix=2283),
-    FixCandidate(action=CandidateAction.REFUSE, needs_upstream="Drop it.", failing_tests=(_SHARD_TEST,), undiagnosed=True),
 ])
 def test_only_a_run_fix_of_the_bots_own_is_made_for_unstable(workflows, tmp_path, candidate):
     gh = _unstable_repo()
@@ -389,6 +400,9 @@ def test_a_refusal_because_the_fix_is_a_product_change_is_tried_on_unstable(work
     )
 
     outputs = _plan_upstream(tmp_path, _unstable_repo(), refused)
+    # After a review turned an earlier diagnosis down, too: the session then found the server at fault, as
+    # the review had, and the fix was not tried where it belongs.
+    assert _plan_upstream(tmp_path / "again", _unstable_repo(), replace(refused, undiagnosed=True))["mode"] == outputs["mode"]
 
     assert outputs["mode"] == "job" and load(tmp_path / "out" / run.RELEASE_FILE, FixCandidate) == refused
     assert not (tmp_path / "result" / run.OUTCOME_FILE).exists()
@@ -524,7 +538,7 @@ def test_the_fix_job_records_what_its_own_sessions_cost_and_publish_carries_it(f
     assert load(tmp_path / "out" / run.OUTCOME_FILE, FixOutcome).cost_usd == 1.75
     assert _publish(tmp_path, tmp_path / "out") == {"action": "failed", "cost_usd": 1.75}
     # A fix job that never got to a session reports none.
-    run.record_failure(tmp_path / "setup", "setup failed")
+    save(tmp_path / "setup" / run.OUTCOME_FILE, FixOutcome(error="setup failed"))
     assert "cost_usd" not in _publish(tmp_path, tmp_path / "setup")
 
 
@@ -537,13 +551,6 @@ def test_a_fix_job_stopped_mid_fix_leaves_an_attempt_that_started(monkeypatch, t
 
     left = load(tmp_path / "out" / run.OUTCOME_FILE, FixOutcome)
     assert left.started and left.candidate is None and "stopped before the fix finished" in left.error
-
-
-def test_a_failure_before_the_fix_engine_is_recorded(tmp_path):
-    outcome = run.record_failure(tmp_path / "out", "setup replay failed")
-
-    assert outcome == FixOutcome(error="setup replay failed")
-    assert load(tmp_path / "out" / run.OUTCOME_FILE, FixOutcome) == outcome
 
 
 def test_a_setup_replay_failure_records_its_phase_and_run(tmp_path):
@@ -657,7 +664,7 @@ def test_only_an_attempt_whose_engine_never_started_is_marked_on_its_plan(
     save(tmp_path / run.PLAN_FILE, _pr_plan())
     monkeypatch.setattr(run, "prepare_fix", MagicMock(side_effect=RuntimeError("agent died")))
     run.fix(tmp_path, tmp_path / "crashed")
-    run.record_failure(tmp_path / "setup", "the failed job's setup and build replay failed")
+    save(tmp_path / "setup" / run.OUTCOME_FILE, FixOutcome(error="the failed job's setup and build replay failed"))
 
     _publish(tmp_path, tmp_path / "crashed")
     assert not load(tmp_path / run.PLAN_FILE, FixPlan).never_started and not outputs.exists()

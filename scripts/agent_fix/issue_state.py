@@ -58,11 +58,7 @@ def has_open_linked_pr(issue: Any) -> bool:
 
 def open_linked_prs(issue: Any, *, by: str = "") -> list[int]:
     """The open pull requests that say they close ``issue`` (:func:`has_open_linked_pr`); ``by``'s alone when given."""
-    timeline = retry_github_call(
-        lambda: list(issue.get_timeline()),
-        retries=2,
-        description=f"read issue #{issue.number} timeline",
-    )
+    timeline = retry_github_call(lambda: list(issue.get_timeline()), description=f"read issue #{issue.number} timeline")
     closes = re.compile(_CLOSING_REFERENCE.format(number=int(issue.number)), re.IGNORECASE)
     linked: list[int] = []
     for event in timeline:
@@ -98,9 +94,7 @@ def labelling(issue: Any, label: str = AGENT_LABEL) -> Labelling | None:
     """The labelling that stands on ``issue``: the newest time ``label`` was applied, if it is still there."""
     if label not in labels_of(issue):
         return None
-    events = retry_github_call(
-        lambda: list(issue.get_events()), retries=2, description=f"read issue #{issue.number} events",
-    )
+    events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{issue.number} events")
     applied = [
         event for event in events
         if str(getattr(event, "event", "") or "") == "labeled"
@@ -146,7 +140,6 @@ def closing_pulls(repo: Any, issue: Any, bot_login: str) -> list[str]:
         lambda: repo.requester.graphql_query(
             _CLOSING_PULLS_QUERY, {"owner": owner, "name": name, "number": int(issue.number)},
         ),
-        retries=2,
         description=f"read the pull requests that close issue #{issue.number}",
     )
     # GraphQL names an App by its slug, the REST API as slug[bot].

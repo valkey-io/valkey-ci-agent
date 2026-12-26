@@ -30,6 +30,9 @@ class CandidateAction(str, Enum):
     PATCH = "patch"
     PORT = "port"
     REFUSE = "refuse"
+    # Not an answer yet: the session asks for its change to be built and its test run, and goes on from
+    # what that shows.
+    CHECK = "check"
 
 
 class ResultKind(str, Enum):
@@ -187,7 +190,8 @@ class OpenFix:
 
     number: int
     title: str
-    # Its diff to the files the failure names, or its whole diff, shortened.
+    # Its diff to the files the failure names, or its whole diff, shortened; of one found by what it
+    # changes, its hunks that change the failing test.
     diff: str = ""
     # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
     # There ``title`` and ``diff`` are a committer's or the bot's own, and "" for anyone else's pull request.
@@ -261,6 +265,8 @@ class UpstreamRun:
 
 # One revision answers at most this many review threads; the rest wait for the next.
 MAX_REVIEW_THREADS = 20
+# At most this many of a job's failing tests are read from an answer, searched for and verified.
+MAX_TESTS = 3
 
 
 @dataclass(frozen=True)
@@ -343,9 +349,10 @@ class FixTask:
     # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
-    # test or close its detector issue: one may already fix the failure. For a
-    # labelled issue, the ones into its branch that change the code the issue
-    # names and, once its change is made, the ones that change the same code.
+    # test, close its detector issue or change it: one may already fix the
+    # failure. For a labelled issue, the ones into its branch that change the
+    # code the issue names and, once its change is made, the ones that change
+    # the same code.
     open_fixes: tuple[OpenFix, ...] = ()
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.
@@ -385,7 +392,7 @@ class FixCandidate:
     failing_tests: tuple[FailedTest, ...] = ()
     # What code established about the candidate (local test runs and the
     # review), for the maintainer report. Assembled by code, which quotes
-    # the reviewer session's reasoning in it.
+    # in it what the reviewer session wrote for the pull request's readers.
     verification: str = ""
     # Other detector issues whose test the patch changed, without showing
     # that it fixes them. Never written by the agent.
@@ -460,6 +467,11 @@ class FixCandidate:
     # The test that code saw fail before any change, as a patch: on a
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
+    # For a labelled issue's change its session gave up for its test (its
+    # ``retest``): the test code saw fail does not show what the issue
+    # reports. A refusal, whose summary says what is wrong with the test: it
+    # goes back to the session that wrote it (``change.prepare_change``).
+    retest: bool = False
 
     def with_pr_edit_result(self, message: str, *, complete: bool = False) -> FixCandidate:
         """Say in each reply that relies on a title or description edit what became of it, beside the reply's own
@@ -489,11 +501,9 @@ class FixCandidate:
 class FixContext:
     """What code established before the agent starts, for it and the reviewer."""
 
-    # Merged changes that may already fix the failure (``prior_fixes``), and
-    # whether the failure gave the search anything to look for.
-    prior_fixes: str = ""
+    # The merged changes that name the failing test, its files or its issue
+    # (``prior_fixes``), as a list for the agent: nothing ranks them.
     prior_fixes_detail: str = ""
-    prior_fixes_searched: bool = False
     # The failing test file's recent commits, with the diff of the one that
     # added the test (the edit agent has no git).
     test_history: str = ""
@@ -570,8 +580,8 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # The file whose lines ``pr_number``, the bot's own open pull request,
-    # already rewrites and this fix rewrites too: no second one was opened.
+    # The file whose lines ``pr_number``, an open pull request, already
+    # rewrites and this fix rewrites too: no second one was opened.
     same_lines: str = ""
     # Publisher's report on changes to the pull request title and description.
     described: str = ""

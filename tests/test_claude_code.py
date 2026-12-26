@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import io
+import json
 import logging
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -243,6 +246,54 @@ def test_run_claude_code_honors_the_model_alias_override_only(monkeypatch):
     assert captured["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "us.anthropic.claude-opus-4-8"
 
 
+def test_a_run_keeps_its_conversation_where_it_is_told_and_a_later_one_takes_it_up(monkeypatch):
+    captured = {}
+    stream = (
+        '{"type":"system","subtype":"init","session_id":"0b9d-1"}\n'
+        'not an event\n'
+        '{"type":"result","subtype":"success","result":"done","session_id":"0b9d-1"}\n'
+    )
+
+    def fake_popen(cmd, **kwargs):
+        captured.update(cmd=cmd, env=kwargs["env"])
+        return _FakeProcess(cmd, stdout_text=stream, **kwargs)
+
+    monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
+
+    stdout, _stderr, _rc = claude_code.run_claude_code("fix this", cwd="/tmp/checkout", config_dir="/tmp/session")
+    assert captured["env"]["CLAUDE_CONFIG_DIR"] == "/tmp/session" and "--resume" not in captured["cmd"]
+    assert claude_code.session_id(stdout) == "0b9d-1" and claude_code.session_id("no event\n{}\n[1]\n") == ""
+
+    claude_code.run_claude_code("what the run showed", cwd="/tmp/checkout", config_dir="/tmp/session", resume="0b9d-1")
+    assert captured["cmd"][captured["cmd"].index("--resume") + 1] == "0b9d-1"
+    # The same tools and limits as the first run: the CLI restores the conversation, not what it may do.
+    assert "--tools" in captured["cmd"] and "--strict-mcp-config" in captured["cmd"]
+
+    # Without one, nothing is kept: no later run can be given a conversation the caller did not ask for.
+    claude_code.run_claude_code("fix this", cwd="/tmp/checkout")
+    assert "CLAUDE_CONFIG_DIR" not in captured["env"]
+
+
+def test_an_isolated_run_keeps_its_conversation_out_of_the_accounts_reach_between_runs(monkeypatch, tmp_path):
+    handed = {}
+
+    @contextlib.contextmanager
+    def handed_to(user, root, readable=(), kept=()):
+        handed.update(user=user, root=root, kept=kept)
+        yield str(tmp_path / "home")
+
+    monkeypatch.setattr(claude_code, "handed_to", handed_to)
+    monkeypatch.setattr(claude_code, "as_user", lambda user, env, cmd, *, home, cwd: SimpleNamespace(argv=tuple(cmd), env=env))
+    monkeypatch.setattr(claude_code, "_run_streaming", lambda *args, **kwargs: ("", "", 0))
+
+    claude_code.run_claude_code(
+        "fix this", cwd=str(tmp_path), run_as="agent-fix", config_dir=str(tmp_path / "session"),
+        allowed_tools="Read,Grep", confined=True,
+    )
+
+    assert handed == {"user": "agent-fix", "root": tmp_path, "kept": (tmp_path / "session",)}
+
+
 def test_run_claude_code_reports_timeout(monkeypatch):
     fake_processes = []
 
@@ -363,11 +414,17 @@ def test_a_confined_edit_run_accepts_edits_only_inside(monkeypatch):
     assert "--add-dir" not in cmd
 
 
-def test_a_confined_profile_cannot_allow_bash(monkeypatch):
-    import pytest
-
-    with pytest.raises(ValueError, match="cannot allow Bash"):
-        _captured_cmd(monkeypatch, allowed_tools="Read,Bash", confined=True)
+def test_a_confined_profiles_shell_runs_in_the_sandbox_or_not_at_all(monkeypatch):
+    cmd = _captured_cmd(monkeypatch, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", confined=True)
+    assert "--dangerously-skip-permissions" not in cmd
+    assert cmd[cmd.index("--setting-sources") + 1] == ""
+    sandbox = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
+    assert sandbox["enabled"] is True and sandbox["failIfUnavailable"] is True
+    assert sandbox["allowUnsandboxedCommands"] is False
+    # Git reads a partial clone's older files from there, and nothing else is reached.
+    assert sandbox["network"] == {"allowedDomains": ["github.com"]}
+    # Only the shell is allowed outright: a file tool still stops at the checkout.
+    assert cmd[cmd.index("--allowedTools") + 1] == "Bash"
 
 
 def test_a_confined_profile_cannot_allow_glob(monkeypatch):
@@ -419,3 +476,19 @@ def test_a_sessions_commit_names_the_app_and_the_model_sessions_are_set_to_run(m
         monkeypatch.setenv(name, value)
 
     assert claude_code.assisted_by() == trailer
+
+
+def test_what_the_sandbox_leaves_at_the_top_of_a_checkout_is_removed(tmp_path):
+    """Only what is empty and was not there before the run: the session's own files stay."""
+    (tmp_path / "Makefile").write_text("")
+    there_before = {"Makefile"}
+    (tmp_path / ".env").write_text("")
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "new-test.tcl").write_text("test {x} {}\n")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "out.o").write_text("")
+    (tmp_path / "link").symlink_to(tmp_path / "Makefile")
+
+    claude_code._remove_sandbox_leftovers(tmp_path, there_before)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["Makefile", "build", "link", "new-test.tcl"]

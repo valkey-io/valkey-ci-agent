@@ -22,6 +22,7 @@ of that pull request that the failure came back.
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -32,10 +33,10 @@ from github import Github
 
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import FailedTest
-from scripts.agent_fix.prior_fixes import find_prior_fixes
+from scripts.agent_fix.prior_fixes import _NOT_A_FIX_RE, MAX_SHOWN, find_prior_fixes
 from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.issue_dedup import IssueContent, IssueDedupPublisher
 from scripts.common.proc import default_branch_ref
 from scripts.test_failure_detector import issue_renderer
@@ -90,7 +91,7 @@ def process_failures(
         filter_label=issue_renderer.LABEL_NAME,
     )
     idempotency_key = str(run_id) if run_id is not None else None
-    bot_login = f"{APP_LOGIN}[bot]"
+    bot_login = APP_BOT_LOGIN
 
     summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 0}
     # What a new issue's notes are worked out from, fetched when the first
@@ -203,11 +204,11 @@ class _Known:
     def open_failures(self) -> list[tuple[int, str, str]]:
         if self._open_failures is None:
             repo = retry_github_call(
-                lambda: self._gh.get_repo(self._repo_full_name), retries=2, description=f"get {self._repo_full_name}",
+                lambda: self._gh.get_repo(self._repo_full_name), description=f"get {self._repo_full_name}",
             )
             issues = retry_github_call(
                 lambda: list(repo.get_issues(state="open", labels=[issue_renderer.LABEL_NAME])),
-                retries=2, description="list open test-failure issues",
+                description="list open test-failure issues",
             )
             self._open_failures = [
                 (int(issue.number), *issue_renderer.recorded_failure(str(issue.body or ""))) for issue in issues
@@ -246,19 +247,35 @@ def _add_notes(renderer: Any, failure: UniqueFailure, known: _Known) -> None:
         logger.warning("Could not look for a fix of %s", failure.display_name, exc_info=True)
 
 
+# What a commit's subject calls itself when it fixes a failure.
+_FIX_WORDS_RE = re.compile(r"\b(?:flak\w*|deflake\w*|fix\w*|race|timing|timeout|unstable test)\b", re.IGNORECASE)
+
+
 def possible_fixes(repo_dir: str, failure: UniqueFailure) -> tuple[tuple[str, str], ...]:
     """The commits that may fix ``failure``'s test, merged after the commit checked out in ``repo_dir``.
 
-    They are what the fix bot's search for an existing fix
-    (:mod:`scripts.agent_fix.prior_fixes`) finds in the commits the default
-    branch has gained: one that names the test, or that changes its file and
-    calls itself a fix. Each is its short id and subject. None is known to
+    They are among what the fix bot's search of history
+    (:mod:`scripts.agent_fix.prior_fixes`) lists of the commits the default
+    branch has gained: one whose message names the test, or that changes its
+    file and calls itself a fix. The fix bot's agent reads that whole list;
+    a new issue has no reader to choose from it, so only these are named,
+    ``MAX_SHOWN`` at most: the ones that name the test, then the newest. Not
+    one that names only the first words of the test's name, which the test
+    beside it may share. Each is its short id and subject. None is known to
     fix the failure: a commit that names the test may be the revert of its
     fix, and one that changes its file may be for another test.
     """
     test = FailedTest.from_report(failure.test_name, failure.test_file)
-    fixes = find_prior_fixes(repo_dir, (test,)) or ()
-    return tuple((fix.sha[:12], fix.subject) for fix in fixes if not fix.on_target)
+    fixes = [
+        fix for fix in find_prior_fixes(repo_dir, (test,))
+        if not fix.on_target and (fix.named or (fix.changed and _calls_itself_a_fix(fix.subject)))
+    ]
+    return tuple((fix.sha[:12], fix.subject) for fix in sorted(fixes, key=lambda fix: not fix.named)[:MAX_SHOWN])
+
+
+def _calls_itself_a_fix(subject: str) -> bool:
+    """Whether a commit's subject says it fixes a failure, and not typos."""
+    return bool(_FIX_WORDS_RE.search(subject)) and not _NOT_A_FIX_RE.search(subject)
 
 
 def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int, bot_login: str) -> None:
@@ -271,17 +288,13 @@ def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int
     no more: the issue is updated, which is what the detector is for.
     """
     try:
-        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-        issue = retry_github_call(
-            lambda: repo.get_issue(issue_number), retries=2, description=f"get issue #{issue_number}",
-        )
+        repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+        issue = retry_github_call(lambda: repo.get_issue(issue_number), description=f"get issue #{issue_number}")
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         for number in open_linked_prs(issue, by=bot_login):
             # A pull request's comments are an issue's, to the API.
-            pull = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get #{number}")
-            comments = retry_github_call(
-                lambda: list(pull.get_comments()), retries=2, description=f"read #{number}'s comments",
-            )
+            pull = retry_github_call(lambda: repo.get_issue(number), description=f"get #{number}")
+            comments = retry_github_call(lambda: list(pull.get_comments()), description=f"read #{number}'s comments")
             if any(
                 str(getattr(getattr(comment, "user", None), "login", "") or "") == bot_login
                 and str(getattr(comment, "body", "") or "").rstrip().endswith(SEEN_AGAIN_MARKER)
@@ -293,7 +306,7 @@ def note_recurrence(gh: Any, repo_full_name: str, issue_number: int, run_id: int
                 f"[run {run_id}](https://github.com/{repo_full_name}/actions/runs/{run_id}). "
                 "This pull request is still the open fix for it.\n\n" + SEEN_AGAIN_MARKER
             )
-            retry_github_call(lambda: pull.create_comment(body), retries=2, description=f"note the recurrence on #{number}")
+            retry_github_call(lambda: pull.create_comment(body), description=f"note the recurrence on #{number}")
             logger.info("Noted run %d on #%d, the open fix for issue #%d", run_id, number, issue_number)
     except Exception:  # noqa: BLE001 - the issue is updated; the note on the pull request is a courtesy
         logger.warning("Could not note run %d on the open fix for issue #%d", run_id, issue_number, exc_info=True)

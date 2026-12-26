@@ -58,7 +58,7 @@ from scripts.agent_fix.models import (
 from scripts.agent_fix.policy import is_backport_branch, is_bot_author, is_own_repo, is_writable_branch
 from scripts.backport import ci_sweep
 from scripts.backport.registry import RepoEntry, load_registry
-from scripts.backport.sweep import _BRANCH_PREFIX
+from scripts.backport.sweep_git import BRANCH_PREFIX
 from scripts.backport.sweep_prs import find_existing_pr
 from scripts.common.github_client import retry_github_call
 from scripts.common.valkey_ci import Source
@@ -170,7 +170,7 @@ def _bot_prs_into(
     The deterministic sweep PR comes first, then any other, newest first, so a
     sweep failure is still handled before a fix PR's.
     """
-    sweep_branch = f"{_BRANCH_PREFIX}/{target_branch}"
+    sweep_branch = f"{BRANCH_PREFIX}/{target_branch}"
     sweep = find_existing_pr(gh, repo_entry.repo, repo_entry.effective_push_repo, sweep_branch)
     found = [sweep] if sweep is not None else []
     try:
@@ -178,7 +178,6 @@ def _bot_prs_into(
             lambda: list(islice(gh.get_repo(repo_entry.repo).get_pulls(
                 state="open", base=target_branch, sort="created", direction="desc",
             ), _MAX_SCANNED_PRS)),
-            retries=2,
             description=f"list open PRs into {target_branch}",
         )
     except Exception as exc:  # noqa: BLE001 - the sweep PR is still followed up
@@ -221,7 +220,7 @@ def followup_for_pr(
         return None, rejection
 
     head_sha = str(getattr(pr.head, "sha", "") or "")
-    is_sweep = head_branch == f"{_BRANCH_PREFIX}/{target_branch}"
+    is_sweep = head_branch == f"{BRANCH_PREFIX}/{target_branch}"
     handled = _handled_failures(
         pr,
         head_sha,
@@ -281,7 +280,7 @@ def _ci_sweep_jobs(gh: Any, repo_entry: RepoEntry, target_branch: str) -> frozen
     if pull is None:
         return frozenset()
     return frozenset(fix.job for fix in retry_github_call(
-        lambda: ci_sweep.pr_fixes(pull), retries=2, description=f"list the fixes on #{pull.number}",
+        lambda: ci_sweep.pr_fixes(pull), description=f"list the fixes on #{pull.number}",
     ))
 
 
@@ -324,7 +323,6 @@ def _release_run_failure(
     try:
         runs = retry_github_call(
             lambda: list(islice(gh.get_repo(repo_entry.repo).get_workflow(workflow).get_runs(event="schedule"), 1)),
-            retries=2,
             description=f"find the newest scheduled {workflow} run",
         )
         return most_actionable_failure(gh, repo_entry.repo, runs, keep=keep)
@@ -367,7 +365,7 @@ def plan_request(
         # A sweep's own fix that applies to the default branch is a pull
         # request into it (scripts/agent_fix/upstream.py).
         upstream_branch = str(retry_github_call(
-            lambda: gh.get_repo(repo_entry.repo).default_branch, retries=2, description=f"get {repo_entry.repo}",
+            lambda: gh.get_repo(repo_entry.repo).default_branch, description=f"get {repo_entry.repo}",
         ))
     run_attempt = int(getattr(target.run, "run_attempt", 1) or 1)
     job_name, described = selected_job.name, f"the failure in job `{selected_job.name}`"
@@ -449,7 +447,6 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         )
         pull = retry_github_call(
             lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number),
-            retries=3,
             description=f"get #{failure.pr_number}",
         )
         if backport:
@@ -457,7 +454,6 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         else:
             retry_github_call(
                 lambda: pull.create_issue_comment(f"{body}\n\n{markers}"),
-                retries=3,
                 description=f"post automatic CI follow-up on #{failure.pr_number}",
             )
         if plan.task.target.fix_branch and result.pr_number and result.kind in _FIXED_KINDS and not backport:
@@ -466,7 +462,6 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
                 retry_github_call(
                     lambda: gh.get_repo(failure.repo_full_name).get_pull(result.pr_number)
                     .create_issue_comment(explained),
-                    retries=3,
                     description=f"explain the fix on #{result.pr_number}",
                 )
             except Exception as exc:  # noqa: BLE001 - the commit message explains it too
@@ -498,7 +493,7 @@ def _suggest_backport(pull: Any, result: FixResult, body: str, markers: str) -> 
     """
     tag = _SUGGESTION.format(number=result.pr_number)
     comments = retry_github_call(
-        lambda: list(pull.get_issue_comments()), retries=2, description=f"list comments on #{pull.number}",
+        lambda: list(pull.get_issue_comments()), description=f"list comments on #{pull.number}",
     )
     earlier = next((
         comment for comment in comments
@@ -508,7 +503,6 @@ def _suggest_backport(pull: Any, result: FixResult, body: str, markers: str) -> 
     if earlier is None:
         retry_github_call(
             lambda: pull.create_issue_comment(f"{body}\n\n{tag}\n{markers}"),
-            retries=3,
             description=f"suggest backporting #{result.pr_number} on #{pull.number}",
         )
         return
@@ -525,7 +519,6 @@ def _suggest_backport(pull: Any, result: FixResult, body: str, markers: str) -> 
         also = f"It also fixes `{job}`."
     retry_github_call(
         lambda: earlier.edit(body=f"{earlier.body}\n{also}\n{markers}"),
-        retries=3,
         description=f"add a failure to the suggestion of #{result.pr_number} on #{pull.number}",
     )
 
@@ -594,9 +587,7 @@ def _handled_failures(
     unstarted_count = 0
     commented: set[tuple[str | Any, ...]] = set()
     comments = retry_github_call(
-        lambda: list(pr.get_issue_comments()),
-        retries=2,
-        description=f"list follow-up markers on #{pr.number}",
+        lambda: list(pr.get_issue_comments()), description=f"list follow-up markers on #{pr.number}",
     )
     for comment in comments:
         author = str(

@@ -27,17 +27,9 @@ def get_latest_daily_run(
     branch: str = "unstable",
 ) -> WorkflowRun | None:
     """Find the most recent completed (non-cancelled) Daily workflow run."""
-    repo = retry_github_call(
-        lambda: gh.get_repo(repo_full_name),
-        retries=3,
-        description=f"get repo {repo_full_name}",
-    )
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get repo {repo_full_name}")
 
-    workflows = retry_github_call(
-        lambda: list(repo.get_workflows()),
-        retries=3,
-        description="list workflows",
-    )
+    workflows = retry_github_call(lambda: list(repo.get_workflows()), description="list workflows")
 
     daily_workflow = None
     for wf in workflows:
@@ -58,7 +50,6 @@ def get_latest_daily_run(
         lambda: list(islice(daily_workflow.get_runs(
             branch=branch, status="completed", event="schedule",
         ), _RUNS_SCANNED)),
-        retries=3,
         description=f"list runs for {workflow_name}",
     )
 

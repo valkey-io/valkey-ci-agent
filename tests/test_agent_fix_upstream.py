@@ -164,6 +164,31 @@ def test_the_fix_for_unstable_is_written_there_though_the_release_branchs_applie
     assert _adapted["kwargs"]["min_loops"] == engine_mod.UPSTREAM_MIN_LOOPS
 
 
+def test_the_session_on_unstable_is_shown_the_open_pull_requests_and_may_decline_for_one(
+    tmp_path, _no_isolation, _adapted,
+) -> None:
+    """The fix a pull request is opened with is the one written on unstable, and its session was shown none of
+    the open pull requests that the release branch's session had read: it could decline for none of them."""
+    repo, patch = _repo(tmp_path, "before\n")
+    shown = (OpenFix(number=2283, title="Wait for the shard_id", diff="+wait_for_shard_id"),)
+    _adapted["made"] = FixCandidate(
+        action=CandidateAction.REFUSE, open_fix=2283, agent_refused=True, summary="#2283 waits for the same state.",
+    )
+
+    candidate = engine_mod.prepare_upstream(
+        _task(open_fixes=shown), _FAILED, _candidate(upstream=None, patch=patch), MagicMock(), MagicMock(), _passing,
+        sha=git(Path(repo), "rev-parse", "HEAD"), repo_dir=repo,
+    )
+
+    # What planning found, and no second lookup: the session and its reviewer read the same context.
+    assert _adapted["task"].open_fixes == shown
+    assert _adapted["context"].open_fixes == "## #2283: Wait for the shard_id\n\n```diff\n+wait_for_shard_id\n```\n\n"
+    # As when the release branch's session finds it: that pull request is the fix to backport.
+    assert candidate.action is CandidateAction.REFUSE and candidate.open_fix == 2283 and candidate.upstream is None
+    result = publish_mod.publish_candidate(MagicMock(), _task(open_fixes=shown), candidate, git_env={})
+    assert result.kind is ResultKind.SUGGESTED and result.open_upstream and result.pr_number == 2283
+
+
 def test_no_fix_for_unstable_is_a_refusal(tmp_path, _no_isolation, _adapted) -> None:
     repo, patch = _repo(tmp_path, "other\n")
     _adapted["made"] = FixCandidate(action=CandidateAction.REFUSE, summary="No candidate passed in 3 rounds.")
@@ -393,18 +418,34 @@ def test_a_refusal_after_a_rejected_diagnosis_does_not_send_the_release_branchs_
     )
 
 
+def test_a_fix_written_for_the_default_branch_may_have_its_change_run_as_it_goes(tmp_path, _no_isolation) -> None:
+    repo, patch = _repo(tmp_path, "before\n")
+    offered: list[bool] = []
+
+    def agent(task, repo_dir, job_log, **options):
+        offered.append(options.get("session") is not None)
+        return FixCandidate(action=CandidateAction.REFUSE, summary="The log establishes no cause.")
+
+    engine_mod.prepare_upstream(
+        _task(), _FAILED, _candidate(upstream=None, patch=patch), agent, lambda *_a, **_k: (True, "fine"), _passing,
+        sha=git(Path(repo), "rev-parse", "HEAD"), repo_dir=repo,
+    )
+
+    assert offered == [True]
+
+
 def test_a_refusal_rounds_after_a_rejected_diagnosis_still_sends_nothing_ahead(tmp_path, _no_isolation) -> None:
     """Whatever came between, the agent never found a cause that held up, and that is not unstable needing no fix."""
     repo, patch = _repo(tmp_path, "before\n")
-    rounds = iter(["patch", "guess", "refuse"])
+    rounds = iter(["patch", "reword", "refuse"])
 
-    def agent(task, repo_dir, job_log, *, feedback="", timeout=0, context=None):
+    def agent(task, repo_dir, job_log, *, feedback="", timeout=0, context=None, **_session):
         step = next(rounds)
         if step == "refuse":
             return FixCandidate(action=CandidateAction.REFUSE, summary="The log establishes no cause.")
         with Path(repo_dir, _TEST.file).open("a", encoding="utf-8") as test:
             test.write("wait_for_condition 50 100 {1} else {fail x}\n")
-        cause = "The replica has probably not gossiped yet." if step == "guess" else "It reads early."
+        cause = "The replica has not gossiped yet: see failing_check." if step == "reword" else "It reads early."
         return FixCandidate(
             action=CandidateAction.PATCH, failing_check="t", title="Wait", summary="s", root_cause=cause,
             reasoning="wait", changed_paths=(_TEST.file,),
@@ -499,6 +540,8 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
 
     long = engine_mod._test_lint(_tcl_patch(*comment, "    wait_for_ofs_sync $primary $replica"))
     assert long.startswith(f"Your patch adds a comment of 4 lines to `{_TEST.file}`. Say why in at most three")
+    # Every session that writes a test is sent it, and not each has the same fields to its answer.
+    assert long.endswith("go in your answer, not in the code.") and "`reasoning`" not in long
     assert engine_mod._test_lint(_tcl_patch(*comment[:3], "    wait_for_ofs_sync $primary $replica")) == ""
     # A comment the patch only moves, re-indented under a loop, is not new.
     assert engine_mod._test_lint(_tcl_patch(*(f"    {line}" for line in comment), removed=tuple(comment))) == ""
@@ -509,33 +552,55 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
     for fine in ("    after 100 {set done 1}", "    wait_for_condition 50 100 {[s loading] eq 0} else {fail x}",
                  "    # no fixed after 100 here"):
         assert engine_mod._test_lint(_tcl_patch(fine)) == ""
-    # A wait whose whole condition is that time has passed is the sleep, written as a wait: on one line or three.
-    polled = ("    wait_for_condition 100 10 {", "        [clock milliseconds] - $start >= 500", "    } else {",
-              '        fail "too early"', "    }")
-    for clock in (polled, ("    wait_for_condition 50 100 {[clock seconds] - $t0 > $delay} else {fail x}",)):
-        sent = engine_mod._test_lint(_tcl_patch(*clock))
-        assert sent.startswith(f"Your patch adds a fixed sleep to `{_TEST.file}`, written as a `wait_for_condition`")
-        assert engine_mod._clock_wait(_tcl_patch(*clock)) == sent
-    # However the comparison is written: what counts is that the condition calls the clock and nothing else.
-    for spelled in ("[clock clicks -milliseconds] - $::start >= 500", "[expr {[clock milliseconds] - $start}] >= $half",
-                    "[clock milliseconds] >= $deadline", "$start + 500 <= [clock milliseconds]"):
-        wait = f"    wait_for_condition 100 10 {{{spelled}}} else {{fail x}}"
-        assert engine_mod._test_lint(_tcl_patch(wait)).startswith("Your patch adds a fixed sleep"), spelled
-    # A wait that also asks the server, and an assertion on the time a reply took, are not.
-    for fine in ("    wait_for_condition 50 100 {[clock seconds] - $t0 > 2 && [s loading] eq 0} else {fail x}",
-                 "    assert {[clock milliseconds] - $start >= 1000}"):
-        assert engine_mod._test_lint(_tcl_patch(fine)) == ""
-    # A wait on the clock that the patch only moves, here under a loop, is not new.
-    assert engine_mod._clock_wait(_tcl_patch(*(f"    {line}" for line in polled), removed=polled)) == ""
-    # A revision is held to the wait on the clock alone. Its reviewer decides the rest: a test put back as the
-    # base branch has it gets the sleep it had there.
-    assert engine_mod._clock_wait(_tcl_patch(*comment, "    after 1000")) == ""
+    # A sleep and a long comment are sent back together, the sleep first: it is what costs the round.
+    both = engine_mod._test_lint(_tcl_patch(*comment, "    after 1000"))
+    assert both.startswith("Your patch adds a fixed sleep") and "\n\nYour patch adds a comment of 4 lines" in both
+    # A revision is held to the wait on time alone, and its reviewer decides the rest: a test put back as the
+    # base branch has it gets the sleep it had there, and no other.
+    restored = {(_TEST.file, "after 1000")}
+    assert engine_mod._fixed_sleep(_tcl_patch(*comment, "    after 1000"), restored) == ""
+    assert engine_mod._fixed_sleep(_tcl_patch("    after 500"), restored).startswith(
+        f"Your patch adds a fixed sleep to `{_TEST.file}` (`after 500`)",
+    )
+    # In the file that had it: the same sleep in another file is no test put back.
+    assert engine_mod._fixed_sleep(_tcl_patch("    after 1000"), {("tests/unit/other.tcl", "after 1000")}).startswith(
+        "Your patch adds a fixed sleep",
+    )
     # A test file the patch adds may open with a comment on what the file covers.
     new_file = "--- /dev/null\n+++ b/tests/unit/new.tcl\n@@ -0,0 +1,6 @@\n" + "".join(f"+# line {n}\n" for n in range(5)) + "+test {a} {}\n"
     assert engine_mod._test_lint(new_file) == ""
+    # That comment and no other: one further down the new file is held to the length like any test's.
+    inside = new_file + "".join(f"+    # line {n}\n" for n in range(4)) + "+test {b} {}\n"
+    assert engine_mod._test_lint(inside).startswith("Your patch adds a comment of 4 lines to `tests/unit/new.tcl`.")
+    # So is the documentation of a helper: a maintainer sent one of four lines back.
+    helper = (
+        "--- a/tests/support/util.tcl\n+++ b/tests/support/util.tcl\n@@ -1 +1,6 @@\n proc old {} {}\n"
+        + "".join(f"+# line {n}\n" for n in range(4)) + "+proc wait_for_applied {} {}\n"
+    )
+    assert engine_mod._test_lint(helper).startswith("Your patch adds a comment of 4 lines to `tests/support/util.tcl`.")
     # Only the Tcl tests are checked: a C comment follows the server's own style.
     c_file = "--- a/src/server.c\n+++ b/src/server.c\n@@ -1 +1,6 @@\n" + "".join(f"+ * line {n}\n" for n in range(5))
     assert engine_mod._test_lint(c_file) == ""
+
+
+def test_a_sleep_taken_out_of_one_test_is_not_the_one_put_into_another() -> None:
+    """A line the patch also removes was taken for one it only moved, by its text alone: a fix that took a sleep
+    out of one test put the same sleep into the test after it, and nothing sent it back."""
+    header = [f"--- a/{_TEST.file}", f"+++ b/{_TEST.file}", "@@ -1,10 +1,10 @@", ' test "A" {']
+    other = "\n".join([
+        *header, "     r set k v", "-    after 100", "+    wait_for_ofs_sync $primary $replica", " }", "",
+        ' test "B" {', "     r del k", "+    after 100", " }", "",
+    ])
+    assert engine_mod._test_lint(other).startswith(f"Your patch adds a fixed sleep to `{_TEST.file}` (`after 100`).")
+    # Under a loop in the test that had it, it is that test's sleep, and the one after it in the loop is not.
+    looped = [*header, "-    after 100", "-    r get k", "+    foreach x {1 2} {", "+        after 100", "+        r get k"]
+    assert engine_mod._test_lint("\n".join([*looped, "+    }", " }", ""])) == ""
+    assert engine_mod._test_lint("\n".join([*looped, "+        after 100", "+    }", " }", ""])).startswith(
+        "Your patch adds a fixed sleep",
+    )
+    # Nor is the one a later hunk adds: what the patch shows of that place is not the test the sleep came out of.
+    apart = "\n".join([*header, "-    after 100", " }", "@@ -40,2 +39,3 @@", "     r del k", "+    after 100", " }", ""])
+    assert engine_mod._test_lint(apart).startswith("Your patch adds a fixed sleep")
 
 
 def test_a_link_is_not_written_into_the_paragraphs_that_open_a_description() -> None:
@@ -551,24 +616,6 @@ def test_a_link_is_not_written_into_the_paragraphs_that_open_a_description() -> 
     plain = FixCandidate(action=CandidateAction.PATCH, summary="`a` failed in `test-sanitizer-address` on `9.0`.")
     assert engine_mod._linked(plain, "summary") == ""
     assert engine_mod._linked(FixCandidate(action=CandidateAction.PATCH, summary=f"See {run}."), "summary", False) == ""
-
-
-def test_a_guess_is_not_published_as_the_cause_or_the_summary() -> None:
-    cause = "The replica buffered 1904 commands, and I estimate the RDB at about 476 KB, which fits four reads a slot."
-    sent_back = engine_mod._guessed(FixCandidate(action=CandidateAction.PATCH, root_cause=cause))
-    assert sent_back.startswith("Your root cause says `I estimate`.") and "put what you infer in `validation`" in sent_back
-    assert engine_mod._guessed(FixCandidate(action=CandidateAction.PATCH, summary="The test probably races.")).startswith(
-        "Your summary says `probably`.",
-    )
-    # What the log shows is said plainly, and the notes are where an inference belongs.
-    shown = FixCandidate(
-        action=CandidateAction.PATCH, root_cause="The primary dropped the link at 06.045 and the replica logged it at 07.948.",
-        summary="The test ends before the server exits.", validation="I think the leak checker hangs on the signal.",
-    )
-    assert engine_mod._guessed(shown) == ""
-    # What the log itself says is quoted, and a quotation is not the author guessing.
-    quoted = FixCandidate(action=CandidateAction.PATCH, root_cause="The server logged 'probably a slow disk' and exited.")
-    assert engine_mod._guessed(quoted) == ""
 
 
 def test_the_check_is_for_a_patch_written_here_and_not_for_a_revision(tmp_path) -> None:
@@ -640,66 +687,116 @@ def test_a_fix_that_passed_upstream_opens_a_pull_request_into_it(monkeypatch) ->
 
 
 _CHECK = "tests/unit/memefficiency.tcl"
-_BOT = {"__typename": "Bot", "login": upstream.BOT_LOGIN.removesuffix("[bot]")}
 
 
 def _hunk(start: int, old: str, new: str) -> str:
     return f"@@ -{start},3 +{start},3 @@ run_solo {{defrag}} {{\n     before\n-    {old}\n+    {new}\n     after\n"
 
 
-def test_the_lines_a_patch_rewrites_are_numbered_as_its_base_has_them() -> None:
+def test_a_line_a_patch_rewrites_is_known_by_its_text_and_the_lines_around_it() -> None:
     patch = _patch(
-        (_CHECK, _hunk(246, "validate_latency 5", "validate_latency 30") + "@@ -700,2 +700,3 @@\n kept\n+added\n kept\n"),
+        (_CHECK, _hunk(246, "validate_latency 5", "validate_latency 30") + "@@ -700,3 +700,3 @@\n kept\n+added\n-    }\n kept\n"),
         ("src/a.c", "@@ -10,2 +10,1 @@ void a(void) {\n-    gone();\n     kept();\n\\ No newline at end of file\n"),
     )
 
-    # A line only added between two others rewrites none of them.
-    assert upstream.rewritten_lines(patch) == {(_CHECK, 247), ("src/a.c", 10)}
+    # Not a line only added between two others, and not a lone brace, which says nothing of what is rewritten.
+    assert upstream.rewritten_lines(patch) == {
+        (_CHECK, "before", "validate_latency 5", "after"), ("src/a.c", "", "gone();", "kept();"),
+    }
+    # The same line on another commit, where its number is another; and not another copy of its text, which a
+    # test file has many of: nearly half the lines of this project's tests are in their own file again.
+    moved = upstream.rewritten_lines(_patch((_CHECK, _hunk(230, "validate_latency 5", "validate_work"))))
+    copy = _patch((_CHECK, "@@ -90,3 +90,3 @@\n     set a 1\n-    validate_latency 5\n+    validate_work\n     set b 2\n"))
+    assert moved & upstream.rewritten_lines(patch) and not upstream.rewritten_lines(copy) & upstream.rewritten_lines(patch)
+    # A line at the top of its file has one neighbour, and a blank line is nobody's neighbour.
+    top = "@@ -1,3 +1,3 @@\n-source tests/support/old.tcl\n+source tests/support/new.tcl\n \n start_server {} {\n"
+    assert upstream.rewritten_lines(_patch((_CHECK, top))) == {(_CHECK, "", "source tests/support/old.tcl", "start_server {} {")}
+    # Lines taken out one after another are each other's neighbours, whichever of them another change keeps.
+    run = "@@ -5,4 +5,3 @@\n     above\n-    first line\n-    second line\n+    one line\n     below\n"
+    assert upstream.rewritten_lines(_patch((_CHECK, run))) == {
+        (_CHECK, "above", "first line", "second line"), (_CHECK, "first line", "second line", "below"),
+    }
 
 
-def _overlapping(*pulls, authors):
+def _overlapping(*pulls, authors=None, states=None):
+    """``_open_pulls`` for a fix made for the default branch; ``states`` gives a pull request what GitHub says of it."""
     gh, repo = _open_pulls(*pulls, authors=authors)
+    for node in repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"]:
+        node.update({"isDraft": False, "mergeable": "MERGEABLE", **(states or {}).get(node["number"], {})})
     repo.get_pulls.return_value = []
     repo.get_git_ref.side_effect = GithubException(404, {"message": "Not Found"})
     return gh, repo
 
 
-def test_a_fix_for_lines_the_bots_open_pull_request_rewrites_opens_no_second_one(monkeypatch) -> None:
-    """Two tests failed on one check of a helper they share. Each fix was named for its own test, so the
-    second was opened beside the first, which a reviewer had already turned down."""
+_BOUND = {_CHECK: _hunk(230, "validate_latency 5", "validate_latency 30")}
+
+
+def _fix_of_the_check(monkeypatch):
     pushed = MagicMock(return_value="d" * 40)
     monkeypatch.setattr(upstream, "push_candidate", pushed)
     monkeypatch.setattr(upstream, "create_pull_from_push_repo", MagicMock(return_value=SimpleNamespace(number=9, html_url="")))
     run = replace(_candidate().upstream, patch=_patch((_CHECK, _hunk(246, "validate_latency 5", "validate_work"))),
                   changed_paths=(_CHECK,))
-    candidate = _candidate(upstream=run)
-    bound = {_CHECK: _hunk(246, "validate_latency 5", "validate_latency 30")}
+    return _candidate(upstream=run), pushed
 
-    gh, _repo = _overlapping((6037, "agent/fix/upstream/other-test", bound), authors={6037: _BOT})
+
+def test_a_fix_for_lines_an_open_pull_request_rewrites_opens_no_second_one(monkeypatch) -> None:
+    """Two tests failed on one check of a helper they share. Each fix was found by its own test's name, so the
+    second was opened beside the first: of thirty such fixes, eleven beside one already open, ten a person's."""
+    candidate, pushed = _fix_of_the_check(monkeypatch)
+
+    # A person's, made on an older commit, and a later one of the bot's: the earliest is the one named.
+    gh, _repo = _overlapping((6140, "agent/fix/ci-issue-1-2", _BOUND), (4179, "deflake-defrag", _BOUND))
     result = publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
 
-    # The sweep waits for that pull request's backport, as for the bot's pull request for the same test, and
-    # is not told that it fixes the job: nobody compared the two.
-    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 6037 and result.open_upstream
+    # The sweep leaves the failure to that pull request, and is not told that it fixes the job or is to be
+    # backported: nobody compared the two.
+    assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4179 and result.open_upstream
     assert not pushed.called and result.same_lines == _CHECK
-    assert result.summary.startswith(f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}`")
+    assert result.summary.startswith(f"#4179, open into `unstable`, already rewrites lines of `{_CHECK}`")
     assert render_result(result) == (
-        f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
+        f"#4179, open into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
         "`test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)) rewrites, so no second "
-        "one was opened. Backport it to `8.0` once it merges."
+        "one was opened."
     )
 
-    # Not a stranger's, not one of the bot's that rewrites other lines or only adds some, not the change a
-    # labelled issue asked for, and not this fix's own.
-    gh, _repo = _overlapping(
-        (5001, "theirs", bound),
-        (6140, "agent/fix/ci-issue-1-2", {_CHECK: _hunk(400, "validate_latency 5", "validate_latency 30")}),
-        (6141, "agent/fix/ci-issue-3-4", {_CHECK: "@@ -245,2 +245,3 @@\n     before\n+    added\n     validate_latency 5\n"}),
-        (6056, "agent/fix/issue-6054-39695726316", bound),
-        (6142, upstream.branch_for(run.tests), bound),
-        authors={6140: _BOT, 6141: _BOT, 6056: _BOT, 6142: _BOT},
+
+def test_a_fix_is_opened_beside_a_pull_request_that_rewrites_other_lines_or_cannot_merge(monkeypatch) -> None:
+    candidate, pushed = _fix_of_the_check(monkeypatch)
+    bot = {"__typename": "Bot", "login": upstream.BOT_LOGIN.removesuffix("[bot]")}
+    others = (
+        # Other lines of the file, another copy of the line's text, and lines only added.
+        (6140, "agent/fix/ci-issue-1-2", {_CHECK: _hunk(246, "validate_memory 5", "validate_memory 30")}),
+        (6141, "theirs", {_CHECK: "@@ -90,3 +90,3 @@\n     set a 1\n-    validate_latency 5\n+    validate_work\n     set b 2\n"}),
+        (6142, "theirs-too", {_CHECK: "@@ -245,2 +245,3 @@\n     before\n+    added\n     validate_latency 5\n"}),
+        # This fix's own, and a person's with conflicts or in draft: nothing waits for those.
+        (6143, upstream.branch_for(candidate.upstream.tests), _BOUND),
+        (2638, "stale", _BOUND),
+        (5000, "unfinished", _BOUND),
     )
+    states = {2638: {"mergeable": "CONFLICTING"}, 5000: {"isDraft": True}}
+
+    gh, _repo = _overlapping(*others, states=states)
     assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED
+
+    # GitHub had not worked out yet that the one with conflicts has them: it is asked once more.
+    gh, repo = _overlapping(*others, states={**states, 2638: {"mergeable": "UNKNOWN"}})
+    unknown = repo.requester.graphql_query.return_value
+    _gh, known = _overlapping(*others, states=states)
+    repo.requester.graphql_query.side_effect = [unknown, known.requester.graphql_query.return_value]
+    assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED
+
+    # The bot's own is its pull request for the fix whatever its state.
+    for state in ({"isDraft": True}, {"mergeable": "CONFLICTING"}):
+        gh, _repo = _overlapping(*others, (6165, "agent/fix/upstream/another-test", _BOUND),
+                                 authors={6165: bot}, states={**states, 6165: state})
+        assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).pr_number == 6165
+
+    # When the pull requests cannot be read, the fix is opened as it was before the check.
+    gh, repo = _overlapping((4179, "deflake-defrag", _BOUND))
+    repo.get_pull.side_effect = GithubException(502, {"message": "Bad Gateway"})
+    pushed.reset_mock()
+    assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED and pushed.called
 
 
 def test_a_fix_made_only_on_unstable_shows_no_release_branch_patch(monkeypatch) -> None:
@@ -782,6 +879,19 @@ def test_a_fix_branch_names_its_test_among_the_tests_a_checkout_has() -> None:
     assert upstream.fixed_tests("agent/fix/issue-7-500", tests) == ()
 
 
+def test_a_c_unit_tests_branch_is_the_same_by_the_name_a_log_has_as_by_the_path_a_checkout_finds() -> None:
+    """A log and an issue name its file by base name, and the fix job's checkout by path: the branch the bot
+    looked for before a fix job was never the one it had opened the pull request from."""
+    logged = FailedTest("Crc64Test.Combine", "test_crc64.cpp")
+    located = FailedTest("Crc64Test.Combine", "src/unit/test_crc64.cpp")
+
+    assert upstream.branch_for((logged,)) == upstream.branch_for((located,))
+    assert upstream.fixed_tests(upstream.branch_for((located,)), (logged,)) == (logged,)
+    # Another test of the file, and a Tcl test, which is known by its whole path, are other branches.
+    assert upstream.branch_for((logged,)) != upstream.branch_for((FailedTest("Crc64Test.Speed", "test_crc64.cpp"),))
+    assert upstream.branch_for((_TEST,)) != upstream.branch_for((FailedTest(_TEST.name, "tests/unit/reset.tcl"),))
+
+
 def test_a_pull_request_from_the_branchs_earlier_name_still_answers_for_the_test(monkeypatch) -> None:
     """Opened under agent/ci-fix/, before the package was renamed: no second one is opened for the same test."""
     pull = SimpleNamespace(number=9, state="open", merged_at=None)
@@ -813,6 +923,60 @@ def test_a_closed_pull_request_for_the_test_turned_the_fix_down(monkeypatch) -> 
     result = publish_mod.publish_candidate(gh, _task(), _candidate(), git_env={})
 
     assert result.kind is ResultKind.REFUSED and "closed without merging" in result.summary
+
+
+def _release_fix() -> FixCandidate:
+    """The release branch's fix, before one is made for unstable."""
+    return _candidate(upstream=None, failing_tests=(_TEST,))
+
+
+def test_a_fix_whose_test_has_the_bots_pull_request_is_settled_before_one_is_made_for_unstable(monkeypatch) -> None:
+    """It was found when the fix made for unstable was published: that fix's job, up to two hours, changed nothing."""
+    release = _release_fix()
+
+    gh, repo = _gh(earlier=(SimpleNamespace(number=9, state="open", merged_at=None),))
+    settled = upstream.settled(gh, _task(), release, (_TEST,))
+    assert settled.action is CandidateAction.REFUSE and settled.open_fix == 9
+    assert repo.get_pulls.call_args.kwargs["head"] == f"valkey-io:{upstream.branch_for((_TEST,))}"
+    # Published as the open fix a session finds: the sweep is told to backport it, and nothing is pushed.
+    result = publish_mod.publish_candidate(gh, _task(), settled, git_env={})
+    assert result.kind is ResultKind.SUGGESTED and result.open_upstream and result.pr_number == 9
+
+    # One that was closed without merging turned the fix down, as it does at publication.
+    gh, _repo = _gh(earlier=(SimpleNamespace(number=9, state="closed", merged_at=None),))
+    settled = upstream.settled(gh, _task(), release, (_TEST,))
+    assert settled.action is CandidateAction.PATCH and "#9" in settled.upstream_refusal
+    result = publish_mod.publish_candidate(gh, _task(), settled, git_env={})
+    assert result.kind is ResultKind.REFUSED and "closed without merging" in result.summary
+
+    # A merged one does not say why the release branch fails, and no pull request at all says nothing.
+    gh, _repo = _gh(earlier=(SimpleNamespace(number=9, state="closed", merged_at="2026-11-01"),))
+    assert upstream.settled(gh, _task(), release, (_TEST,)) is None
+    assert upstream.settled(_gh()[0], _task(), release, (_TEST,)) is None
+
+
+def test_a_pull_request_the_session_was_shown_and_passed_over_does_not_settle_its_fix(monkeypatch) -> None:
+    """Anyone can open a pull request that says it closes a test's detector issue. The session was shown it,
+    and wrote a fix that passed: it was published as "backport that one once it merges" all the same."""
+    client, repo = _gh()
+    issue = SimpleNamespace(number=2600, failed_tests=(_TEST,))
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [(issue, issue)])
+    monkeypatch.setattr(upstream, "open_linked_prs", lambda _issue: [14])
+    repo.get_pull.return_value = SimpleNamespace(
+        state="open", base=SimpleNamespace(ref="unstable"), draft=False, mergeable=None, title="Somebody's change",
+        get_files=lambda: [],
+    )
+    shown = upstream.find_open_fixes(client, _task(), (_TEST,))
+    assert [fix.number for fix in shown] == [14]
+
+    assert upstream.settled(client, _task(open_fixes=shown), _release_fix(), (_TEST,)) is None
+
+
+def test_a_fix_is_made_for_unstable_when_its_pull_requests_cannot_be_read() -> None:
+    gh, repo = _gh()
+    repo.get_pulls.side_effect = RuntimeError("down")
+
+    assert upstream.settled(gh, _task(), _release_fix(), (_TEST,)) is None
 
 
 def test_a_fix_that_failed_upstream_is_refused() -> None:
@@ -926,6 +1090,123 @@ def test_open_pull_requests_that_cannot_be_listed_are_not_shown() -> None:
     gh = MagicMock()
     gh.search_issues.side_effect = RuntimeError("down")
     assert upstream.find_open_fixes(gh, _task(), (_TEST,)) == ()
+
+
+_RESET = """\
+start_server {tags {"cluster"}} {
+    test "Replica keeps its shard_id" {
+        after 200
+        assert_equal 1 [s cluster_ok]
+    }
+
+    foreach how {soft hard} {
+        test "Reset $how keeps the node name" {
+            after 100
+        }
+    }
+}
+"""
+_IN_THE_TEST = "@@ -2,3 +2,3 @@ start_server {\n     test \"Replica keeps its shard_id\" {\n-        after 200\n+        wait_for_cluster_state ok\n         assert_equal 1 [s cluster_ok]"
+_IN_THE_BUILT_ONE = "@@ -8,3 +8,3 @@ start_server {\n         test \"Reset $how keeps the node name\" {\n-            after 100\n+            after 500\n         }"
+
+
+def _changing(*pulls, found=()):
+    """``_open_pulls`` whose pull requests have a title and a head, each with the test's file as its head has it."""
+    gh, repo = _open_pulls(*pulls)
+    for number, _head, _files in pulls:
+        vars(repo.get_pull(number)).update(title=f"Pull request {number}", head=SimpleNamespace(sha=f"head of {number}"))
+    repo.get_pull.reset_mock()
+    repo.get_contents.side_effect = lambda _path, ref: SimpleNamespace(decoded_content=_RESET.encode())
+    gh.search_issues.return_value = [SimpleNamespace(number=number) for number in found]
+    return gh, repo
+
+
+def test_an_open_pull_request_that_changes_the_failing_test_is_shown_though_it_does_not_name_it(monkeypatch) -> None:
+    """A fix was opened beside a person's for the same test, which was written of the race and of the test's
+    title without the variant that failed: the search for the failing name found neither."""
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    gh, repo = _changing(
+        (21, "its-fix", {_TEST.file: f"{_IN_THE_BUILT_ONE}\n{_IN_THE_TEST}", "src/cluster.c": "@@ -1 +1 @@\n-a\n+b"}),
+        (22, "another-test", {_TEST.file: _IN_THE_BUILT_ONE}),
+        (23, "another-file", {"tests/unit/other.tcl": _IN_THE_TEST}),
+        (24, _task().target.branch, {_TEST.file: _IN_THE_TEST}),
+    )
+
+    (shown,) = upstream.find_open_fixes(gh, _task(), (_TEST,))
+
+    # With the hunk that changes the test, and not what else the pull request changes.
+    assert (shown.number, shown.title) == (21, "Pull request 21")
+    assert shown.diff == f"--- a/{_TEST.file}\n+++ b/{_TEST.file}\n{_IN_THE_TEST}"
+    # Each is read as its own head has the file. Not one that does not change the file, nor this task's own.
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [22, 21]
+    assert repo.get_contents.call_args_list[-1].kwargs == {"ref": "head of 21"}
+
+    # A name the file builds from a variable is the test whose title can build it.
+    built = FailedTest("Reset soft keeps the node name", _TEST.file)
+    assert [fix.number for fix in upstream.find_open_fixes(gh, _task(), (built,))] == [22, 21]
+    # A file that failed as a whole has no test of its own to look for, and nothing is listed for it.
+    repo.requester.graphql_query.reset_mock()
+    assert upstream.find_open_fixes(gh, _task(), (FailedTest("", _TEST.file),)) == ()
+    assert not repo.requester.graphql_query.called
+
+
+def test_no_more_pull_requests_are_read_for_a_failure_than_before(monkeypatch) -> None:
+    """Twenty open pull requests can change one test file, and each one read is three calls to GitHub."""
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    others = {f"tests/unit/other-{n}.tcl": "@@ -1 +1 @@" for n in range(3)}
+    pulls = [(number, f"branch-{number}", {_TEST.file: _IN_THE_TEST, **others}) for number in range(31, 37)]
+    gh, repo = _changing(*pulls, (40, "its-fix", {_TEST.file: _IN_THE_TEST}), (11, "named", {_TEST.file: ""}), found=(11, 12, 13))
+    named = SimpleNamespace(state="open", base=SimpleNamespace(ref="unstable"), title="Names it", get_files=lambda: [])
+    by_number = repo.get_pull.side_effect
+    repo.get_pull.side_effect = lambda number: named if number in (11, 12, 13) else by_number(number)
+
+    shown = upstream.find_open_fixes(gh, _task(), (_TEST,))
+
+    # Five in all, the ones that name the test among them: of the rest, the ones that change the fewest files.
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [11, 12, 13, 40, 31]
+    assert [fix.number for fix in shown] == [11, 12, 13, 40, 31]
+
+    # When the others cannot be listed, the ones that name the test are shown all the same.
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+    assert [fix.number for fix in upstream.find_open_fixes(gh, _task(), (_TEST,))] == [11, 12, 13]
+
+
+def test_an_open_pull_request_that_cannot_be_read_costs_only_itself(monkeypatch) -> None:
+    """A pull request that deletes the test's file has no such file to read. The reading ended there, so the
+    fix that would have been read after it was not shown; and at publication, a read that failed took the pull
+    requests the agent had been shown off the list its description gives."""
+    monkeypatch.setattr(upstream, "_open_detector_issues", lambda _repo: [])
+    gh, repo = _changing(
+        (30, "moves-the-tests", {_TEST.file: "@@ -1,12 +0,0 @@\n-start_server {tags {\"cluster\"}} {"}),
+        (32, "another-test", {_TEST.file: _IN_THE_BUILT_ONE}),
+        (31, "its-fix", {_TEST.file: _IN_THE_TEST, "src/cluster.c": "@@ -1 +1 @@\n-a\n+b"}),
+    )
+    readable = repo.get_contents.side_effect
+
+    def contents(path, ref):
+        if ref == "head of 30":
+            raise GithubException(404, {"message": "Not Found"})
+        return readable(path, ref=ref)
+
+    repo.get_contents.side_effect = contents
+
+    shown = upstream.find_open_fixes(gh, _task(), (_TEST,))
+
+    assert [fix.number for fix in shown] == [31]
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [30, 32, 31]
+
+    # At publication the task holds what the agent was shown: read first, and kept when it cannot be read again.
+    task = _task(open_fixes=shown)
+    repo.get_pull.reset_mock()
+    repo.get_contents.side_effect = RuntimeError("down")
+    assert upstream.open_fixes(gh, task, (_TEST,)) == shown
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [31, 30, 32]
+    # Nor when they cannot be listed again. One that is no longer open, or no longer changes the test, is gone.
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+    assert upstream.open_fixes(gh, task, (_TEST,)) == shown
+    repo.requester.graphql_query.side_effect = None
+    repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"].pop()
+    assert upstream.open_fixes(gh, task, (_TEST,)) == ()
 
 
 

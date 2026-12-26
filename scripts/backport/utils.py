@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import re
 
+# The project board's field for where a backport stands, and the option it waits in to be picked.
+STATUS_FIELD = "Status"
+TO_BACKPORT_STATUS = "To be backported"
+
 _CONFLICT_MARKERS = re.compile(
     r"^(<{7} \S|={7}$|>{7} \S|<{7}$|>{7}$)",
     re.MULTILINE,

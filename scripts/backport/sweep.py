@@ -32,6 +32,7 @@ from scripts.backport.missing_test_adaptation import is_test_path
 from scripts.backport.models import CandidateOutcome, ResolutionResult
 from scripts.backport.source_plan import SourceChangeError, SourceChangePlan, prepare_source_change
 from scripts.backport.sweep_git import (
+    BRANCH_PREFIX,
     branch_has_changes,
     clone_target_branch,
     has_changes_since,
@@ -65,6 +66,7 @@ from scripts.backport.sweep_validation import (
     run_test_commands,
     validate_branch_with_optional_repair,
 )
+from scripts.backport.utils import STATUS_FIELD, TO_BACKPORT_STATUS
 from scripts.common.git_auth import GitAuth, github_https_url
 from scripts.common.job_summary import emit_job_summary
 from scripts.common.logging_utils import (
@@ -85,9 +87,6 @@ _DEFAULT_BRANCH_FIELDS = (
     "Backport Branch", "Target Branch", "Release Branch",
     "Branch", "Version", "Release", "Folder",
 )
-_DEFAULT_STATUS_FIELD = "Status"
-_DEFAULT_STATUS_VALUE = "To be backported"
-_BRANCH_PREFIX = "agent/backport/sweep"
 
 
 def _reverted_on_branch(item: CandidateResult, backport_branch: str) -> CandidateResult:
@@ -154,8 +153,8 @@ class ProjectBackportDiscovery:
         project_number: int,
         source_repo: str,
         project_owner_type: str = "organization",
-        status_field: str = _DEFAULT_STATUS_FIELD,
-        status_value: str = _DEFAULT_STATUS_VALUE,
+        status_field: str = STATUS_FIELD,
+        status_value: str = TO_BACKPORT_STATUS,
         branch_fields: list[str] | None = None,
         implicit_target_branch: str | None = None,
     ) -> None:
@@ -262,8 +261,8 @@ def run_backport_sweep(
     repo_entry: "RepoEntry",
     branch_entry: "BranchEntry",
     github_token: str,
-    status_field: str = _DEFAULT_STATUS_FIELD,
-    status_value: str = _DEFAULT_STATUS_VALUE,
+    status_field: str = STATUS_FIELD,
+    status_value: str = TO_BACKPORT_STATUS,
     branch_fields: list[str] | None = None,
     test_commands_override: list[str] | None = None,
     discover_only: bool = False,
@@ -292,8 +291,8 @@ def prepare_backport_sweep(
     repo_entry: "RepoEntry",
     branch_entry: "BranchEntry",
     github_token: str,
-    status_field: str = _DEFAULT_STATUS_FIELD,
-    status_value: str = _DEFAULT_STATUS_VALUE,
+    status_field: str = STATUS_FIELD,
+    status_value: str = TO_BACKPORT_STATUS,
     branch_fields: list[str] | None = None,
     test_commands_override: list[str] | None = None,
     discover_only: bool = False,
@@ -473,7 +472,7 @@ def _prepare_branch(
     preserve_repo = False
 
     try:
-        backport_branch = f"{_BRANCH_PREFIX}/{target_branch}"
+        backport_branch = f"{BRANCH_PREFIX}/{target_branch}"
         with GitAuth(
             github_token,
             prefix="backport-sweep-prepare-git-askpass-",
@@ -1380,8 +1379,8 @@ def main() -> None:
     parser.add_argument(
         "--target-token", default="", help="GitHub token (defaults to TARGET_TOKEN)"
     )
-    parser.add_argument("--status-field", default=_DEFAULT_STATUS_FIELD)
-    parser.add_argument("--status-value", default=_DEFAULT_STATUS_VALUE)
+    parser.add_argument("--status-field", default=STATUS_FIELD)
+    parser.add_argument("--status-value", default=TO_BACKPORT_STATUS)
     parser.add_argument("--branch-fields", default=",".join(_DEFAULT_BRANCH_FIELDS))
     parser.add_argument(
         "--test-commands",
@@ -1426,7 +1425,7 @@ def main() -> None:
             repo_full_name=repo_entry.repo,
             push_repo=repo_entry.effective_push_repo,
             target_branch=branch_entry.branch,
-            backport_branch=f"{_BRANCH_PREFIX}/{branch_entry.branch}",
+            backport_branch=f"{BRANCH_PREFIX}/{branch_entry.branch}",
             backport_label=repo_entry.backport_label,
             llm_conflict_label=repo_entry.llm_conflict_label,
         )

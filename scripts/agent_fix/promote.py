@@ -62,16 +62,15 @@ from github.GithubException import GithubException
 from urllib3.util.retry import Retry
 
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
-from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, number_from_env
+from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, ORG, number_from_env
 from scripts.agent_fix.publish import secret_in
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.logging_utils import configure_logging
 from scripts.common.text_utils import defused, unlinked
 
 logger = logging.getLogger(__name__)
 
-ORG = "valkey-io"
 BUG_LABEL = "impact:bug"
 SECURITY_LABEL = "impact:security"
 _REPO_LABEL = "repo:"
@@ -222,9 +221,7 @@ def waiting(report: Any, now: datetime) -> str:
     coming off: a report that stopped being a vulnerability an hour ago
     waits as long as one labelled a bug an hour ago.
     """
-    events = retry_github_call(
-        lambda: list(report.get_events()), retries=2, description=f"read report #{report.number} events",
-    )
+    events = retry_github_call(lambda: list(report.get_events()), description=f"read report #{report.number} events")
 
     def times(kind: str, label: str) -> list[datetime]:
         return [
@@ -324,8 +321,7 @@ def published_since(source: Any, bot_login: str, since: datetime) -> int:
     report GitHub refused is published later in the comment it already has.
     """
     comments = retry_github_call(
-        lambda: list(source.get_issues_comments(since=since)), retries=2,
-        description=f"list {source.full_name}'s recent comments",
+        lambda: list(source.get_issues_comments(since=since)), description=f"list {source.full_name}'s recent comments",
     )
     return sum(
         1 for comment in comments
@@ -365,7 +361,6 @@ def promote(
     public = re.compile(rf"github\.com/{re.escape(owner)}/(?!{re.escape(private)}/)[\w.-]+/(?:issues|pull)/\d+")
     reports = retry_github_call(
         lambda: list(source.get_issues(state="open", labels=[BUG_LABEL], sort="created", direction="asc")),
-        retries=2,
         description=f"list {full_name}'s bug-class reports",
     )
     targets: dict[str, Any] = {}
@@ -379,7 +374,7 @@ def promote(
             break
         number = int(report.number)
         comments = retry_github_call(
-            lambda: list(report.get_comments()), retries=2, description=f"read report #{number}'s comments",
+            lambda: list(report.get_comments()), description=f"read report #{number}'s comments",
         )
         own = [
             comment for comment in comments
@@ -396,9 +391,7 @@ def promote(
         )
         if not why:
             # Read again right before it goes public: one labelled a vulnerability since the listing stays private.
-            report = retry_github_call(
-                lambda: source.get_issue(number), retries=2, description=f"read report #{number} again",
-            )
+            report = retry_github_call(lambda: source.get_issue(number), description=f"read report #{number} again")
             if SECURITY_LABEL in _labels(report):
                 continue
             why = held(report, public, full_name)
@@ -417,13 +410,12 @@ def promote(
         notice = next((comment for comment in reversed(own) if _REFUSED_RE.search(str(comment.body or ""))), None)
         if notice is None:
             claim = retry_github_call(
-                lambda: report.create_comment(_CLAIM.format(target=name)), retries=2,
-                description=f"claim report #{number}",
+                lambda: report.create_comment(_CLAIM.format(target=name)), description=f"claim report #{number}",
             )
         else:
             claim = notice
             retry_github_call(
-                lambda: claim.edit(_CLAIM.format(target=name)), retries=2, description=f"claim report #{number} again",
+                lambda: claim.edit(_CLAIM.format(target=name)), description=f"claim report #{number} again",
             )
         try:
             # One attempt: creating an issue again after an answer that never arrived could open two.
@@ -448,14 +440,14 @@ def promote(
                 else f"GitHub answered {exc.status} to the issue in {name}"
             )
             retry_github_call(
-                lambda: claim.edit(_REFUSED.format(target=name, why=why)), retries=2,
+                lambda: claim.edit(_REFUSED.format(target=name, why=why)),
                 description=f"record that report #{number} was refused",
             )
             logger.warning("Report #%d was not published; the reason is on the report", number)
             decisions.append(Decision(number, "skipped", why))
             continue
         retry_github_call(
-            lambda: claim.edit(_PUBLISHED.format(target=name, issue=issue.number)), retries=2,
+            lambda: claim.edit(_PUBLISHED.format(target=name, issue=issue.number)),
             description=f"record where report #{number} was published",
         )
         published += 1
@@ -499,7 +491,7 @@ def _target(report: Any, client: Any, owner: str, private: str, targets: dict[st
         if name not in targets:
             try:
                 targets[name] = retry_github_call(
-                    lambda: client.get_repo(f"{owner}/{name}"), retries=2, description=f"get {owner}/{name}",
+                    lambda: client.get_repo(f"{owner}/{name}"), description=f"get {owner}/{name}",
                 )
             except GithubException as exc:
                 if exc.status != 404:
@@ -526,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
         auth=Auth.Token(os.environ["PROMOTE_TOKEN"]), retry=GithubRetry(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS),
     )
     decisions = promote(
-        client.get_repo(args.source), client, labelled=args.labelled, bot_login=f"{APP_LOGIN}[bot]",
+        client.get_repo(args.source), client, labelled=args.labelled, bot_login=APP_BOT_LOGIN,
         max_per_day=number_from_env(MAX_PER_DAY_ENV, MAX_PER_DAY), dry_run=args.dry_run,
     )
     print(json.dumps([public_decision(decision) for decision in decisions], indent=2))

@@ -173,9 +173,7 @@ def collect_advisory_fixes(repo: Any, version: str) -> AdvisorySelection:
     """
     try:
         advisories = retry_github_call(
-            lambda: list(repo.get_repository_advisories()),
-            retries=3,
-            description="list repository advisories",
+            lambda: list(repo.get_repository_advisories()), description="list repository advisories",
         )
     except Exception as exc:  # noqa: BLE001 - degrade, never abort the cut on a fetch failure
         logger.warning("Could not fetch repository advisories: %s", exc)

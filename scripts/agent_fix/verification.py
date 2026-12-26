@@ -14,10 +14,12 @@ its own top-level block, then its whole file once.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import dropwhile, takewhile
 from pathlib import Path
 from typing import Optional
 
@@ -69,6 +71,9 @@ _RESULT_NOISE_RE = re.compile(r"^\[\d+/\d+\] | \(\d+ ms\)$")
 # ``[TIMEOUT]`` may be verification's own.
 _RUNTEST_TIMEOUT_S = 600
 _MAX_RUNTEST_TIMEOUT_S = 2400
+# The memory a test Valkey tags ``large-memory`` is run with: its CI runs them on GitHub's 16 GB runners, which
+# report a little less, and they are sized to fit there. Such a test is skipped without ``--large-memory``.
+LARGE_MEMORY_GIB = 15
 
 @dataclass(frozen=True)
 class VerifyPlan:
@@ -92,7 +97,8 @@ class VerifyPlan:
     # count: a valgrind or sanitizer report cannot be told apart from theirs.
     attributed: bool = False
     # The test command as a report quotes it, when the one that runs is not
-    # for reading (the isolated plan writes its file with an inline script).
+    # for reading (the isolated plan writes its file with an inline script,
+    # and runs it under a name that no reader has).
     shown: str = ""
 
     def command(self, loops: int) -> str:
@@ -324,6 +330,10 @@ def plan_for(
     ``make`` and ``runtest`` stand in for them; scheduled runs pass
     ``--accurate``. The module API tests run through ``runtest-moduleapi``,
     which builds the test modules; a plan runs one suite, the first test's.
+    A test that runs only with ``--large-memory`` is run with it where the
+    job did not pass it, and is not planned where the memory for it is not
+    there (:func:`lacks_memory`): a command that skips the test shows
+    nothing of it.
     """
     unit_tests = tuple(test for test in tests if test.is_unit_test)
     tcl_tests = tuple(test for test in tests if _in_main_suite(test.file))
@@ -350,12 +360,20 @@ def plan_for(
             f"The job's --timeout {job_timeout} was lowered to {_MAX_RUNTEST_TIMEOUT_S}s for verification: "
             f"a test that times out at {_MAX_RUNTEST_TIMEOUT_S}s may be slow here, not hung."
         )
-    if "--clients" not in base.split() and any(_runs_solo(repo_dir, test) for test in tests):
+    large = "--large-memory" not in base.split() and any(_large_memory(repo_dir, test) for test in tests)
+    if large:
+        if lacks_memory(repo_dir, tests):
+            return None
+        options += ["--large-memory"]
+        notes.append("A test the command runs is tagged large-memory, so it runs with --large-memory, one loop at a time.")
+    if "--clients" not in base.split() and (large or any(_runs_solo(repo_dir, test) for test in tests)):
         # Under --loops, runtest runs a run_solo block inline, so with several
         # clients its copies would run side by side: a race of the bot's own
-        # making, which no fix could pass.
+        # making, which no fix could pass. And several copies of a large-memory
+        # test would not fit in the memory one of them is sized for.
         options += ["--clients", "1"]
-        notes.append("A planned file uses run_solo, so its loops run one at a time.")
+        if not large:
+            notes.append("A file the command runs uses run_solo, so its loops run one at a time.")
     selection = _selection(repo_dir, tests, notes)
     if default:
         notes.append("The failed job could not host the fix, so plain make and runtest stand in for it.")
@@ -414,12 +432,20 @@ def _unit_test_plan(
         notes.append("The failed job could not host the fix, so a plain build stands in for it.")
     if job is not None and not job.unittest:
         notes.append("The job's unit-test step was not found, so the tests run without its arguments.")
+    if "--large-memory" not in test_args and any(_large_memory(repo_dir, test) for test in tests):
+        if lacks_memory(repo_dir, tests):
+            return None
+        test_args.append("--large-memory")
+        notes.append("A test the command runs skips itself without large_memory, so it runs with --large-memory.")
     fallback = " ".join([UNIT_TEST_BUILD, *make_vars])
     build = f"{_one_line_build(build)} && {{ test -x {UNIT_TEST_BINARY} || {_one_line_build(fallback)}; }}"
     names = ":".join(test.name for test in tests)
     if (Path(repo_dir) / UNIT_TEST_RUNNER).is_file():
         command = " ".join([
             f"(cd src/unit && python3 ../../{UNIT_TEST_RUNNER} ./valkey-unit-gtests",
+            # As ``make test-unit large_memory=1`` runs them: the repeats side by side would not fit in the
+            # memory one of them is sized for.
+            *(["--workers 1"] if "--large-memory" in test_args else []),
             f"--timeout_per_test {_UNIT_TEST_TIMEOUT_S} --repeat={LOOPS} --gtest_filter={shlex.quote(names)}",
             *(["--", *test_args] if test_args else []),
         ]) + ")"
@@ -556,16 +582,20 @@ def _isolated_plan(
         f"{shlex.quote(source)} {' '.join(shlex.quote(test.name) for test in tests)} > {shlex.quote(copy)}"
     )
     fastfail = ["--fastfail"] if _runtest_supports(repo_dir, "--fastfail") else []
-    run = " ".join([base, "--single", shlex.quote(unit), *fastfail, "--loops", LOOPS, *options])
-    test = f"{{ {generate} && {run}; }}; agent_fix_status=$?; rm -f {shlex.quote(copy)}; exit $agent_fix_status"
+
+    def run(unit: str) -> str:
+        return " ".join([base, "--single", shlex.quote(unit), *fastfail, "--loops", LOOPS, *options])
+
+    test = f"{{ {generate} && {run(unit)}; }}; agent_fix_status=$?; rm -f {shlex.quote(copy)}; exit $agent_fix_status"
     return VerifyPlan(
         build=_one_line_build(build), test=test, valgrind="--valgrind" in base.split(),
-        notes=(*notes, f"With --only, {source} failed before reaching the test, so the test runs in its own "
-                       f"top-level block of the file, whole ({copy}, regenerated for each run)."),
+        notes=(*notes, f"With --only, {source} failed before reaching the test, so the test's command runs a copy "
+                       "of its own top-level block of the file, whole, and not the rest of the file."),
         tests=tuple(replace(test, file=copy) for test in tests),
         fallback=_whole_file_plan(repo_dir, tests, base, options, build, notes),
         attributed=True,
-        shown=run,
+        # By the file's own name: the copy is written for the run and removed after it, and nobody else has it.
+        shown=run(source.removeprefix("tests/").removesuffix(".tcl")),
     )
 
 
@@ -660,6 +690,75 @@ def _runs_solo(repo_dir: str, test: FailedTest) -> bool:
         return "run_solo" in (Path(repo_dir) / test.file).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
+
+
+# A block's ``large-memory`` tag, as ``start_server {tags {"bitops large-memory"}}`` or ``tags {"large-memory"}``
+# writes it: not a ``run_solo`` block's own name.
+_LARGE_MEMORY_TAG_RE = re.compile(r"\btags\s+\{[^{}]*(?<![\w:-])large-memory(?![\w:-])")
+_BRACE_RE = re.compile(r"\\.|[{}]")
+
+
+def _large_memory(repo_dir: str, test: FailedTest) -> bool:
+    """Whether ``test`` runs only with ``--large-memory``, by Valkey's convention for a test over 100MB.
+
+    A Tcl test in a block tagged ``large-memory``, which runtest skips
+    without the option; a C unit test that skips itself unless
+    ``large_memory`` is set. Such a test ran in no job that did not pass the
+    option, so passing it runs no failing test another way than its job
+    did: not one that only reads ``large_memory`` for its size, nor a file
+    run whole, whose other tests run as the job runs them.
+    """
+    if test.whole_file:
+        return False
+    try:
+        source = (Path(repo_dir) / test.file).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if test.is_unit_test:
+        suite, _, case = test.name.partition(".")
+        starts = re.compile(rf"\s*TEST(?:_F)?\(\s*{re.escape(suite)}\s*,\s*{re.escape(case)}\s*\)")
+        body = takewhile(lambda line: not line.startswith("}"), dropwhile(lambda line: not starts.match(line), source))
+        return any("large_memory" in line and "GTEST_SKIP" in line for line in body)
+    name = re.escape(test.name)
+    starts = re.compile(rf'\s*test\s+(?:"{name}"|\{{{name}\}})')
+    # The line that opened each block still open: the blocks the test is in, once its own line is reached.
+    opened: list[str] = []
+    for line in source:
+        if starts.match(line):
+            return any(_LARGE_MEMORY_TAG_RE.search(opener) for opener in opened)
+        for brace in _BRACE_RE.findall(line):
+            if brace == "{":
+                opened.append(line)
+            elif brace == "}" and opened:
+                opened.pop()
+    return False
+
+
+def _memory_gib() -> float:
+    """The machine's memory in GiB, or 0 where it cannot be read."""
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+    except (AttributeError, OSError, ValueError):
+        return 0.0
+
+
+def lacks_memory(repo_dir: str, tests: tuple[FailedTest, ...]) -> str:
+    """Why code does not run ``tests`` on this machine for want of memory, or "".
+
+    Code passes ``--large-memory`` for a test that runs only with it
+    (:func:`_large_memory`) where Valkey's own CI could run the test. On
+    less, a run that the kernel ends for want of memory would be read as
+    the test failing.
+    """
+    large = [test for test in tests if _large_memory(repo_dir, test)]
+    memory = _memory_gib()
+    if not large or memory >= LARGE_MEMORY_GIB:
+        return ""
+    return (
+        ", ".join(f"`{test.name}`" for test in large) + " runs only with `--large-memory`, and this machine has "
+        f"{memory:.0f} GiB of memory, less than the {LARGE_MEMORY_GIB} GiB such a test is sized for, so no command "
+        "here can run it."
+    )
 
 
 def _runtest_supports(repo_dir: str, option: str) -> bool:
