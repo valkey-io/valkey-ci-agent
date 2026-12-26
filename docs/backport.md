@@ -206,14 +206,17 @@ A sweep PR carries only backports, and its failures are fixed on unstable
 first when they can be. When a PR into unstable already fixes the failure, the
 bot says on the sweep PR which one to backport: a merged one, or an open one
 once it merges. The agent is shown the open PRs into unstable that name the
-failing test or close its detector issue. Otherwise the agent writes a fix on
+failing test, close its detector issue or change the test itself. Otherwise
+the agent writes a fix on
 the sweep PR's latest commit. When unstable has the failing test, the fix is
 made there too, in a second fix job: unstable's own CI job of the same name,
 with its setup and build, or the bot's runner when that job cannot host a fix
 (one that builds inside `docker run`). The agent writes that fix for unstable's
 code, with the release branch's as evidence and not as the change to make: the
-release branch's was held to tests and to its own helpers. It is checked and
-reviewed like any other fix. It has to pass at least 10
+release branch's was held to tests and to its own helpers. The agent is shown
+the same open PRs there, and when it finds that one of them is the fix, the
+bot names that one on the sweep PR and opens none of its own. The fix is
+checked and reviewed like any other fix. It has to pass at least 10
 loops of the failing test on unstable (under valgrind, all 4 that are planned),
 and is opened as a PR into unstable from `agent/fix/upstream/<test>`. A
 committer signs its commit before it merges. The sweep PR is told to backport it once

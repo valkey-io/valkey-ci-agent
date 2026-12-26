@@ -190,7 +190,8 @@ class OpenFix:
 
     number: int
     title: str
-    # Its diff to the files the failure names, or its whole diff, shortened.
+    # Its diff to the files the failure names, or its whole diff, shortened; of one found by what it
+    # changes, its hunks that change the failing test.
     diff: str = ""
     # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
     # There ``title`` and ``diff`` are a committer's or the bot's own, and "" for anyone else's pull request.
@@ -348,9 +349,10 @@ class FixTask:
     # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
-    # test or close its detector issue: one may already fix the failure. For a
-    # labelled issue, the ones into its branch that change the code the issue
-    # names and, once its change is made, the ones that change the same code.
+    # test, close its detector issue or change it: one may already fix the
+    # failure. For a labelled issue, the ones into its branch that change the
+    # code the issue names and, once its change is made, the ones that change
+    # the same code.
     open_fixes: tuple[OpenFix, ...] = ()
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.

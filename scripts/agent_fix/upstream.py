@@ -19,7 +19,7 @@ import logging
 import re
 from dataclasses import replace
 from itertools import islice
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Collection, Iterable
 
 from github.GithubException import GithubException
 
@@ -139,7 +139,7 @@ def fix_base(task: FixTask) -> str:
 
 
 def find_open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[OpenFix, ...]:
-    """Open pull requests into the branch a fix is for that name a failing test or close its detector issue.
+    """Open pull requests into the branch a fix is for that name a failing test, close its detector issue or change it.
 
     The branch is the default branch for a sweep's failure, and otherwise
     the branch that failed. One of them may already fix the failure: a sweep
@@ -184,7 +184,99 @@ def open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[O
         chosen = [file for file in files if file.filename in named] or files
         diff = "\n".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}" for file in chosen)
         fixes.append(OpenFix(number=number, title=str(pull.title), diff=diff[:_MAX_DIFF_CHARS]))
-    return tuple(fixes)
+    return (*fixes, *_changing_a_test(repo, task, tests, numbers))
+
+
+# One hunk of a file's patch as the API gives it: from its ``@@`` line to the next one's.
+_PATCH_HUNK_RE = re.compile(r"^@@ .*?(?=^@@ |\Z)", re.MULTILINE | re.DOTALL)
+
+
+def _changing_a_test(
+    repo: Any, task: FixTask, tests: tuple[FailedTest, ...], found: Collection[int],
+) -> list[OpenFix]:
+    """The open pull requests into the branch ``task``'s fix is for that change one of ``tests`` itself.
+
+    Whoever opened it and whatever its text says: a fix for a test is often
+    described by the race it closes, or by a title the test's file builds its
+    names from, and no search for the name that failed finds it. A test is
+    its own block of its file as the pull request has it, found by its name
+    or by the title that builds it, and the pull request is shown with its
+    hunks that change a line of that block. A file that failed as a whole
+    has no block of its own, and a test a log names without its file's path
+    cannot be looked for.
+
+    Only a pull request that changes the test's file is read, and with the
+    ones already ``found``, by the test's name or its issue, no more than
+    ``_MAX_OPEN_FIXES`` in all: first the ones that change the fewest files,
+    since a change made for one test changes little else. One that cannot
+    be read costs only itself: it may have no such file any more. When they
+    cannot be listed, none are found, and the ones that name the test are
+    shown all the same.
+
+    At publication ``task`` holds what the agent was shown. Those are read
+    first, and one of them that cannot be read or listed again is kept as
+    it was shown: only a change in the pull requests takes it off the list.
+    """
+    names: dict[str, list[str]] = {}
+    for test in tests:
+        if test.name and "/" in test.file:
+            names.setdefault(test.file, []).append(test.name)
+    branch, left = fix_base(task), _MAX_OPEN_FIXES - len(found)
+    if not names or left <= 0:
+        return []
+    shown = {fix.number: fix for fix in task.open_fixes if fix.number not in found}
+    try:
+        sharing = _sharing_a_file(
+            repo, branch, names.__contains__,
+            lambda pull: pull["headRefName"] != task.target.branch and int(pull["number"]) not in found,
+        )
+    except Exception as exc:  # noqa: BLE001 - without them the agent is shown the ones that name the test
+        logger.warning("Could not list the open pull requests into %s: %s", branch, exc)
+        return list(shown.values())[:left]
+    changing: list[OpenFix] = []
+    ordered = sorted(sharing, key=lambda pull: (int(pull["number"]) not in shown, len(pull["files"]["nodes"])))
+    for listed in ordered[:left]:
+        number = int(listed["number"])
+        try:
+            change = _change_to_a_test(repo, number, names)
+        except Exception as exc:  # noqa: BLE001 - the others are read all the same
+            logger.warning("Could not read #%d: %s", number, exc)
+            change = shown.get(number)
+        if change is not None:
+            changing.append(change)
+    return changing
+
+
+def _change_to_a_test(repo: Any, number: int, names: dict[str, list[str]]) -> OpenFix | None:
+    """Pull request ``number`` with its hunks that change one of the tests ``names`` has for a file, or None."""
+    # Imported here: the engine imports this module, for the test a fix branch was made for.
+    from scripts.agent_fix.engine import built_titles, changed_lines, named_blocks
+
+    pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get #{number}")
+    files = retry_github_call(lambda: list(pull.get_files()), retries=2, description=f"list #{number}'s files")
+    diffs = []
+    for file in files:
+        path = str(file.filename)
+        if path not in names or not file.patch:
+            continue
+        theirs = retry_github_call(
+            lambda: repo.get_contents(path, ref=pull.head.sha), retries=2, description=f"read #{number}'s {path}",
+        )
+        source = theirs.decoded_content.decode("utf-8", errors="replace").splitlines()
+        blocks = [
+            block for name in names[path] for written in (name, *built_titles(source, name))
+            for block in named_blocks(source, written)
+        ]
+        heading = f"--- a/{path}\n+++ b/{path}\n"
+        hunks = [
+            hunk.rstrip("\n") for hunk in _PATCH_HUNK_RE.findall(str(file.patch))
+            if any(start <= line <= end for line in changed_lines(heading + hunk)[path] for start, end in blocks)
+        ]
+        if hunks:
+            diffs.append(heading + "\n".join(hunks))
+    if not diffs:
+        return None
+    return OpenFix(number=number, title=str(pull.title), diff="\n".join(diffs)[:_MAX_DIFF_CHARS])
 
 
 # --- the open pull requests that change what a labelled issue's change does ---
@@ -562,9 +654,9 @@ def settled(gh: Any, task: FixTask, candidate: FixCandidate, tests: tuple[Failed
     turned the fix down (``FixCandidate.upstream_refusal``). A merged one
     says nothing here: the release branch fails with it or for want of it,
     which only the fix job finds out. Nobody else's pull request settles
-    anything: the session was shown the ones that name the test or close
-    its issue (:func:`find_open_fixes`), and wrote a fix all the same. When
-    the bot's cannot be read, the fix is made as before.
+    anything: the session was shown the ones that name the test, close its
+    issue or change it (:func:`find_open_fixes`), and wrote a fix all the
+    same. When the bot's cannot be read, the fix is made as before.
     """
     try:
         repo = gh.get_repo(task.failure.repo_full_name)

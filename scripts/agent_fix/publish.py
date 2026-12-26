@@ -1147,7 +1147,7 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None, *, left: str = ""
         shown = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where != _NOT_SHOWN)
         unseen = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where == _NOT_SHOWN)
         lines += [
-            "**Open pull requests that name the same test:** "
+            "**Open pull requests for the same test:** "
             + ", ".join(f"#{fix.number}" for fix in task.open_fixes) + "."
             + (f" The agent was shown {shown} and did not find this failure's fix there." if shown else "")
             + (f" It was not shown {unseen}." if unseen else ""),
