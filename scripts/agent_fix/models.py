@@ -575,8 +575,8 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # The file whose lines ``pr_number``, the bot's own open pull request,
-    # already rewrites and this fix rewrites too: no second one was opened.
+    # The file whose lines ``pr_number``, an open pull request, already
+    # rewrites and this fix rewrites too: no second one was opened.
     same_lines: str = ""
     # Publisher's report on changes to the pull request title and description.
     described: str = ""

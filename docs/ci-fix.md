@@ -386,11 +386,16 @@ Claude was shown.
 
 A failing test's name does not always say which fix is which: two tests that
 fail on one check of a helper they share each get a fix to that check. So
-before the bot opens a pull request for a fix, it reads its own open pull
-requests for failures into the same branch, and opens none when one of them
-already rewrites a line this fix rewrites: the two are one change or they
-conflict. It says which pull request that is, where it reports the fix, and
-a sweep waits for that one's backport.
+before the bot opens a pull request for a fix, it reads the open pull
+requests into the same branch, whoever wrote them, and opens none when one
+of them already rewrites a line this fix rewrites: the two are one change or
+they conflict. A line is known by its text and the lines around it, so two
+changes made on different commits are still seen to share one, and a line
+whose text is in the file many times is seldom taken for another copy of
+itself. A person's pull request that cannot merge as it is, a draft or one
+with conflicts, is not waited for; the bot's own always counts. The bot
+names the earliest one that matches, where it reports the fix, and a sweep
+then leaves that failure to it for as long as the sweep is open.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short

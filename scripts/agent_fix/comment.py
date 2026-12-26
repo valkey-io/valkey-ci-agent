@@ -44,9 +44,8 @@ def render_result(result: FixResult) -> str:
         if result.open_upstream and result.same_lines:
             # Not said to fix it: the fix made here rewrites the same lines, and no reviewer has compared them.
             return (
-                f"#{result.pr_number}, the bot's open pull request into `{upstream}`, already rewrites lines of "
-                f"`{result.same_lines}` that a fix for {job} rewrites, so no second one was opened. Backport it "
-                f"to `{base}` once it merges."
+                f"#{result.pr_number}, open into `{upstream}`, already rewrites lines of "
+                f"`{result.same_lines}` that a fix for {job} rewrites, so no second one was opened."
             )
         if result.open_upstream:
             return f"#{result.pr_number}, open on `{upstream}`, fixes {job}. Backport it to `{base}` once it merges."
