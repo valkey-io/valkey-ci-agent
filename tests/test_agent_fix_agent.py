@@ -183,6 +183,20 @@ def test_a_session_that_cannot_be_taken_up_again_says_why(tmp_path, monkeypatch)
             agent_mod.run_fix_agent(_task(), str(tmp_path), "the log", session=session, checked="It passed.")
 
 
+def test_a_session_is_told_how_long_it_has(tmp_path, monkeypatch) -> None:
+    """It found the time out by running out of it, and was then counted as having found no fix."""
+    seen = {}
+    monkeypatch.setattr(
+        agent_mod, "run_agent", lambda profile, prompt, **kw: seen.update(prompt=prompt) or _result(_PATCH_ANSWER),
+    )
+
+    agent_mod.run_fix_agent(_task(), str(tmp_path), "the log", timeout=1500)
+    assert "You have about 25 minutes for this session. Answer inside them" in seen["prompt"]
+    # Where no limit is set, none is claimed.
+    agent_mod.run_fix_agent(_task(), str(tmp_path), "the log")
+    assert "minutes for this session" not in seen["prompt"]
+
+
 def test_a_check_is_no_answer_where_none_was_offered(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(agent_mod, "run_agent", lambda profile, prompt, **kw: _result({"action": "check"}))
 

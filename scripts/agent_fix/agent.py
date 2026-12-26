@@ -497,6 +497,10 @@ cannot run alone, code runs its own block of the file, then the whole file:
 never change a test so that it can run alone or under a particular selection."""
 
 
+# The one limit a session was held to and never told: it found the time out by running out of it.
+_TIME = """You have about {minutes} minutes for this session. Answer inside them: a
+session that runs out of time counts as having found no fix."""
+
 # For a session that can have its change run (``WritingSession``).
 _CAN_CHECK = """You cannot run anything yourself, but code runs its command (above) for
 you. Answer with only `{"action": "check"}`: code runs it once on the working
@@ -786,7 +790,8 @@ def run_fix_agent(
             test_guidance=(
                 _VERIFIED_BY_CODE if context.verified_by_code
                 else _REVIEWED_ONLY if context.reviewed_only else _NOT_VERIFIED
-            ) + (f"\n\n{_CAN_CHECK}" if session is not None else ""),
+            ) + (f"\n\n{_CAN_CHECK}" if session is not None else "")
+            + (f"\n\n{_TIME.format(minutes=timeout // 60)}" if timeout else ""),
             action_guidance=action_guidance,
             action_values=action_values,
             port_instruction=port_instruction,

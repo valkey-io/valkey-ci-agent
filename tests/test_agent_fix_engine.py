@@ -1775,11 +1775,10 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
     assert "a comment says why in one to three lines" in guide
     assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
     # Three fixes put the wait in other files and missed the two tests beside the failing one.
-    assert "Find those tests from the failing one, starting in its own file" in guide
-    assert "one that expects otherwise, such as a server that must stay up, does not" in guide
+    assert "A test has the same fault when it makes the same assumption the failing one did. Start with its own file." in guide
     assert "Wait on what a client can see through the server's own commands first" in guide
     assert "replace the approach with one that cannot race" in guide
-    assert "A wait with no deadline hangs the suite" in guide and "a helper beside the helpers it resembles" in guide
+    assert "A wait with no deadline hangs the suite" in guide and "helper goes beside the helpers it resembles" in guide
     assert "bring a test that reaches it on purpose" in guide
 
 
@@ -3874,7 +3873,9 @@ def test_only_a_failed_jobs_guide_says_how_to_tell_a_test_bug_from_a_server_bug(
     change, failed_job = engine_mod.guide_for("valkey-io/valkey"), engine_mod.guide_for("valkey-io/valkey", failed_job=True)
 
     assert change.startswith("# Making a change to Valkey\n")
-    assert "## Writing the test" in change and "## Running a test" in change and "Do not patch `deps/`" in change
+    assert "## Writing the test" in change and "## How your change is run" in change and "Do not patch `deps/`" in change
+    # A session cannot run anything: the guide gives it no commands to run.
+    assert "You cannot run commands." in change and "```sh" not in change
     assert "First decide what failed" not in change and "start from neither" not in change
     # A failed job gets both: what the failure is, then the conventions every change follows.
     assert failed_job.startswith("# Fixing a failed CI job\n") and failed_job.endswith(change)
@@ -4057,10 +4058,11 @@ def test_the_pull_requests_diff_the_agent_is_given_has_a_cap_like_every_other_fi
 
     diff = seen["context"].revision_diff
     assert diff.startswith("diff --git") and len(diff) < 60 + 200
-    assert "more characters; `git diff" in diff and "...HEAD` in the checkout shows the whole change]" in diff
+    # Said without a command: the session that reads it has no git.
+    assert "more characters; the files in the checkout hold the whole change]" in diff and "git diff" not in diff
     # Cut on a line, so that what is shown is whole lines of the diff.
     assert "[cut here:" in diff.split("\n\n", 1)[1]
-    assert engine_mod._capped_diff("short", "b" * 40) == "short"
+    assert engine_mod._capped_diff("short") == "short"
 
 
 def test_the_pull_requests_diff_is_taken_from_the_branch_point_not_from_its_base_sha(tmp_path, monkeypatch):
