@@ -293,6 +293,34 @@ def test_a_fix_that_opens_its_own_pull_request_is_shown_the_ones_already_open(fr
         assert [fix.number for fix in saved.task.open_fixes] == ([11] if shown else []), planned.task.target
 
 
+def test_a_failed_jobs_record_in_ci_goes_to_the_fix_job_with_its_plan(front_door, workflows, tmp_path, monkeypatch):
+    """The fix job has no GitHub token: what the workflow's earlier runs show is looked up here or not at all."""
+    from scripts.agent_fix.models import CiHistory, CiRun
+
+    history = CiHistory(
+        workflow="ci", event="pull_request", branch="agent/fix/x", job="test-ubuntu-latest", caller="", tests=(),
+        runs=(CiRun(run_id=100, created="2026-03-01 00:10", sha=_HEAD, job="failure"),),
+    )
+    asked = []
+    monkeypatch.setattr(
+        run, "find_ci_history", lambda _gh, _artifacts, failure, tests: asked.append((failure, tests)) or history,
+    )
+    front_door.planned = _pr_plan()
+
+    _plan(tmp_path, front_door.planned)
+
+    assert load(tmp_path / run.PLAN_FILE, FixPlan).task.ci_history == history
+    # Of the failed job, and of the tests its log shows failing, as the engine reads them.
+    assert asked == [(front_door.planned.task.failure, (FailedTest("TTL expiration", "tests/integration/rdb.tcl"),))]
+
+    # A labelled issue and a revision have no failed job to look up.
+    monkeypatch.setattr(run, "find_ci_history", lambda *_args: pytest.fail("no job failed"))
+    for door, planned in ((FrontDoor.LABEL, _label_plan()), (FrontDoor.REVIEW, _review_plan())):
+        monkeypatch.setitem(run._FRONT_DOORS, door, (lambda *_a, planned=planned, **_k: planned, MagicMock()))
+        run.plan(MagicMock(), SimpleNamespace(download_job_log=lambda *_a: ""), door, {}, bot_login=_BOT, out=tmp_path)
+        assert load(tmp_path / run.PLAN_FILE, FixPlan).task.ci_history is None
+
+
 def test_a_sweeps_fix_is_planned_for_unstable_after_its_own(front_door, workflows, tmp_path):
     front_door.planned = _sweep_plan()
 

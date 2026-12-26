@@ -70,6 +70,7 @@ from scripts.agent_fix.agent import (
     write_revision,
     writing_session,
 )
+from scripts.agent_fix.ci_history import render_ci_history
 from scripts.agent_fix.models import (
     MAX_TESTS,
     CandidateAction,
@@ -1016,6 +1017,7 @@ def _establish(
         failed_job=f"`{task.failure.job_name}`. The fix is for `{task.failure.base_branch or 'an unknown branch'}`.",
         prior_fixes_detail=render_prior_fixes(repo_dir, fixes),
         test_history=history,
+        ci_history=render_ci_history(repo_dir, task.ci_history),
         unported_changes=unported_changes(repo_dir, named_paths) if upstream_first else "",
         unported_index=unported_index(repo_dir) if upstream_first else "",
         sibling_changes=(

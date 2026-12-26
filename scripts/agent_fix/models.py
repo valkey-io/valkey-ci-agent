@@ -199,6 +199,51 @@ class OpenFix:
 
 
 @dataclass(frozen=True)
+class CiRun:
+    """One run of the failed job's workflow, as a :class:`CiHistory` lists it."""
+
+    run_id: int
+    # When it was created (UTC, to the minute).
+    created: str
+    # Its commit, a pull request's head where one started the run; "" where the job did not test that commit: a
+    # job of a workflow the run calls may be given another branch to check out, as a run of every release
+    # branch gives each of its jobs.
+    sha: str
+    # How the failed job, by name, ended in it, as GitHub says (``success``, ``failure``, ``skipped``); "" when
+    # it has no result there: the run had no such job, or the job had not ended.
+    job: str
+    # For each of ``CiHistory.tests``, in their order: the jobs whose log shows it failing.
+    failed_in: tuple[tuple[str, ...], ...] = ()
+    # Of ``CiHistory.tests``, the ones the failed job's log shows passing, where the job failed in this run too: one
+    # that failed before it ran a test says nothing about the test.
+    passed: tuple[FailedTest, ...] = ()
+    # The failed jobs whose log was not read: it has expired or could not be had, or the lookup had read as
+    # many as it reads.
+    unread: tuple[str, ...] = ()
+    # Which of the run's attempts this is. Of a run that was run again, only the last is read.
+    attempt: int = 1
+
+
+@dataclass(frozen=True)
+class CiHistory:
+    """The failed job's record, and its failing tests', in the runs of its workflow up to the failed one
+    (:mod:`scripts.agent_fix.ci_history`). Facts, as the agent is shown them: nothing in it says why a test fails."""
+
+    # The workflow, without ``.yml``, the event that started the runs and the branch they were started on.
+    workflow: str
+    event: str
+    branch: str
+    # The failed job by its own name. When the run calls the workflow it is in, the job that calls it
+    # (``run-daily-for-release-branches (8.0)``): only that caller's jobs are then listed.
+    job: str
+    caller: str
+    # The tests the failed job's log shows failing, or the one its detector issue records.
+    tests: tuple[FailedTest, ...]
+    # Newest first: the failed run, then the ones created before it.
+    runs: tuple[CiRun, ...]
+
+
+@dataclass(frozen=True)
 class IssueRequest:
     """An issue a committer labelled for a change (:mod:`scripts.agent_fix.labelled`).
 
@@ -354,6 +399,8 @@ class FixTask:
     # code the issue names and, once its change is made, the ones that change
     # the same code.
     open_fixes: tuple[OpenFix, ...] = ()
+    # For a failed job: its record in CI up to the failed run, when it could be looked up.
+    ci_history: Optional[CiHistory] = None
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.
     request: Optional[IssueRequest] = None
@@ -507,6 +554,9 @@ class FixContext:
     # The failing test file's recent commits, with the diff of the one that
     # added the test (the edit agent has no git).
     test_history: str = ""
+    # The failed job's record in CI, and its failing tests' (``FixTask.ci_history``), with the commits between
+    # the last run in which the failure did not show and the first in which it did.
+    ci_history: str = ""
     # The default branch's commits to the failure's files that the checkout
     # lacks, when one of those may fix it (``upstream_first``).
     unported_changes: str = ""

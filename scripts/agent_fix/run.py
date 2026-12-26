@@ -53,6 +53,7 @@ from github import Auth, Github, GithubException
 from scripts.agent_fix import comment, issue_dispatch, issues, labelled, review, upkeep, upstream
 from scripts.agent_fix import main as pr_command
 from scripts.agent_fix.change import UnexpectedCrash, prepare_change, prepare_own_fix, prepare_review
+from scripts.agent_fix.ci_history import find_ci_history
 from scripts.agent_fix.ci_job import JobSpec, NothingToFix, Unsupported, resolve, setup_script, workflow_source
 from scripts.agent_fix.engine import (
     failed_tests,
@@ -180,6 +181,10 @@ def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dic
         # Read from the log, as the engine reads them: the fix job has no GitHub token.
         open_fixes = upstream.find_open_fixes(gh, fix_plan.task, failed_tests(fix_plan.task, job_log))
         fix_plan = replace(fix_plan, task=replace(fix_plan.task, open_fixes=open_fixes))
+    if fix_plan.task.request is None and job_log:
+        # What the workflow's earlier runs show of the job and its failing tests: the fix job cannot look them up.
+        history = find_ci_history(gh, artifact_client, failure, failed_tests(fix_plan.task, job_log))
+        fix_plan = replace(fix_plan, task=replace(fix_plan.task, ci_history=history))
     save(out / PLAN_FILE, fix_plan)
     return {
         **_job_outputs(gh, fix_plan.task, out),

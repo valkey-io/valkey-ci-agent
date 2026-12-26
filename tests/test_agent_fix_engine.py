@@ -1658,6 +1658,42 @@ def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_pa
     assert "Deflake value test" not in candidate.verification and "fixes found" not in candidate.verification
 
 
+def test_the_failures_record_in_ci_reaches_the_agent_with_the_commits_between_its_runs(tmp_path, monkeypatch):
+    """The plan step has the runs and no checkout; the fix job has the checkout, and its agent cannot run git."""
+    from scripts.agent_fix.models import CiHistory, CiRun
+
+    source, passed_on = _source_repo(tmp_path)
+    (source / "src").mkdir()
+    (source / "src" / "value.c").write_text("changed\n", encoding="utf-8")
+    git(source, "add", "src/value.c")
+    git(source, "commit", "-qm", "Read the value once")
+    failed_on = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    contexts = []
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        contexts.append(kwargs["context"])
+        return FixCandidate(action=CandidateAction.REFUSE, summary="no")
+
+    history = CiHistory(
+        workflow="daily", event="schedule", branch="main", job="tests", caller="",
+        tests=(FailedTest("value is right", "tests/unit/value.tcl"),),
+        runs=(
+            CiRun(run_id=42, created="2026-03-02 00:10", sha=failed_on, job="failure", failed_in=(("tests",),)),
+            CiRun(run_id=41, created="2026-03-01 00:10", sha=passed_on, job="success", failed_in=((),)),
+        ),
+    )
+
+    engine_mod.prepare_fix(replace(_task(failed_on), ci_history=history), _LOG_WITH_FAILURE, agent_func=agent)
+    engine_mod.prepare_fix(_task(failed_on), _LOG_WITH_FAILURE, agent_func=agent)
+
+    record = contexts[0].ci_history
+    assert f"run 42 (the failed run) on `{failed_on[:12]}`: `tests` ended as `failure`" in record
+    assert "the commits between runs 41 and 42" in record and "Read the value once: changes `src/`" in record
+    # A failure whose record could not be looked up is fixed without one.
+    assert contexts[1].ci_history == ""
+
+
 def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)

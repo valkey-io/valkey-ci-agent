@@ -104,6 +104,22 @@ the list or say that any commit on it is the fix, and the bot's report says
 nothing of the search: which commit fixes a failure is Claude's to say, and
 the reviewer's to check.
 
+**It looks up the failure's record in CI.** One job's log does not say since
+when a test has failed, or in which other jobs it fails, and that is the
+first thing a maintainer checks. The plan job reads the failed run and the
+runs of the same workflow before it, up to fourteen in all: when each ran,
+its commit, how the failed job ended in it, and which failed jobs' logs show
+the same test failing. It reads at most forty logs, the failed job's own in
+every run first, stops after three minutes with what it has, and names the
+failed jobs whose log it did not read. The fix job then lists, for each
+failing test, the commits between the last run in which it did not fail and
+the first in which it did, each with whether it changes `src/` or `tests/`.
+Claude and the reviewer get this as a record: code does not say what it
+means. A job that Valkey's weekly run calls for a release branch is followed
+among that branch's jobs only, with no commits, since the run's own commit is
+`unstable`'s. A failure whose record cannot be looked up is fixed without
+one.
+
 **It works out how the fix will be checked.** The job's log is the evidence
 of what fails. The bot works out the command that will verify a fix (the
 job's own build and test command, for the failing test only) and tells
@@ -765,7 +781,7 @@ job's setup, and `job.sh` runs the fix inside that job. `engine.py` runs the
 fix itself, `prepare_fix`, from a failed job's log; `change.py` makes a
 labelled issue's change in the same loop, from a test written first. The
 engine calls `prior_fixes.py` to
-search the history, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
+search the history, `ci_history.py` for the failure's record in CI, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
 sessions that fix and review. `publish.py` and `push.py` check the destination again and publish.
 `comment.py` writes the bot's reply. `replay.py` tries a change on past
 failures. `policy.py` lists what each kind of
