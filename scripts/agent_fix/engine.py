@@ -37,11 +37,14 @@ pass (:mod:`scripts.agent_fix.change`).
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -1211,6 +1214,10 @@ def _fix_loop(
     # fix and not the fix, nor a labelled issue's work, whose test was seen to
     # fail before its change was made.
     ci_fix = task.revision is None and task.request is None
+    if task.request is None and run_test is not None:
+        # The repository's CI checks the format of a change to the server, whoever wrote it. A labelled
+        # issue's change is formatted by its own author (``change._tidied``).
+        agent_func = _formatted(agent_func, run_test)
     # What the failing test's loops do without the fix, run once for every round.
     unfixed: dict[str, TestRun] | None = {} if ci_fix else None
     attempt = reworded = 0
@@ -1707,6 +1714,64 @@ def agent_round(
     return RoundOutcome(
         candidate, applied=candidate.patch, undeclared=tuple(sorted(set(candidate.changed_paths) - declared)),
     )
+
+
+def _formatted(agent_func: AgentFunc, run_test: TestFunc) -> AgentFunc:
+    """``agent_func``, with the C lines its patch changed formatted and its generated files regenerated (:func:`_tidy`)."""
+
+    def author(task: FixTask, repo_dir: str, job_log: str, **options: object) -> FixCandidate:
+        candidate = agent_func(task, repo_dir, job_log, **options)
+        if candidate.action is CandidateAction.PATCH:
+            _tidy(repo_dir, run_test)
+        return candidate
+
+    return author
+
+
+# What formatting a change, or regenerating a file from it, may take.
+_TIDY_TIMEOUT_S = 5 * 60
+
+def _tidy(repo_dir: str, run_test: TestFunc) -> None:
+    """Format the lines the agent changed in C sources and regenerate the command table, as Valkey's CI checks both.
+
+    Code does it: the agent has no shell, and neither is a judgement. Only
+    the changed lines are formatted: the rest of a file already passes the
+    repository's check, and another release of the formatter would rewrite
+    lines the change has nothing to do with.
+    """
+    paths = worktree_changed_paths(repo_dir, strict=True)
+    sources = [
+        path for path in paths
+        if path.startswith("src/") and path.endswith((".c", ".h", ".cpp", ".hpp")) and Path(repo_dir, path).is_file()
+    ]
+    commands = []
+    # By its path: switching accounts may replace PATH, and with it the release that was installed.
+    formatter = shutil.which("clang-format")
+    if sources and formatter:
+        changed = changed_lines(tree_patch(repo_dir))
+        for path in sources:
+            lines = " ".join(f"--lines={first}:{last}" for first, last in _ranges(changed.get(path, set())))
+            if lines:
+                # Not on a release branch that has no style file: the formatter would give its lines a style of its own.
+                commands.append(f"{shlex.quote(formatter)} -i --fallback-style=none {lines} -- {shlex.quote(path)}")
+    elif sources:
+        logger.warning("clang-format is not installed: the change is not formatted")
+    if any(fnmatch.fnmatch(path, "src/commands/*.json") for path in paths):
+        commands.append("python3 utils/generate-command-code.py")
+    for command in commands:
+        if not run_test(repo_dir, command, _TIDY_TIMEOUT_S).passed:
+            logger.warning("`%s` failed: the pull request's own CI checks what it would have done", command)
+
+
+def _ranges(lines: set[int]) -> list[tuple[int, int]]:
+    """``lines`` as runs of consecutive line numbers: (first, last) of each."""
+    ranges: list[tuple[int, int]] = []
+    for line in sorted(line for line in lines if line > 0):
+        if ranges and line == ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], line)
+        else:
+            ranges.append((line, line))
+    return ranges
 
 
 def _commit_diff(repo_dir: str, commit: str) -> str:

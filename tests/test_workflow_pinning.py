@@ -862,10 +862,10 @@ def test_the_jobs_that_make_a_change_install_the_formatter_valkeys_ci_checks_wit
     assert install["run"] == "python -m pip install clang-format==18.1.8" and install["continue-on-error"] is True
     job_text = _JOB.read_text(encoding="utf-8")
     assert "clang-format==" not in job_text and "clang-format==" not in _RUN.read_text(encoding="utf-8")
-    # A labelled issue's change is made in a job on the runner or on the bot's own, never in a container.
+    # Every fix job: a fix to a failed job may change the server too, and is made in that job's container.
     for job_id, job in yaml.safe_load(job_text)["jobs"].items():
         [setup] = [step for step in job["steps"] if step.get("name") == "Agent fix: set up the agent"]
-        assert (setup["with"].get("install-clang-format") == "true") == (not job.get("container")), job_id
+        assert setup["with"].get("install-clang-format") == "true", job_id
 
 
 def test_enterprise_linux_container_setup_retries_and_upgrades_python(tmp_path):

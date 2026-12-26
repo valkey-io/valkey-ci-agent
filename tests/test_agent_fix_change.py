@@ -1931,7 +1931,7 @@ def test_a_test_this_machine_has_no_memory_to_run_is_never_taken_for_one_it_saw_
 
 
 def test_code_formats_what_the_agent_wrote_the_test_too(tmp_path, monkeypatch):
-    monkeypatch.setattr(change_mod.shutil, "which", lambda name: f"/pinned/{name}")
+    monkeypatch.setattr(engine_mod.shutil, "which", lambda name: f"/pinned/{name}")
     source, _head = _source_repo(tmp_path)
     (source / "src" / "unit").mkdir(parents=True)
     (source / "src" / "unit" / "test_value.cpp").write_text("int a;\nint b;\nint c;\nint d;\n", encoding="utf-8")
@@ -1949,7 +1949,7 @@ def test_code_formats_what_the_agent_wrote_the_test_too(tmp_path, monkeypatch):
     # By its path, so that a user switch's PATH cannot pick another release; only the C sources, and of
     # those only the lines that changed.
     assert ran == [
-        "/pinned/clang-format -i --lines=2:2 --lines=5:6 -- src/unit/test_value.cpp",
+        "/pinned/clang-format -i --fallback-style=none --lines=2:2 --lines=5:6 -- src/unit/test_value.cpp",
         "python3 utils/generate-command-code.py",
     ]
 
