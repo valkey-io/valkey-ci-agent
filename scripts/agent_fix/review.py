@@ -60,6 +60,7 @@ from scripts.agent_fix.models import (
 from scripts.agent_fix.policy import (
     AUTH_TEAM,
     ORG,
+    SCOPE,
     can_update_branch,
     is_backport_branch,
     is_bot_author,
@@ -73,8 +74,6 @@ from scripts.release_notes import review as release_review
 
 logger = logging.getLogger(__name__)
 
-# agent-fix-review.yml's App token covers this repository only.
-_SCOPE = "valkey-io/valkey"
 
 # The comment to address is shown whole, up to this; a longer one is taken up cut to it.
 _COMMENT_CHARS = 12_000
@@ -393,8 +392,8 @@ def plan_request(
     """
     repo_full_name = str(request.get("repo") or "")
     pr_number = int(request.get("pr") or 0)
-    if repo_full_name != _SCOPE:
-        raise ValueError(f"agent-fix-review.yml is scoped to {_SCOPE} (got {repo_full_name!r})")
+    if repo_full_name != SCOPE:
+        raise ValueError(f"agent-fix-review.yml is scoped to {SCOPE} (got {repo_full_name!r})")
     if pr_number <= 0:
         raise ValueError("a review request needs a positive PR number")
     repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")

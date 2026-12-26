@@ -17,6 +17,7 @@ from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.backport.registry import _parse_registry
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.backport.sweep_prs import find_existing_pr
+from scripts.backport.utils import STATUS_FIELD, TO_BACKPORT_STATUS
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.common.logging_utils import configure_logging
@@ -29,8 +30,6 @@ _MARKER_NAMESPACE = "valkey-ci-agent:backport-onboarding"
 _PR_MARKER_NAMESPACE = "valkey-ci-agent:backport-onboarding-pr"
 _ISSUE_GENERATED_START = f"<!-- {_MARKER_NAMESPACE}:generated:start -->"
 _ISSUE_GENERATED_END = f"<!-- {_MARKER_NAMESPACE}:generated:end -->"
-_PROJECT_STATUS_FIELD = "Status"
-_PROJECT_STATUS_OPTION = "To be backported"
 _BRANCH_PREFIX = "agent/backport/onboard"
 _FIRST_GA_RE = re.compile(r"^(\d+)\.(\d+)\.0$")
 _COMMIT_AUTHOR = InputGitAuthor(
@@ -188,8 +187,8 @@ def _has_backport_status(
         if not isinstance(field, dict) or field.get("__typename") != "ProjectV2SingleSelectField":
             continue
         options = field.get("options") or []
-        if field.get("name") == _PROJECT_STATUS_FIELD and any(
-            option.get("name") == _PROJECT_STATUS_OPTION
+        if field.get("name") == STATUS_FIELD and any(
+            option.get("name") == TO_BACKPORT_STATUS
             for option in options if isinstance(option, dict)
         ):
             return True
@@ -203,8 +202,8 @@ def _project_discovery_detail(
 ) -> str:
     rule = (
         f"an open {owner} Project whose title or short description contains the exact "
-        f"branch token `{branch}` and whose `{_PROJECT_STATUS_FIELD}` field has a "
-        f"`{_PROJECT_STATUS_OPTION}` option"
+        f"branch token `{branch}` and whose `{STATUS_FIELD}` field has a "
+        f"`{TO_BACKPORT_STATUS}` option"
     )
     if not matches:
         return f"No matching Project was found. Expected {rule}."

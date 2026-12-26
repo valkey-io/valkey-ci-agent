@@ -40,8 +40,8 @@ from typing import Any, Callable, Optional
 import yaml
 
 # Every fix job gets the same time, whatever its own tests took: setup and
-# build, then the engine's AWS session (scripts/agent_fix/engine.py
-# AWS_SESSION_S), under GitHub's 6-hour job limit.
+# build, then the engine's AWS session (agent-fix-job.yml's
+# role-duration-seconds), under GitHub's 6-hour job limit.
 JOB_MINUTES = 350
 
 

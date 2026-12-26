@@ -46,7 +46,7 @@ from scripts.agent_fix.state import load
 from scripts.ai.claude_code import assisted_by
 from scripts.common.git_auth import GitAuth, github_https_url
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
+from scripts.common.identity import APP_BOT_LOGIN, SIGN_BEFORE_MERGE
 from scripts.common.issue_dedup import IssueContent, IssueDedupPublisher
 from scripts.common.logging_utils import configure_logging
 from scripts.common.proc import git_output, git_paths, run_git
@@ -366,7 +366,7 @@ def publish(
     returned.
     """
     # Only an issue the bot opened is one of its points, as ``collect.filed_points`` reads them.
-    publisher = IssueDedupPublisher(gh, marker_namespace=POINT_MARKER_NAMESPACE, creator=f"{APP_LOGIN}[bot]")
+    publisher = IssueDedupPublisher(gh, marker_namespace=POINT_MARKER_NAMESPACE, creator=APP_BOT_LOGIN)
     feedback = _Feedback(collection)
     previous = {fingerprint(point): point for point in earlier}
     attempts = {fingerprint(attempt): attempt for attempt in (fixes or Fixes()).attempts}

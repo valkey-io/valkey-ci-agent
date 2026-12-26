@@ -16,6 +16,7 @@ from typing import Any
 
 from scripts.agent_fix.models import (
     MAX_REVIEW_THREADS,
+    MAX_TESTS,
     CandidateAction,
     FailedTest,
     FailureType,
@@ -1207,16 +1208,13 @@ def _failure_type(value: Any) -> FailureType:
         return FailureType.UNKNOWN
 
 
-# How many named tests are run: one failure, one test, as a rule.
-_MAX_FAILING_TESTS = 3
-
 
 def _failing_tests(value: Any) -> tuple[FailedTest, ...]:
     """The tests the agent named as failing, as code would read them from a report; () when malformed."""
     if not isinstance(value, list):
         return ()
     tests: list[FailedTest] = []
-    for item in value[:_MAX_FAILING_TESTS]:
+    for item in value[:MAX_TESTS]:
         if not isinstance(item, dict):
             continue
         file, name = _text(item.get("file"), 300), _text(item.get("name"), 300)

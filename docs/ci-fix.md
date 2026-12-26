@@ -253,8 +253,7 @@ rarely fails on demand. It tells the reader how much the loops prove.
 
 The run without the fix takes the loop count the fix passed: 40, or 4 under
 valgrind, or the fewer that fit when one loop is slow, as under a sanitizer.
-It may take the same 45 minutes, but never the last 30 minutes of the fix's
-time budget where the review is still to come, which are kept for it. When that leaves time for fewer
+It may take the same 45 minutes, of what the review has left. When that leaves time for fewer
 loops, fewer run, and the report gives the number that ran. When it leaves
 no time for one loop, or the run does not finish, the report says that and
 gives no figure. The run is made once for a fix, and a later round that

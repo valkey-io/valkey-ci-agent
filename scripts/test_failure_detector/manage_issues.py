@@ -35,7 +35,7 @@ from scripts.agent_fix.models import FailedTest
 from scripts.agent_fix.prior_fixes import find_prior_fixes
 from scripts.common.git_clone import is_full_sha, shallow_clone_at_sha
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.issue_dedup import IssueContent, IssueDedupPublisher
 from scripts.common.proc import default_branch_ref
 from scripts.test_failure_detector import issue_renderer
@@ -90,7 +90,7 @@ def process_failures(
         filter_label=issue_renderer.LABEL_NAME,
     )
     idempotency_key = str(run_id) if run_id is not None else None
-    bot_login = f"{APP_LOGIN}[bot]"
+    bot_login = APP_BOT_LOGIN
 
     summary = {"created": 0, "updated": 0, "skipped": 0, "skipped_closed": 0, "errors": 0}
     # What a new issue's notes are worked out from, fetched when the first

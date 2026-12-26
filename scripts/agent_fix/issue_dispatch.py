@@ -51,9 +51,9 @@ from scripts.agent_fix.issues import IssueFailure, fix_reported, open_detector_i
 from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS
 from scripts.agent_fix.policy import ORG
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.logging_utils import configure_logging
-from scripts.common.polling import LIVE, env_seconds, lined_up, run_poll_loop
+from scripts.common.polling import LIVE, MAX_POLL_SECONDS, env_seconds, lined_up, run_poll_loop
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,6 @@ DISPATCH_WORKFLOW = "agent-fix-labelled-dispatch.yml"
 # a run reads it once.
 POLL_INTERVAL_ENV = "AGENT_FIX_DISPATCH_INTERVAL_SECONDS"
 POLL_DURATION_ENV = "AGENT_FIX_DISPATCH_DURATION_SECONDS"
-_MAX_POLL_SECONDS = 55 * 60
 
 
 def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: int = 0) -> list[int]:
@@ -311,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     workflow = agent.get_workflow(name)
     # The other queue's runs hold runners from the same pool, and count.
     other = agent.get_workflow(WORKFLOW if args.queue == "labelled" else LABELLED_WORKFLOW)
-    bot_login = f"{APP_LOGIN}[bot]"
+    bot_login = APP_BOT_LOGIN
 
     def start(issue: int, inputs: dict[str, str]) -> None:
         if args.dry_run:
@@ -326,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.queue == "labelled":
         interval = env_seconds(POLL_INTERVAL_ENV, 0, minimum=0)
-        duration = env_seconds(POLL_DURATION_ENV, 0, minimum=0, maximum=_MAX_POLL_SECONDS)
+        duration = env_seconds(POLL_DURATION_ENV, 0, minimum=0, maximum=MAX_POLL_SECONDS)
         if interval > 0 and duration > 0 and not args.dry_run:
             # Before this run does any work: a failure in it cannot then break the chain.
             queue_next(agent.get_workflow(DISPATCH_WORKFLOW), ref)
