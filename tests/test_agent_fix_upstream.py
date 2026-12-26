@@ -568,9 +568,15 @@ def test_a_long_comment_or_a_fixed_sleep_added_to_a_tcl_test_is_sent_back() -> N
         assert engine_mod._test_lint(_tcl_patch(fine)) == ""
     # A wait on the clock that the patch only moves, here under a loop, is not new.
     assert engine_mod._clock_wait(_tcl_patch(*(f"    {line}" for line in polled), removed=polled)) == ""
-    # A revision is held to the wait on the clock alone. Its reviewer decides the rest: a test put back as the
-    # base branch has it gets the sleep it had there.
-    assert engine_mod._clock_wait(_tcl_patch(*comment, "    after 1000")) == ""
+    # A sleep and a long comment are sent back together, the sleep first: it is what costs the round.
+    both = engine_mod._test_lint(_tcl_patch(*comment, "    after 1000"))
+    assert both.startswith("Your patch adds a fixed sleep") and "\n\nYour patch adds a comment of 4 lines" in both
+    # A revision is held to the wait on time alone, and its reviewer decides the rest: a test put back as the
+    # base branch has it gets the sleep it had there, and no other.
+    assert engine_mod._fixed_sleep(_tcl_patch(*comment, "    after 1000"), restored={"after 1000"}) == ""
+    assert engine_mod._fixed_sleep(_tcl_patch("    after 500"), restored={"after 1000"}).startswith(
+        f"Your patch adds a fixed sleep to `{_TEST.file}` (`after 500`)",
+    )
     # A test file the patch adds may open with a comment on what the file covers.
     new_file = "--- /dev/null\n+++ b/tests/unit/new.tcl\n@@ -0,0 +1,6 @@\n" + "".join(f"+# line {n}\n" for n in range(5)) + "+test {a} {}\n"
     assert engine_mod._test_lint(new_file) == ""

@@ -167,14 +167,20 @@ _TEST_OUTPUT_CHARS = 40_000
 # Where the bot's guide for each repository lives.
 _GUIDES_DIR = Path(__file__).resolve().parent / "guides"
 # The repository's own guidelines, given to the agent and the reviewer at the
-# end of the bot's guide. Not CONTRIBUTING.md, which is about process (the
-# DCO, design documents), nor .github/instructions/, which summarizes
-# DEVELOPMENT_GUIDE.md for another review tool.
+# end of the bot's guide. With what its automated review is told to hold a
+# pull request to (.github/instructions/), which asks for some things the
+# other documents do not: a pull request is reviewed by it before a
+# maintainer reads it. Not CONTRIBUTING.md, which is about process (the DCO,
+# design documents, installing the formatter): nothing in it is a session's
+# to do.
 _REPO_DOCS = (
     "AGENTS.md",
     "DEVELOPMENT_GUIDE.md",
     "tests/README.md",
     "src/unit/README.md",
+    ".github/instructions/core-engine.instructions.md",
+    ".github/instructions/integration-tests.instructions.md",
+    ".github/instructions/utils.instructions.md",
 )
 
 AgentFunc = Callable[..., FixCandidate]
@@ -1106,7 +1112,10 @@ def repository_guidelines(repo_dir: str) -> str:
         "\n\n---\n\n# The repository's own guidelines\n\n"
         "As the default branch has them. They are the authority on style and conventions. What the "
         "policy above lets you change still decides what you may change, and a release branch may "
-        "lack a helper or an option they mention: use only what this branch has.\n\n"
+        "lack a helper or an option they mention: use only what this branch has. You cannot run a "
+        "command or push, which they ask of a contributor: code builds, tests and publishes. What "
+        "`.github/instructions/` asks of the code holds here too; what it tells the repository's automated "
+        "review to do on a pull request is not for you.\n\n"
         + "\n".join(sections)
     )
 
@@ -2686,7 +2695,8 @@ def _not_passing(plan: VerifyPlan, command: str, loops: int, result: TestRun) ->
     if result.passed:
         return (
             f"With your change, `{command}` passed without running the failing test. "
-            "Do not rename, skip, or tag out the test: fix why it fails.\n\n"
+            "Do not rename, skip, or tag out the test: fix why it fails. When the test cannot apply where it "
+            "failed, refuse, and say which tag it needs and why.\n\n"
             f"Its output:\n{result.output}"
         )
     if plan.failed(result):
@@ -2875,15 +2885,16 @@ def _checked_candidate(
     product = tuple(path for path in changed_paths if not is_test_path(path))
     if upstream_first and task.policy is FixPolicy.BACKPORT and product and not adapts:
         raise _Rejected(_PRODUCT_NEEDS_UPSTREAM.format(paths=", ".join(f"`{path}`" for path in product)))
-    # A reviewer's own words decide a revision, and a merged commit is not written here. A wait on the clock
-    # is the one thing a revision is held to as well: asked for a wait in place of a sleep, it is the same
-    # sleep. Not a plain sleep: a reviewer who asks for a test to go back to what the base branch has gets
-    # the sleep that test had. The summary opens the description of a pull request the fix opens
-    # (``agent._OPENING``), whoever wrote its change. Sent back together, so that one answer can put all of
-    # it right.
+    # A reviewer's own words decide a revision, and a merged commit is not written here. A wait on time
+    # is the one thing a revision is held to as well: asked for a wait in place of a sleep, a wait on the
+    # clock is the same sleep, and so is another sleep in its place. Not a sleep the base branch's test
+    # had: a reviewer who asks for a test to go back to what it was gets it. The summary opens the
+    # description of a pull request the fix opens (``agent._OPENING``), whoever wrote its change. Sent
+    # back together, so that one answer can put all of it right.
     opens = task.target.kind is TargetKind.DRAFT_PR
     if task.revision is not None:
-        found: tuple[str, ...] = (_clock_wait(patch), linked)
+        sleep = _fixed_sleep(patch) and _fixed_sleep(patch, _removed_from_base(repo_dir))
+        found: tuple[str, ...] = (sleep or _clock_wait(patch), linked)
     elif adapts:
         found = (_linked(candidate, "summary", opens),)
     else:
@@ -2935,10 +2946,14 @@ _LONG_COMMENT = (
 # ``after 100`` or ``after $delay`` on its own: with a script after it, it is a timer.
 _SLEEP_RE = re.compile(r"(?:^|[;{\[]\s*)after\s+(?:\d+|\$\{?\w+\}?)\s*(?:$|[;}\]])")
 _ADDS_SLEEP = "Your patch adds a fixed sleep to"
-_FIXED_SLEEP = (
-    _ADDS_SLEEP + " `{path}` (`{line}`). A sleep makes a race rarer, not gone: wait for the "
-    "state the test depends on with a `wait_for_*` helper, or hold the moving part still."
+# What a wait on time is sent back with, however it is written: the repository's own ways to do without one.
+_WAIT_ON_STATE = (
+    "A number of milliseconds passes differently on every machine: wait for what the server or a client reports "
+    "once the operation is done (a reply, an `INFO` field, a log line), or hold the moving part still "
+    "(`pause_process`, a `DEBUG` pause). When nothing reports it, leave the test's timing as the base branch "
+    "has it, and say in your answer which state is missing."
 )
+_FIXED_SLEEP = _ADDS_SLEEP + " `{path}` (`{line}`). " + _WAIT_ON_STATE
 
 
 # The cause and the summary are published as what the log and the code show. A
@@ -2962,11 +2977,18 @@ def _guessed(candidate: FixCandidate) -> str:
 
 
 def _test_lint(patch: str) -> str:
-    """What ``patch`` adds to the Tcl tests that is sent back to its author; "" when nothing.
+    """What ``patch`` adds to the Tcl tests that is sent back to its author, all of it together; "" when nothing.
 
-    A line the patch only moves, one it also removes, is not new. A file the
-    patch adds may open with a comment on what it covers: only its sleeps are
-    looked at.
+    A wait on time first: it is what the fix does, and a comment is how it is written.
+    """
+    return "\n\n".join(filter(None, (_fixed_sleep(patch) or _clock_wait(patch), _long_comment(patch))))
+
+
+def _long_comment(patch: str) -> str:
+    """Where ``patch`` adds a comment longer than ``_MAX_COMMENT_LINES`` to a Tcl test, for its author.
+
+    A comment the patch only moves, one it also removes, is not new. A file
+    the patch adds may open with a comment on what it covers.
     """
     removed = changed_text(patch, "-")
     comment, new_file = 0, False
@@ -2980,20 +3002,33 @@ def _test_lint(patch: str) -> str:
         if comment > _MAX_COMMENT_LINES:
             return _LONG_COMMENT.format(lines=comment, path=commented)
         comment = 0
-        if added and added not in removed and _SLEEP_RE.search(added):
+    return ""
+
+
+def _fixed_sleep(patch: str, restored: Iterable[str] = ()) -> str:
+    """Where ``patch`` adds a fixed sleep to a Tcl test, for its author; "" when it adds none.
+
+    A line the patch only moves, one it also removes, is not new. Nor is one
+    of ``restored``, which a revision puts back as the base branch has it.
+    """
+    old = changed_text(patch, "-").union(restored)
+    for path, line in _hunk_lines(patch):
+        added = line[1:].strip() if line.startswith("+") and path.startswith("tests/") and path.endswith(".tcl") else ""
+        if added and added not in old and not added.startswith("#") and _SLEEP_RE.search(added):
             return _FIXED_SLEEP.format(path=path, line=added)
-    return _clock_wait(patch)
+    return ""
+
+
+def _removed_from_base(repo_dir: str) -> set[str]:
+    """The lines that the checked-out pull request's own change takes out of its base branch's files."""
+    return changed_text(git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", branch_point(repo_dir), "HEAD"), "-")
 
 
 # A wait, and what its condition reads from the clock: a condition that reads nothing else waits on time alone.
 _WAIT_RE = re.compile(r"\bwait_for_condition\s+\S+\s+\S+\s*\{")
 _CLOCK_RE = re.compile(r"\[clock\b[^\]]*\]")
 _CLOCK_WAIT = (
-    _ADDS_SLEEP + " `{path}`, written as a `wait_for_condition` whose condition reads only the clock. A number "
-    "of milliseconds passes differently on every machine: wait for what the server or a client reports once "
-    "the operation is done (an `INFO` field, a reply, a log line, a blocked client count). When nothing reports "
-    "it, do not poll the clock or sleep: leave the test's timing as it is, and say in your answer which state is "
-    "missing."
+    _ADDS_SLEEP + " `{path}`, written as a `wait_for_condition` whose condition reads only the clock. " + _WAIT_ON_STATE
 )
 
 

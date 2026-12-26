@@ -1643,6 +1643,8 @@ def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):
 
     assert candidate.action is CandidateAction.PATCH
     assert "passed without running the failing test" in agent.feedback[1]
+    # A skip is right for a test that cannot apply, and code cannot check one: that is a refusal, with the tag.
+    assert "When the test cannot apply where it failed, refuse, and say which tag it needs and why." in agent.feedback[1]
 
 
 def test_a_harness_error_with_the_fix_is_not_reported_as_the_same_failure(tmp_path, monkeypatch):
@@ -1808,14 +1810,34 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
 
     assert "fix the server and leave the test as its coverage" in guide
     assert "no correct test could pass without it" not in guide
-    assert "a comment says why in one to three lines" in guide
+    assert "Comments follow `DEVELOPMENT_GUIDE.md`" in guide and "one to three lines" not in guide
+    assert "In a Tcl test, code sends back a comment of more than three lines" in guide
     assert "It does not mean leaving the same fault in the tests beside the one that failed" in guide
     # Three fixes put the wait in other files and missed the two tests beside the failing one.
     assert "A test has the same fault when it makes the same assumption the failing one did. Start with its own file." in guide
-    assert "Wait on what a client can see through the server's own commands first" in guide
     assert "replace the approach with one that cannot race" in guide
     assert "A wait with no deadline hangs the suite" in guide and "helper goes beside the helpers it resembles" in guide
     assert "bring a test that reaches it on purpose" in guide
+
+
+def test_the_guide_does_not_forbid_what_the_repositorys_own_guidelines_ask_for():
+    """A session reads both. Where they disagreed it had two instructions, and code and the reviewer held it to
+    the bot's: a log line and a `DEBUG` command only as a last resort, never a larger budget."""
+    guide = " ".join(engine_mod.guide_for("valkey-io/valkey", failed_job=True).split())
+
+    assert "Where a command reports the state (a reply, an `INFO` field), wait on that." in guide
+    assert "Where none does, a log line and the `DEBUG` commands the checklist names are its ordinary tools." in guide
+    assert "for a state no command shows" not in guide
+    assert "A larger budget is the fix for a wait on real state that ran out of time" in guide
+    assert "It is not the fix for a sleep, or for a bound on elapsed time that stands in for a state" in guide
+    assert "Do not tune it" not in guide
+    # Where the bot is stricter than the repository, it says so and why.
+    assert "A skip is for a test that cannot apply, as the checklist says of platform features, never for a race." in guide
+    assert "Do not skip the failing test: code checks a fix by running it." in guide
+    # Its tests are not to depend on their order, so the guide does not say that they may: a name is kept for code.
+    assert "Do not reorder" not in guide and "Leave a test's name as it is: code runs the failing test" in guide
+    assert "`AGENTS.md` lets a task that clearly requires it change vendored code, and a fix the bot writes is not one" in guide
+    assert "maintainers sent the bot's longer ones back" in guide
 
 
 def test_the_guide_ends_with_the_repositorys_own_guidelines_from_its_default_branch(tmp_path, monkeypatch):
@@ -1826,7 +1848,8 @@ def test_the_guide_ends_with_the_repositorys_own_guidelines_from_its_default_bra
     source, head_sha = _source_repo(tmp_path)
     git(source, "checkout", "-q", "-b", "upstream")
     for path, text in (("AGENTS.md", "Keep changes minimal and easy to backport.\n"),
-                       ("tests/README.md", "the default branch's test readme\n")):
+                       ("tests/README.md", "the default branch's test readme\n"),
+                       (".github/instructions/integration-tests.instructions.md", "Tests should not depend on execution order.\n")):
         (source / path).parent.mkdir(parents=True, exist_ok=True)
         (source / path).write_text(text, encoding="utf-8")
         git(source, "add", path)
@@ -1848,6 +1871,9 @@ def test_the_guide_ends_with_the_repositorys_own_guidelines_from_its_default_bra
     assert guide.startswith("# The bot's policy\n") and "# The repository's own guidelines" in guide
     assert "## The repository's `AGENTS.md`\n\nKeep changes minimal and easy to backport." in guide
     assert "the default branch's test readme" in guide and "the release branch's older readme" not in guide
+    # What its automated review holds a pull request to, which the other documents do not all say.
+    assert "`.github/instructions/integration-tests.instructions.md`\n\nTests should not depend on execution order." in guide
+    assert "what it tells the repository's automated review to do on a pull request is not for you" in guide
     # One the default branch does not have either is left out.
     assert "DEVELOPMENT_GUIDE.md" not in guide
 
@@ -4595,6 +4621,29 @@ def test_a_revision_asked_for_a_wait_does_not_answer_with_a_wait_on_the_clock(tm
 
     assert seen[1].startswith(f"Your patch adds a fixed sleep to `{_REVISED_TEST}`, written as a `wait_for_condition`")
     assert candidate.action is CandidateAction.REFUSE and not candidate.patch
+
+
+def test_a_revision_does_not_put_a_sleep_where_the_wait_was(tmp_path, monkeypatch):
+    """Told that its wait on the clock was a sleep, a revision took the wait out and wrote a longer sleep than the
+    base branch has. The sleep the base branch's test had is the one a reviewer can ask to have back."""
+    from scripts.agent_fix.models import ThreadReply
+
+    task = _reviewed_pr(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):
+        seen.append(feedback)
+        path = Path(repo_dir) / _REVISED_TEST
+        text = path.read_text(encoding="utf-8").replace("after 500", "wait_for_child")
+        path.write_text(text.replace("    wait_for_child", "    after 100" if feedback else "    after 500"), encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, changed_paths=(_REVISED_TEST,),
+                            replies=(ThreadReply("T1", True, "The test is as it was."),))
+
+    candidate = engine_mod.prepare_revision(task, agent_func=agent, test_func=_ran, review_func=lambda *_a, **_k: (True, "ok"))
+
+    assert seen[1].startswith(f"Your patch adds a fixed sleep to `{_REVISED_TEST}` (`after 500`).")
+    assert "leave the test's timing as the base branch has it" in seen[1]
+    assert len(seen) == 2 and candidate.action is CandidateAction.PATCH and "+    after 100" in candidate.patch
 
 
 def test_a_description_written_again_holds_no_link(tmp_path, monkeypatch):

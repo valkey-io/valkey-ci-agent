@@ -55,9 +55,11 @@ from scripts.agent_fix.engine import (
     ReviewFunc,
     TestFunc,
     _changes_test,
+    _clock_wait,
     _digest,
     _earlier_diagnosis,
     _fix_loop,
+    _fixed_sleep,
     _hunk_lines,
     _ignore_generated_copies,
     _in_tree,
@@ -407,7 +409,7 @@ def _make_change(
         return change_rejection(
             repo_dir, changed_paths, patch, evidence.patch, evidence.tests,
             decision_approved=_request(task).decision_approved,
-        ) or _unasked_documentation(repo_dir, changed_paths, _request(task))
+        ) or _unasked_documentation(repo_dir, changed_paths, _request(task), evidence.written.feature)
 
     def checks(candidate: FixCandidate, found: list[str]) -> str:
         return _fails_as_it_was(candidate, repo_dir, plan, run_test, deadline) or _change_checks(
@@ -1126,13 +1128,6 @@ def _recent_changes(repo_dir: str, paths: tuple[str, ...]) -> str:
     return f"# The last commits to the files this change touches\n\n{log}" if log.strip() else ""
 
 
-# A Tcl test that sleeps for a fixed time, which reviewers send back: the one
-# rule of theirs code checks. The next comment that keeps coming back is a
-# second check next to it.
-_FIXED_SLEEP_RE = re.compile(r"^\s*after\s+\d+\s*;?\s*$")
-_MAX_SLEEPS_SHOWN = 10
-
-
 def _changes(patch: str) -> list[tuple[str, str, str]]:
     """Each line ``patch`` adds or removes: its file, ``+`` or ``-``, and the line."""
     return [(path, line[0], line[1:]) for path, line in _hunk_lines(patch) if line[:1] in ("+", "-")]
@@ -1154,7 +1149,7 @@ def change_rejection(
     command (the project's own decision, unless it made it:
     ``decision_approved``, the issue's ``major-decision-approved`` label),
     the test that code saw fail rewritten, more product source than one
-    sitting reviews, and a test that sleeps for a fixed time. The test is
+    sitting reviews, and a test that waits on time. The test is
     rewritten by removing a line that ``frozen_patch`` added, or by any
     change inside a test of ``frozen_tests``: a line added there can make it
     pass without the issue being fixed. The rest of its file is the change's
@@ -1203,31 +1198,27 @@ def change_rejection(
             f"The change rewrites the test that code saw fail before it, in {named(rewritten)}. You may add tests "
             "to that file, and change its other tests. That test stays as it is."
         )
-    too_large = _too_large(patch)
-    if too_large:
-        return too_large
-    sleeps = [
-        f"- `{path}`: `{line.strip()}`" for path, sign, line in lines
-        if sign == "+" and fnmatch.fnmatch(path, "tests/*.tcl") and _FIXED_SLEEP_RE.match(line)
-    ]
-    if sleeps:
-        return (
-            "The change sleeps for a fixed time in a test. Wait for the condition instead, with "
-            "`wait_for_condition` or a `wait_for_*` helper:\n" + "\n".join(sleeps[:_MAX_SLEEPS_SHOWN])
-        )
-    return ""
+    # What every fix's patch is held to (``engine._test_lint``): the test written before the change is held to it here.
+    return _too_large(patch) or _fixed_sleep(patch) or _clock_wait(patch)
 
 
-def _unasked_documentation(repo_dir: str, changed_paths: tuple[str, ...], request: IssueRequest) -> str:
+def _unasked_documentation(
+    repo_dir: str, changed_paths: tuple[str, ...], request: IssueRequest, feature: bool = False,
+) -> str:
     """Why a labelled issue's change may not edit the documentation it edits, or "".
 
-    Documentation changes where it is wrong, and which page that is, is the
-    issue's to say, by naming the file in its text or in a committer's
-    comment on it. A change made for the server otherwise leaves the pages as
-    they are, however much more precise it could make them. A page the change
-    adds is its own. A revision is not held to this: a committer's review
-    may ask for a page (:func:`prepare_review`).
+    Documentation changes where the change makes it wrong. A ``feature``
+    changes behaviour, and the repository asks for its pages in the same pull
+    request: they are the change's to edit. A bug's fix brings the code to
+    what is documented, so which page is wrong is the issue's to say, by
+    naming the file in its text or in a committer's comment on it. The fix
+    otherwise leaves the pages as they are, however much more precise it
+    could make them. A page the change adds is its own. A revision is not
+    held to this: a committer's review may ask for a page
+    (:func:`prepare_review`).
     """
+    if feature:
+        return ""
     asked = "\n".join((request.title, request.body, *request.comments))
     pages = [
         path for path in changed_paths

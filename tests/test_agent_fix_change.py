@@ -661,7 +661,8 @@ def _change_repo(tmp_path):
     # A file git shows no lines of: none of the checks below would see what it holds.
     ("tests/unit/.gitattributes", "a.tcl -diff", "decides whether git shows a file's lines"),
     ("tests/assets/a.rdb", "REDIS\0", "a binary file"),
-    ("tests/unit/a.tcl", "    after 1000", "sleeps for a fixed time"),
+    ("tests/unit/a.tcl", "    after 1000", "adds a fixed sleep"),
+    ("tests/unit/a.tcl", "    wait_for_condition 50 100 {[clock seconds] > $deadline}", "reads only the clock"),
     ("tests/unit/a.tcl", "    wait_for_condition 50 100 {[s rdb_bgsave_in_progress] == 0}", ""),
     ("src/a.c", "\n".join(f"int v{n};" for n in range(change_mod.MAX_PRODUCT_LINES + 1)), "more than a reviewer reads"),
     ("tests/unit/a.tcl", "\n".join(f"# {n}" for n in range(change_mod.MAX_PRODUCT_LINES + 1)), ""),
@@ -1066,7 +1067,7 @@ def test_a_labelled_issues_commands_run_off_the_network_and_unlogged_unless_a_te
     ("", [TestRun(True, ""), TestRun(True, "", "[ok]: another test (1 ms)")], "passed without running your test"),
     ("", [TestRun(True, ""), TestRun(False, "", "[exception]: Executing test client: connection refused")],
      "failed, but not on your test's own assertion"),
-    ("    after 100", [], "The change sleeps for a fixed time in a test."),
+    ("    after 100", [], "Your patch adds a fixed sleep to"),
 ])
 def test_what_is_not_evidence_goes_back_to_the_agent_with_the_reason(tmp_path, monkeypatch, write, runs, problem):
     forced = iter(runs)
@@ -1441,6 +1442,22 @@ def test_documentation_the_issue_names_is_changed_with_the_fix(tmp_path, monkeyp
         _issue_task(head_sha, body="It says before, and docs/commands/client-tracking.md says so too."),
         agent_func=agent, review_func=_approves, test_func=_value_test(),
         evidence_func=_test_writer("assert_equal right [value]"),
+    )
+
+    assert agent.feedback == [""]
+    assert candidate.changed_paths == ("docs/commands/client-tracking.md", _TEST_FILE, "value.txt")
+
+
+def test_a_features_change_updates_the_page_that_documents_what_it_changes(tmp_path, monkeypatch):
+    """The repository asks for the documentation of changed behaviour in the same pull request. A bug's fix
+    changes none: the code is brought to what the page says."""
+    source, head_sha = _documented_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    agent = _documenting_agent("docs/commands/client-tracking.md")
+
+    candidate = change_mod.prepare_change(
+        _issue_task(head_sha), agent_func=agent, review_func=_approves, test_func=_value_test(),
+        evidence_func=_test_writer("assert_equal right [value]", feature=True, criteria=("It says right.",)),
     )
 
     assert agent.feedback == [""]
