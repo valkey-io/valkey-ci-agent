@@ -26,6 +26,7 @@ from github.GithubException import GithubException
 from scripts.agent_fix.comment import DETAILS, candidate_context, folded, opening, prose, verdict
 from scripts.agent_fix.issue_state import open_linked_prs
 from scripts.agent_fix.models import (
+    CandidateAction,
     FailedTest,
     FixCandidate,
     FixResult,
@@ -58,9 +59,16 @@ _MAX_DIFF_CHARS = 6_000
 
 
 def branch_for(tests: tuple[FailedTest, ...]) -> str:
-    """The one branch for a fix of ``tests``' first test, whichever release branch failed it."""
+    """The one branch for a fix of ``tests``' first test, whichever release branch failed it.
+
+    A C unit test is known by its file's base name, which is all a log or
+    an issue has of it: the branch is then the same where only that is
+    known, before a fix job, as where a checkout has found the file's path
+    (``engine.locate_unit_tests``).
+    """
     test = tests[0]
-    return BRANCH_PREFIX + hashlib.sha256(f"{test.file}\0{test.name}".encode()).hexdigest()[:16]
+    file = test.file.rsplit("/", 1)[-1] if test.is_unit_test else test.file
+    return BRANCH_PREFIX + hashlib.sha256(f"{file}\0{test.name}".encode()).hexdigest()[:16]
 
 
 def fixed_tests(branch: str, tests: Iterable[FailedTest]) -> tuple[FailedTest, ...]:
@@ -497,11 +505,9 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
     head = branch_for(run.tests)
     try:
         repo = gh.get_repo(failure.repo_full_name)
-        owner = target.repo_full_name.split("/", 1)[0]
-        for name in (head, _EARLIER_BRANCH_PREFIX + head.removeprefix(BRANCH_PREFIX)):
-            earlier = _pull_from(repo, f"{owner}:{name}")
-            if earlier is not None:
-                return _earlier(task, candidate, earlier)
+        earlier = earlier_pull(repo, target.repo_full_name.split("/", 1)[0], run.tests)
+        if earlier is not None:
+            return _earlier(task, candidate, earlier)
         number, path = open_pull_rewriting(gh, task, branch, on_upstream(candidate).patch, head=head)
         if number:
             # As for the bot's pull request for the same test: the sweep leaves the failure to that one.
@@ -543,6 +549,46 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
         task=task, candidate=candidate, commit_sha=commit_sha, pr_number=int(pull.number),
         pr_url=str(getattr(pull, "html_url", "") or ""), open_upstream=True,
     )
+
+
+def settled(gh: Any, task: FixTask, candidate: FixCandidate, tests: tuple[FailedTest, ...]) -> FixCandidate | None:
+    """``candidate`` as it is published when the bot already has a pull request for its test, or None.
+
+    What :func:`publish` says of a fix whose test has one does not depend on
+    the fix, so it is known before that fix is made for the default branch,
+    which is then not made. The bot's pull request for the test, open, is
+    the fix to backport: the candidate becomes the refusal a session makes
+    for one (``FixCandidate.open_fix``). One that was closed without merging
+    turned the fix down (``FixCandidate.upstream_refusal``). A merged one
+    says nothing here: the release branch fails with it or for want of it,
+    which only the fix job finds out. Nobody else's pull request settles
+    anything: the session was shown the ones that name the test or close
+    its issue (:func:`find_open_fixes`), and wrote a fix all the same. When
+    the bot's cannot be read, the fix is made as before.
+    """
+    try:
+        repo = gh.get_repo(task.failure.repo_full_name)
+        earlier = earlier_pull(repo, task.target.repo_full_name.split("/", 1)[0], tests)
+        if earlier is not None and getattr(earlier, "merged_at", None):
+            return None
+        if earlier is not None:
+            result = _earlier(task, candidate, earlier)
+            if result.kind is ResultKind.REFUSED:
+                return replace(candidate, upstream_refusal=result.summary)
+            return replace(candidate, action=CandidateAction.REFUSE, open_fix=result.pr_number)
+    except Exception as exc:  # noqa: BLE001 - publication looks again, after the fix is made
+        logger.warning("Could not look for a pull request for %s: %s", tests[0].name or tests[0].file, exc)
+    return None
+
+
+def earlier_pull(repo: Any, owner: str, tests: tuple[FailedTest, ...]) -> Any | None:
+    """The bot's pull request for ``tests``' first test (:func:`branch_for`), whatever its state, or None."""
+    head = branch_for(tests)
+    for name in (head, _EARLIER_BRANCH_PREFIX + head.removeprefix(BRANCH_PREFIX)):
+        pull = _pull_from(repo, f"{owner}:{name}")
+        if pull is not None:
+            return pull
+    return None
 
 
 def _earlier(task: FixTask, candidate: FixCandidate, pull: Any) -> FixResult:

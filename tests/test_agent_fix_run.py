@@ -336,6 +336,18 @@ def test_a_sweeps_fix_is_made_for_unstable_in_unstables_own_job(workflows, tmp_p
     assert not (tmp_path / "result" / run.OUTCOME_FILE).exists()
 
 
+def test_a_fix_whose_test_has_a_pull_request_into_unstable_gets_no_job_there(workflows, tmp_path, monkeypatch):
+    settled = replace(_RELEASE_FIX, action=CandidateAction.REFUSE, open_fix=9)
+    asked = []
+    monkeypatch.setattr(run.upstream, "settled", lambda _gh, task, candidate, tests: asked.append(tests) or settled)
+
+    outputs = _plan_upstream(tmp_path, _unstable_repo())
+
+    assert outputs == {"mode": ""} and workflows == [] and asked == [(_SHARD_TEST,)]
+    assert load(tmp_path / "result" / run.OUTCOME_FILE, FixOutcome) == FixOutcome(candidate=settled, started=True)
+    assert not (tmp_path / "out" / run.PLAN_FILE).exists()
+
+
 def test_a_fix_for_a_test_unstable_lacks_is_published_as_it_is(workflows, tmp_path):
     outputs = _plan_upstream(tmp_path, _unstable_repo(files=()))
 

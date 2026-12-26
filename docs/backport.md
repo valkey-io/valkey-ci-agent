@@ -229,8 +229,13 @@ agent then made none, nothing is published, and the sweep PR says why: no
 cause found on unstable is not a finding that unstable needs no fix.
 
 There is one such PR per failing test, whichever release branches fail it: a
-test that fails again finds its open PR instead of getting a second one. There
-is no cap on how many of them are open at once.
+test that fails again finds its open PR instead of getting a second one. The
+bot looks for it once the release branch's fix is written and before the
+second fix job, so that job is not run for a test that has its PR: an open
+one is the fix to backport, and one that was closed without merging turned
+the fix down. Only the bot's own PR for the test settles this. Somebody
+else's PR, whatever it says it closes, is shown to the agent and decides
+nothing. There is no cap on how many of them are open at once.
 
 A fix for a test unstable doesn't have is the release branch's own. It is
 prepared and tested on the sweep PR's latest commit like any other, then goes

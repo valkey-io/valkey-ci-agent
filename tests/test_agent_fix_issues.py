@@ -803,3 +803,43 @@ def test_an_occurrence_the_bot_already_reported_is_skipped_when_the_run_starts()
 
     assert result == {"repo": "o/r", "issue": 7, "action": "skipped", "reason": "the bot is done with run 100"}
     assert len(issue.comments) == 1
+
+
+def test_a_test_the_bot_already_has_a_pull_request_for_gets_no_second_one(monkeypatch):
+    """Opened for a release branch that failed the same test: its branch is named for the test, not for the issue,
+    so the issue's own run did not know it and opened a second pull request for one test."""
+    from scripts.agent_fix import upstream
+
+    issue = _issue()
+    failure = parse_issue(issue)
+    client, repo, _run_ = _gh(issue)
+    monkeypatch.setattr(issues_mod, "_failing_jobs", MagicMock(side_effect=AssertionError("no job is looked for")))
+    own = upstream.branch_for(failure.failed_tests)
+    pulls = {"open": SimpleNamespace(number=44, state="open", base=SimpleNamespace(ref="unstable"))}
+    repo.get_pulls.side_effect = lambda *, state, head, **_more: (
+        [pulls["open"]] if head == f"o:{own}" and state == "all" else []
+    )
+
+    result = issues_mod.prepare_issue(client, MagicMock(), "o/r", issue_number=7, bot_login=_BOT)
+
+    assert result["action"] == "refused"
+    assert result["summary"] == "#44, open on `unstable`, is the bot's pull request for this test."
+    (comment,) = issue.comments
+    assert comment.body.startswith("No fix was opened. #44, open on `unstable`, is the bot's pull request for this test.")
+    # It answers the issue as a session's refusal does: a test that keeps failing is not told again and again.
+    assert issues_mod._ANSWER_MARKER in comment.body and "ci-fix-result run=100 outcome=refused" in comment.body
+
+    # One into another branch, or closed, is not this branch's open fix: the issue is planned as before.
+    for other in (
+        SimpleNamespace(number=44, state="open", base=SimpleNamespace(ref="9.0")),
+        SimpleNamespace(number=44, state="closed", base=SimpleNamespace(ref="unstable")),
+    ):
+        pulls["open"] = other
+        monkeypatch.setattr(issues_mod, "_failing_jobs", lambda *args, **kwargs: (FailedJob("test-ubuntu-jemalloc", 22),))
+        issue.comments.clear()
+        assert isinstance(issues_mod.prepare_issue(client, MagicMock(), "o/r", issue_number=7, bot_login=_BOT), FixPlan)
+
+    # Nor does a lookup that fails cost the attempt.
+    monkeypatch.setattr(upstream, "earlier_pull", MagicMock(side_effect=GithubException(502, {"message": "Bad Gateway"})))
+    assert isinstance(issues_mod.prepare_issue(client, MagicMock(), "o/r", issue_number=7, bot_login=_BOT), FixPlan)
+    assert issue.comments == []
