@@ -203,6 +203,19 @@ is published. The loop runs at most three rounds within the fix's time
 budget. One Claude session gets at most two hours of it, and 75 minutes are
 kept back for verification and review.
 
+Claude cannot run anything itself. While it writes a fix for a failed CI job
+that the bot has a command to check, it can ask for a check: the bot runs
+that command once on the tree as Claude has left it, from source as the
+final verification will, and the same session carries on with the output
+and the time it has left. The session and its checks share the session's
+time, and one check gets at most half of what is left, so that a test that
+hangs still leaves time to answer. Whatever the run wrote to the tree is
+taken out again. Claude's process has ended before the command runs, so
+none of the checkout's code runs beside a process that holds the model's
+credentials, and the conversation is kept where the account the tests run
+as cannot reach it. A labelled issue's change and a revision for a review
+are written without checks.
+
 In each round, a port is first cherry-picked into the code. If it conflicts,
 Claude can adapt it into a patch instead. The fix is then built, and a build
 that breaks goes straight back to Claude. A fix under `deps/` makes the build

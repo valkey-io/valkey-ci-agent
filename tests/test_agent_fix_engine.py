@@ -2563,6 +2563,179 @@ def test_a_review_that_runs_out_of_time_on_a_patch_nothing_ran_still_fails_the_a
                                test_func=lambda *_args: TestRun(True, ""), review_func=ran_out)
 
 
+def _checking_fix(tmp_path, monkeypatch, steps, **loop):
+    """A fix for test A by a session that, in turn, writes each of ``steps`` to the test and asks for a check,
+    and answers with a patch once a check has shown it nothing more to do: the candidate, and what each of
+    its runs was given."""
+    source, head_sha = _blocks_repo(tmp_path, A="bad")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    task = _task(head_sha, kind=TargetKind.DRAFT_PR)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
+    runs, written = [], iter(steps)
+
+    def run(repo_dir, command, _timeout=None):
+        """The build passes; the test passes when its block says good, however much of the file is run."""
+        if "runtest" not in command:
+            return TestRun(True, "")
+        good = "good" in (Path(repo_dir) / "tests" / "unit" / "t.tcl").read_text(encoding="utf-8")
+        loops = re.search(r"--loops (\d+)", command)
+        report = "\n".join(["[ok]: A (1 ms)"] * int(loops.group(1) if loops else 1)) if good else "[err]: A in tests/unit/t.tcl"
+        return TestRun(good, report, report)
+
+    def agent(task, repo_dir, job_log, *, session=None, checked="", timeout=None, **_kwargs):  # noqa: ARG001
+        runs.append({"session": session, "checked": checked, "timeout": timeout})
+        state = next(written, None)
+        if state is None:
+            return FixCandidate(action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
+                                changed_paths=("tests/unit/t.tcl",), server_behaviour=_SERVER_IS_RIGHT)
+        (Path(repo_dir) / "tests" / "unit" / "t.tcl").write_text(f'test "A" {{\n    {state}\n}}\n', encoding="utf-8")
+        session.id = session.id or "s-1"
+        return FixCandidate(action=CandidateAction.CHECK)
+
+    candidate = engine_mod.prepare_fix(
+        task, _LOG, agent_func=agent, test_func=run, review_func=lambda *a, **k: (True, "fine"), **loop,
+    )
+    return candidate, runs
+
+
+def test_a_session_has_its_change_run_as_it_goes_and_answers_once_it_has_seen_it_pass(tmp_path, monkeypatch):
+    """Two rounds went on a patch whose test still failed: the session could not have known."""
+    candidate, runs = _checking_fix(tmp_path, monkeypatch, ["worse", "good"])
+
+    # One round, and one session over its three runs: the first two each ended on a request for a check.
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round" not in candidate.verification
+    assert len({id(run["session"]) for run in runs}) == 1 and [bool(run["checked"]) for run in runs] == [False, True, True]
+    # What a round's feedback would have said of the first, and what the final verification runs of the second.
+    assert runs[1]["checked"].startswith("With your change, the failing test still fails within 1 loop(s): `make")
+    assert "Its output:\n[err]: A in tests/unit/t.tcl" in runs[1]["checked"]
+    assert "--only A --loops 1" in runs[2]["checked"] and runs[2]["checked"].endswith("` passed once.")
+    # The time each has left is the session's and its runs' together.
+    assert runs[0]["timeout"] >= runs[1]["timeout"] >= runs[2]["timeout"]
+    # The loops and the review come after, as for any patch.
+    assert "passed 40 loop(s)" in candidate.verification and "Review: fine" in candidate.verification
+
+
+def test_a_session_and_its_runs_have_one_time_between_them(tmp_path, monkeypatch):
+    """Not a share each: a session that only ever asks for another run ends as one that never answered does."""
+    monkeypatch.setattr(engine_mod, "_MIN_SESSION_S", 10**9)
+
+    candidate, runs = _checking_fix(tmp_path, monkeypatch, ["worse", "worse", "worse"])
+
+    assert candidate.action is CandidateAction.REFUSE and "its whole session" in candidate.summary
+    assert len(runs) == 1
+
+
+def test_a_check_is_offered_only_where_code_has_a_command_to_run(tmp_path, monkeypatch):
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: None)
+    seen = {}
+
+    def agent(task, repo_dir, job_log, **kwargs):  # noqa: ARG001
+        seen.update(kwargs)
+        return FixCandidate(action=CandidateAction.REFUSE, summary="Nothing to change.")
+
+    engine_mod.prepare_fix(_task(head_sha), _LOG, agent_func=agent, test_func=lambda *_args: TestRun(True, ""))
+    assert "session" not in seen
+
+
+def test_a_check_leaves_the_tree_as_the_session_left_it(tmp_path):
+    """The session has no tool to take a file out again: what a run wrote would be in its patch."""
+    repo, _candidate = _fixed_checkout(tmp_path)
+    (Path(repo) / "added-by-the-session.txt").write_text("a file the fix adds\n", encoding="utf-8")
+    written = engine_mod.tree_patch(repo)
+
+    def touching(repo_dir, command, timeout):  # noqa: ARG001
+        (Path(repo_dir) / "value.txt").write_text("written by the test\n", encoding="utf-8")
+        (Path(repo_dir) / "added-by-the-session.txt").unlink(missing_ok=True)
+        (Path(repo_dir) / "left-by-the-test.txt").write_text("and a file of its own\n", encoding="utf-8")
+        return TestRun(True, "", "[ok]: t (1 ms)\n")
+
+    shown = engine_mod._shown(_LOOPED, repo, touching, time.monotonic() + 600)
+
+    assert shown == "With your change, `make && only --fastfail --loops 1` passed once."
+    assert engine_mod.tree_patch(repo) == written and "added-by-the-session.txt" in written
+    assert not (Path(repo) / "left-by-the-test.txt").exists()
+
+
+def test_a_check_that_does_not_finish_is_shown_to_the_session(tmp_path):
+    repo, candidate = _fixed_checkout(tmp_path)
+
+    def stuck(repo_dir, command, timeout):  # noqa: ARG001
+        (Path(repo_dir) / "value.txt").write_text("written before it hung\n", encoding="utf-8")
+        return TestRun(False, "killed", "", timed_out=True)
+
+    assert engine_mod._shown(_LOOPED, repo, stuck, time.monotonic() + 600).startswith("The run did not finish:")
+    assert engine_mod.tree_patch(repo) == candidate.patch
+
+
+def test_a_check_runs_the_test_once_whichever_plan_runs_it(tmp_path):
+    """A test that failed alone and passed in its block was run three times more, and called its whole file."""
+    repo, _candidate = _fixed_checkout(tmp_path)
+    block = replace(_LOOPED, test=f"block --loops {LOOPS}")
+    plan = replace(_LOOPED, fallback=block)
+    ran: list[str] = []
+
+    def run(repo_dir, command, timeout):  # noqa: ARG001
+        ran.append(command)
+        if " only " in command:
+            return TestRun(False, "", "[err]: t in tests/unit/a.tcl\n")
+        return TestRun(True, "", "[ok]: t (1 ms)\n")
+
+    shown = engine_mod._shown(plan, repo, run, time.monotonic() + 600)
+
+    assert ran == ["make", "make && only --fastfail --loops 1", "make && block --loops 1"]
+    assert shown == "With your change, `make && only --fastfail --loops 1` failed, and `make && block --loops 1` passed once."
+
+
+def test_a_change_that_a_patch_does_not_carry_whole_is_not_run_before_the_answer(tmp_path):
+    """The put-back would have lost it: a carriage return does not survive the patch that is kept of the tree."""
+    repo, _candidate = _fixed_checkout(tmp_path)
+    (Path(repo) / "value.txt").write_bytes(b"right\r\n")
+    ran: list[str] = []
+
+    shown = engine_mod._shown(_LOOPED, repo, lambda *run: ran.append(run[1]) or TestRun(True, ""), time.monotonic() + 600)
+
+    assert shown == engine_mod._NOT_CHECKABLE and not ran
+    assert (Path(repo) / "value.txt").read_bytes() == b"right\r\n"
+
+
+def test_a_check_builds_from_source_as_the_verification_does(tmp_path, monkeypatch):
+    """A fix under deps/ checked against the library built without it would be shown not to work."""
+    repo, _candidate = _fixed_checkout(tmp_path, "deps/lib/value.c")
+    done: list[str] = []
+    monkeypatch.setattr(engine_mod, "_remove_ignored", lambda repo_dir: done.append("ignored files removed"))
+    monkeypatch.setattr(engine_mod, "_rebuild_dependencies", lambda repo_dir: done.append("deps rebuilt"))
+
+    def run(repo_dir, command, timeout):  # noqa: ARG001
+        done.append(command.split()[0])
+        return TestRun(True, "", "[ok]: t (1 ms)\n")
+
+    engine_mod._shown(_LOOPED, repo, run, time.monotonic() + 600)
+    assert done[:3] == ["ignored files removed", "deps rebuilt", "make"]
+
+
+def test_a_run_gets_half_of_what_is_left_so_that_one_that_hangs_leaves_time_to_answer(tmp_path):
+    """A hung test took the session's whole time, and the attempt ended as one that found no fix."""
+    answers = iter([FixCandidate(action=CandidateAction.CHECK), FixCandidate(action=CandidateAction.REFUSE)])
+    given: list[float] = []
+    sessions: list[dict] = []
+
+    def session_run(**kwargs):
+        sessions.append(kwargs)
+        return next(answers)
+
+    def check(until):
+        given.append(until - time.monotonic())
+        return "The run did not finish: `make` did not finish in the time left (killed)."
+
+    candidate = engine_mod._written_with_checks(session_run, str(tmp_path), 1200, check)
+
+    assert candidate.action is CandidateAction.REFUSE and 590 < given[0] <= 600
+    assert sessions[1]["checked"].startswith("The run did not finish:") and sessions[1]["timeout"] > 1190
+
+
 def test_the_draft_is_the_last_round_that_passed_its_tests_whatever_the_later_ones_did(tmp_path, monkeypatch):
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)

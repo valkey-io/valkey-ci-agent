@@ -48,6 +48,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Callable, Protocol, TypeVar
 
@@ -61,6 +62,7 @@ from scripts.agent_fix.agent import (
     review_threads_json,
     run_fix_agent,
     write_revision,
+    writing_session,
 )
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -186,6 +188,8 @@ class ReviewFunc(Protocol):
 
 
 TestFunc = Callable[[str, str, int], TestRun]
+# What one run of the tree as it is shows, for the session that asked for it, made before the time given.
+CheckFunc = Callable[[float], str]
 # A caller's own rule for a candidate: its checkout, changed paths and patch (none for a port) to feedback, or "".
 RejectFunc = Callable[[FixCandidate, str, tuple[str, ...], str], str]
 
@@ -234,6 +238,7 @@ def prepare_fix(
             task, repo_dir, original_head, job_log, context, plan,
             agent_func=agent_func, review=review_func or review_candidate,
             run_test=run_test if runs_tests else None, deadline=deadline, job=job, reject=reject, logged_tests=tests,
+            resumable=True,
         )
 
 
@@ -401,7 +406,7 @@ def _made_upstream(
         task, repo_dir, sha, job_log,
         replace(context, release_fix=shown, function_changes=render_function_changes(changes)), plan,
         agent_func=agent_func, review=review, run_test=run_test, deadline=deadline, job=job,
-        min_loops=UPSTREAM_MIN_LOOPS, logged_tests=tests,
+        min_loops=UPSTREAM_MIN_LOOPS, logged_tests=tests, resumable=True,
     )
 
 
@@ -1140,6 +1145,7 @@ def _fix_loop(
     also: Callable[[FixCandidate, list[str]], str] | None = None,
     replan: Callable[[], VerifyPlan | None] | None = None,
     logged_tests: tuple[FailedTest, ...] = (),
+    resumable: bool = False,
 ) -> FixCandidate:
     """The rounds of one fix: the agent, then the checks and the review, until a candidate passes them all.
 
@@ -1178,6 +1184,11 @@ def _fix_loop(
     patched = False
     # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
     best: FixCandidate | None = None
+    # The session that writes a fix may have its change run as it goes, where code has a command for that.
+    # Not one that revises a pull request, whose answer is its replies.
+    check: CheckFunc | None = None
+    if resumable and run_test is not None and plan is not None and task.revision is None:
+        check = partial(_shown, plan, repo_dir, run_test)
     while attempt - reworded < MAX_ROUNDS:
         attempt += 1
         remaining = int(deadline - time.monotonic())
@@ -1194,7 +1205,7 @@ def _fix_loop(
             outcome = _retried(
                 lambda feedback, timeout: agent_round(
                     task, repo_dir, original_head, job_log, context, feedback,
-                    attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject,
+                    attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject, check=check,
                 ),
                 repo_dir, feedback,
                 lambda: max(60, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
@@ -1409,6 +1420,71 @@ def _fix_loop(
     )
 
 
+# The least time a session is taken up again with: less is no time to read what its run showed.
+_MIN_SESSION_S = 60
+
+
+def _written_with_checks(
+    session_run: Callable[..., FixCandidate], repo_dir: str, timeout: int, check: CheckFunc,
+) -> FixCandidate:
+    """The session's answer, with each run it asked for on the way made for it.
+
+    A session cannot run anything, so a patch that does not build, or whose
+    test still fails, was found only after the session had ended, and cost a
+    round. It now asks, and is taken up again with the run's output in the
+    same conversation, as often as it likes inside ``timeout``, which is for
+    the session and its runs together. A run gets half of what is left: one
+    that hangs then leaves the session the time to answer with what it has.
+    """
+    until = time.monotonic() + timeout
+    with writing_session(repo_dir) as session:
+        candidate = session_run(timeout=timeout, session=session)
+        while candidate.action is CandidateAction.CHECK:
+            shown = check(time.monotonic() + (until - time.monotonic()) / 2)
+            left = int(until - time.monotonic())
+            if left < _MIN_SESSION_S:
+                raise AgentTimeout("The fix agent's session and the runs it asked for used all of its time")
+            logger.info("Agent-fix: the session asked for a run of its change; %d minutes are left to it", left // 60)
+            candidate = session_run(timeout=left, session=session, checked=shown)
+    return candidate
+
+
+_NOT_CHECKABLE = (
+    "Code cannot run this change before your answer: it changes a line that ends in a carriage return, which "
+    "the patch code keeps of your change does not carry. Give your final answer, and code verifies it then."
+)
+
+
+def _shown(plan: VerifyPlan, repo_dir: str, run_test: TestFunc, until: float) -> str:
+    """What one run of ``plan`` shows of the tree as it is: what a round's feedback would have said of it.
+
+    The build, then the test once, by the plans and their fallbacks that the
+    final verification uses, from source as it does, and none of its loops.
+    What the run wrote to the tree is not the session's change, which the
+    session has no tool to take out again: the tree is put back as it was.
+    A change that a patch does not carry whole (a carriage return in a line
+    it changes) could not be put back, so it is not run before the answer.
+    """
+    before = tree_patch(repo_dir)
+    if before:
+        try:
+            run_git(repo_dir, "apply", "-R", "--check", "--whitespace=nowarn", "-", input=before)
+        except subprocess.CalledProcessError:
+            return _NOT_CHECKABLE
+    _from_source(repo_dir, before)
+    notes: list[str] = []
+    try:
+        failed = _verify_with_plan(plan, repo_dir, run_test, until, notes, once=True)
+    except RuntimeError as exc:
+        failed = f"The run did not finish: {exc}"
+    if tree_patch(repo_dir) != before:
+        logger.info("Agent-fix: the run changed the tree, which is put back as the session left it")
+        restore(repo_dir)
+        if before:
+            run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=before)
+    return failed or "\n".join(notes) or "It passed."
+
+
 @dataclass(frozen=True)
 class RoundOutcome:
     """One agent round: the checked candidate, applied in the tree as ``applied``.
@@ -1439,13 +1515,22 @@ def agent_round(
     timeout: int,
     agent_func: AgentFunc = run_fix_agent,
     reject: RejectFunc | None = None,
+    check: CheckFunc | None = None,
 ) -> RoundOutcome:
     """Run the agent once and apply what it chose to the working tree.
 
     A patch is the agent's own edits; a port is cherry-picked into the tree.
     The caller undoes a port with :func:`restore` once it is done with it.
+    With ``check``, the session may have its change run as it goes
+    (:func:`_written_with_checks`).
     """
-    candidate = agent_func(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
+    if check is None:
+        candidate = agent_func(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
+    else:
+        candidate = _written_with_checks(
+            lambda **session: agent_func(task, repo_dir, job_log, feedback=feedback, context=context, **session),
+            repo_dir, timeout, check,
+        )
     if attempt > 1 and candidate.action is CandidateAction.PORT:
         # An earlier round's patch is still in the tree; the agent has moved
         # on to porting instead.
@@ -2231,13 +2316,18 @@ def _verify(
     (:func:`_without_fix`).
     """
     checks.extend(plan.notes)
-    _remove_ignored(repo_dir)
-    if any(path.startswith("deps/") for path in changed_lines(candidate.patch)):
-        _rebuild_dependencies(repo_dir)
+    _from_source(repo_dir, candidate.patch)
     return _verify_with_plan(
         plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
         patch=candidate.patch, unfixed=unfixed,
     )
+
+
+def _from_source(repo_dir: str, patch: str) -> None:
+    """Make the next build one from source, of ``deps/`` too when ``patch`` changes them."""
+    _remove_ignored(repo_dir)
+    if any(path.startswith("deps/") for path in changed_lines(patch)):
+        _rebuild_dependencies(repo_dir)
 
 
 def _rebuild_dependencies(repo_dir: str) -> None:
@@ -2263,6 +2353,7 @@ def _verify_with_plan(
     unfixed: dict[str, TestRun] | None = None,
     passed: list[VerifyPlan] | None = None,
     loop_until: float | None = None,
+    once: bool = False,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -2277,7 +2368,8 @@ def _verify_with_plan(
     ``passed``, the plan that passed is added to it. With ``loop_until``, for
     a test the patch adds, the loops are those that fit before it, and only
     the test's own failure in them sends the patch back: a run of them that
-    the harness or the clock ended says nothing of the test.
+    the harness or the clock ended says nothing of the test. With ``once``,
+    for the session still writing the change, that first run is all.
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
@@ -2297,6 +2389,10 @@ def _verify_with_plan(
         if current.fallback is None:
             return _not_passing(current, current.quoted(1), 1, first)
         current = current.fallback
+    if once:
+        alone = f"`{own[0].quoted(1)}` failed, and " if own is not None and own[0] is not current else ""
+        checks.append(f"With your change, {alone}`{current.quoted(1)}` passed once.")
+        return ""
     if own is not None and current.single_run:
         # A test that needs what the tests before it set up fails alone and passes in its file, and so does a
         # flaky one whose fix does not hold: one pass does not tell them apart, so the file is run again.

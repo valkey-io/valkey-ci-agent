@@ -61,15 +61,20 @@ def isolated_user() -> str:
 
 
 @contextmanager
-def handed_to(user: str, root: Path, readable: tuple[Path, ...] = ()) -> Iterator[str]:
+def handed_to(user: str, root: Path, readable: tuple[Path, ...] = (), kept: tuple[Path, ...] = ()) -> Iterator[str]:
     """Give ``root``'s files (not ``.git``) to ``user``; yield a fresh home directory.
 
     ``readable`` directories are made readable to ``user`` for the command.
+    ``kept`` directories are ``user``'s for the command and the workflow
+    user's again after it, as ``root`` is, and closed to everyone else: what
+    the command leaves in one outlasts it, where its home does not, and
+    nothing ``user`` runs between two commands can read or change it.
     ``chown -h -P`` changes symbolic links themselves and never follows them,
     so a link in the checkout cannot redirect the privileged chown.
     """
     root = root.resolve()
-    for path in (root, *(directory.resolve() for directory in readable)):
+    kept = tuple(directory.resolve() for directory in kept)
+    for path in (root, *(directory.resolve() for directory in readable), *kept):
         for parent in path.parents:
             if not _traversable(user, parent):
                 raise OSError(f"{user} cannot reach {path}: {parent} is not traversable")
@@ -77,6 +82,8 @@ def handed_to(user: str, root: Path, readable: tuple[Path, ...] = ()) -> Iterato
         # ``--`` before the mode: macOS's chmod reads its first operand as
         # the mode, so a ``--`` after it is taken for a file name.
         _as_root("chmod", "-R", "--", "a+rX", str(directory))
+    for directory in kept:
+        directory.chmod(0o700)
     runner = f"{os.getuid()}:{os.getgid()}"
     account = pwd.getpwnam(user)
     home = tempfile.mkdtemp(prefix="agent-fix-home-", dir=root.parent)
@@ -84,10 +91,13 @@ def handed_to(user: str, root: Path, readable: tuple[Path, ...] = ()) -> Iterato
     git_identity = _identity(git_dir)
     # ``-P`` does not help against a hard link: the chown would reach the
     # file it names, wherever that is. A checkout has none; one is refused.
-    linked = _hard_links(root)
-    if linked:
-        raise OSError(f"{root} holds hard links, which the chown would follow: {', '.join(linked[:5])}")
-    _as_root("chown", "-R", "-h", "-P", "--", f"{account.pw_uid}:{account.pw_gid}", str(root), home)
+    for handed in (root, *kept):
+        linked = _hard_links(handed, checkout=handed == root)
+        if linked:
+            raise OSError(f"{handed} holds hard links, which the chown would follow: {', '.join(linked[:5])}")
+    _as_root(
+        "chown", "-R", "-h", "-P", "--", f"{account.pw_uid}:{account.pw_gid}", str(root), home, *map(str, kept),
+    )
     if git_identity is not None:
         _as_root("chown", "-R", "-h", "-P", "--", runner, str(git_dir))
     try:
@@ -100,10 +110,11 @@ def handed_to(user: str, root: Path, readable: tuple[Path, ...] = ()) -> Iterato
         # chown below would hand that file to the workflow user, and the
         # next session's to ``user``. The links go first, as root, so the
         # chown never reaches past the checkout.
-        _remove_hard_links(root)
+        for handed in (root, *kept):
+            _remove_hard_links(handed, checkout=handed == root)
         # Take the checkout back first: then nothing in it belongs to
         # ``user``, and the sweep below cannot delete any of it.
-        _as_root("chown", "-R", "-h", "-P", "--", runner, str(root))
+        _as_root("chown", "-R", "-h", "-P", "--", runner, str(root), *map(str, kept))
         _remove_files_of(user)
         # Any other repository inside the checkout (a dependency the job
         # checked out into it) was ``user``'s: its config can name a
@@ -138,26 +149,27 @@ def _traversable(user: str, directory: Path) -> bool:
     return subprocess.run(argv, capture_output=True, check=False).returncode == 0
 
 
-# Every file under ``root`` with more than one link, ``.git`` aside, which the
-# workflow user keeps and git never hard-links.
-def _hard_link_find(root: Path) -> list[str]:
+# Every file under ``root`` with more than one link. A checkout's ``.git`` is
+# left aside: the workflow user keeps it, and git never hard-links.
+def _hard_link_find(root: Path, checkout: bool) -> list[str]:
     git_dir = str(root / ".git")
     return [
         "find", str(root), "-xdev", "-mindepth", "1",
-        "!", "-path", git_dir, "!", "-path", f"{git_dir}/*", "!", "-type", "d", "-links", "+1",
+        *(("!", "-path", git_dir, "!", "-path", f"{git_dir}/*") if checkout else ()),
+        "!", "-type", "d", "-links", "+1",
     ]
 
 
-def _hard_links(root: Path) -> list[str]:
+def _hard_links(root: Path, *, checkout: bool = True) -> list[str]:
     """The hard links under ``root``, read as the workflow user, who holds the checkout between sessions."""
-    result = subprocess.run([*_hard_link_find(root), "-print"], capture_output=True, text=True, check=False)
+    result = subprocess.run([*_hard_link_find(root, checkout), "-print"], capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise OSError(f"find in {root} failed: {result.stderr.strip()}")
     return [line for line in result.stdout.splitlines() if line]
 
 
-def _remove_hard_links(root: Path) -> None:
-    argv = [*_hard_link_find(root), "-delete"]
+def _remove_hard_links(root: Path, *, checkout: bool = True) -> None:
+    argv = [*_hard_link_find(root, checkout), "-delete"]
     for attempt in range(3):
         try:
             _as_root(*argv)

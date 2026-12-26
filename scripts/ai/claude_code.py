@@ -67,6 +67,8 @@ def run_claude_code(
     extra_dirs: tuple[str, ...] = (),
     run_as: str = "",
     quiet: bool = False,
+    config_dir: str = "",
+    resume: str = "",
 ) -> tuple[str, str, int]:
     """Run claude CLI and return (stdout, stderr, exit_code).
 
@@ -76,6 +78,11 @@ def run_claude_code(
     ``quiet`` keeps what the session writes out of the log: its messages,
     what it passes its tools and its result's text. The log still shows
     which tools it used and how the session ended.
+
+    ``config_dir`` is where the CLI keeps the conversation, so that a later
+    run can take it up again with ``resume``, the session's id
+    (:func:`session_id`): the prompt is then the next message in it. Without
+    one, a run as ``run_as`` leaves nothing behind, its home being removed.
 
     ``confined`` keeps the CLI's own working-directory boundary instead of
     bypassing all permission checks: tools may read (and, under
@@ -132,6 +139,10 @@ def run_claude_code(
         cmd.extend(["--model", resolved_model])
     if effort:
         cmd.extend(["--effort", effort])
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    if resume:
+        cmd.extend(["--resume", resume])
 
     logger.info("Running Claude Code in %s (timeout %ds)", cwd or ".", timeout)
     started = time.monotonic()
@@ -144,7 +155,10 @@ def run_claude_code(
             # environment, where the job's credentials live.
             if not cwd:
                 raise ValueError("an isolated run needs a working directory")
-            with handed_to(run_as, Path(cwd), readable=tuple(Path(d) for d in extra_dirs)) as home:
+            with handed_to(
+                run_as, Path(cwd), readable=tuple(Path(d) for d in extra_dirs),
+                kept=(Path(config_dir),) if config_dir else (),
+            ) as home:
                 invocation = as_user(run_as, env, cmd, home=home, cwd=cwd)
                 stdout, stderr, returncode = _run_streaming(
                     list(invocation.argv), prompt, cwd=None, env=invocation.env, timeout=timeout,
@@ -162,6 +176,18 @@ def run_claude_code(
                    "Claude Code exited %d after %.0fs (%d chars of output).",
                    returncode, elapsed, len(stdout))
     return stdout, stderr, returncode
+
+
+def session_id(stdout: str) -> str:
+    """The id of the session whose event stream ``stdout`` is, or "" when it names none."""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("session_id"), str) and event["session_id"]:
+            return str(event["session_id"])
+    return ""
 
 
 def _run_streaming(

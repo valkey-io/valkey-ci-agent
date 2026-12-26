@@ -30,6 +30,9 @@ class CandidateAction(str, Enum):
     PATCH = "patch"
     PORT = "port"
     REFUSE = "refuse"
+    # Not an answer yet: the session asks for its change to be built and its test run, and goes on from
+    # what that shows.
+    CHECK = "check"
 
 
 class ResultKind(str, Enum):
