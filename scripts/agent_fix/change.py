@@ -17,8 +17,6 @@ from __future__ import annotations
 import fnmatch
 import logging
 import re
-import shlex
-import shutil
 import subprocess
 import time
 from collections.abc import Iterator
@@ -74,6 +72,7 @@ from scripts.agent_fix.engine import (
     _runs_before,
     _shows_failure,
     _taken_out,
+    _tidy,
     _verify_with_plan,
     _written_with_checks,
     added_tests,
@@ -148,9 +147,6 @@ MAX_PRODUCT_LINES = 300
 # A change has to pass its test this many loops, or every loop the test can run.
 CHANGE_MIN_LOOPS = 10
 
-
-# What formatting a change, or regenerating a file from it, may take.
-_TIDY_TIMEOUT_S = 5 * 60
 
 
 class UnexpectedCrash(Exception):
@@ -1027,47 +1023,6 @@ def _trim_timeout(timeout: object, deadline: float) -> int:
     rounds = int(timeout) if isinstance(timeout, int) else _TRIM_S
     return max(_LEAST_S, min(rounds, _TRIM_S, int(deadline - time.monotonic()) // 2))
 
-
-def _tidy(repo_dir: str, run_test: TestFunc) -> None:
-    """Format the lines the agent changed in C sources and regenerate the command table, as Valkey's CI checks both.
-
-    Code does it: the agent has no shell, and neither is a judgement. Only
-    the changed lines are formatted: the rest of a file already passes the
-    repository's check, and another release of the formatter would rewrite
-    lines the change has nothing to do with.
-    """
-    paths = worktree_changed_paths(repo_dir, strict=True)
-    sources = [
-        path for path in paths
-        if path.startswith("src/") and path.endswith((".c", ".h", ".cpp", ".hpp")) and Path(repo_dir, path).is_file()
-    ]
-    commands = []
-    # By its path: switching accounts may replace PATH, and with it the release that was installed.
-    formatter = shutil.which("clang-format")
-    if sources and formatter:
-        changed = changed_lines(tree_patch(repo_dir))
-        for path in sources:
-            lines = " ".join(f"--lines={first}:{last}" for first, last in _ranges(changed.get(path, set())))
-            if lines:
-                commands.append(f"{shlex.quote(formatter)} -i {lines} -- {shlex.quote(path)}")
-    elif sources:
-        logger.warning("clang-format is not installed: the change is not formatted")
-    if any(fnmatch.fnmatch(path, "src/commands/*.json") for path in paths):
-        commands.append("python3 utils/generate-command-code.py")
-    for command in commands:
-        if not run_test(repo_dir, command, _TIDY_TIMEOUT_S).passed:
-            logger.warning("`%s` failed: the pull request's own CI checks what it would have done", command)
-
-
-def _ranges(lines: set[int]) -> list[tuple[int, int]]:
-    """``lines`` as runs of consecutive line numbers: (first, last) of each."""
-    ranges: list[tuple[int, int]] = []
-    for line in sorted(line for line in lines if line > 0):
-        if ranges and line == ranges[-1][1] + 1:
-            ranges[-1] = (ranges[-1][0], line)
-        else:
-            ranges.append((line, line))
-    return ranges
 
 
 def _counterexample_review(

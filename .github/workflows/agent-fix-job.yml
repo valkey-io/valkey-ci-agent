@@ -198,6 +198,7 @@ jobs:
         with:
           path: .agent-fix
           install-claude: 'true'
+          install-clang-format: 'true'
           system-packages: 'true'
       - *stage-the-isolated-checkout
       - *run-the-job-s-own-setup-and-build

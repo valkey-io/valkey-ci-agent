@@ -599,6 +599,32 @@ def test_a_fix_whose_test_passes_with_it_is_accepted(tmp_path, monkeypatch):
     assert "Review: fixes the stale value" in candidate.verification
 
 
+def test_a_ci_fix_that_changes_c_source_is_formatted_as_the_repository_checks_it(tmp_path, monkeypatch):
+    """A fix to the server went out as its session typed it, and the repository's format check failed on the
+    pull request. Code formats the lines the patch changed, where the branch has a style to format them by."""
+    from scripts.agent_fix.models import FailureType
+
+    monkeypatch.setattr(engine_mod.shutil, "which", lambda name: f"/pinned/{name}")
+    ran = []
+
+    def agent(task, repo_dir, job_log, **_kwargs):  # noqa: ARG001
+        (Path(repo_dir) / "src").mkdir(exist_ok=True)
+        (Path(repo_dir) / "src" / "value.c").write_text("int  value;\n", encoding="utf-8")
+        return FixCandidate(
+            action=CandidateAction.PATCH, failing_check="value check", root_cause="stale value",
+            reasoning="set the right value", changed_paths=("src/value.c",), failure_type=FailureType.DETERMINISTIC,
+        )
+
+    def test(repo_dir, command, timeout):  # noqa: ARG001
+        ran.append(command)
+        return engine_mod.TestRun(True, "")
+
+    _prepare(tmp_path, monkeypatch, agent, test=test)
+
+    # Only where a style file is found: a release branch without one keeps its lines as they were written.
+    assert ran[0] == "/pinned/clang-format -i --fallback-style=none --lines=1:1 -- src/value.c"
+
+
 def test_a_fix_whose_test_still_fails_goes_back_with_the_output(tmp_path, monkeypatch, caplog):
     caplog.set_level("INFO")
     agent = _value_agent("almost", "right")
