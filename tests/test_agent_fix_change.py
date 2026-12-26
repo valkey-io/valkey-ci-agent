@@ -130,17 +130,55 @@ def _prepare_change(tmp_path, monkeypatch, *, test_writer, agent=None, review=_a
     ), head_sha
 
 
-def test_the_session_that_makes_a_labelled_issues_change_is_not_offered_a_check(tmp_path, monkeypatch):
-    """Its writer cannot be taken up again, and was handed a session all the same."""
-    author = _value_agent("right")
+def test_the_session_that_makes_a_labelled_issues_change_has_it_run_and_is_taken_up_when_sent_back(tmp_path, monkeypatch):
+    """One issue's change took four rounds and four hours: each round was a session of its own, which read the
+    issue, the guide and the code again, and none could have its change run before it answered."""
+    runs, values = [], iter(["wrong", "right", "right"])
+    verdicts = iter([(False, "It leaves the old value in the comment."), (True, "fine")])
 
-    def agent(task, repo_dir, job_log, *, feedback="", timeout=None, context=None):
-        return author(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
+    def agent(task, repo_dir, job_log, *, session=None, checked="", feedback="", **_kwargs):  # noqa: ARG001
+        runs.append({"conversation": session.id, "checked": checked, "feedback": feedback})
+        session.id = session.id or "s-1"
+        (Path(repo_dir) / "value.txt").write_text(f"{next(values)}\n", encoding="utf-8")
+        if len(runs) == 1:
+            return FixCandidate(action=CandidateAction.CHECK)
+        return FixCandidate(action=CandidateAction.PATCH, root_cause="stale value", changed_paths=("value.txt",))
 
-    writer = _test_writer("assert_equal right [value]", feature=True, criteria=("It says right.",))
-    candidate, _head_sha = _prepare_change(tmp_path, monkeypatch, test_writer=writer, agent=agent)
+    candidate, _head_sha = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent,
+        review=lambda *a, **k: next(verdicts),
+    )
 
-    assert candidate.action is CandidateAction.PATCH
+    assert candidate.action is CandidateAction.PATCH and "Review: fine" in candidate.verification
+    first, checked, sent_back = runs
+    # The session starts once. It is shown what its first change does by the command its test failed by.
+    assert (first["conversation"], first["checked"], first["feedback"]) == ("", "", "")
+    assert checked["conversation"] == "s-1"
+    assert checked["checked"].startswith("With your change, the failing test still fails within 1 loop(s): `true && true`.")
+    # And the round the review sent back goes on in that conversation, with what the review said.
+    assert sent_back["conversation"] == "s-1" and not sent_back["checked"]
+    assert "A reviewer rejected the patch: It leaves the old value in the comment." in sent_back["feedback"]
+
+
+def test_the_count_of_a_change_over_the_cap_is_not_taken_for_what_a_run_showed(tmp_path, monkeypatch):
+    """The session that asked for a run and then answered over the cap is told the count, not the run again."""
+    source, head_sha = _source_repo(tmp_path)
+    monkeypatch.setattr(change_mod, "_tidy", lambda *_args: None)
+    monkeypatch.setattr(change_mod, "_too_large", lambda _patch: "The change adds and removes 400 lines.")
+    told = []
+
+    def agent(task, repo_dir, job_log, **options):  # noqa: ARG001
+        told.append(options)
+        (Path(repo_dir) / "value.txt").write_text("right\n", encoding="utf-8")
+        return FixCandidate(action=CandidateAction.PATCH, changed_paths=("value.txt",))
+
+    author = change_mod._tidied(agent, lambda *_run: TestRun(True, ""), time.monotonic() + 3600)
+    author(_issue_task(head_sha), str(source), "", session="the session", checked="It passed.", feedback="", timeout=600)
+
+    asked, corrected = told
+    assert asked["checked"] == "It passed."
+    assert "checked" not in corrected and corrected["session"] == "the session"
+    assert corrected["feedback"].startswith("The change adds and removes 400 lines.")
 
 
 def test_a_labelled_issue_gets_its_test_first_and_then_the_change(tmp_path, monkeypatch):

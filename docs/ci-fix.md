@@ -208,8 +208,8 @@ is published. The loop runs at most three rounds within the fix's time
 budget. One Claude session gets at most two hours of it, and 75 minutes are
 kept back for verification and review.
 
-Claude cannot run anything itself. While it writes a fix for a failed CI job
-that the bot has a command to check, it can ask for a check: the bot runs
+Claude cannot run anything itself. While it writes a fix that the bot has a
+command to check, it can ask for a check: the bot runs
 that command once on the tree as Claude has left it, from source as the
 final verification will, and the same session carries on with the output
 and the time it has left. The session and its checks share the session's
@@ -219,9 +219,10 @@ taken out again. Claude's process has ended before the command runs, so
 none of the checkout's code runs beside a process that holds the model's
 credentials, and the conversation is kept where the account the tests run
 as cannot reach it. A labelled issue's change and a revision for a review
-are written without checks.
+are written the same way. A revision's check runs the tests its pull request
+has with the patch on, as its round does.
 
-The rounds of a fix to a failed CI job share one conversation. A session
+The rounds of a fix share one conversation. A session
 whose answer is sent back, by one of the bot's rules or by the review, is
 taken up where it ended and told why: a new session read the log, the guide
 and the code again from the start. A diagnosis the review turns down starts

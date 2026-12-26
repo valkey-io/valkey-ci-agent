@@ -81,6 +81,24 @@ def test_a_session_taken_up_again_is_counted_for_what_each_run_added(monkeypatch
     assert round(agent_runtime.spent_usd() - before, 4) == 0.875
 
 
+def test_a_run_that_could_not_take_a_session_up_takes_nothing_off_what_was_spent(monkeypatch) -> None:
+    """It reports a cost of its own, of nothing, and the kept session's whole cost was subtracted for it."""
+    streams = iter([
+        ('{"type":"system","subtype":"init","session_id":"s-7"}\n{"type":"result","total_cost_usd":0.5}\n', 0),
+        ('{"type":"result","is_error":true,"total_cost_usd":0,"errors":["No conversation found with session ID: s-7"]}\n', 1),
+        ('{"type":"system","subtype":"init","session_id":"s-8"}\n{"type":"result","total_cost_usd":0.25}\n', 0),
+    ])
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (*(run := next(streams))[:1], "", run[1]))
+    before = agent_runtime.spent_usd()
+
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept", resume="s-7")
+    # The session that starts in its place.
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept")
+
+    assert round(agent_runtime.spent_usd() - before, 4) == 0.75
+
+
 def test_run_agent_writes_default_github_actions_evidence(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
