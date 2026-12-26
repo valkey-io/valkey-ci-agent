@@ -47,7 +47,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -59,6 +59,7 @@ from scripts.agent_fix.agent import (
     WRONG_DIAGNOSIS,
     AgentTimeout,
     ModelUnavailable,
+    WritingSession,
     review_candidate,
     review_threads_json,
     run_fix_agent,
@@ -758,17 +759,21 @@ _T = TypeVar("_T")
 
 def _retried(
     session: Callable[[str, int], _T], repo_dir: str, feedback: str, timeout: Callable[[], int], label: str,
+    afresh: Callable[[], None] | None = None,
 ) -> _T:
     """Run ``session`` with ``feedback``; when it ends on a model API error, once more.
 
     The session judged nothing, and may have died mid-edit: the second one
-    runs on the tree as the working commit has it.
+    runs on the tree as the working commit has it, ``afresh`` when a
+    conversation was being kept for it.
     """
     try:
         return session(feedback, timeout())
     except ModelUnavailable as exc:
         logger.warning("%s: %s; running the session once more", label, exc)
         restore(repo_dir)
+        if afresh is not None:
+            afresh()
         time.sleep(API_ERROR_PAUSE_S)
         return session(feedback.replace(_KEPT_TREE, _RESET_TREE), timeout())
 
@@ -1196,232 +1201,244 @@ def _fix_loop(
     check: CheckFunc | None = None
     if ci_fix and run_test is not None and plan is not None:
         check = partial(_shown, plan, repo_dir, run_test)
-    while attempt - reworded < MAX_ROUNDS:
-        attempt += 1
-        remaining = int(deadline - time.monotonic())
-        # Running out of time, or an agent crash, says nothing about the
-        # failure: it is a failed attempt, which may be retried, not a refusal.
-        if attempt > 1 and remaining < _MIN_ROUND_S:
-            if best is not None:
-                return best
-            raise RuntimeError(f"Ran out of time after {attempt - 1} round(s). Last: {last}")
-        # What comes after the agent: verification and review, or review
-        # alone. In a short budget, at most half of what is left.
-        reserve = min(_VERIFY_RESERVE_S if run_test is not None else _REVIEW_RESERVE_S, remaining // 2)
-        try:
-            outcome = _retried(
-                lambda feedback, timeout: agent_round(
-                    task, repo_dir, original_head, job_log, context, feedback,
-                    attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject, check=check,
-                ),
-                repo_dir, feedback,
-                lambda: max(_LEAST_S, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
-                f"Agent-fix round {attempt}",
-            )
-        except AgentTimeout:
-            # A session that used its whole budget investigating found no
-            # evidence-backed fix; a fresh one repeats the same reading.
-            # Report that as a refusal, which ends this occurrence.
-            logger.info("Agent-fix round %d: the agent found no fix within its session", attempt)
-            if best is not None:
-                return best
-            return _refusal(
-                "The fix agent investigated for its whole session without finding an "
-                "evidence-backed fix. No change was made.",
-                verification="\n".join([*established, *([f"Earlier round: {last}"] if attempt > 1 else [])]),
-            )
-        except Exception as exc:
-            if attempt == 1:
-                raise
-            raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
-        candidate = outcome.candidate
-        patched = patched or candidate.action is not CandidateAction.REFUSE
-        if outcome.feedback:
-            feedback = outcome.feedback
-            # Without the line on what the tree holds, which is for the next session alone.
-            last = feedback.partition("\n\n")[0]
-            undiagnosed = False
-            if outcome.reworded and reworded < MAX_REWORDINGS:
-                reworded += 1
-            logger.info("Agent-fix round %d: %s", attempt, last)
-            continue
-        if candidate.action is CandidateAction.REFUSE:
-            if patched and task.revision is not None and candidate.agent_refused and not candidate.withdrawn:
-                candidate = _keep_pr_text(task.revision, candidate)
-            # What the review found is why the agent looked again, and part of what it then concluded.
-            return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
-                [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
-            ))
+    with ExitStack() as kept:
+        # One conversation for the rounds of the fix, where its writer can be taken up again: a session
+        # sent back for a comment's length read the log, the guide and the code again from the start.
+        session = kept.enter_context(writing_session(repo_dir)) if check is not None else None
 
-        checks = list(established)
-        round_plan = plan
-        if replan is not None:
-            round_plan = replan()
-            if round_plan is not None and round_plan is not plan:
-                # Not the plan code made before the agent ran: the patch renamed, replaced or took out a test.
+        def afresh() -> None:
+            """The next session starts a conversation of its own: the tree no longer holds what this one wrote."""
+            if session is not None:
+                session.id = ""
+
+        while attempt - reworded < MAX_ROUNDS:
+            attempt += 1
+            remaining = int(deadline - time.monotonic())
+            # Running out of time, or an agent crash, says nothing about the
+            # failure: it is a failed attempt, which may be retried, not a refusal.
+            if attempt > 1 and remaining < _MIN_ROUND_S:
+                if best is not None:
+                    return best
+                raise RuntimeError(f"Ran out of time after {attempt - 1} round(s). Last: {last}")
+            # What comes after the agent: verification and review, or review
+            # alone. In a short budget, at most half of what is left.
+            reserve = min(_VERIFY_RESERVE_S if run_test is not None else _REVIEW_RESERVE_S, remaining // 2)
+            try:
+                outcome = _retried(
+                    lambda feedback, timeout: agent_round(
+                        task, repo_dir, original_head, job_log, context, feedback,
+                        attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject, check=check,
+                        session=session,
+                    ),
+                    repo_dir, feedback,
+                    lambda: max(_LEAST_S, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
+                    f"Agent-fix round {attempt}", afresh,
+                )
+            except AgentTimeout:
+                # A session that used its whole budget investigating found no
+                # evidence-backed fix; a fresh one repeats the same reading.
+                # Report that as a refusal, which ends this occurrence.
+                logger.info("Agent-fix round %d: the agent found no fix within its session", attempt)
+                if best is not None:
+                    return best
+                return _refusal(
+                    "The fix agent investigated for its whole session without finding an "
+                    "evidence-backed fix. No change was made.",
+                    verification="\n".join([*established, *([f"Earlier round: {last}"] if attempt > 1 else [])]),
+                )
+            except Exception as exc:
+                if attempt == 1:
+                    raise
+                raise RuntimeError(f"The agent failed in round {attempt}: {exc}. Last: {last}") from exc
+            candidate = outcome.candidate
+            patched = patched or candidate.action is not CandidateAction.REFUSE
+            if outcome.feedback:
+                feedback = outcome.feedback
+                # Without the line on what the tree holds, which is for the next session alone.
+                last = feedback.partition("\n\n")[0]
+                undiagnosed = False
+                if outcome.reworded and reworded < MAX_REWORDINGS:
+                    reworded += 1
+                logger.info("Agent-fix round %d: %s", attempt, last)
+                continue
+            if candidate.action is CandidateAction.REFUSE:
+                if patched and task.revision is not None and candidate.agent_refused and not candidate.withdrawn:
+                    candidate = _keep_pr_text(task.revision, candidate)
+                # What the review found is why the agent looked again, and part of what it then concluded.
+                return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
+                    [*established, *([f"Earlier round: {rejected}"] if rejected else [])],
+                ))
+
+            checks = list(established)
+            round_plan = plan
+            if replan is not None:
+                round_plan = replan()
+                if round_plan is not None and round_plan is not plan:
+                    # Not the plan code made before the agent ran: the patch renamed, replaced or took out a test.
+                    checks = [check for check in checks if check != context.verification]
+                    checks.append(
+                        f"The patch changes the pull request's tests, so code ran the ones it has now: {_listed(round_plan.tests)}."
+                    )
+            named = _named_plan(task, repo_dir, candidate, context, job) if run_test is not None else None
+            if named is not None and logged:
+                if round_plan is not None and set(logged) == set(round_plan.tests):
+                    if set(named[1]) - set(logged):
+                        checks.append(
+                            f"The author named {_listed(named[1])} as the failing test. Code ran the one the log shows "
+                            f"failing, {_listed(logged)}."
+                        )
+                    named = None
+                else:
+                    both = tuple(dict.fromkeys((*logged, *named[1])))
+                    merged = plan_for(repo_dir, both, scheduled=task.failure.scheduled, job=job)
+                    named = (merged, merged.tests) if merged is not None and set(logged) <= set(merged.tests) else None
+            if named is not None:
+                round_plan, named_tests = named
+                # Not the plan code made before the agent ran, which ran nothing.
                 checks = [check for check in checks if check != context.verification]
                 checks.append(
-                    f"The patch changes the pull request's tests, so code ran the ones it has now: {_listed(round_plan.tests)}."
+                    ("On this branch the failing test may have another name, so code ran the ones the author named: "
+                     if context.release_fix else
+                     "Code could not tell from the log which test failed, so it ran the one the author named: ")
+                    + f"{_listed(named_tests)}. Check against the log that it is the test that failed."
                 )
-        named = _named_plan(task, repo_dir, candidate, context, job) if run_test is not None else None
-        if named is not None and logged:
-            if round_plan is not None and set(logged) == set(round_plan.tests):
-                if set(named[1]) - set(logged):
-                    checks.append(
-                        f"The author named {_listed(named[1])} as the failing test. Code ran the one the log shows "
-                        f"failing, {_listed(logged)}."
-                    )
-                named = None
-            else:
-                both = tuple(dict.fromkeys((*logged, *named[1])))
-                merged = plan_for(repo_dir, both, scheduled=task.failure.scheduled, job=job)
-                named = (merged, merged.tests) if merged is not None and set(logged) <= set(merged.tests) else None
-        if named is not None:
-            round_plan, named_tests = named
-            # Not the plan code made before the agent ran, which ran nothing.
-            checks = [check for check in checks if check != context.verification]
-            checks.append(
-                ("On this branch the failing test may have another name, so code ran the ones the author named: "
-                 if context.release_fix else
-                 "Code could not tell from the log which test failed, so it ran the one the author named: ")
-                + f"{_listed(named_tests)}. Check against the log that it is the test that failed."
-            )
-        if context.upstream_first and candidate.action is CandidateAction.PATCH and not candidate.adapts:
-            checks.append(_OWN_FIX)
-        if outcome.undeclared:
-            checks.append(
-                "The patch also changes " + ", ".join(f"`{path}`" for path in outcome.undeclared)
-                + ", which its author did not list: check that it belongs to the fix."
-            )
-        reviewed = replace(candidate, patch=outcome.applied)
-        # What the tree holds now is what the candidate is: the build and the
-        # test commands run as the account that owns the tree, and could
-        # rewrite the tracked files they run on. Only this exact change is
-        # accepted; a changed tree is a changed candidate, and goes back.
-        checked_tree = tree_patch(repo_dir)
-        touches: tuple[int, ...] = ()
-        restart = False
-        # The round's review running out of time, on a patch that had passed its tests.
-        unread: AgentTimeout | None = None
-        # Why this round's candidate, which passed its own tests, is worth a draft though the round failed.
-        draft = ""
-        try:
-            failed = ""
-            # The proof a product change lacks on the last round, which has no next one to bring the test in.
-            lacking: _NoProof | None = None
-            last_round = attempt - reworded >= MAX_ROUNDS and task.revision is None
-            # Whether the tests are looped after the review and not before it. A build has no loops.
-            loops_follow = ci_fix and round_plan is not None and not round_plan.build_only
-            # Where the lines of the tests' runs begin and end: looped, they are written again.
-            ran = held = len(checks)
-            if replan is not None and round_plan is None:
-                failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
-            elif run_test is not None and round_plan is not None:
-                failed = _passes(
-                    task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
-                    job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow,
+            if context.upstream_first and candidate.action is CandidateAction.PATCH and not candidate.adapts:
+                checks.append(_OWN_FIX)
+            if outcome.undeclared:
+                checks.append(
+                    "The patch also changes " + ", ".join(f"`{path}`" for path in outcome.undeclared)
+                    + ", which its author did not list: check that it belongs to the fix."
                 )
-                held = len(checks)
-                if not failed:
-                    failed, lacking = _holds(
-                        task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
-                        job=job, also=also, last_round=last_round,
-                    )
-            if not failed:
-                # A patch written here that its own tests were run on: not one only built or only read, which
-                # is posted when it is approved and is nothing when it is not; nor a merged commit adapted.
-                tested = (
-                    run_test is not None and round_plan is not None and not round_plan.build_only
-                    and candidate.action is CandidateAction.PATCH and not candidate.adapts
-                    and not ((context.reviewed_only or context.only_built) and named is None)
-                )
-                try:
-                    # The reviewer sees what the checks showed, not only the plan.
-                    approved, reasoning, *grounds = review(
-                        replace(reviewed, verification="\n".join(checks)), repo_dir, job_log,
-                        context=context, timeout=_review_time(deadline, loops_follow and run_test is not None),
-                    )
-                except AgentTimeout as ran_out:
-                    if not tested or lacking or rejected or task.revision is not None:
-                        # No draft is kept of it: nothing was run on it, nothing shows its change to the
-                        # server is the fix, a diagnosis was turned down, or its threads would count as
-                        # answered. The attempt failed.
-                        raise
-                    # Its tests passed, and its review used all the time that was left. As a failed attempt,
-                    # hours of loops went with it, and the next attempt made the same patch from the start.
-                    unread, approved, reasoning, grounds = ran_out, False, _UNREAD, []
-                if loops_follow and run_test is not None and round_plan is not None and (approved or unread):
-                    # Nothing has turned the candidate down, so it is looped: what its loops show takes the
-                    # place of the one run, before what the other checks found.
-                    after = checks[held:]
-                    del checks[ran:]
+            reviewed = replace(candidate, patch=outcome.applied)
+            # What the tree holds now is what the candidate is: the build and the
+            # test commands run as the account that owns the tree, and could
+            # rewrite the tracked files they run on. Only this exact change is
+            # accepted; a changed tree is a changed candidate, and goes back.
+            checked_tree = tree_patch(repo_dir)
+            touches: tuple[int, ...] = ()
+            restart = False
+            # The round's review running out of time, on a patch that had passed its tests.
+            unread: AgentTimeout | None = None
+            # Why this round's candidate, which passed its own tests, is worth a draft though the round failed.
+            draft = ""
+            try:
+                failed = ""
+                # The proof a product change lacks on the last round, which has no next one to bring the test in.
+                lacking: _NoProof | None = None
+                last_round = attempt - reworded >= MAX_ROUNDS and task.revision is None
+                # Whether the tests are looped after the review and not before it. A build has no loops.
+                loops_follow = ci_fix and round_plan is not None and not round_plan.build_only
+                # Where the lines of the tests' runs begin and end: looped, they are written again.
+                ran = held = len(checks)
+                if replan is not None and round_plan is None:
+                    failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
+                elif run_test is not None and round_plan is not None:
                     failed = _passes(
                         task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
-                        job=job, min_loops=min_loops, unfixed=unfixed, reviewed=True,
+                        job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow,
                     )
-                    checks.extend(after)
+                    held = len(checks)
+                    if not failed:
+                        failed, lacking = _holds(
+                            task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
+                            job=job, also=also, last_round=last_round,
+                        )
+                if not failed:
+                    # A patch written here that its own tests were run on: not one only built or only read, which
+                    # is posted when it is approved and is nothing when it is not; nor a merged commit adapted.
+                    tested = (
+                        run_test is not None and round_plan is not None and not round_plan.build_only
+                        and candidate.action is CandidateAction.PATCH and not candidate.adapts
+                        and not ((context.reviewed_only or context.only_built) and named is None)
+                    )
+                    try:
+                        # The reviewer sees what the checks showed, not only the plan.
+                        approved, reasoning, *grounds = review(
+                            replace(reviewed, verification="\n".join(checks)), repo_dir, job_log,
+                            context=context, timeout=_review_time(deadline, loops_follow and run_test is not None),
+                        )
+                    except AgentTimeout as ran_out:
+                        if not tested or lacking or rejected or task.revision is not None:
+                            # No draft is kept of it: nothing was run on it, nothing shows its change to the
+                            # server is the fix, a diagnosis was turned down, or its threads would count as
+                            # answered. The attempt failed.
+                            raise
+                        # Its tests passed, and its review used all the time that was left. As a failed attempt,
+                        # hours of loops went with it, and the next attempt made the same patch from the start.
+                        unread, approved, reasoning, grounds = ran_out, False, _UNREAD, []
+                    if loops_follow and run_test is not None and round_plan is not None and (approved or unread):
+                        # Nothing has turned the candidate down, so it is looped: what its loops show takes the
+                        # place of the one run, before what the other checks found.
+                        after = checks[held:]
+                        del checks[ran:]
+                        failed = _passes(
+                            task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
+                            job=job, min_loops=min_loops, unfixed=unfixed, reviewed=True,
+                        )
+                        checks.extend(after)
+                        if failed:
+                            # Whatever was said of it, or not read of it, its loops do not pass: it goes back on those.
+                            unread = None
+                    restart = not approved and grounds == [WRONG_DIAGNOSIS]
                     if failed:
-                        # Whatever was said of it, or not read of it, its loops do not pass: it goes back on those.
-                        unread = None
-                restart = not approved and grounds == [WRONG_DIAGNOSIS]
-                if failed:
-                    logger.info("Agent-fix round %d: the candidate did not pass its loops after its review", attempt)
-                elif not approved:
-                    what = "diagnosis" if restart else _noun(candidate)
-                    failed = _REVIEW_RAN_OUT if unread else f"A reviewer rejected the {what}: {reasoning}"
-                    logger.info("Agent-fix round %d: %s", attempt, "its review ran out" if unread else f"review rejected the {what}")
-                    if tested and not restart:
-                        draft = f"{NOT_APPROVED}: {reasoning or 'it gave no reason.'}"
+                        logger.info("Agent-fix round %d: the candidate did not pass its loops after its review", attempt)
+                    elif not approved:
+                        what = "diagnosis" if restart else _noun(candidate)
+                        failed = _REVIEW_RAN_OUT if unread else f"A reviewer rejected the {what}: {reasoning}"
+                        logger.info("Agent-fix round %d: %s", attempt, "its review ran out" if unread else f"review rejected the {what}")
+                        if tested and not restart:
+                            draft = f"{NOT_APPROVED}: {reasoning or 'it gave no reason.'}"
+                    else:
+                        checks.append(f"Review: {reasoning}" if reasoning else f"Review approved the {_noun(candidate)}.")
+                        if lacking:
+                            failed = lacking
+                            draft = f"{NOT_PROVEN}: {_not_shown(reviewed)}" if tested else ""
+                if not failed:
+                    if attempt - reworded > 1:
+                        checks.append(f"Accepted on round {attempt - reworded} of {MAX_ROUNDS}.")
+                    # While the change is still in the tree: a port's cherry-pick
+                    # is undone below, and its patch is the one it applied.
+                    touches = other_issues_touched(task, reviewed, repo_dir)
+                if not failed and tree_patch(repo_dir) != checked_tree:
+                    failed = _TREE_CHANGED
+                    logger.info("Agent-fix round %d: the tree changed during verification", attempt)
+                if restart:
+                    # A diagnosis the review turned down leaves no earlier patch standing either.
+                    best = None
+                elif draft and not rejected and task.revision is None and tree_patch(repo_dir) == checked_tree:
+                    # The latest one: each round was told what the one before it did not get past. None after a
+                    # diagnosis was turned down: a later round may only have written the same one again.
+                    best = replace(
+                        candidate, verification="\n".join(checks), draft_why=draft,
+                        also_touches=other_issues_touched(task, reviewed, repo_dir),
+                    )
+            finally:
+                # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
+                if candidate.action is CandidateAction.PORT or restart:
+                    restore(repo_dir)
+            if unread:
+                if best is None:
+                    # The tree changed under it, and no earlier round left a draft.
+                    raise unread
+                # The review had all the time there was, so no round can follow: the rounds end here.
+                break
+            if failed:
+                last, undiagnosed = failed, restart
+                found = candidate.root_cause or found
+                if restart:
+                    rejected = failed
+                    told, tree = _rejected_diagnosis(candidate), _RESET_TREE
+                    afresh()
                 else:
-                    checks.append(f"Review: {reasoning}" if reasoning else f"Review approved the {_noun(candidate)}.")
-                    if lacking:
-                        failed = lacking
-                        draft = f"{NOT_PROVEN}: {_not_shown(reviewed)}" if tested else ""
-            if not failed:
-                if attempt - reworded > 1:
-                    checks.append(f"Accepted on round {attempt - reworded} of {MAX_ROUNDS}.")
-                # While the change is still in the tree: a port's cherry-pick
-                # is undone below, and its patch is the one it applied.
-                touches = other_issues_touched(task, reviewed, repo_dir)
-            if not failed and tree_patch(repo_dir) != checked_tree:
-                failed = _TREE_CHANGED
-                logger.info("Agent-fix round %d: the tree changed during verification", attempt)
-            if restart:
-                # A diagnosis the review turned down leaves no earlier patch standing either.
-                best = None
-            elif draft and not rejected and task.revision is None and tree_patch(repo_dir) == checked_tree:
-                # The latest one: each round was told what the one before it did not get past. None after a
-                # diagnosis was turned down: a later round may only have written the same one again.
-                best = replace(
-                    candidate, verification="\n".join(checks), draft_why=draft,
-                    also_touches=other_issues_touched(task, reviewed, repo_dir),
-                )
-        finally:
-            # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
-            if candidate.action is CandidateAction.PORT or restart:
-                restore(repo_dir)
-        if unread:
-            if best is None:
-                # The tree changed under it, and no earlier round left a draft.
-                raise unread
-            # The review had all the time there was, so no round can follow: the rounds end here.
-            break
-        if failed:
-            last, undiagnosed = failed, restart
-            found = candidate.root_cause or found
-            if restart:
-                rejected = failed
-                told, tree = _rejected_diagnosis(candidate), _RESET_TREE
-            else:
-                told = _earlier_diagnosis(candidate)
-                tree = _RESET_TREE if candidate.action is CandidateAction.PORT else _KEPT_TREE
-            feedback = "\n\n".join(part for part in (failed, told, tree) if part)
-            logger.info("Agent-fix round %d: %s", attempt, failed.splitlines()[0])
-            continue
-        return replace(
-            candidate, verification="\n".join(checks), also_touches=touches,
-            not_run=(context.reviewed_only or context.only_built) and named is None,
-        )
+                    told = _earlier_diagnosis(candidate)
+                    tree = _RESET_TREE if candidate.action is CandidateAction.PORT else _KEPT_TREE
+                feedback = "\n\n".join(part for part in (failed, told, tree) if part)
+                logger.info("Agent-fix round %d: %s", attempt, failed.splitlines()[0])
+                continue
+            return replace(
+                candidate, verification="\n".join(checks), also_touches=touches,
+                not_run=(context.reviewed_only or context.only_built) and named is None,
+            )
     if best is not None:
         # Its tests passed, and what stopped it is said first where it is opened: a round that got
         # that far was thrown away with the rounds that did not.
@@ -1520,7 +1537,7 @@ def _review_time(deadline: float, loops_follow: bool) -> int:
 
 
 def _written_with_checks(
-    session_run: Callable[..., FixCandidate], repo_dir: str, timeout: int, check: CheckFunc,
+    session_run: Callable[..., FixCandidate], session: WritingSession, timeout: int, check: CheckFunc,
 ) -> FixCandidate:
     """The session's answer, with each run it asked for on the way made for it.
 
@@ -1532,15 +1549,26 @@ def _written_with_checks(
     that hangs then leaves the session the time to answer with what it has.
     """
     until = time.monotonic() + timeout
-    with writing_session(repo_dir) as session:
+    kept = session.id
+    try:
         candidate = session_run(timeout=timeout, session=session)
-        while candidate.action is CandidateAction.CHECK:
-            shown = check(time.monotonic() + (until - time.monotonic()) / 2)
-            left = int(until - time.monotonic())
-            if left < _LEAST_S:
-                raise AgentTimeout("The fix agent's session and the runs it asked for used all of its time")
-            logger.info("Agent-fix: the session asked for a run of its change; %d minutes are left to it", left // 60)
-            candidate = session_run(timeout=left, session=session, checked=shown)
+    except (AgentTimeout, ModelUnavailable):
+        raise
+    except RuntimeError as exc:
+        if not kept:
+            raise
+        # The conversation could not be taken up again. The tree is as it left it, and what it was to be told
+        # holds for a session that starts: as every round's did before the rounds shared one.
+        logger.warning("Agent-fix: the session could not be taken up again (%s); starting a new one", exc)
+        session.id = ""
+        candidate = session_run(timeout=max(_LEAST_S, int(until - time.monotonic())), session=session)
+    while candidate.action is CandidateAction.CHECK:
+        shown = check(time.monotonic() + (until - time.monotonic()) / 2)
+        left = int(until - time.monotonic())
+        if left < _LEAST_S:
+            raise AgentTimeout("The fix agent's session and the runs it asked for used all of its time")
+        logger.info("Agent-fix: the session asked for a run of its change; %d minutes are left to it", left // 60)
+        candidate = session_run(timeout=left, session=session, checked=shown)
     return candidate
 
 
@@ -1611,20 +1639,22 @@ def agent_round(
     agent_func: AgentFunc = run_fix_agent,
     reject: RejectFunc | None = None,
     check: CheckFunc | None = None,
+    session: WritingSession | None = None,
 ) -> RoundOutcome:
     """Run the agent once and apply what it chose to the working tree.
 
     A patch is the agent's own edits; a port is cherry-picked into the tree.
     The caller undoes a port with :func:`restore` once it is done with it.
-    With ``check``, the session may have its change run as it goes
+    With ``check`` and the fix's ``session``, the session is taken up where
+    an earlier round left it, and may have its change run as it goes
     (:func:`_written_with_checks`).
     """
-    if check is None:
+    if check is None or session is None:
         candidate = agent_func(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
     else:
         candidate = _written_with_checks(
-            lambda **session: agent_func(task, repo_dir, job_log, feedback=feedback, context=context, **session),
-            repo_dir, timeout, check,
+            lambda **run: agent_func(task, repo_dir, job_log, feedback=feedback, context=context, **run),
+            session, timeout, check,
         )
     if attempt > 1 and candidate.action is CandidateAction.PORT:
         # An earlier round's patch is still in the tree; the agent has moved
@@ -1775,7 +1805,7 @@ def _listed(tests: Iterable[FailedTest]) -> str:
 
 
 def _earlier_diagnosis(candidate: FixCandidate) -> str:
-    """What the last session concluded, for the next one, which starts without its reading."""
+    """What the last answer concluded, for the session that is sent back with it or the one that starts after it."""
     found = [
         f"- {label}: {text}" for label, text in (
             ("Root cause", candidate.root_cause), ("Change", candidate.reasoning), ("Notes", candidate.validation),
@@ -1783,7 +1813,7 @@ def _earlier_diagnosis(candidate: FixCandidate) -> str:
     ]
     if not found:
         return ""
-    return "\n".join(["Your previous session concluded (the result above may show it wrong):", *found])
+    return "\n".join(["The answer that was sent back concluded (the result above may show it wrong):", *found])
 
 
 # What the rounds end on when the last one's diagnosis was rejected: a finding, not a fix that failed.

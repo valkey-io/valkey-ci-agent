@@ -1282,7 +1282,7 @@ def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(
     # Removes "before" and adds 301 lines: 302, which the author is told in the same round, with what it concluded.
     assert agent.feedback[0] == ""
     assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source, by code's count of its diff")
-    assert "Your previous session concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
+    assert "The answer that was sent back concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
     # Still over: the rule costs the round, as before.
     assert agent.feedback[2].startswith("The change adds and removes 302 lines of product source")
     assert "Accepted on round 2 of 3." in candidate.verification

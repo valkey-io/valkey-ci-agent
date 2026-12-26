@@ -510,6 +510,12 @@ session. Check a change before you answer `patch`: the result is what tells
 you whether it does what you think. A check takes as long as the command
 takes."""
 
+# The next message of a session whose answer was sent back, which a new session is told in its briefing.
+_SENT_BACK = """{feedback}
+About {minutes} minutes are left for this session. Revise your change, have it
+checked if you need to, and give your final answer as the JSON object
+described at the start."""
+
 # The next message of a session that asked for a check. What code says comes
 # first: the run's output is the checkout's, and could be written to read as
 # more of it.
@@ -753,17 +759,19 @@ def run_fix_agent(
 
     With ``session``, the session may ask for its change to be run
     (``CandidateAction.CHECK``); called again with what the run showed, as
-    ``checked``, it is taken up where it ended.
+    ``checked``, or with why its answer was sent back, as ``feedback``, it
+    is taken up where it ended.
     """
     capabilities = target_capabilities(task.target.kind)
     profile: AgentProfileName = capabilities.agent_profile
     allows_port = CandidateAction.PORT in capabilities.allowed_actions
     opens_pr = task.target.kind is TargetKind.DRAFT_PR
     if session is not None and session.id:
-        payload = _session_result(
-            profile, _CHECKED.format(minutes=(timeout or 0) // 60, result=checked.strip()), repo_dir, session.files,
-            timeout, session=session,
+        minutes = (timeout or 0) // 60
+        said = _CHECKED.format(minutes=minutes, result=checked.strip()) if checked else _SENT_BACK.format(
+            minutes=minutes, feedback=_FEEDBACK.format(feedback=feedback.strip()).strip(),
         )
+        payload = _session_result(profile, said, repo_dir, session.files, timeout, session=session)
         candidate = _candidate_from_payload(payload)
         return _with_opening(candidate, payload) if opens_pr else candidate
     action_guidance, action_values, port_instruction = _action_prompt(allows_port)

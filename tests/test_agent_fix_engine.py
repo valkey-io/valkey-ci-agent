@@ -14,7 +14,7 @@ import pytest
 
 from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix import upstream as upstream_mod
-from scripts.agent_fix.agent import WRONG_DIAGNOSIS, AgentTimeout
+from scripts.agent_fix.agent import WRONG_DIAGNOSIS, AgentTimeout, WritingSession
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -613,7 +613,7 @@ def test_the_next_round_is_told_what_the_last_one_concluded(tmp_path, monkeypatc
     agent = _value_agent("almost", "right")
     candidate = _prepare(tmp_path, monkeypatch, agent)
     assert candidate.action is CandidateAction.PATCH
-    assert "Your previous session concluded" in agent.feedback[1]
+    assert "The answer that was sent back concluded" in agent.feedback[1]
     assert "- Root cause: stale value\n- Change: set the right value" in agent.feedback[1]
     assert agent.feedback[1].endswith("The working tree still holds your previous edits; revise them.")
 
@@ -1067,6 +1067,43 @@ def test_a_candidate_the_review_turns_down_is_not_looped(tmp_path, monkeypatch):
     assert candidate.verification.count("Without the fix") == 1
     # The loops that follow a review keep their time through it.
     assert max(timeouts) <= engine_mod.PREPARE_BUDGET_S - engine_mod._LOOP_BUDGET_S
+
+
+def _conversations(tmp_path, monkeypatch, verdicts):
+    """A fix that is sent back until ``verdicts`` run out: the candidate, and for each session the conversation
+    it was given to take up ("" for one that starts) and whether it was sent feedback."""
+    answers, seen = iter(verdicts), []
+    writes = _value_agent(*["right"] * len(verdicts))
+
+    def agent(task, repo_dir, job_log, *, session=None, feedback="", **kwargs):
+        seen.append((session.id, bool(feedback)))
+        session.id = session.id or f"conversation-{len(seen)}"
+        return writes(task, repo_dir, job_log, feedback=feedback, **kwargs)
+
+    candidate = _prepare(
+        tmp_path, monkeypatch, agent, review=lambda *a, **k: next(answers),
+        test=_fails_without_the_fix([], failed=0), log=_LOG_WITH_FAILURE,
+    )
+    return candidate, seen
+
+
+def test_a_fix_that_is_sent_back_is_taken_up_in_the_same_conversation(tmp_path, monkeypatch):
+    """A patch sent back for the length of a comment went to a new session, which read the log, the guide and
+    the code again for a quarter of an hour to shorten it."""
+    candidate, seen = _conversations(tmp_path, monkeypatch, [(False, "the comment narrates the fix"), (True, "fine")])
+
+    assert candidate.action is CandidateAction.PATCH and "Accepted on round 2 of 3." in candidate.verification
+    assert seen == [("", False), ("conversation-1", True)]
+
+
+def test_a_rejected_diagnosis_starts_a_conversation_of_its_own(tmp_path, monkeypatch):
+    """No revision of that patch is the fix, and a session that wrote it would defend it: the next one reads the
+    log again, told what the review found."""
+    wrong = (False, "The log shows another cause.", WRONG_DIAGNOSIS)
+    candidate, seen = _conversations(tmp_path, monkeypatch, [wrong, (True, "fine")])
+
+    assert candidate.action is CandidateAction.PATCH
+    assert seen == [("", False), ("", True)]
 
 
 def test_a_candidate_whose_loops_fail_after_its_approval_goes_back(tmp_path, monkeypatch):
@@ -2136,6 +2173,28 @@ def test_a_session_that_died_on_a_model_api_error_is_run_once_more_on_a_clean_tr
     assert "half an edit" not in candidate.patch
 
 
+def test_a_session_that_died_on_a_model_api_error_does_not_leave_its_conversation_to_be_taken_up(tmp_path, monkeypatch):
+    """The tree was put back to the working commit: a conversation that remembers its edits would build on
+    what is no longer there."""
+    from scripts.agent_fix.agent import ModelUnavailable
+
+    monkeypatch.setattr(engine_mod, "API_ERROR_PAUSE_S", 0)
+    writes, taken_up = _value_agent("right"), []
+
+    def agent(task, repo_dir, job_log, *, session=None, **kwargs):
+        taken_up.append(session.id)
+        session.id = "the conversation that died"
+        if len(taken_up) == 1:
+            raise ModelUnavailable("the fix agent's session ended on a model API error (API Error: 503)")
+        return writes(task, repo_dir, job_log, **kwargs)
+
+    candidate = _prepare(
+        tmp_path, monkeypatch, agent, test=_fails_without_the_fix([], failed=0), log=_LOG_WITH_FAILURE,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and taken_up == ["", ""]
+
+
 def test_a_session_that_dies_on_a_model_api_error_twice_is_a_failed_attempt(tmp_path, monkeypatch):
     from scripts.agent_fix.agent import ModelUnavailable
 
@@ -2740,14 +2799,41 @@ def test_a_session_has_its_change_run_as_it_goes_and_answers_once_it_has_seen_it
     assert "passed 40 loop(s)" in candidate.verification and "Review: fine" in candidate.verification
 
 
-def test_a_session_and_its_runs_have_one_time_between_them(tmp_path, monkeypatch):
-    """Not a share each: a session that only ever asks for another run ends as one that never answered does."""
-    monkeypatch.setattr(engine_mod, "_LEAST_S", 10**9)
+def test_a_session_and_its_runs_have_one_time_between_them():
+    """Not a share each: a session that asks for a run with no time left to read it has used its time, as one
+    that never answered has."""
+    runs = []
 
-    candidate, runs = _checking_fix(tmp_path, monkeypatch, ["worse", "worse", "worse"])
+    def session_run(**run):
+        runs.append(run)
+        return FixCandidate(action=CandidateAction.CHECK)
 
-    assert candidate.action is CandidateAction.REFUSE and "its whole session" in candidate.summary
+    with pytest.raises(AgentTimeout, match="used all of its time"):
+        engine_mod._written_with_checks(session_run, WritingSession("", ""), 30, lambda until: "It passed.")
     assert len(runs) == 1
+
+
+def test_a_conversation_that_cannot_be_taken_up_again_gives_way_to_a_new_one():
+    """The round's work is not lost with it: a session that starts is told what the conversation was to be told,
+    as every round's was before the rounds shared one."""
+    session, runs = WritingSession("", "", id="gone"), []
+
+    def session_run(*, session, **run):
+        runs.append(session.id)
+        if session.id == "gone":
+            raise RuntimeError("The fix agent failed with exit code 1: No conversation found with session ID: gone")
+        return FixCandidate(action=CandidateAction.REFUSE, summary="Nothing to change.")
+
+    candidate = engine_mod._written_with_checks(session_run, session, 600, lambda until: "It passed.")
+
+    assert candidate.action is CandidateAction.REFUSE and runs == ["gone", ""]
+    # A session that fails with no conversation to blame fails as it did, and so does one that ran out of time.
+    for error in (RuntimeError("the CLI crashed"), AgentTimeout("timeout after 600s")):
+        failing = MagicMock(side_effect=error)
+        with pytest.raises(type(error)):
+            engine_mod._written_with_checks(failing, WritingSession("", "", id="" if type(error) is RuntimeError else "kept"),
+                                            600, lambda until: "It passed.")
+        assert failing.call_count == 1
 
 
 def test_a_check_is_offered_only_where_code_has_a_command_to_run(tmp_path, monkeypatch):
@@ -2858,7 +2944,7 @@ def test_a_run_gets_half_of_what_is_left_so_that_one_that_hangs_leaves_time_to_a
         given.append(until - time.monotonic())
         return "The run did not finish: `make` did not finish in the time left (killed)."
 
-    candidate = engine_mod._written_with_checks(session_run, str(tmp_path), 1200, check)
+    candidate = engine_mod._written_with_checks(session_run, WritingSession("", ""), 1200, check)
 
     assert candidate.action is CandidateAction.REFUSE and 590 < given[0] <= 600
     assert sessions[1]["checked"].startswith("The run did not finish:") and sessions[1]["timeout"] > 1190
