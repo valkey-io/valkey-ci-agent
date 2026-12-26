@@ -370,9 +370,8 @@ def test_upstream_plans_a_gtest_whose_repo_path_the_log_does_not_establish(workf
 @pytest.mark.parametrize("candidate", [
     None, replace(_RELEASE_FIX, adapts="c" * 40), replace(_RELEASE_FIX, not_run=True),
     replace(_RELEASE_FIX, action=CandidateAction.PORT), FixCandidate(action=CandidateAction.REFUSE),
-    # A product change is needed, but an open pull request already makes it, or no review took the diagnosis.
+    # A product change is needed, but an open pull request already makes it.
     FixCandidate(action=CandidateAction.REFUSE, needs_upstream="Drop it.", failing_tests=(_SHARD_TEST,), open_fix=2283),
-    FixCandidate(action=CandidateAction.REFUSE, needs_upstream="Drop it.", failing_tests=(_SHARD_TEST,), undiagnosed=True),
 ])
 def test_only_a_run_fix_of_the_bots_own_is_made_for_unstable(workflows, tmp_path, candidate):
     gh = _unstable_repo()
@@ -389,6 +388,9 @@ def test_a_refusal_because_the_fix_is_a_product_change_is_tried_on_unstable(work
     )
 
     outputs = _plan_upstream(tmp_path, _unstable_repo(), refused)
+    # After a review turned an earlier diagnosis down, too: the session then found the server at fault, as
+    # the review had, and the fix was not tried where it belongs.
+    assert _plan_upstream(tmp_path / "again", _unstable_repo(), replace(refused, undiagnosed=True))["mode"] == outputs["mode"]
 
     assert outputs["mode"] == "job" and load(tmp_path / "out" / run.RELEASE_FILE, FixCandidate) == refused
     assert not (tmp_path / "result" / run.OUTCOME_FILE).exists()

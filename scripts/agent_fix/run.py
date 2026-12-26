@@ -254,9 +254,10 @@ def plan_upstream(gh: Any, plan_dir: Path, outcome_dir: Path, out: Path, result_
     # The bot's own patch, or its refusal because the fix is a product change, which only the default branch takes.
     own = candidate is not None and (
         candidate.action is CandidateAction.PATCH and not candidate.adapts and not candidate.not_run
-        # Not one that an open pull request already fixes, nor one whose cause no review took.
+        # Not one that an open pull request already fixes. One made after a review turned an earlier
+        # diagnosis down goes on too: the default branch's attempt is diagnosed and reviewed on its own.
         or candidate.action is CandidateAction.REFUSE and bool(candidate.needs_upstream)
-        and not candidate.open_fix and not candidate.undiagnosed
+        and not candidate.open_fix
     )
     if not (candidate and branch and tests and own):
         save(result_dir / OUTCOME_FILE, outcome)
