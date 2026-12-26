@@ -567,6 +567,7 @@ def _report(plan: FixPlan, result: FixResult):
 
 
 _NO_CHANGE = "No change was made for this comment. The bot's comment on this pull request says why."
+_NOTHING_CHANGED = "Nothing on the pull request was changed, its title and description included."
 _REPLIES = (ThreadReply("T1", True, "Asserts the pid is not empty"), ThreadReply("T2", False, "Yes: it never waits."))
 
 
@@ -615,9 +616,26 @@ def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
 
     _summary, replies, status = _report(plan, result)
 
-    assert replies[2] == "Yes: it never waits."
+    assert replies[2] == f"Yes: it never waits. {_NOTHING_CHANGED}"
     assert replies[1] == replies[3] == _NO_CHANGE
     assert status == "No change was made for 3 review comments. No comment needs a change."
+
+
+def test_a_reply_that_says_the_description_was_changed_is_followed_by_what_was(monkeypatch) -> None:
+    """No review reads a revision that changes no file, and its replies are written before anything is done:
+    "I updated the description" was posted on a pull request that nothing had touched."""
+    plan = _planned(monkeypatch)
+    claimed = (ThreadReply("T2", True, "I updated the description to say so.", depends_on_pr_edit=False),)
+    candidate = FixCandidate(action=CandidateAction.REFUSE, replies=claimed, agent_refused=True)
+    result = FixResult(kind=ResultKind.REFUSED, summary="No file has to change.", task=plan.task, candidate=candidate)
+
+    assert _report(plan, result)[1][2] == f"I updated the description to say so. {_NOTHING_CHANGED}"
+    # An edit that was asked for and not made is said the same way, whatever the reply says it relies on.
+    kept = "Kept the pull request's description to preserve possible human edits."
+    assert _report(plan, replace(result, described=kept))[1][2] == f"I updated the description to say so. {kept}"
+    # A reply that said it relied on the edit was told so already, and is not told twice.
+    relies = replace(candidate, replies=(replace(claimed[0], depends_on_pr_edit=True),)).with_pr_edit_result(kept)
+    assert _report(plan, replace(result, described=kept, candidate=relies))[1][2].count(kept) == 1
 
 
 def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_instead(monkeypatch) -> None:
@@ -635,7 +653,9 @@ def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_in
     summary = review_mod.report_result(client, plan, result)
 
     replies = {call.args[0]: call.args[1] for call in pr.create_review_comment_reply.call_args_list}
-    assert replies == {1: "You are right: `unstable` already prevents the tie.", 2: _NO_CHANGE, 3: _NO_CHANGE}
+    assert replies == {
+        1: f"You are right: `unstable` already prevents the tie. {_NOTHING_CHANGED}", 2: _NO_CHANGE, 3: _NO_CHANGE,
+    }
     assert status.edit.call_args.args[0] == (
         "No change was made for 3 review comments: the bot now recommends closing this pull request without merging "
         "it. `unstable` already bumps the epoch on a tie since #4092, so this test change is redundant.\n\n"
@@ -834,7 +854,7 @@ def test_the_answer_to_what_was_added_to_the_command_is_on_the_pull_request(monk
                         candidate=FixCandidate(action=CandidateAction.REFUSE, replies=replies, agent_refused=True))
     assert review_mod.report_body(task, refused) == (
         "No change was made for 1 review comment. No comment needs a change.\n\n"
-        "On what was added to the command: Kept to one line."
+        f"On what was added to the command: Kept to one line. {_NOTHING_CHANGED}"
     )
     not_pushed = FixResult(kind=ResultKind.REFUSED, summary="the PR head moved", task=task)
     assert review_mod.report_body(task, not_pushed).endswith("On what was added to the command: No change was made for it.")

@@ -1702,7 +1702,9 @@ def test_metadata_reply_reports_only_fields_the_publisher_could_edit(monkeypatch
     assert "I updated the description" not in result.summary
     # A reply that answers a question and relies on the edit keeps its answer, and code says which fields changed.
     assert thread_reply(asked, result) == f"{result.described} Written before the edit was tried: It waits 30 seconds."
-    assert thread_reply(other, result) == "Yes: it never waits."
+    # One that says it relies on no edit is left as it is where a review read the revision. No review reads one
+    # that changes no file: there every reply is followed by what was done, whatever it says it relies on.
+    assert thread_reply(other, result) == ("Yes: it never waits." if pushed else f"Yes: it never waits. {result.described}")
     # However a reply words what it took to be done, a paraphrase no check knows included, the reader is told first
     # what was done, and that the reply was written before it.
     assert thread_reply(legacy, result) == (

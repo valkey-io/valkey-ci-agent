@@ -524,7 +524,11 @@ def test_a_report_quotes_the_isolated_run_without_the_script_that_writes_its_fil
     quoted = isolated.quoted(40)
     assert "\n" not in quoted and "info complete" not in quoted
     assert quoted.startswith('make -j"$(getconf _NPROCESSORS_ONLN)" && ./runtest ')
-    assert "--single integration/replication.agent-fix-isolated" in quoted and "--loops 40" in quoted
+    # By the test file's own name: the copy that runs is the bot's own, and no reader of a report has it.
+    assert "--single integration/replication --" in quoted and "--loops 40" in quoted
+    assert "agent-fix" not in quoted and "agent-fix" not in " ".join(isolated.notes)
+    assert isolated.notes[-1].startswith("With --only, tests/integration/replication.tcl failed before reaching the test")
+    assert "--single integration/replication.agent-fix-isolated" in isolated.command(40)
     # A plan that needs no script is quoted as it runs.
     assert plan.quoted(40) == plan.command(40)
 

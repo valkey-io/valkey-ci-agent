@@ -413,12 +413,36 @@ def test_a_patch_that_opens_a_pull_request_is_summarized_in_two_paragraphs(tmp_p
 
     assert opened.summary == "The test reads the replica before it has synced.\n\nThis waits for the sync."
     assert "as two short paragraphs with a blank line between them" in seen["prompt"]
-    assert '"summary": "a patch\'s two opening paragraphs, written as described above; otherwise a short result' in seen["prompt"]
+    assert '"summary": "a patch\'s two opening paragraphs, written as described above; otherwise what is wrong' in seen["prompt"]
 
     # A fix that is pushed or suggested opens nothing: its summary is a line in a comment.
     pushed = agent_mod.run_fix_agent(_task(), str(tmp_path), "log")
     assert pushed.summary == "The test reads the replica before it has synced. This waits for the sync."
-    assert "two short paragraphs" not in seen["prompt"] and '"summary": "short result for a maintainer"' in seen["prompt"]
+    assert "two short paragraphs" not in seen["prompt"]
+    assert '"summary": "what is wrong and what the change does, or why there is none and what should happen next' in seen["prompt"]
+
+
+def test_every_session_whose_answer_is_published_is_told_who_reads_it(tmp_path, monkeypatch) -> None:
+    """A session answers the bot, which asked: "No change made", what it withdrew from the working tree, and the
+    name of a field of its answer were posted on issues and pull requests, whose readers have none of them."""
+    seen = _capture(monkeypatch, {"action": "refuse", "summary": "The fix belongs in the vendored library."})
+    task = _revision_task()
+    sessions = (
+        lambda: agent_mod.run_fix_agent(_task(), str(tmp_path), "log"),
+        lambda: agent_mod.write_failing_test(_issue_task(), str(tmp_path)),
+        lambda: agent_mod.write_change(_issue_task(), str(tmp_path), "[err]: the failing run"),
+        lambda: agent_mod.write_revision(task, str(tmp_path), context=FixContext(
+            revision_threads=agent_mod.review_threads_json(task.revision),
+        )),
+    )
+
+    for session in sessions:
+        session()
+        prompt = " ".join(seen["prompt"].split())
+        assert "is published as you write it, on the issue or the pull request, for maintainers who know the" in prompt
+        assert "Say nothing of your own steps, your tools, the working tree, an earlier attempt or this answer's fields" in prompt
+        # A summary that opens no pull request follows the bot's own line on what was done: it does not say it again.
+        assert "It follows a line that says whether a change was made, so do not say that again" in prompt
 
 
 def test_on_the_default_branch_the_release_branchs_fix_is_evidence(tmp_path, monkeypatch) -> None:
@@ -584,21 +608,48 @@ def test_a_review_that_ended_on_a_model_api_error_is_run_once_more(tmp_path, mon
     """The candidate has already passed its test: a 503 is no reason to throw the attempt away."""
     from scripts.agent_fix.models import FixCandidate
 
-    sessions = iter([_stream(_UNAVAILABLE), _result({"approved": True, "reasoning": "fine"})])
+    sessions = iter([_stream(_UNAVAILABLE), _result({"approved": True, "reasoning": "fine", "for_maintainers": "It holds."})])
     prompts, slept = [], []
     monkeypatch.setattr(agent_mod, "run_agent", lambda _profile, prompt, **_kw: prompts.append(prompt) or next(sessions))
     monkeypatch.setattr(agent_mod.time, "sleep", slept.append)
     candidate = FixCandidate(action=CandidateAction.PATCH, patch="diff", failing_check="t", root_cause="race")
 
-    approved, reasoning = agent_mod.review_candidate(candidate, str(tmp_path), "log", timeout=600)
+    approved, said = agent_mod.review_candidate(candidate, str(tmp_path), "log", timeout=600)
 
-    assert approved and reasoning == "fine"
+    assert approved and said == "It holds."
     assert len(prompts) == 2 and prompts[0] == prompts[1] and slept == [60]
 
     # Twice is a failed attempt, as any review that judged nothing is.
     monkeypatch.setattr(agent_mod, "run_agent", lambda *_args, **_kwargs: _stream(_UNAVAILABLE))
     with pytest.raises(RuntimeError, match="the review agent failed"):
         agent_mod.review_candidate(candidate, str(tmp_path), "log")
+
+
+@pytest.mark.parametrize("revision", [False, True])
+def test_an_approvals_reasoning_is_the_bots_own_and_what_it_wrote_for_maintainers_is_what_it_says(
+    tmp_path, monkeypatch, revision,
+) -> None:
+    """A review's reasoning names the author, its notes and what the reviewer could not run: a maintainer has none."""
+    from scripts.agent_fix.models import FixCandidate, FixContext
+
+    seen = _capture(monkeypatch, {
+        "approved": True, "reasoning": "I could not run anything here, so this rests on the author's notes.",
+        "for_maintainers": "A stall of about 20 ms can still break the 30 ms bound.",
+    })
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch="diff", failing_check="t", root_cause="race")
+    context = FixContext(revision_diff="diff", revision_threads="[]") if revision else FixContext()
+
+    assert agent_mod.review_candidate(candidate, str(tmp_path), "log", context=context) == (
+        True, "A stall of about 20 ms can still break the 30 ms bound.",
+    )
+    assert '"for_maintainers": "what a maintainer who reads the pull request should know' in seen["prompt"]
+    assert "It is published as you write it when you approve, and your reasoning is not" in seen["prompt"]
+    # A rejection's reasoning is the feedback its author gets, as before.
+    _capture(monkeypatch, {"approved": False, "reasoning": "It skips the assertion.", "for_maintainers": "x"})
+    assert agent_mod.review_candidate(candidate, str(tmp_path), "log", context=context) == (False, "It skips the assertion.")
+    # A word that only says there is nothing to add is nothing to publish.
+    _capture(monkeypatch, {"approved": True, "reasoning": "It holds.", "for_maintainers": "None."})
+    assert agent_mod.review_candidate(candidate, str(tmp_path), "log", context=context) == (True, "")
 
 
 def test_the_review_sees_the_port_verification_and_guide(tmp_path, monkeypatch) -> None:
@@ -1014,6 +1065,7 @@ def test_a_change_made_again_after_a_conflict_is_shown_the_pull_requests_diff(tm
 def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch) -> None:
     seen = _capture(monkeypatch, {
         "verdict": "counterexample", "reasoning": "It is still nil after a restart.",
+        "for_maintainers": "GET of a key written before a restart may still reply nil.",
         "tests": [{"file": "tests/integration/x.tcl", "name": "after a restart"}],
     })
     candidate = FixCandidate(
@@ -1029,6 +1081,7 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
 
     assert review == agent_mod.Review(
         "counterexample", "It is still nil after a restart.", (FailedTest("after a restart", "tests/integration/x.tcl"),),
+        for_maintainers="GET of a key written before a restart may still reply nil.",
     )
     # Its case may be a crash nobody reported, so what it writes is kept out of the log, as the test's author's is.
     assert seen["quiet"]
@@ -1039,6 +1092,8 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
     assert "a test that only checks behaviour\nbefore one shows little" in prompt
     assert "An approval that names no case is not one." in prompt
     assert "A case\nwithout a test of yours that fails does not send the change back" in prompt
+    # What it writes for the pull request's readers is asked for apart from its reasoning, which is not published.
+    assert "it is kept\nas a note, so say it in `for_maintainers`" in prompt and '"for_maintainers": "what a maintainer' in prompt
     assert "Choose `reject` only for what no test of yours can show" in prompt and "not in your style" in prompt
     assert "name which in\n`grounds`: `weakens_test`" in prompt and '"grounds": "weakens_test|symptom_not_cause' in prompt
     # The shared review rules are style, which is no grounds here: they are named as what to say in `reasoning`.
@@ -1334,7 +1389,7 @@ def test_only_an_agent_that_chose_to_give_the_pull_request_up_did(tmp_path, monk
     ({"approved": False, "grounds": "", "reasoning": "It skips the assertion."}, (False, "It skips the assertion.")),
     ({"approved": False, "grounds": "style", "reasoning": "Too long."}, (False, "Too long.")),
     ({"approved": False, "reasoning": "It skips the assertion."}, (False, "It skips the assertion.")),
-    ({"approved": True, "grounds": "diagnosis", "reasoning": "It holds."}, (True, "It holds.")),
+    ({"approved": True, "grounds": "diagnosis", "reasoning": "It holds."}, (True, "")),
 ])
 def test_the_review_says_when_it_rejects_the_diagnosis_and_not_the_patch(tmp_path, monkeypatch, payload, verdict) -> None:
     from scripts.agent_fix.models import FixCandidate, FixContext

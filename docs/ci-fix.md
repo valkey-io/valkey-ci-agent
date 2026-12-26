@@ -194,9 +194,12 @@ back most often is checked in code, not left to Claude's instructions. So is
 a guess in Claude's own voice ("I estimate", "probably") in the root cause or
 the summary, which are published as what the log and the code show: what it
 infers goes in its notes. And so is a link in the paragraphs that open a
-pull request's description, which become the commit message. A revision is
-held to the wait on time and the link only, and may put back a sleep the base
-branch's test had: for the rest, a reviewer's own words decide it.
+pull request's description, which become the commit message, and the name of
+a field of Claude's own answer (`adapts_commit`, say) in the summary, the
+cause, the reasoning or the notes, which are published for people who never
+saw that answer. A revision is held to the wait on time, the link and the
+field's name only, and may put back a sleep the base branch's test had: for
+the rest, a reviewer's own words decide it.
 
 ## How the fix is tested
 
@@ -305,7 +308,10 @@ threshold that comes without a reason, and any change made so that a test can
 run alone. A port is reviewed differently: its commit is already merged
 upstream, where maintainers reviewed it, so the reviewer only checks that it
 addresses this failure and brings nothing else. A reviewer that rejects a fix
-says what change it would approve. If the tests fail or the reviewer objects,
+says what change it would approve. Its reasoning is for the bot and for
+Claude, and names both: what a pull request shows of a review that approved
+is what the reviewer wrote for its readers, apart from that, such as a limit
+of the change or a case it leaves open. If the tests fail or the reviewer objects,
 the output or the reviewer's reasoning goes back to Claude, along with what
 its last session concluded, and it makes the fix that points to in the next
 round. If the build or the
@@ -487,7 +493,11 @@ replies in the thread to disagree. A question or a doubt is not enough for
 this: it gets an answer.
 
 The bot replies in every thread it picked up, with what changed and the
-commit, or with why nothing did. A review's summary has no thread, so it is
+commit, or with why nothing did. After a reply of a revision that pushed
+nothing, the bot says what it did to the PR itself: which of the title and
+the description it changed, or that nothing was changed. Claude writes a
+reply before anything is done, and nothing else reads one when no file
+changes. A review's summary has no thread, so it is
 answered in the bot's comment on the PR. A question gets an answer and no
 change.
 When no revision could be made at all, for example because none passed its

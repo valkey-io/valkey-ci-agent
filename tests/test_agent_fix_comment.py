@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from scripts.agent_fix import comment as comment_mod
 from scripts.agent_fix.comment import render_ci_sweep_fix, render_result
 from scripts.agent_fix.models import (
@@ -165,7 +167,7 @@ def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once()
         f"With the fix, {_ran(_BUILD, '--only', chr(39) + 'KEYSLOT is fast' + chr(39), '--durable --loops 40')} passed 40 loop(s).",
         f"With the fix, {_ran(_BUILD, '--fastfail --loops 1')} passed 1 loop(s).",
         f"With the fix, {_ran('make SANITIZER=address -j4 all-with-unit-tests SERVER_CFLAGS=' + chr(39) + '-Werror' + chr(39) + ' BUILD_TLS=yes', '--fastfail --loops 1')} passed 1 loop(s).",
-        "Accepted on round 2 of 3.",
+        "No merged change that looks like a fix was found.",
     ]))
 
     assert items == [
@@ -180,11 +182,116 @@ def test_two_or_more_commands_are_one_table_with_their_shared_part_stated_once()
         "| `--fastfail` | 1 | With the fix: passed 1 loop |",
         "| `SANITIZER=address --fastfail` | 1 | With the fix: passed 1 loop |",
         "",
-        "- Accepted on round 2 of 3.",
+        "- No merged change that looks like a fix was found.",
     ]
     # One fenced block, and no command of the table repeated in it.
     assert sum(line.startswith("```") for line in items) == 2
     assert sum("--only" in line for line in items) == 2
+
+
+def test_a_tests_long_name_is_not_set_out_as_a_command():
+    """A test whose name ran past a command's length was a row of the table: its name as the command, no result."""
+    from scripts.agent_fix.comment import check_items
+
+    name = "Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines"
+    named = [
+        f"The patch changes `{name}`, which passed with it.",
+        f"The patch changes the pull request's tests, so code ran the ones it has now: `{name}` in `tests/unit/scripting.tcl`.",
+    ]
+    items = check_items("\n".join([
+        f"With the fix, {_ran(_BUILD, '--fastfail --loops 40')} passed 40 loop(s).",
+        f"With the fix, {_ran(_BUILD, '--only x --fastfail --loops 1')} passed 1 loop(s).",
+        *named,
+    ]))
+
+    assert items[-2:] == [f"- {line}" for line in named]
+    assert sum(line.startswith("| ") for line in items) == 3  # the heading, and a row for each command
+    # Alone too: a check that ran no command is a list item, whatever code it names.
+    assert check_items(named[0]) == [f"- {named[0]}"]
+
+
+# Every wording of a check that names a command: what its item says above the command's block and below it, and
+# what its row says when the checks are a table.
+@pytest.mark.parametrize(("line", "above", "below", "result"), [
+    ("With the patch, {ran} passed.", "With the patch, this command passed:", "", "With the patch: passed"),
+    ("With the fix, {ran} passed.", "With the fix, this command passed:", "", "With the fix: passed"),
+    ("With the fix, {built} passes.", "With the fix, this command passes:", "", "With the fix: passes"),
+    ("With the fix, {ran} passed 40 loop(s).", "With the fix, this command passed 40 loops:", "", "With the fix: passed 40 loops"),
+    ("With the fix, {ran} passed 3 loop(s): its output shows 3 of the 40 asked for.",
+     "With the fix, this command passed 3 loops: its output shows 3 of the 40 asked for:", "",
+     "With the fix: passed 3 loops: its output shows 3 of the 40 asked for"),
+    ("With the fix, {ran} passed, but its output does not count completed loops.",
+     "With the fix, this command passed, but its output does not count completed loops:", "",
+     "With the fix: passed, but its output does not count completed loops"),
+    ("{ran} passed once, and its loops did not finish: they show nothing of it.",
+     "This command passed once, and its loops did not finish: they show nothing of it:", "",
+     "Passed once, and its loops did not finish: they show nothing of it"),
+    ("Run without the rest of its file, the test failed with the fix: {ran}. Check that it cannot run without the rest.",
+     "Run without the rest of its file, the test failed with the fix:", "Check that it cannot run without the rest.",
+     "Run without the rest of its file, the test failed with the fix. Check that it cannot run without the rest"),
+    ("Before any change, on `6685a9bc1de9`, {ran} failed 3 of 3 runs with the server crashing, as the issue reports.",
+     "Before any change, on `6685a9bc1de9`, this command failed 3 of 3 runs with the server crashing, as the issue reports:", "",
+     "Before any change, on `6685a9bc1de9`: failed 3 of 3 runs with the server crashing, as the issue reports"),
+    ("Without the product change, {ran} failed 3 of 3 runs.", "Without the product change, this command failed 3 of 3 runs:", "",
+     "Without the product change: failed 3 of 3 runs"),
+    # What a round was sent back with, which a refusal's checks end with.
+    ("An earlier attempt: With your change, {built} does not pass.",
+     "An earlier attempt: With your change, this command does not pass:", "",
+     "An earlier attempt: With your change: does not pass"),
+    ("An earlier attempt: With your change, the failing test still fails within 40 loop(s): {ran}.",
+     "An earlier attempt: With your change, the failing test still fails within 40 loops:", "",
+     "An earlier attempt: With your change, the failing test still fails within 40 loops"),
+    ("An earlier attempt: With your change, {ran} could not run the tests (a server or test client failing outside the test).",
+     "An earlier attempt: With your change, this command could not run the tests (a server or test client failing outside the test):", "",
+     "An earlier attempt: With your change: could not run the tests (a server or test client failing outside the test)"),
+    ("An earlier attempt: Your patch changes `src/x.c`. Without that change, {ran} crashed before any test gave a result.",
+     "An earlier attempt: Your patch changes `src/x.c`. Without that change, this command crashed before any test gave a result:", "",
+     "An earlier attempt: Your patch changes `src/x.c`. Without that change: crashed before any test gave a result"),
+    ("An earlier attempt: Without the product change, the pull request's tests failed 1 of 3 runs of {ran}. A test has to fail every run.",
+     "An earlier attempt: Without the product change, the pull request's tests failed 1 of 3 runs of this command:",
+     "A test has to fail every run.",
+     "An earlier attempt: Without the product change, the pull request's tests failed 1 of 3 runs of this command. A test has to fail every run"),
+    ("An earlier attempt: Every test file the change touches has to pass in full, and {ran} does not.",
+     "An earlier attempt: Every test file the change touches has to pass in full, and this command does not:", "",
+     "An earlier attempt: Every test file the change touches has to pass in full, and this command does not"),
+])
+def test_a_long_command_is_set_out_whatever_its_check_says_of_it(line, above, below, result):
+    from scripts.agent_fix.comment import check_items
+
+    built = f"`{_BUILD.replace('make', 'make SANITIZER=address')}`"
+    line = line.format(ran=_ran(_BUILD, "--only 'a test' --fastfail --loops 40", "2>&1"), built=built)
+    command = next(code for code in line.split("`") if code.startswith("make"))
+
+    assert check_items(line) == [
+        f"- {above}", "", "  ```sh", f"  {command}", "  ```", *(["", f"  {below}"] if below else []),
+    ]
+    rows = check_items(f"{line}\nWith the fix, {_ran(_BUILD, '--loops 1')} passed 1 loop(s).")
+    assert [row for row in rows if row.startswith("|")][2].endswith(f" | {result} |")
+
+
+@pytest.mark.parametrize("line", [
+    "The patch changes {name}, which passed with it.",
+    "The patch changes {name}, issue `#12`'s test, which did not pass once and passed once with it.",
+    "The patch also changes {name}, {name}, which could not be run here.",
+    "The patch adds {name} in `tests/unit/x.tcl`, which no command here can run.",
+    "A test the patch adds, {name}, fails without the change to `src/x.c` (3 of 3 runs) and passes with it.",
+    "Without the fix, {name} failed 3 of 3 loops and {name} failed 0 of 3 loops; with it, 0 of 40.",
+    "The author named {name} in `tests/unit/x.tcl` as the failing test. Code ran the one the log shows failing, {name} in `tests/unit/y.tcl`.",
+    "Code could not tell from the log which test failed, so it ran the one the author named: {name} in `tests/unit/x.tcl`.",
+    "No test failed: the job failed in its step {name}, so the check is the job's build and its setup from that step on.",
+    "An earlier attempt: {name} in `tests/unit/x.tcl` failed twice with your patch and passed without it.",
+    # GitHub names a step without a name by its first line.
+    "No test failed: the job failed in its step {step}, so the check is the job's build and its setup from that step on.",
+    # A reviewer's words, a command among them, are left as it wrote them.
+    "Review: the log shows that {command} failed 2 of 3 runs, and that with {command} it passes.",
+])
+def test_a_long_name_stays_in_its_sentence_whatever_its_check_says_of_it(line):
+    from scripts.agent_fix.comment import check_items
+
+    name = "`Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines`"
+    line = line.format(name=name, command=_ran(_BUILD, "--loops 1"), step=f"`Run {_ran(_BUILD, '--loops 1')[1:]}")
+
+    assert check_items(line) == [f"- {line}"]
 
 
 def test_a_unit_test_commands_grouping_is_shared_whole_and_its_repeats_are_its_loops():
@@ -224,36 +331,27 @@ def test_a_unit_test_commands_grouping_is_shared_whole_and_its_repeats_are_its_l
     ]
 
 
-def test_a_review_with_cases_is_a_list_and_its_notes_one_line():
+def test_what_a_review_wrote_for_maintainers_is_one_item_as_it_wrote_it():
+    """It is not taken apart: a number in parentheses in it, a pid or a count, began a numbered list of cases."""
     from scripts.agent_fix.comment import check_items
 
-    items = check_items(
-        "Review: I found no case the change gets wrong. Cases examined: (1) The other half of the pair: granted. "
-        "(2) Other built-ins: unchanged. Notes, not grounds: SENTINEL HELP widens. A maintainer should weigh it."
-    )
+    said = "Review: The primary (73287) became ready ten seconds before the PING, and SENTINEL HELP (1) widens."
 
-    assert items == [
-        "**Review**", "",
-        "I found no case the change gets wrong. Cases examined:", "",
-        "1. The other half of the pair: granted.",
-        "2. Other built-ins: unchanged.", "",
-        "Notes, not grounds: SENTINEL HELP widens. A maintainer should weigh it.",
-    ]
+    assert check_items(said) == [f"- {said}"]
 
 
-def test_the_agents_notes_keep_only_what_the_body_does_not_already_say():
-    from scripts.agent_fix.comment import candidate_context, own_notes
+def test_the_agents_notes_are_published_whole():
+    """What is not established is said in the words of the cause it qualifies: a note is not dropped for sharing them."""
+    from scripts.agent_fix.comment import candidate_context, prose
 
     review = ("Review: Notes, not grounds: in Sentinel mode SENTINEL HELP is no longer covered by +@admin, "
               "-@admin or the dangerous rules.")
     notes = ("In Sentinel mode, SENTINEL HELP is no longer covered by the +@admin and -@admin rules. "
              "I added no tests, and the reviewer's two tests stay as they are.")
-    assert own_notes(notes, review) == "I added no tests, and the reviewer's two tests stay as they are."
-    assert own_notes("", review) == ""
 
     lines = candidate_context(_candidate(validation=notes, verification=review), include_reasoning=True)
     assert "<details><summary>The agent's own notes</summary>" in lines
-    assert "I added no tests, and the reviewer's two tests stay as they are." in lines
+    assert prose(notes, 2_000) in lines
     # A session runs nothing and its notes say so: beside checks the bot ran, the heading says which came first.
     ran = "With the fix, `make && ./runtest --single unit/acl --loops 40` passed 40 loop(s).\n" + review
     lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=ran), include_reasoning=True)
@@ -265,12 +363,12 @@ def test_the_agents_notes_keep_only_what_the_body_does_not_already_say():
     ):
         lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=verification), include_reasoning=True)
         assert ("<details><summary>The agent's own notes</summary>" in lines) is not written_before, verification
-    assert "In Sentinel mode, SENTINEL HELP" not in "\n".join(lines)
-    all_said = candidate_context(_candidate(validation="Ran the focused payload test.", verification=review),
+    # A note that says the cause again is still the author's, and no notes make no block.
+    repeated = candidate_context(_candidate(validation="The fixture embeds an obsolete payload.", verification=review),
                                  include_reasoning=True)
-    assert "The agent's own notes" in "\n".join(all_said)
+    assert "The agent's own notes" in "\n".join(repeated)
     assert "The agent's own notes" not in "\n".join(candidate_context(
-        _candidate(validation="The fixture embeds an obsolete payload.", verification=review), include_reasoning=True))
+        _candidate(validation="", verification=review), include_reasoning=True))
 
 
 def test_no_dash_survives_into_the_report():
@@ -332,7 +430,7 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     assert render_result(result(ResultKind.PUSHED)) == f"Pushed a fix for {job} to #61: {'b' * 40}."
     assert render_result(result(ResultKind.REFUSED, "It is fixed in #61")) == f"No fix for {job}. It is fixed in #61."
     # Rounds that ended with no fix say what they found, and fold what the last one was told: it is for the author.
-    rounds = ("No candidate passed its test and review in 3 rounds. Last: A reviewer rejected the patch: it "
+    rounds = ("None of 3 attempts passed its test and review. Last: A reviewer rejected the patch: it "
               "raises the bound.\n\nYour previous session's diagnosis was kept.")
     found = "The defrag cycle starts late under lttng"
     gave_up = FixResult(
@@ -341,11 +439,11 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     )
     lines = render_result(gave_up).splitlines()
     assert lines[:5] == [
-        f"No fix for {job}. No candidate passed its test and review in 3 rounds.", "",
+        f"No fix for {job}. None of 3 attempts passed its test and review.", "",
         "**What the last attempt found:** The defrag cycle starts late under lttng.", "",
-        "**Last round:** A reviewer rejected the patch.",
+        "**The last attempt:** A reviewer rejected the patch.",
     ]
-    assert "<details><summary>What the last round was told</summary>" in lines and "</details>" in lines
+    assert "<details><summary>What the last attempt was sent back with</summary>" in lines and "</details>" in lines
     # Not the cause of the release branch's own patch, when it is the default branch's rounds that found none.
     held = replace(gave_up, candidate=FixCandidate(action=CandidateAction.PATCH, summary="s", root_cause=found))
     assert "What the last attempt found" not in render_result(held)
@@ -387,6 +485,15 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     )
     assert "unverified" not in explained.split("<details>")[0]
     assert "The fixture embeds an obsolete payload." in explained.split("<details>")[1]
+    # Its loops are not always counted. The count further down is that of a test the fix adds.
+    added = "The patch adds `another test`. With the fix, `./runtest --single unit/y` passed 5 loop(s)."
+    for line in (
+        "`./runtest --single unit/x` passed once, and its loops did not finish: they show nothing of it.",
+        "With the fix, `./runtest --single unit/x` passed, but its output does not count completed loops.",
+    ):
+        uncounted = replace(candidate, verification=f"{line}\n{added}")
+        report = render_ci_sweep_fix(replace(result(ResultKind.PUSHED), candidate=uncounted))
+        assert "\nThe failing test passed with the fix, and the bot's review approved it.\n" in report
 
 
 def _change(kind: ResultKind, *, candidate: FixCandidate | None = None, **request: object) -> FixResult:
@@ -455,18 +562,18 @@ def test_a_refusal_after_rounds_says_why_in_short_and_folds_what_the_last_round_
     grounds = "I could not build or run anything in this session. " * 80
     log = "\n".join(f"make line {n}" for n in range(1, 101)) + "\n=== ASSERTION FAILED ===\n[err]: the case in tests/unit/x.tcl"
     summary = (
-        "No candidate passed its test and review in 3 rounds. Last: A reviewer rejected the patch: A reviewer wrote a "
+        "None of 3 attempts passed its test and review. Last: A reviewer rejected the patch: A reviewer wrote a "
         f"test for a case the change gets wrong, and it fails: {grounds}\n\nThe test is in the working tree, in "
         f"`tests/unit/x.tcl`. Make the change handle that case.\n\nIts output:\n{log}"
     )
     result = replace(_change(ResultKind.REFUSED, candidate=_candidate(action=CandidateAction.REFUSE, patch="")), summary=summary)
 
     body = render_result(result)
-    head, _, folded = body.partition("<details><summary>What the last round was told</summary>")
+    head, _, folded = body.partition("<details><summary>What the last attempt was sent back with</summary>")
 
     assert head.startswith(
-        "No change was prepared. No candidate passed its test and review in 3 rounds.\n\n"
-        "**Last round:** A reviewer rejected the patch.\n\n"
+        "No change was prepared. None of 3 attempts passed its test and review.\n\n"
+        "**The last attempt:** A reviewer rejected the patch.\n\n"
     )
     assert "I could not build" not in head and "make line" not in head
     # What the round was told, then the end of its output, capped, and where the rest is.
@@ -488,7 +595,7 @@ def test_a_refusal_without_rounds_stays_one_line() -> None:
     assert body.startswith(
         "No change was prepared. The agent investigated for its whole session without finding an evidence-backed fix."
     )
-    assert "<details><summary>What the last round was told" not in body
+    assert "<details><summary>What the last attempt was sent back with" not in body
 
 
 def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:
