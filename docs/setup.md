@@ -81,7 +81,6 @@ securing releases, including the tag ruleset.
 | Workflow | When (UTC) | More |
 |---|---|---|
 | Backport Sweep | every day at 09:00 | [Backports](backport.md) |
-| Backport Poll | every hour, and again half an hour later | [Backports](backport.md#keeping-the-next-pull-request-coming) |
 | Backport CI Follow-up | every hour at :20 | [Backports](backport.md#when-a-backport-prs-own-ci-fails) |
 | Backport Mark Done Poll | every hour at :30 | [Backports](backport.md#how-a-fix-gets-backported) |
 | Backport Eligibility | every day at 00:30 | [Backports](backport.md#suggesting-backports) |
