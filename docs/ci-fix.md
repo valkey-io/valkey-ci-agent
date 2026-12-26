@@ -242,6 +242,15 @@ in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
 when one loop is slow. The test has to run and pass every loop. A whole-file
 run is not looped.
 
+Valkey tags a test that needs more than 100MB `large-memory`, and runtest
+skips it unless it is given `--large-memory`; a C unit test skips itself
+unless `large_memory` is set. Where the job's own command does not pass
+the option, the bot passes it for such a test, and runs one copy at a time,
+as Valkey's job for these tests does. It does so on a machine with at least
+15 GiB of memory, which is what the 16 GB runners of that job report: on
+less, a run the kernel ends for want of memory would be read as the test
+failing, so the bot has no command for the test there.
+
 For a fix to a failed CI job the loops come after the review, described
 below, and not at all for a fix it turned down. Most fixes that do not get
 through are turned down by the review, for what it reads in the patch and

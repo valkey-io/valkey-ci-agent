@@ -110,6 +110,7 @@ from scripts.agent_fix.verification import (
     VerifyPlan,
     crash_named,
     default_commands,
+    lacks_memory,
     plan_for,
     to_the_end,
 )
@@ -689,7 +690,11 @@ def _evidence_of(
     )[:MAX_TESTS])
     plan = plan_for(repo_dir, tests, scheduled=False, job=job) if tests else None
     if plan is None:
+        memory = lacks_memory(repo_dir, tests)
         return None, (
+            f"{memory} A change is made only from a test that code saw fail. If the issue shows with less memory, "
+            "write that test, without the tag; if it does not, refuse, and say what memory a test of it needs."
+            if memory else
             "No command here can run the test you wrote. Write a Tcl test with a literal name under `tests/unit/` "
             "or `tests/integration/`, or a C unit test under `src/unit/`, and name it in `failing_tests`."
         )

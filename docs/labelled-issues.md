@@ -148,6 +148,12 @@ it on the unchanged code, and reads in the output what it fails on. After
 five tests that did not qualify the bot reports that it could not show the
 issue, with what the last one was sent back with and the end of its output.
 
+A bug that shows only with a lot of memory gets its test like any other,
+under Valkey's `large-memory` tag: the bot runs a test under that tag with
+`--large-memory` ([How the fix is tested](ci-fix.md#how-the-fix-is-tested)).
+On a machine without the memory the test is not run, and a test nobody saw
+fail is not evidence: Claude is told why, and no change is made from it.
+
 **Claude makes the change.** It gets the failing run's output, the test, and
 the bot's guide for a change, which ends with Valkey's own guidelines. The
 test is frozen: the change may add tests, to the same file too. It may not

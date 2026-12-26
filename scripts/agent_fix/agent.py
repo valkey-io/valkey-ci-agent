@@ -312,7 +312,9 @@ The test:
 - Is deterministic: it waits for the state it depends on, with the
   repository's `wait_for_*` helpers, and never sleeps for a fixed time.
 - Is the smallest test that shows the issue, and not under a `slow` tag,
-  which the check skips.
+  which the check skips. One that needs more than 100MB is tagged
+  `large-memory` at the top level, as the repository's tests of that size
+  are, and sized as they are: code then runs it with `--large-memory`.
 {context}
 Code owns running it: do not claim to have run anything.{as_it_goes}
 {feedback}
