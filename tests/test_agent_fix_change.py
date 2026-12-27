@@ -1293,6 +1293,7 @@ def test_a_crash_in_the_reviewers_test_that_the_change_causes_goes_back_to_it(tm
 
 
 def test_a_change_that_never_passes_is_reported_with_the_test_that_shows_the_issue(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     agent = _value_agent("almost", "almost", "almost")
 
     candidate, _head = _prepare_change(
@@ -1508,6 +1509,7 @@ def _needs_its_files_setup(monkeypatch):
 def test_a_change_has_to_pass_the_command_its_test_was_seen_failing_by(tmp_path, monkeypatch):
     """Alone the test fails whatever the change: the whole file passing with it shows nothing, as the test was
     never seen failing there."""
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     run = _needs_its_files_setup(monkeypatch)
     author = _value_agent("right", "right", "right")
 
@@ -1521,6 +1523,7 @@ def test_a_change_has_to_pass_the_command_its_test_was_seen_failing_by(tmp_path,
 
 def test_a_review_rounds_tests_have_to_pass_by_the_command_they_fail_by_without_the_change(tmp_path, monkeypatch):
     """Without the product change the test fails alone, as it does with it: only its whole file passes with it."""
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     task = _reviewed_pull_request(tmp_path, monkeypatch)
     run = _needs_its_files_setup(monkeypatch)
     author = _value_agent("right, loudly", "right, loudly", "right, loudly")
@@ -1608,7 +1611,7 @@ def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(
     assert "The answer that was sent back concluded" in agent.feedback[1] and engine_mod._KEPT_TREE in agent.feedback[1]
     # Still over: the rule costs the round, as before.
     assert agent.feedback[2].startswith("The change adds and removes 302 lines of product source")
-    assert "accepted, as round 2 of 3" in caplog.text
+    assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     # Trimming a change is bounded, the round's session is not.
     assert timeouts[1] == change_mod._TRIM_S and timeouts[0] > change_mod._TRIM_S and timeouts[2] > change_mod._TRIM_S
 
@@ -1636,7 +1639,7 @@ def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path
     )
 
     assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
-    assert "accepted, as round 2 of 3" in caplog.text
+    assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     # Round 1 is lost to the cap, as before the correction; round 2 starts from the change as it was before the trim.
     assert agent.feedback[1].startswith("The change adds and removes 302 lines of product source")
     assert engine_mod._KEPT_TREE in agent.feedback[1]
@@ -1663,7 +1666,7 @@ def test_a_correction_that_asks_for_a_run_costs_the_round_not_the_run(tmp_path, 
     )
 
     assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
-    assert "accepted, as round 2 of 3" in caplog.text
+    assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     # No run was made for the trim, and the next round starts from the change as it was before it.
     assert [call["checked"] for call in calls] == ["", "", ""]
     assert calls[2]["tree"] == f"{large}\n"

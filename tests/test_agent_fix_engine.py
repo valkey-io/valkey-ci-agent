@@ -299,7 +299,7 @@ def test_a_port_that_does_not_apply_comes_back_with_its_diff(tmp_path, monkeypat
     git(source, "commit", "-qam", "Diverge")
     head_sha = git(source, "rev-parse", "HEAD")
     _install_clone(monkeypatch, source)
-    agent = _port_agent(commit, commit, commit)
+    agent = _port_agent(*[commit] * engine_mod.MAX_ROUNDS)
 
     engine_mod.prepare_fix(_task(head_sha), _LOG, agent_func=agent)
 
@@ -314,7 +314,7 @@ def test_prepare_fix_refuses_a_port_without_a_full_sha(tmp_path, monkeypatch) ->
     candidate = engine_mod.prepare_fix(
         _task(head_sha),
         _LOG,
-        agent_func=_port_agent("abc123", "abc123", "abc123"),
+        agent_func=_port_agent(*["abc123"] * engine_mod.MAX_ROUNDS),
         review_func=lambda *a, **k: (True, "unused"),
     )
 
@@ -632,7 +632,7 @@ def test_a_fix_whose_test_still_fails_goes_back_with_the_output(tmp_path, monkey
     assert candidate.action is CandidateAction.PATCH
     assert "With your change" in agent.feedback[1] and "loops=1` could not run the tests" in agent.feedback[1]
     # The round it was accepted on is in the run's log, and not in what is published of the fix.
-    assert "accepted, as round 2 of 3" in caplog.text and "round" not in candidate.verification
+    assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text and "round" not in candidate.verification
     assert "+right" in candidate.patch and "almost" not in candidate.patch
 
 
@@ -709,6 +709,7 @@ def test_a_refusal_after_a_rejected_diagnosis_is_the_result_and_says_what_the_re
 def test_a_patch_sent_back_only_for_how_it_is_written_does_not_spend_a_round(tmp_path, monkeypatch, caplog):
     """A field of the answer named in the cause, like a comment too long, goes back before anything is run or
     reviewed: two of three rounds went on that, and a fix that needed all three opened nothing."""
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     caplog.set_level("INFO")
 
     def naming(values, names):
@@ -720,7 +721,7 @@ def test_a_patch_sent_back_only_for_how_it_is_written_does_not_spend_a_round(tmp
     values = _value_agent("almost", "almost", "almost", "almost", "right")
     candidate = _prepare(tmp_path, monkeypatch, naming(values, iter([True, False, True, False, False])))
 
-    assert candidate.action is CandidateAction.PATCH and "accepted, as round 3 of 3" in caplog.text
+    assert candidate.action is CandidateAction.PATCH and f"accepted, as round 3 of {engine_mod.MAX_ROUNDS}" in caplog.text
     assert [feedback.split(",")[0] for feedback in values.feedback[1::2]] == ["Your `root_cause` names `failing_check`"] * 2
 
     # Twice only: after that each one is a round, so an author that never rewords it still ends.
@@ -751,6 +752,7 @@ def test_a_refusal_after_a_rejected_patch_is_not_one_after_a_rejected_diagnosis(
 
 
 def test_rounds_that_end_on_a_rejected_diagnosis_say_the_cause_was_not_established(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     agent = _value_agent("right", "right", "right")
     candidate = _prepare(tmp_path, monkeypatch, agent, review=lambda *a, **k: (False, _UNNEEDED, WRONG_DIAGNOSIS))
 
@@ -1092,7 +1094,7 @@ def test_a_candidate_the_review_turns_down_is_not_looped(tmp_path, monkeypatch, 
         test=_fails_without_the_fix(runs, failed=0), log=_LOG_WITH_FAILURE,
     )
 
-    assert candidate.action is CandidateAction.PATCH and "accepted, as round 2 of 3" in caplog.text
+    assert candidate.action is CandidateAction.PATCH and f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     # The first round ran its test once. The second, approved, ran it once more, looped, and without the fix.
     assert runs == [("right", 1), ("right", 1), ("right", 1), ("right", 40), ("before", 40)]
     assert candidate.verification.count("Without the fix") == 1
@@ -1124,7 +1126,7 @@ def test_a_fix_that_is_sent_back_is_taken_up_in_the_same_conversation(tmp_path, 
     caplog.set_level("INFO")
     candidate, seen = _conversations(tmp_path, monkeypatch, [(False, "the comment narrates the fix"), (True, "fine")])
 
-    assert candidate.action is CandidateAction.PATCH and "accepted, as round 2 of 3" in caplog.text
+    assert candidate.action is CandidateAction.PATCH and f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     assert seen == [("", False), ("conversation-1", True)]
 
 
@@ -1160,7 +1162,7 @@ def test_a_candidate_whose_loops_fail_after_its_approval_goes_back(tmp_path, mon
     agent = _value_agent("right", "right")
     candidate = _prepare(tmp_path, monkeypatch, agent, review=review, test=run, log=_LOG_WITH_FAILURE)
 
-    assert candidate.action is CandidateAction.PATCH and "accepted, as round 2 of 3" in caplog.text
+    assert candidate.action is CandidateAction.PATCH and f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     assert agent.feedback[1].startswith("With your change, the failing test still fails within 40 loop(s)")
     # Each round was read before its loops, and the report carries one review: the round's that passed them.
     assert len(reviews) == 2 and candidate.verification.count("Review: ") == 1
@@ -1341,7 +1343,7 @@ def test_a_product_fix_with_no_test_that_fails_without_it_goes_back_for_one(tmp_
         "Your patch changes `value.txt`, and nothing shows that change is the fix: without it, `true && test"
     )
     assert "passes. The failing test only meets the defect by chance. Add a test that reaches it on purpose" in agent.feedback[1]
-    assert candidate.action is CandidateAction.PATCH and "accepted, as round 2 of 3" in caplog.text
+    assert candidate.action is CandidateAction.PATCH and f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
     assert "A test the patch adds, `value is fixed`, fails without the change to `value.txt`" in candidate.verification
 
 
@@ -2492,7 +2494,7 @@ def test_a_merge_commit_port_is_refused_before_a_round_is_spent_on_it(tmp_path, 
     merge = git(source, "rev-parse", "HEAD")
     git(source, "checkout", "-q", head_sha)
     _install_clone(monkeypatch, source)
-    agent = _port_agent(merge, merge, merge)
+    agent = _port_agent(*[merge] * engine_mod.MAX_ROUNDS)
 
     candidate = engine_mod.prepare_fix(_task(head_sha), _LOG, agent_func=agent)
 
@@ -2694,7 +2696,7 @@ def test_a_fix_in_the_tests_alone_says_why_the_server_is_right(tmp_path, monkeyp
         assert "If the log shows the server breaking what a user could see, the fix is in the server." in again
     # How the account is written costs no round: the third answer is the first one checked, and the one reviewed.
     assert candidate.action is CandidateAction.PATCH and len(told) == 3 and len(reviews) == 1
-    assert "accepted, as round 1 of 3" in caplog.text
+    assert f"accepted, as round 1 of {engine_mod.MAX_ROUNDS}" in caplog.text
     assert candidate.server_behaviour == _SERVER_IS_RIGHT
 
 
@@ -2978,6 +2980,7 @@ def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof=""):
 def test_a_fix_that_passed_its_tests_is_a_draft_when_its_rounds_run_out(tmp_path, monkeypatch):
     """Three rounds that each passed the test and not the review ended in nothing: the last one was thrown away
     with what it had passed."""
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     rejected = (False, "It waits on the log, not on the state.")
     candidate, reviews = _rounds_of_a_fix(tmp_path, monkeypatch, [rejected] * 3)
 
@@ -3083,7 +3086,7 @@ def test_a_session_has_its_change_run_as_it_goes_and_answers_once_it_has_seen_it
     candidate, runs = _checking_fix(tmp_path, monkeypatch, ["worse", "good"])
 
     # One round, and one session over its three runs: the first two each ended on a request for a check.
-    assert candidate.action is CandidateAction.PATCH and "accepted, as round 1 of 3" in caplog.text
+    assert candidate.action is CandidateAction.PATCH and f"accepted, as round 1 of {engine_mod.MAX_ROUNDS}" in caplog.text
     assert len({id(run["session"]) for run in runs}) == 1 and [bool(run["checked"]) for run in runs] == [False, True, True]
     # What a round's feedback would have said of the first, and what the final verification runs of the second.
     assert runs[1]["checked"].startswith("With your change, the failing test still fails within 1 loop(s): `make")
@@ -3302,6 +3305,7 @@ def test_a_run_gets_half_of_what_is_left_so_that_one_that_hangs_leaves_time_to_a
 
 
 def test_the_draft_is_the_last_round_that_passed_its_tests_whatever_the_later_ones_did(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     _with_plan(monkeypatch)
@@ -3352,6 +3356,7 @@ def test_a_patch_that_was_only_built_or_adapts_a_merged_commit_is_no_draft_when_
 def test_a_server_fix_with_no_test_of_it_is_reviewed_on_its_last_round_and_opened_as_not_proven(tmp_path, monkeypatch):
     """A test that fails every run without the fix took a session more than three rounds: the fix itself, which
     passed, was then lost."""
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     candidate, reviews = _rounds_of_a_fix(
         tmp_path, monkeypatch, [(True, "fine")],
         proof=engine_mod._NoProof("Your patch changes `src/a.c`, and nothing shows that change is the fix."),
@@ -4427,6 +4432,7 @@ def test_a_revision_answers_every_thread_before_anything_is_pushed(tmp_path):
 
 def test_a_revision_that_never_answers_a_thread_is_not_pushed(tmp_path, monkeypatch):
     """After its reminders the revision was pushed all the same, with the thread it left out."""
+    monkeypatch.setattr(engine_mod, "MAX_ROUNDS", 3)
     task = _reviewed_pr(tmp_path, monkeypatch)
     monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **kwargs: VerifyPlan(build="true", test="true", tests=tests))
     asked: list[str] = []

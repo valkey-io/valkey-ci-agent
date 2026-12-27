@@ -137,8 +137,10 @@ from scripts.common.valkey_ci import FAILURE_MARKERS, failed_instance_tests_in_l
 logger = logging.getLogger(__name__)
 
 # A candidate that fails its test or its review goes back to the agent with
-# the result, this many times in all.
-MAX_ROUNDS = 3
+# the result, this many times in all. A server fix sent back to cover every
+# caller grows with each round, and has still been one fault short of approval
+# after three; the budget below is what ends a fix that does not converge.
+MAX_ROUNDS = 7
 # Besides those, the times a patch goes back only for how it is written: a
 # comment too long, a link in the summary; or for the copies of the
 # fault that it leaves. Nothing was run or reviewed, so no round is spent.

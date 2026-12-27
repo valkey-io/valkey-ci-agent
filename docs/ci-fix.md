@@ -240,7 +240,7 @@ to the reviewer.
 ## How the fix is tested
 
 A fix for a bot PR or a detector issue has to pass a feedback loop before it
-is published. The loop runs at most three rounds within the fix's time
+is published. The loop runs at most seven rounds within the fix's time
 budget. One Claude session gets at most two hours of it, and 75 minutes are
 kept back for verification and review.
 
@@ -382,7 +382,7 @@ this" and "the log does not establish the cause" are results: the bot reports
 them as what Claude found, with what the review said, and not as a fix that
 failed.
 
-A fix that doesn't pass within three rounds is declined, unless one of them
+A fix that doesn't pass within seven rounds is declined, unless one of them
 passed its own tests. The last round that did is then opened as a draft pull
 request, whose details say first what it did not get past: **Not approved by
 the bot's reviewer**, with the reviewer's objection, or **Not proven**, for a

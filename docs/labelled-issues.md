@@ -246,7 +246,7 @@ session, and is shown what the earlier rounds' reviewers found and asked for:
 the author was sent back with that, so the shape one reviewer asked for is not
 what the next one sends the change back for.
 
-A change gets three rounds in all. One that does not pass is reported with
+A change gets seven rounds in all. One that does not pass is reported with
 the failing test and the analysis, so that the next person does not start
 from nothing. When a round passed its tests and the bot's reviewer did not
 approve it, the last such round is opened as a draft pull request that says
