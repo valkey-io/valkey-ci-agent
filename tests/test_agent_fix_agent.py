@@ -21,6 +21,8 @@ from scripts.agent_fix.models import (
     IssueRequest,
     TargetKind,
 )
+from scripts.ai import claude_code
+from scripts.ai import runtime as agent_runtime
 from scripts.ai.runtime import AGENT_PROFILES
 
 
@@ -51,6 +53,13 @@ def _task(
     return FixTask(failure, target, policy)
 
 
+@pytest.fixture(autouse=True)
+def _a_shell_where_the_profile_lists_one(monkeypatch):
+    """As on a runner, where a session's commands are kept from it: no test here starts a process to find that out."""
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "")
+
+
 def _result(payload: dict[str, object], *, returncode: int = 0) -> SimpleNamespace:
     return SimpleNamespace(
         stdout=json.dumps(payload),
@@ -63,8 +72,8 @@ def test_agent_fix_profiles_match_the_publication_boundary() -> None:
     edit = AGENT_PROFILES["agent_fix_edit"]
     suggest = AGENT_PROFILES["agent_fix_suggest"]
 
-    assert edit.allowed_tools == "Read,Edit,MultiEdit,Write,Grep"
-    assert edit.disallowed_tools == "Bash,Glob"
+    assert edit.allowed_tools == "Read,Edit,MultiEdit,Write,Grep,Glob,Bash"
+    assert edit.disallowed_tools == ""
     assert edit.confined is True
     assert edit.timeout is None and edit.max_turns is None
 
@@ -129,8 +138,8 @@ _PATCH_ANSWER = {
 
 
 def test_a_session_that_asks_for_a_check_is_taken_up_again_with_what_it_showed(tmp_path, monkeypatch) -> None:
-    """A session cannot run anything: a patch that did not build was found after the session had ended, and
-    the next one started from a message about it."""
+    """A patch that did not build the way the job builds was found after the session had ended, and the next
+    one started from a message about it."""
     repo = tmp_path / "repo"
     repo.mkdir()
     runs: list[dict] = []
@@ -230,6 +239,30 @@ def test_a_check_is_no_answer_where_none_was_offered(tmp_path, monkeypatch) -> N
     monkeypatch.setattr(agent_mod, "run_agent", lambda profile, prompt, **kw: seen.update(prompt=prompt, **kw) or _result(_PATCH_ANSWER))
     agent_mod.run_fix_agent(_task(), str(tmp_path), "the log")
     assert '{"action": "check"}' not in seen["prompt"] and "config_dir" not in seen
+
+
+@pytest.mark.parametrize("kind, cut_off, has_one", [
+    (TargetKind.UPDATE_PR, True, True),
+    # As in a job's container, where a session's shell is taken away.
+    (TargetKind.UPDATE_PR, False, False),
+    # A fix suggested on a pull request the bot does not own: its profile lists no shell.
+    (TargetKind.SUGGEST, True, False),
+])
+def test_a_session_is_told_of_a_shell_only_where_it_has_one(tmp_path, monkeypatch, kind, cut_off, has_one) -> None:
+    """Every session that could ask for a check was told it had a shell, and two kinds have none."""
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: cut_off)
+    seen = {}
+    monkeypatch.setattr(
+        agent_mod, "run_agent", lambda profile, prompt, **kw: seen.update(prompt=prompt) or _result(_PATCH_ANSWER),
+    )
+
+    with agent_mod.writing_session(str(tmp_path)) as session:
+        agent_mod.run_fix_agent(_task(kind=kind), str(tmp_path), "the log", session=session)
+
+    assert ("You have a shell in this checkout." in seen["prompt"]) is has_one
+    assert ("You cannot run anything yourself, but code runs its command (above) for\nyou." in seen["prompt"]) is not has_one
+    # Either way it may ask for code's run.
+    assert 'Answer with only `{"action": "check"}`: code runs it\nonce on the working tree' in seen["prompt"]
 
 
 def test_suggestion_uses_confined_profile_and_backport_policy(tmp_path, monkeypatch) -> None:
@@ -353,7 +386,7 @@ def test_the_agent_is_told_what_code_established_and_shown_ports_first(tmp_path,
     assert "test-guide.md before you change anything" in prompt
     assert "the repository's own guidelines for code and tests" in prompt
     # Code verifies with its own command, and the test is never bent to it.
-    assert "only that counts: do not claim to have run anything" in prompt
+    assert "only that counts: claim no run you did not make" in prompt
     assert "change no test only so that code's command can run it" in prompt
     assert "test_command" not in prompt and "Only a change already merged" not in prompt
     assert prompt.index("- `port`:") < prompt.index("- `patch`:")
@@ -368,7 +401,7 @@ def test_without_a_verification_plan_the_agent_must_not_claim_a_test_run(tmp_pat
 
     agent_mod.run_fix_agent(_task(), str(tmp_path), "log")
 
-    assert "do not claim to have\nrun anything" in seen["prompt"]
+    assert "claim no run you did\nnot make" in seen["prompt"]
     assert "What code established" not in seen["prompt"]
 
 
@@ -382,9 +415,9 @@ def test_a_fix_that_will_not_be_run_says_what_is_and_is_not_established(tmp_path
     agent_mod.run_fix_agent(_task(), str(tmp_path), "log", context=FixContext(
         reviewed_only=True, verification="No command here can run the failing check, so this fix was reviewed, not run."))
 
-    assert "No run will catch a wrong guess" in seen["prompt"]
-    assert "say plainly what the log\nand the code establish and what they do not" in seen["prompt"]
-    assert "do not claim to have run\nanything" in seen["prompt"]
+    assert "No run of code's will catch a wrong guess" in seen["prompt"]
+    assert "say plainly what\nthe log and the code establish and what they do not" in seen["prompt"]
+    assert "claim no run you did\nnot make" in seen["prompt"]
     assert "### Verification\nNo command here can run the failing check" in seen["prompt"]
     assert "If you can, name it in `failing_tests`" in seen["prompt"]
 
@@ -1047,6 +1080,26 @@ def test_the_session_that_writes_the_test_is_offered_a_run_of_it_and_is_taken_up
     assert first["quiet"] and second["quiet"]
 
 
+@pytest.mark.parametrize("cut_off, told", [
+    (True, "You have a shell in this checkout, to build and run what you need to"),
+    # As in a job's container, where a session's shell is taken away.
+    (False, "You cannot run anything yourself, but code runs your test for you, on the\nunchanged code. Answer"),
+])
+def test_the_session_that_writes_the_test_is_told_of_a_shell_only_where_it_has_one(
+    tmp_path, monkeypatch, cut_off, told,
+) -> None:
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: cut_off)
+    seen = {}
+    monkeypatch.setattr(
+        agent_mod, "run_agent", lambda profile, prompt, **kw: seen.update(prompt=prompt) or _result(_WROTE_A_TEST),
+    )
+
+    with agent_mod.writing_session(str(tmp_path)) as session:
+        agent_mod.write_failing_test(_issue_task(), str(tmp_path), session=session)
+
+    assert told in seen["prompt"] and ("You have a shell" in seen["prompt"]) is cut_off
+
+
 def test_the_change_is_shown_the_open_pull_requests_that_change_the_same_code(tmp_path, monkeypatch) -> None:
     seen = _capture(monkeypatch, {"action": "patch", "summary": "Reply with an error.", "changed_paths": ["src/t_string.c"]})
     context = FixContext(open_changes="## #5778: Fix MIGRATE\n\n`migrateCommand` in `src/cluster.c`\n")
@@ -1280,7 +1333,7 @@ def test_a_revision_is_asked_for_with_the_pull_request_and_its_threads_not_a_job
     # The one thing code holds a revision to against a reviewer's word, said where that word is said to decide.
     assert "Code sends back a sleep the base branch's test does not have, whoever asks for it: say so in the reply." in policy
     assert "### Verification\nCode checks your change with `make`." in seen["prompt"]
-    assert "do not claim to have\nrun anything" in seen["prompt"]
+    assert "claim no run you did\nnot make" in seen["prompt"]
     assert "failed-job log" not in seen["prompt"] and "`port`" not in seen["prompt"]
     # What it reads sits in files beside the checkout: no job failed, so there is no log.
     assert set(seen["files"]) == {"pull-request.md", "pull-request.diff", "review-threads.json"}

@@ -16,6 +16,7 @@ from typing import Any, Literal
 from scripts.ai.claude_code import (
     DEFAULT_CLAUDE_ENV_ALLOWLIST,
     _resolve_claude_model,
+    gets_shell,
     run_claude_code,
     session_id,
 )
@@ -131,15 +132,17 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=False,
         output_schema="text",
     ),
+    # It builds, runs tests and reads history as a person fixing the job
+    # would: what its shell runs gets none of the model's credentials
+    # (claude_code.run_claude_code).
     "agent_fix_edit": AgentProfile(
         name="agent_fix_edit",
-        allowed_tools="Read,Edit,MultiEdit,Write,Grep",
+        allowed_tools="Read,Edit,MultiEdit,Write,Grep,Glob,Bash",
         timeout=None,
         effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         writes_allowed=True,
         output_schema="candidate-json",
-        disallowed_tools="Bash,Glob",
         confined=True,
         isolated=True,
     ),
@@ -224,6 +227,15 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
 
 def get_agent_profile(name: AgentProfileName) -> AgentProfile:
     return AGENT_PROFILES[name]
+
+
+def has_shell(profile_name: AgentProfileName) -> bool:
+    """Whether a session under this profile has a shell here, for a prompt that says what the session can run.
+
+    A profile that lists one may still get none (see claude_code.run_claude_code).
+    """
+    profile = get_agent_profile(profile_name)
+    return gets_shell(profile.allowed_tools, profile.confined, isolated_user() if profile.isolated else "")
 
 
 def run_agent(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 
+from scripts.ai import claude_code
 from scripts.ai import runtime as agent_runtime
 
 
@@ -143,8 +144,8 @@ def test_agent_fix_profiles_match_their_publication_targets() -> None:
 
     assert edit.writes_allowed is True
     assert edit.confined is True
-    assert edit.disallowed_tools == "Bash,Glob"
-    assert "Bash" not in edit.allowed_tools
+    # What its shell runs is kept from the model's credentials (claude_code.run_claude_code).
+    assert "Bash" in edit.allowed_tools and edit.disallowed_tools == ""
     # Bounded by the engine's deadline alone: no session timeout or turn cap.
     assert edit.timeout is None and edit.max_turns is None
     assert edit.effort == "xhigh"
@@ -153,6 +154,20 @@ def test_agent_fix_profiles_match_their_publication_targets() -> None:
     assert suggest.disallowed_tools == "Bash,Glob"
     assert suggest.timeout is None and suggest.max_turns is None
     assert suggest.effort == "xhigh"
+
+
+def test_a_profile_has_a_shell_only_where_its_session_is_given_one(monkeypatch) -> None:
+    """A prompt says what its session can run, and a profile that lists a shell does not always get it."""
+    asked = []
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "fix-user")
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: asked.append(run_as) or True)
+
+    assert agent_runtime.has_shell("agent_fix_edit") and asked == ["fix-user"]
+    assert not agent_runtime.has_shell("agent_fix_suggest")
+    # As in a job's container: a confined session's shell is taken away, and no other's.
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: False)
+    assert not agent_runtime.has_shell("agent_fix_edit")
+    assert agent_runtime.has_shell("conflict_resolve_edit_only")
 
 
 def test_a_caller_cannot_extend_an_agent_profiles_timeout(monkeypatch) -> None:

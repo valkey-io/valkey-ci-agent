@@ -32,7 +32,7 @@ from scripts.agent_fix.models import (
 )
 from scripts.agent_fix.policy import target_capabilities
 from scripts.ai.claude_code import session_id
-from scripts.ai.runtime import AgentProfileName, run_agent
+from scripts.ai.runtime import AgentProfileName, has_shell, run_agent
 from scripts.common.ai_output import extract_json_object
 from scripts.common.proc import git_output
 from scripts.common.text_utils import compact_text
@@ -231,7 +231,7 @@ Publication:
 {target}
 {context}
 Code verifies the change with its own commands (above), and only that
-counts: do not claim to have run anything. Change no test only so that code's
+counts: claim no run you did not make. Change no test only so that code's
 command can run it, alone or under a particular test selection.{as_it_goes}
 {feedback}
 Choose exactly one action:
@@ -319,7 +319,7 @@ The test:
   `large-memory` at the top level, as the repository's tests of that size
   are, and sized as they are: code then runs it with `--large-memory`.
 {context}
-Code owns running it: do not claim to have run anything.{as_it_goes}
+Code owns running it: claim no run you did not make.{as_it_goes}
 {feedback}
 Choose exactly one action:
 
@@ -510,15 +510,15 @@ Finish with only this JSON object, with a reply for every thread:
 _REVISION_CHECK = "the review comments"
 
 
-_NOT_VERIFIED = """Code owns executable verification: do not claim to have
-run anything."""
+_NOT_VERIFIED = """Code owns executable verification: claim no run you did
+not make."""
 
-_REVIEWED_ONLY = """No run will catch a wrong guess, so say plainly what the log
-and the code establish and what they do not, and do not claim to have run
-anything."""
+_REVIEWED_ONLY = """No run of code's will catch a wrong guess, so say plainly what
+the log and the code establish and what they do not, and claim no run you did
+not make."""
 
 _VERIFIED_BY_CODE = """Code verifies a candidate with its own command (above),
-and only that counts: do not claim to have run anything, and do not write
+and only that counts: claim no run you did not make, and do not write
 that you ran nothing either, which reads as if nothing was run at all.
 The CI job log is your evidence of what fails and why. When the failing test
 cannot run alone, code runs its own block of the file, then the whole file:
@@ -537,22 +537,38 @@ ANSWER_FIELDS = frozenset(re.findall(r'^ *"(\w+_\w+)":', "\n".join((
 _TIME = """You have about {minutes} minutes for this session. Answer inside them: a
 session that runs out of time counts as having found no fix."""
 
-# For a session that can have its change run (``WritingSession``).
-_CAN_CHECK = """You cannot run anything yourself, but code runs its command (above) for
-you. Answer with only `{"action": "check"}`: code runs it once on the working
-tree as you have left it, then each test your change adds, and gives you the
-output as the next message of this session, whether the run passed or not.
-Check a change before you answer `patch`: the result is what tells
-you whether it does what you think. A check takes as long as the command
-takes."""
+# For a session that can have its change run (``WritingSession``): what it can run itself, where it has a shell
+# (``runtime.has_shell``) and where it has none, and then how it asks for code's run.
+_CAN_CHECK = (
+    """You have a shell in this checkout. Use it as you would at your own desk:
+build, run the failing test as often as a failure that comes and goes needs,
+try out what you think happened before you build a fix on it, and read the
+history with `git`. A command runs to its end before the next one starts:
+none can be left running. Code also runs its command (above) for you,
+the way the job ran it.""",
+    """You cannot run anything yourself, but code runs its command (above) for
+you.""",
+    """Answer with only `{"action": "check"}`: code runs it
+once on the working tree as you have left it, then each test your change adds,
+and gives you the output as the next message of this session, whether the run
+passed or not. Check a change before you answer `patch`: the result is what
+tells you whether it does what you think. A check takes as long as the command
+takes.""",
+)
 
-# For the session that writes a labelled issue's test, which has no change to run: its test is run.
-_CAN_CHECK_TEST = """You cannot run anything yourself, but code runs your test for you, on the
-unchanged code. Answer with only `{"action": "check"}`: code runs the test as
+# The same for the session that writes a labelled issue's test, which has no change to run: its test is run.
+_CAN_CHECK_TEST = (
+    """You have a shell in this checkout, to build and run what you need to and
+to read the history with `git`, and code runs your test for you, on the
+unchanged code.""",
+    """You cannot run anything yourself, but code runs your test for you, on the
+unchanged code.""",
+    """Answer with only `{"action": "check"}`: code runs the test as
 it is in the working tree, and gives you what it did as the next message of
 this session. Check the test before you answer `test`: its output is what
 tells you whether it fails, and whether it fails on what the issue reports
-and not on something else. A check takes as long as the test takes."""
+and not on something else. A check takes as long as the test takes.""",
+)
 
 # The next message of a session whose answer was sent back, which a new session is told in its briefing.
 _SENT_BACK = """{feedback}
@@ -611,8 +627,7 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
         sections.append(
             "### The failing test's history\n"
             f"The test file's recent commits, and the diff of the newest commit that added or changed the test, are in {history}. "
-            "You cannot run git: read this instead. A test added recently often fails because of what that "
-            "commit assumed."
+            "A test added recently often fails because of what that commit assumed."
         )
     if context.unported_changes:
         unported = context_dir / "upstream-changes.md"
@@ -840,7 +855,7 @@ def run_fix_agent(
             test_guidance=(
                 _VERIFIED_BY_CODE if context.verified_by_code
                 else _REVIEWED_ONLY if context.reviewed_only else _NOT_VERIFIED
-            ) + _as_it_goes(session, timeout),
+            ) + _as_it_goes(profile, session, timeout),
             action_guidance=action_guidance,
             action_values=action_values,
             port_instruction=port_instruction,
@@ -888,7 +903,7 @@ def write_change(
             target=target_capabilities(task.target.kind).publication_guidance,
             # Written here: nothing upstream has the change to port.
             context=_context_prompt(context, Path(log_dir), False),
-            as_it_goes=_as_it_goes(session, timeout),
+            as_it_goes=_as_it_goes("agent_fix_edit", session, timeout),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
             check=_check_value(session),
             opening=_OPENING,
@@ -970,7 +985,9 @@ def _revision_prompt(
         threads_path=threads_path,
         target=target_capabilities(task.target.kind).publication_guidance,
         context=_context_prompt(context, directory, allows_port=False),
-        test_guidance=_NOT_VERIFIED + _as_it_goes(session, timeout),
+        test_guidance=_NOT_VERIFIED + _as_it_goes(
+            target_capabilities(task.target.kind).agent_profile, session, timeout,
+        ),
         feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         summary=_RESULT_FIELD,
         readers=_READERS,
@@ -1156,7 +1173,7 @@ def write_failing_test(
                 crash=_CRASH_REPORT if request is not None and request.crash_report else "",
                 decision=_DECISION_APPROVED if request is not None and request.decision_approved else "",
                 context=_context_prompt(context, Path(log_dir), False),
-                as_it_goes=_as_it_goes(session, timeout, _CAN_CHECK_TEST),
+                as_it_goes=_as_it_goes("agent_fix_edit", session, timeout, _CAN_CHECK_TEST),
                 feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
                 check=_check_value(session),
                 summary=_RESULT_FIELD,
@@ -1188,10 +1205,11 @@ def _log_dir(repo_dir: str, prefix: str) -> tempfile.TemporaryDirectory[str]:
 class WritingSession:
     """One session that writes a fix, over the runs of the CLI it takes.
 
-    A session cannot run anything: it asks for its change to be built and
-    its test run (``CandidateAction.CHECK``), ends, and is taken up again with
-    what that showed. No test, which is the checkout's code and not the
-    bot's, then runs beside a process that holds the model's credentials.
+    Its shell's commands get none of the model's credentials
+    (``claude_code.run_claude_code``). For a run the way the job made it,
+    it asks for its change to be built and its test run
+    (``CandidateAction.CHECK``), ends, and is taken up again with what that
+    showed.
     What the session reads and the conversation the CLI keeps are beside the
     checkout, and outlast one run of the CLI.
     """
@@ -1215,9 +1233,13 @@ def _session_files(session: WritingSession | None, repo_dir: str, prefix: str) -
     return nullcontext(session.files) if session is not None else _log_dir(repo_dir, prefix)
 
 
-def _as_it_goes(session: WritingSession | None, timeout: int | None, offer: str = _CAN_CHECK) -> str:
+def _as_it_goes(
+    profile: AgentProfileName, session: WritingSession | None, timeout: int | None,
+    offer: tuple[str, str, str] = _CAN_CHECK,
+) -> str:
     """What a session's briefing says of the check it may ask for (``offer``), and of its time."""
-    return (f"\n\n{offer}" if session is not None else "") + (
+    with_a_shell, with_none, asking = offer
+    return (f"\n\n{with_a_shell if has_shell(profile) else with_none} {asking}" if session is not None else "") + (
         f"\n\n{_TIME.format(minutes=timeout // 60)}" if timeout else ""
     )
 

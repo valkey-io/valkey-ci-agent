@@ -107,7 +107,7 @@ def run_claude_code(
     env = _build_claude_env(env_allowlist)
     env["CLAUDE_CODE_USE_BEDROCK"] = "1"
     if confined and _has_shell(allowed_tools):
-        if _commands_cannot_see_the_session(run_as):
+        if gets_shell(allowed_tools, confined, run_as):
             # The CLI holds the model's credentials; what it runs does not get them.
             env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
             # A command left running outlives this run of the CLI, and the
@@ -378,6 +378,11 @@ def _commands_cannot_see_the_session(run_as: str) -> bool:
 
 def _has_shell(allowed_tools: str) -> bool:
     return "Bash" in _tool_names(allowed_tools)
+
+
+def gets_shell(allowed_tools: str, confined: bool, run_as: str) -> bool:
+    """Whether a session with these tools, run as ``run_as`` here, has a shell (see :func:`run_claude_code`)."""
+    return _has_shell(allowed_tools) and (not confined or _commands_cannot_see_the_session(run_as))
 
 
 def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str, str]:

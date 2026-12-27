@@ -551,6 +551,7 @@ def _session_writing_the_test(monkeypatch, **stated):
         }))
 
     monkeypatch.setattr(agent_mod, "run_agent", run_agent)
+    monkeypatch.setattr(agent_mod, "has_shell", lambda _profile: True)
     return agent_mod.write_failing_test
 
 
