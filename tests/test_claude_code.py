@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import logging
 import subprocess
 import time
@@ -374,7 +375,7 @@ def test_timeout_fires_even_when_the_cli_never_reads_its_prompt(monkeypatch):
 
 # --- confined runs: the CLI's working-directory boundary is kept ---------------------
 
-def _captured_cmd(monkeypatch, **kwargs):
+def _captured_cmd(monkeypatch, seen=None, **kwargs):
     from scripts.ai import claude_code
 
     captured = {}
@@ -386,8 +387,10 @@ def _captured_cmd(monkeypatch, **kwargs):
         def wait(self, timeout=None):
             return 0
 
-    def fake_popen(cmd, **_kw):
+    def fake_popen(cmd, **kw):
         captured["cmd"] = cmd
+        if seen is not None:
+            seen["env"] = kw.get("env")
         return _Proc()
 
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
@@ -413,11 +416,30 @@ def test_a_confined_edit_run_accepts_edits_only_inside(monkeypatch):
     assert "--add-dir" not in cmd
 
 
-def test_a_confined_profile_cannot_allow_bash(monkeypatch):
-    import pytest
+def test_a_confined_profiles_shell_is_given_no_credentials(monkeypatch):
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    seen = {}
+    cmd = _captured_cmd(monkeypatch, seen, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", confined=True)
+    assert "--dangerously-skip-permissions" not in cmd
+    assert cmd[cmd.index("--setting-sources") + 1] == ""
+    assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Grep,Glob,Bash"
+    # Only the shell is allowed outright: a file tool still stops at the checkout.
+    assert cmd[cmd.index("--allowedTools") + 1] == "Bash"
+    assert seen["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    # No command is left running when the CLI ends: a session taken up again would answer the notice of its end.
+    assert seen["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+    assert int(seen["env"]["BASH_DEFAULT_TIMEOUT_MS"]) < int(seen["env"]["BASH_MAX_TIMEOUT_MS"])
 
-    with pytest.raises(ValueError, match="cannot allow Bash"):
-        _captured_cmd(monkeypatch, allowed_tools="Read,Bash", confined=True)
+
+def test_a_session_gets_no_shell_where_a_command_could_see_its_process(monkeypatch):
+    """As in a job's container, where no command gets a process namespace of its own."""
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: False)
+    cmd = _captured_cmd(
+        monkeypatch, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", disallowed_tools="", confined=True,
+    )
+    assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Grep"
+    assert cmd[cmd.index("--disallowedTools") + 1] == "Bash,Glob"
+    assert "--allowedTools" not in cmd
 
 
 def test_a_confined_profile_cannot_allow_glob(monkeypatch):
@@ -469,3 +491,19 @@ def test_a_sessions_commit_names_the_app_and_the_model_sessions_are_set_to_run(m
         monkeypatch.setenv(name, value)
 
     assert claude_code.assisted_by() == trailer
+
+
+def test_the_placeholders_a_shell_leaves_at_the_top_of_a_checkout_are_removed(tmp_path):
+    """Only what is empty and was not there before the run: the session's own files stay."""
+    (tmp_path / "Makefile").write_text("")
+    there_before = {"Makefile"}
+    (tmp_path / ".env").write_text("")
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "new-test.tcl").write_text("test {x} {}\n")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "out.o").write_text("")
+    (tmp_path / "link").symlink_to(tmp_path / "Makefile")
+
+    claude_code._remove_placeholders(tmp_path, there_before)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["Makefile", "build", "link", "new-test.tcl"]
