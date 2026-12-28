@@ -150,10 +150,13 @@ doesn't give a verdict for it, the PR goes in anyway and is flagged for a
 maintainer.
 
 **Writing the notes.** Claude writes one line per PR, grouped into
-categories, describing the change from a user's point of view. Code then
-cleans up after it: it moves generic logging, metrics and INFO changes into
-"Observability and Logging" and flags that it did so, and it adds the PR
-number and author itself, so they are always right.
+categories, describing the change from a user's point of view. For patch
+releases, Claude is told to word a correction as the fix it is: "Fix", then
+the fault as a user met it and what triggers it, not the PR title or
+something the release now supports. Code then cleans up after it: it moves
+generic logging, metrics and INFO changes into "Observability and Logging"
+and flags that it did so, and it adds the PR number and author itself, so
+they are always right.
 
 **Matching other release lines.** If another release line has already
 published a note for the same PR, the agent uses that wording instead of the
