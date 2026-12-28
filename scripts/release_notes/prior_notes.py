@@ -32,7 +32,8 @@ Non-goals, deliberately:
   reviewer is shown every carry and can reject it. Two deterministic signals do
   refuse the carry outright and hold the release PR: the lines crediting
   different handles, and the two wordings naming different environment
-  boundaries (see :func:`align_wording`).
+  boundaries. A third refuses it without holding: the sibling wording naming a
+  command, option or config this line does not have (see :func:`align_wording`).
 
 This is not :func:`scripts.release_notes.triage.triage`'s dead ``already_noted``
 parameter, which would have *excluded* a PR another line noted. Excluding is
@@ -446,6 +447,7 @@ def align_wording(
     *,
     prs_by_number: Mapping[int, MergedPR],
     scope_tokens: Optional[Callable[[str], "frozenset[str]"]] = None,
+    missing_names: Optional[Callable[[str], Sequence[str]]] = None,
     unconfirmed_credit_prs: Collection[int] = (),
     cve_prs: Collection[int] = (),
 ) -> AlignResult:
@@ -468,6 +470,10 @@ def align_wording(
       how an adapted backport shows up. See
       :func:`scripts.release_notes.generate.material_scope_tokens` for why no
       other check can catch it.
+    * **A name this line lacks** — the published wording names a command,
+      option or config the line being cut does not have (*missing_names*, see
+      :func:`scripts.release_notes.generate.line_name_check`). The newest line's
+      wording is the one reused, and it can name what only that line ships.
     * **Named CVE** — a security-relevant note is worded by a human per line;
       code does not copy that wording between lines.
     * **Unconfirmed credit** — this cut could not confirm the PR its note
@@ -496,7 +502,7 @@ def align_wording(
             continue
         reason, needs_review = _decline_reason(
             bullet, chosen, prs_by_number.get(bullet.pr_number), unconfirmed, cves,
-            scope_tokens,
+            scope_tokens, missing_names,
         )
         if reason is not None:
             declined.append(DeclinedAlignment(
@@ -552,6 +558,7 @@ def _decline_reason(
     unconfirmed: Collection[int],
     cves: Collection[int],
     scope_tokens: Optional[Callable[[str], "frozenset[str]"]],
+    missing_names: Optional[Callable[[str], Sequence[str]]],
 ) -> "Tuple[Optional[str], bool]":
     """Why *chosen* must not be carried, and whether that must hold the PR.
 
@@ -586,6 +593,16 @@ def _decline_reason(
                 ),
                 True,
             )
+    # Not a contradiction, so it does not hold: the other line's note is right
+    # for that line, and this cut keeps the wording it wrote for its own.
+    missing = missing_names(chosen.text) if missing_names is not None else ()
+    if missing:
+        return (
+            "`{}` names {}, which this release line does not have".format(
+                chosen.release_line, ", ".join(missing)
+            ),
+            False,
+        )
     if bullet.pr_number in cves:
         return (
             "the PR names a CVE, so its wording is authored per release line by a human",

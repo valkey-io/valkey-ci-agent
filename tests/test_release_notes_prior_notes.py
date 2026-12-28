@@ -54,6 +54,11 @@ def _pr(number: int, *, title: str = "Fix something", author: str = "alice") -> 
     )
 
 
+def _missing_migrateslots(text: str) -> tuple[str, ...]:
+    """Stand-in for the lookup a cut builds on a line without CLUSTER MIGRATESLOTS."""
+    return ("CLUSTER MIGRATESLOTS",) if "CLUSTER MIGRATESLOTS" in text else ()
+
+
 def _section(version: str, *categories) -> str:
     """A canonical dated section as render_version_section writes it."""
     heading = f"Valkey {version}  -  Released Tue 21 July 2026"
@@ -539,6 +544,52 @@ class TestAlignWording:
         )
         assert result.bullets[0].text == "Fix a crash on 32-bit builds during RDB load"
         assert result.declined == ()
+
+    def test_wording_naming_what_this_line_lacks_is_not_carried(self) -> None:
+        # The newest line's wording is the one reused, and it can name a command
+        # only that line ships: 8.0 and 7.2 were handed a 9.x note naming
+        # CLUSTER MIGRATESLOTS. This cut keeps the wording it wrote for its own
+        # line, and nothing is held, because neither line's note is wrong.
+        index = _index(_note(
+            42, "Fix AOF rewrite and CLUSTER MIGRATESLOTS dropping pending entries",
+        ))
+        result = pn.align_wording(
+            [_bullet(42, "Fix AOF rewrite dropping pending entries")],
+            index, prs_by_number={42: _pr(42)},
+            missing_names=_missing_migrateslots,
+        )
+        assert result.bullets[0].text == "Fix AOF rewrite dropping pending entries"
+        assert result.aligned == ()
+        assert len(result.declined) == 1
+        assert result.declined[0].reason == (
+            "`9.0` names CLUSTER MIGRATESLOTS, which this release line does not have"
+        )
+        assert not result.declined[0].needs_review
+
+    def test_wording_naming_only_what_this_line_has_still_carries(self) -> None:
+        index = _index(_note(42, "Fix AOF rewrite dropping pending entries"))
+        result = pn.align_wording(
+            [_bullet(42, "Fix AOF rewrite and CLUSTER MIGRATESLOTS dropping entries")],
+            index, prs_by_number={42: _pr(42)},
+            missing_names=_missing_migrateslots,
+        )
+        assert result.bullets[0].text == "Fix AOF rewrite dropping pending entries"
+        assert result.declined == ()
+
+    def test_contradiction_outranks_a_name_this_line_lacks(self) -> None:
+        # The holding reasons are reported first: lines that credit different
+        # people must hold the PR, not be filed under a wording that was not reused.
+        index = _index(_note(
+            42, "Fix CLUSTER MIGRATESLOTS dropping pending entries", author="alice",
+        ))
+        result = pn.align_wording(
+            [_bullet(42, "Fix AOF rewrite dropping pending entries", author="carol")],
+            index, prs_by_number={42: _pr(42)},
+            missing_names=_missing_migrateslots,
+        )
+        assert len(result.declined) == 1
+        assert result.declined[0].needs_review
+        assert "disagree about whose change this is" in result.declined[0].reason
 
     def test_cve_wording_is_never_copied(self) -> None:
         index = _index(_note(42, "Fix a use-after-free in TLS handling"))
