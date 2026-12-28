@@ -190,6 +190,7 @@ class OpenFix:
     # Its diff to the files the failure names, or its whole diff, shortened.
     diff: str = ""
     # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
+    # For a failure's fix: the files it changes that the failure names, on one found by them and not by the test.
     # There ``title`` and ``diff`` are a committer's or the bot's own, and "" for anyone else's pull request.
     where: str = ""
 
@@ -343,7 +344,8 @@ class FixTask:
     # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
-    # test or close its detector issue: one may already fix the failure. For a
+    # test or close its detector issue, and then the ones that change a file
+    # the failure names: one may already fix the failure. For a
     # labelled issue, the ones into its branch that change the code the issue
     # names and, once its change is made, the ones that change the same code.
     open_fixes: tuple[OpenFix, ...] = ()
@@ -510,7 +512,7 @@ class FixContext:
     # not on the working commit: a failure is not fixed twice.
     pending_fixes: str = ""
     # Open pull requests into the default branch that may fix the failure
-    # (``FixTask.open_fixes``), with their diffs.
+    # (``FixTask.open_fixes``), with the diffs the plan kept of them.
     open_fixes: str = ""
     # For a labelled issue: the open pull requests, anyone's, that change the
     # code the issue names (``FixTask.open_fixes``), with their diffs.
@@ -570,7 +572,7 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # The file whose lines ``pr_number``, the bot's own open pull request,
+    # The file whose lines ``pr_number``, an open pull request of anyone's,
     # already rewrites and this fix rewrites too: no second one was opened.
     same_lines: str = ""
     # Publisher's report on changes to the pull request title and description.

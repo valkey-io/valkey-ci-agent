@@ -691,20 +691,23 @@ def _publish_draft(
         task = replace(task, open_fixes=upstream.find_overlapping_changes(gh, task, candidate.patch))
     else:
         # Looked up again: one may have been opened while the fix was made. Named in the description too.
-        # When they cannot be listed now, the ones the agent was shown are still what is known.
+        # When they cannot be listed now, the ones the agent was shown are still what is known: not the
+        # ones it was shown for a file they change (``upstream.find_file_changes``), which name no test,
+        # and of which it read only the ones the plan kept the diff of.
         tests = candidate.failing_tests or task.failure.failed_tests
-        shown = {fix.number for fix in task.open_fixes}
+        shown = {fix.number for fix in task.open_fixes if fix.diff or not fix.where}
+        named = tuple(fix for fix in task.open_fixes if not fix.where)
         try:
-            found = upstream.open_fixes(gh, task, tests) if tests else task.open_fixes
+            found = upstream.open_fixes(gh, task, tests) if tests else named
         except Exception as exc:  # noqa: BLE001 - the description names the ones known
             logger.warning("Could not list the open pull requests again: %s", exc)
-            found = task.open_fixes
+            found = named
         task = replace(task, open_fixes=tuple(
             replace(fix, where="" if fix.number in shown else _NOT_SHOWN) for fix in found
         ))
-        # One of the bot's own may be this fix under another test's name: no second one for the same lines.
+        # An open one, anyone's, may be this fix under another test's name or none: no second one for the same lines.
         base = upstream.fix_base(task)
-        number, path = upstream.own_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
+        number, path = upstream.open_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
         if number:
             return _refused(task, candidate, upstream.SAME_LINES.format(number=number, branch=base, path=path))
 

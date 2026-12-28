@@ -682,24 +682,45 @@ def test_a_fix_for_lines_the_bots_open_pull_request_rewrites_opens_no_second_one
     # is not told that it fixes the job: nobody compared the two.
     assert result.kind is ResultKind.SUGGESTED and result.pr_number == 6037 and result.open_upstream
     assert not pushed.called and result.same_lines == _CHECK
-    assert result.summary.startswith(f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}`")
+    assert result.summary.startswith(f"#6037, an open pull request into `unstable`, already rewrites lines of `{_CHECK}`")
     assert render_result(result) == (
-        f"#6037, the bot's open pull request into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
+        f"#6037, an open pull request into `unstable`, already rewrites lines of `{_CHECK}` that a fix for "
         "`test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)) rewrites, so no second "
         "one was opened. Backport it to `8.0` once it merges."
     )
 
-    # Not a stranger's, not one of the bot's that rewrites other lines or only adds some, not the change a
-    # labelled issue asked for, and not this fix's own.
+    # Not one that rewrites other lines or only adds some, whoever opened it, and not this fix's own.
     gh, _repo = _overlapping(
-        (5001, "theirs", bound),
+        (5001, "theirs", {_CHECK: _hunk(400, "validate_latency 5", "validate_latency 30")}),
         (6140, "agent/fix/ci-issue-1-2", {_CHECK: _hunk(400, "validate_latency 5", "validate_latency 30")}),
         (6141, "agent/fix/ci-issue-3-4", {_CHECK: "@@ -245,2 +245,3 @@\n     before\n+    added\n     validate_latency 5\n"}),
-        (6056, "agent/fix/issue-6054-39695726316", bound),
         (6142, upstream.branch_for(run.tests), bound),
-        authors={6140: _BOT, 6141: _BOT, 6056: _BOT, 6142: _BOT},
+        authors={6140: _BOT, 6141: _BOT, 6142: _BOT},
     )
     assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).kind is ResultKind.OPENED
+
+
+def test_a_fix_for_lines_anyones_open_pull_request_rewrites_opens_no_second_one(monkeypatch) -> None:
+    """Six fixes were closed because a pull request already made the change. It was a person's and named no
+    failing test, so the search by the test's name missed it, and only the bot's own were read for their lines."""
+    pushed = MagicMock(return_value="d" * 40)
+    monkeypatch.setattr(upstream, "push_candidate", pushed)
+    monkeypatch.setattr(upstream, "create_pull_from_push_repo", MagicMock(return_value=SimpleNamespace(number=9, html_url="")))
+    run = replace(_candidate().upstream, patch=_patch((_CHECK, _hunk(246, "validate_latency 5", "validate_work"))),
+                  changed_paths=(_CHECK,))
+    candidate = _candidate(upstream=run)
+    bound = {_CHECK: _hunk(246, "validate_latency 5", "validate_latency 30")}
+
+    # A stranger's, and the change a labelled issue asked for: whoever opened it, and whatever for.
+    for number, head, authors in ((4179, "defrag-checks", {}), (6056, "agent/fix/issue-6054-39695726316", {6056: _BOT})):
+        gh, _repo = _overlapping((number, head, bound), authors=authors)
+        result = publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
+
+        assert result.kind is ResultKind.SUGGESTED and result.pr_number == number and result.open_upstream
+        assert not pushed.called and result.same_lines == _CHECK
+        # By its number, and the file is the fix's own: nothing its author wrote is repeated.
+        assert result.summary == upstream.SAME_LINES.format(number=number, branch="unstable", path=_CHECK)
+        assert f"Pull request {number}" not in result.summary and "the bot's" not in result.summary
 
 
 def test_a_fix_made_only_on_unstable_shows_no_release_branch_patch(monkeypatch) -> None:
@@ -926,6 +947,66 @@ def test_open_pull_requests_that_cannot_be_listed_are_not_shown() -> None:
     gh = MagicMock()
     gh.search_issues.side_effect = RuntimeError("down")
     assert upstream.find_open_fixes(gh, _task(), (_TEST,)) == ()
+
+
+_HELPER = "tests/support/cluster_util.tcl"
+_ADDED = "@@ -1 +1,2 @@\n kept\n+added\n"
+
+
+def test_open_pull_requests_that_change_a_file_the_failure_names_are_shown_whoever_opened_them() -> None:
+    """Six fixes were closed because a pull request already made the change or covered the test. None of those
+    named the failing test, so the search by its name found none of them."""
+    retry = "@@ -290,3 +290,4 @@ proc cluster_setup {} {\n     meet\n+    retry\n"
+    gh, repo = _open_pulls(
+        (5924, "meet-retry", {_HELPER: retry, "tests/unit/other.tcl": _ADDED}),
+        (4179, "shard-id-checks", {_TEST.file: _ADDED}),
+        # A source file and a test file the log does not name or is not the failing test's, and the task's own branch.
+        (5800, "slots", {"src/cluster.c": _SLOTS}),
+        (5801, "other-test", {"tests/unit/other.tcl": _ADDED}),
+        (5802, "agent/backport/sweep/8.0", {_TEST.file: _ADDED}),
+        (5803, "sync", {"src/replication.c": _ADDED}),
+        authors={5924: {"__typename": "User", "login": "committer"}},
+    )
+    log = (
+        f"[err]: {_TEST.name} in {_TEST.file}\n"
+        f" in cluster_setup at /home/runner/work/valkey/valkey/{_HELPER}:292\n"
+        " in test at tests/unit/other.tcl:7\n"
+        "==71== by 0x1A2B3C: syncCommand (replication.c:120)\n"
+    )
+
+    found = upstream.find_file_changes(gh, _task(), (_TEST,), log, _vouched)
+
+    # The one to the failing test's own file first. A stranger's is its number and the file, which the failure
+    # already names; a committer's keeps its title and its diff to those files.
+    assert found == (
+        OpenFix(number=4179, title="", diff="", where=f"`{_TEST.file}`"),
+        OpenFix(number=5924, title="Pull request 5924", diff=_patch((_HELPER, retry)), where=f"`{_HELPER}`"),
+        OpenFix(number=5803, title="", diff="", where="`src/replication.c`"),
+    )
+    # Into the branch the fix is for, and only one whose author is vouched for has its diff read.
+    (_query, variables), _ = repo.requester.graphql_query.call_args
+    assert variables["branch"] == "unstable"
+    assert [call.args[0] for call in repo.get_pull.call_args_list] == [5924]
+
+
+def test_a_few_pull_requests_to_a_failures_files_are_shown_and_none_when_they_cannot_be_read() -> None:
+    gh, repo = _open_pulls(
+        *((number, f"helper-{number}", {_HELPER: _ADDED}) for number in range(5001, 5008)),
+        (4179, "shard-id-checks", {_TEST.file: _ADDED}),
+    )
+    log = f" in cluster_setup at {_HELPER}:292\n"
+
+    found = upstream.find_file_changes(gh, _task(), (_TEST,), log, _vouched)
+
+    # A file of helpers is in many pull requests: the one to the failing test's own file is not left out for them.
+    assert [fix.number for fix in found] == [4179, 5001, 5002, 5003, 5004]
+
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+    assert upstream.find_file_changes(gh, _task(), (_TEST,), log, _vouched) == ()
+    # A failure that names no file has nothing to look them up by.
+    unasked = MagicMock()
+    assert upstream.find_file_changes(unasked, _task(), (FailedTest("Sentinel fails over", ""),), "", _vouched) == ()
+    assert not unasked.get_repo.called
 
 
 

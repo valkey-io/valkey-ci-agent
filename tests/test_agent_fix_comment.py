@@ -389,6 +389,29 @@ def test_a_sweep_pr_is_told_in_a_line_and_the_ci_sweep_pr_is_told_why() -> None:
     assert "The fixture embeds an obsolete payload." in explained.split("<details>")[1]
 
 
+def test_a_sweep_pr_is_told_of_an_open_pull_request_that_rewrites_the_fixs_lines_whoever_opened_it() -> None:
+    """A person's pull request that already made the change was not read, and a second one was opened beside it."""
+    task = _task(TargetKind.UPDATE_PR)
+    task = replace(
+        task, policy=FixPolicy.BACKPORT, failure=replace(task.failure, base_branch="9.0"),
+        target=FixTarget(
+            kind=TargetKind.UPDATE_PR, repo_full_name="o/r", branch="agent/backport/sweep/9.0",
+            expected_sha=_SHA, fix_branch="agent/backport/ci-sweep/9.0", upstream_branch="unstable",
+        ),
+    )
+    result = FixResult(
+        kind=ResultKind.SUGGESTED, summary="", task=task, candidate=_candidate(), pr_number=4179,
+        open_upstream=True, same_lines="tests/unit/memefficiency.tcl",
+    )
+
+    # Not called the bot's: it is anyone's, and not said to fix the job, which nobody ran it on.
+    assert render_result(result) == (
+        "#4179, an open pull request into `unstable`, already rewrites lines of `tests/unit/memefficiency.tcl` "
+        "that a fix for `test-ubuntu` ([run](https://github.com/o/r/actions/runs/9)) rewrites, so no second one "
+        "was opened. Backport it to `9.0` once it merges."
+    )
+
+
 def _change(kind: ResultKind, *, candidate: FixCandidate | None = None, **request: object) -> FixResult:
     from scripts.agent_fix.models import IssueRequest
 

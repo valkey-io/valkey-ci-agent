@@ -26,6 +26,7 @@ from scripts.agent_fix.models import (
     FixTarget,
     FixTask,
     IssueRequest,
+    OpenFix,
     ResultKind,
     Source,
     TargetKind,
@@ -1463,6 +1464,35 @@ def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_pa
     assert "tests/README.md" in context.guide  # points the agent at the checkout's own docs
     assert candidate.action is CandidateAction.REFUSE
     assert "Existing fixes found" in candidate.verification
+
+
+def test_a_fix_is_shown_the_open_pull_requests_that_change_a_file_its_failure_names(tmp_path, monkeypatch):
+    """A pull request that already made the fix named no failing test, and the session was not shown it."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    named = OpenFix(number=11, title="Fix the value test", diff="+++ b/value.txt\n+other")
+    # Found by the file: a committer's as the plan kept it, and a stranger's, its number and the file.
+    committers = OpenFix(number=5924, title="Retry the meet", diff="+++ b/value.txt\n+retry\n", where="`value.txt`")
+    strangers = OpenFix(number=4179, title="", where="`value.txt`")
+    task = replace(_task(head_sha), open_fixes=(named, committers, strangers))
+    contexts = []
+
+    def saying(open_fix):
+        def agent(task, repo_dir, job_log, **kwargs):
+            contexts.append(kwargs["context"])
+            return FixCandidate(action=CandidateAction.REFUSE, summary="It is fixed there.", open_fix=open_fix)
+
+        return agent
+
+    kept = [engine_mod.prepare_fix(task, _LOG, agent_func=saying(number)).open_fix for number in (11, 5924, 4179)]
+
+    assert contexts[0].open_fixes == (
+        "## #11: Fix the value test\n\n```diff\n+++ b/value.txt\n+other\n```\n\n"
+        "## #5924: Retry the meet\n\nIt changes `value.txt`.\n\n```diff\n+++ b/value.txt\n+retry\n```\n\n"
+        "## #4179\n\nIt changes `value.txt`.\n\n"
+    )
+    # A number and a file show no fix: only one the session read the diff of can be the one that fixes it.
+    assert kept == [11, 5924, 0]
 
 
 def test_a_fix_that_skips_the_failing_test_is_sent_back(tmp_path, monkeypatch):

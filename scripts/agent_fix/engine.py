@@ -1011,7 +1011,12 @@ def _establish(
             if task.target.fix_branch and task.target.fix_branch not in task.target.closed_fix_branches else ""
         ),
         open_fixes="".join(
-            f"## #{fix.number}: {fix.title}\n\n```diff\n{fix.diff}\n```\n\n" for fix in task.open_fixes
+            # One found by a file it changes says which, with its title and diff only when the plan kept
+            # them: a committer's, or the bot's own (``upstream.find_file_changes``).
+            f"## #{fix.number}{f': {fix.title}' if fix.title else ''}\n\nIt changes {fix.where}.\n\n"
+            + (f"```diff\n{fix.diff.rstrip()}\n```\n\n" if fix.diff else "")
+            if fix.where else f"## #{fix.number}: {fix.title}\n\n```diff\n{fix.diff}\n```\n\n"
+            for fix in task.open_fixes
         ),
         verification=described,
         verified_by_code=plan is not None,
@@ -2586,8 +2591,9 @@ def _checked_candidate(
             # Posted as it is, the reply would say the title or the description was written again, with no edit made.
             raise _Reworded(_NO_EDIT.format(threads=", ".join(f"`{thread}`" for thread in claimed)))
     if candidate.action is CandidateAction.REFUSE:
-        # Only a pull request the agent was shown can be the one that fixes it.
-        shown = {fix.number for fix in task.open_fixes}
+        # Only a pull request the agent was shown can be the one that fixes it, and one found by a file it
+        # changes only with its diff: a number and a file show no fix.
+        shown = {fix.number for fix in task.open_fixes if fix.diff or not fix.where}
         if changed_paths and task.revision is not None and not candidate.withdrawn:
             candidate = _keep_pr_text(task.revision, candidate)
         return replace(

@@ -293,6 +293,42 @@ def test_a_fix_that_opens_its_own_pull_request_is_shown_the_ones_already_open(fr
         assert [fix.number for fix in saved.task.open_fixes] == ([11] if shown else []), planned.task.target
 
 
+def test_the_plan_also_carries_the_open_pull_requests_that_change_a_file_the_failure_names(
+    front_door, workflows, tmp_path, monkeypatch,
+):
+    """Six fixes were closed because a pull request already made the change. It named no failing test, so the
+    search by the test's name did not find it, and the job that makes the fix has no token to look with."""
+    from scripts.agent_fix.models import OpenFix
+
+    by_name = OpenFix(number=11, title="Fix it")
+    by_file = (
+        OpenFix(number=11, title="", where="`tests/integration/rdb.tcl`"),
+        OpenFix(number=4179, title="", where="`tests/integration/rdb.tcl`"),
+    )
+    asked = []
+    monkeypatch.setattr(run.upstream, "find_open_fixes", lambda _gh, _task, _tests: (by_name,))
+    monkeypatch.setattr(run.upstream, "find_file_changes", lambda _gh, _task, tests, job_log, vouched: asked.append(
+        (tests, job_log, vouched),
+    ) or by_file)
+    monkeypatch.setattr(run.labelled, "committer_check", lambda _repo: lambda login: login == "committer")
+    pr = _pr_plan()
+    draft = replace(pr, task=replace(pr.task, target=replace(pr.task.target, kind=TargetKind.DRAFT_PR)))
+
+    for planned, shown in ((draft, True), (pr, False)):
+        front_door.planned = planned
+        _plan(tmp_path, planned)
+        # After the ones found by name, and not one of those a second time.
+        saved = load(tmp_path / run.PLAN_FILE, FixPlan)
+        assert saved.task.open_fixes == ((by_name, by_file[1]) if shown else ()), planned.task.target
+
+    # Asked once, by the test and the log the session will read.
+    ((tests, job_log, vouched),) = asked
+    assert [test.file for test in tests] == ["tests/integration/rdb.tcl"]
+    assert job_log == "[err]: TTL expiration in tests/integration/rdb.tcl"
+    # Whose pull request is shown with its own text: a committer's and the bot's.
+    assert [login for login in ("committer", _BOT, "stranger", "") if vouched(login)] == ["committer", _BOT]
+
+
 def test_a_sweeps_fix_is_planned_for_unstable_after_its_own(front_door, workflows, tmp_path):
     front_door.planned = _sweep_plan()
 

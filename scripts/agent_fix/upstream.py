@@ -35,8 +35,8 @@ from scripts.agent_fix.models import (
     ResultKind,
     TargetKind,
 )
-from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX
-from scripts.agent_fix.prior_fixes import _CALL_RE, _DEFINITION_RE
+from scripts.agent_fix.policy import FIX_BRANCH_PREFIX
+from scripts.agent_fix.prior_fixes import _CALL_RE, _DEFINITION_RE, _LOG_PATH_RE
 from scripts.agent_fix.push import PushFailed, PushRefused, commit_message, push_candidate
 from scripts.ai.claude_code import assisted_by
 from scripts.backport.pr_creator import create_pull_from_push_repo
@@ -177,6 +177,81 @@ def open_fixes(gh: Any, task: FixTask, tests: tuple[FailedTest, ...]) -> tuple[O
         diff = "\n".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}" for file in chosen)
         fixes.append(OpenFix(number=number, title=str(pull.title), diff=diff[:_MAX_DIFF_CHARS]))
     return tuple(fixes)
+
+
+# Where a failure's cause is when it is not in the failing test's own file: the helpers tests share, and the server.
+_SHARED_ROOTS = ("tests/support/", "src/")
+
+
+def _shared_files(job_log: str) -> set[str]:
+    """The files under ``tests/support/`` and ``src/`` that ``job_log`` names with a line number.
+
+    Read as ``prior_fixes.paths_in_log`` reads them, without the checkout it
+    looks each up in: the plan has none, and a path that no file has is in
+    no pull request.
+    """
+    named = set()
+    for match in _LOG_PATH_RE.finditer(job_log or ""):
+        printed = match.group(1)
+        if "/" not in printed:
+            # The server builds inside src/, so gcc and valgrind print bare names.
+            named.add(f"src/{printed}")
+        for root in _SHARED_ROOTS:
+            at = printed.rfind(root)
+            if at == 0 or (at > 0 and printed[at - 1] == "/"):
+                named.add(printed[at:])
+    return named
+
+
+def find_file_changes(
+    gh: Any, task: FixTask, tests: tuple[FailedTest, ...], job_log: str, vouched: Callable[[str], bool],
+) -> tuple[OpenFix, ...]:
+    """Open pull requests into the branch ``task``'s fix is for, anyone's, that change a file its failure names.
+
+    A failing test's file, or one under ``tests/support/`` or ``src/`` that
+    the log names. For the session, with the ones found by the test's name
+    (:func:`find_open_fixes`): a pull request that already makes the fix
+    need not name the test, and one to a helper that many tests share names
+    none. The ones that change a failing test's own file come first.
+
+    Anyone can open a pull request that changes such a file, so only one
+    whose author ``vouched`` accepts (a committer, the bot) keeps its title
+    and its diff to those files. Anyone else's is its number and the files
+    (``OpenFix.where``), which the failure already names: nothing its author
+    wrote reaches the session. The bot's own branch for this task is not
+    another pull request. When they cannot be read, none are found.
+    """
+    failing = {test.file for test in tests if test.file}
+    files = failing | _shared_files(job_log)
+    branch = fix_base(task)
+    if not files:
+        return ()
+    try:
+        repo = gh.get_repo(task.failure.repo_full_name)
+        sharing = _sharing_a_file(
+            repo, branch, files.__contains__, lambda pull: pull["headRefName"] != task.target.branch,
+        )
+        # A file of helpers is in many pull requests: one that changes a failing test's own file is shown before them.
+        sharing.sort(key=lambda pull: not any(file["path"] in failing for file in pull["files"]["nodes"]))
+        changes: list[OpenFix] = []
+        for pull in sharing[:_MAX_OPEN_FIXES]:
+            number = int(pull["number"])
+            shared = sorted(file["path"] for file in pull["files"]["nodes"] if file["path"] in files)
+            title = diff = ""
+            if vouched(_author(pull)):
+                theirs = retry_github_call(
+                    lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
+                )
+                title = str(pull["title"])
+                diff = "".join(_file_diff(file) for file in theirs if file.filename in files)
+            changes.append(OpenFix(
+                number=number, title=title, diff=diff[:_MAX_DIFF_CHARS],
+                where=", ".join(f"`{path}`" for path in shared[:_MAX_PLACES]),
+            ))
+        return tuple(changes)
+    except Exception as exc:  # noqa: BLE001 - without them the agent is shown the ones found by name
+        logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
+        return ()
 
 
 # --- the open pull requests that change what a labelled issue's change does ---
@@ -356,7 +431,7 @@ def _sharing_a_file(
 
 _OLD_LINE_RE = re.compile(r"@@ -(\d+)")
 SAME_LINES = (
-    "#{number}, the bot's open pull request into `{branch}`, already rewrites lines of `{path}` that this fix "
+    "#{number}, an open pull request into `{branch}`, already rewrites lines of `{path}` that this fix "
     "rewrites, so no second pull request was opened: the two are one change or they conflict. If that one "
     "does not fix this failure, it is the place to say so."
 )
@@ -385,18 +460,21 @@ def rewritten_lines(patch: str) -> set[tuple[str, int]]:
     return lines
 
 
-def own_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head: str = "") -> tuple[int, str]:
-    """The bot's own open pull request into ``branch`` that rewrites a line ``patch`` rewrites, with the file.
+def open_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head: str = "") -> tuple[int, str]:
+    """The open pull request into ``branch``, anyone's, that rewrites a line ``patch`` rewrites, with the file.
 
     ``(0, "")`` when none does. A fix has one pull request, and a failing
     test's name does not say which: two tests that fail on one check each
-    get a fix to that check. Two changes that rewrite the same line are one
-    change or they conflict, so the second is not opened (``SAME_LINES``).
-    Only a fix for a failure counts, not the change a labelled issue asked
-    for, and not the pull request from ``head``, which is this fix's own.
-    Lines are numbered as each change's own base has them, so a file that
-    changed between the two bases hides what they share, and the second is
-    then opened as before. So it is when the pull requests cannot be read.
+    get a fix to that check, and a person's pull request that already makes
+    the change may name neither test. Two changes that rewrite the same line
+    are one change or they conflict, so the second is not opened
+    (``SAME_LINES``), whoever opened the first and whatever it was opened
+    for: which of the two is right is said there. Of that pull request only
+    its number is kept. Not the pull request from ``head``, which is this
+    fix's own. Lines are numbered as each change's own base has them, so a
+    file that changed between the two bases hides what they share, and the
+    second is then opened as before. So it is when the pull requests cannot
+    be read.
     """
     mine = rewritten_lines(patch)
     files = {path for path, _line in mine}
@@ -404,11 +482,7 @@ def own_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head:
         return 0, ""
     try:
         repo = gh.get_repo(task.failure.repo_full_name)
-        for pull in _sharing_a_file(
-            repo, branch, files.__contains__,
-            lambda pull: _author(pull) == BOT_LOGIN and pull["headRefName"] != head
-            and not pull["headRefName"].startswith(CHANGE_BRANCH_PREFIX),
-        ):
+        for pull in _sharing_a_file(repo, branch, files.__contains__, lambda pull: pull["headRefName"] != head):
             number = int(pull["number"])
             theirs = retry_github_call(
                 lambda: list(repo.get_pull(number).get_files()), retries=2, description=f"list #{number}'s files",
@@ -420,7 +494,7 @@ def own_pull_rewriting(gh: Any, task: FixTask, branch: str, patch: str, *, head:
             if shared:
                 return number, shared[0]
     except Exception as exc:  # noqa: BLE001 - without them the fix is opened all the same
-        logger.warning("Could not read the bot's open pull requests into %s: %s", branch, exc)
+        logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
     return 0, ""
 
 
@@ -475,7 +549,7 @@ def publish(gh: Any, task: FixTask, candidate: FixCandidate, *, git_env: dict[st
             earlier = _pull_from(repo, f"{owner}:{name}")
             if earlier is not None:
                 return _earlier(task, candidate, earlier)
-        number, path = own_pull_rewriting(gh, task, branch, on_upstream(candidate).patch, head=head)
+        number, path = open_pull_rewriting(gh, task, branch, on_upstream(candidate).patch, head=head)
         if number:
             # As for the bot's pull request for the same test: the sweep waits for that one's backport.
             return FixResult(kind=ResultKind.SUGGESTED, task=task, candidate=candidate, pr_number=number,

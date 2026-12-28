@@ -12,6 +12,7 @@ from scripts.agent_fix import upstream as upstream_mod
 from scripts.agent_fix.labelled import unlinked_candidate
 from scripts.agent_fix.models import (
     CandidateAction,
+    FailedTest,
     Failure,
     FixCandidate,
     FixPolicy,
@@ -640,7 +641,7 @@ def test_a_draft_for_lines_the_bots_open_pull_request_rewrites_is_not_opened(mon
     gh, _repo = _gh()
     monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
     asked = {}
-    monkeypatch.setattr(publish_mod.upstream, "own_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
         asked.update(branch=branch, patch=patch, head=head) or (6037, "tests/unit/a.tcl")
     ))
     pushed = MagicMock()
@@ -649,9 +650,42 @@ def test_a_draft_for_lines_the_bots_open_pull_request_rewrites_is_not_opened(mon
 
     result = publish_candidate(gh, task, candidate, git_env={})
 
+    # Whoever opened it: the issue is told its number, and that it is the place to say so if it is not the fix.
     assert result.kind is ResultKind.REFUSED and not pushed.called
-    assert result.summary.startswith("#6037, the bot's open pull request into `unstable`, already rewrites lines of")
+    assert result.summary.startswith("#6037, an open pull request into `unstable`, already rewrites lines of")
     assert asked == {"branch": "unstable", "patch": candidate.patch, "head": task.target.branch}
+
+
+def test_a_pull_request_shown_for_a_file_it_changes_is_not_said_to_name_the_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plan also shows the session the open pull requests that change a file the failure names. The
+    description lists the ones that name the test."""
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    task = replace(task, open_fixes=(
+        OpenFix(number=11, title="Fix it"), OpenFix(number=4179, title="", where="`tests/unit/x.tcl`"),
+    ))
+    gh, _repo = _gh()
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: _NEW)
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
+    create = MagicMock(return_value=SimpleNamespace(number=44, html_url="https://example/pr/44"))
+    monkeypatch.setattr(publish_mod, "create_pull_from_push_repo", create)
+
+    # The failure names no test to look them up by again: the ones the agent was shown are what is known.
+    result = publish_candidate(gh, task, _candidate(), git_env={})
+
+    assert result.kind is ResultKind.OPENED
+    body = create.call_args.kwargs["body"]
+    assert ("**Open pull requests that name the same test:** #11. The agent was shown #11 and did not find "
+            "this failure's fix there.\n") in body
+    assert "#4179" not in body
+
+    # One that is found by the test's name now was a number and a file to the agent, which read nothing of it.
+    monkeypatch.setattr(publish_mod.upstream, "open_fixes", lambda *_a: (
+        OpenFix(number=11, title="Fix it"), OpenFix(number=4179, title="Cover it"),
+    ))
+    named = replace(_candidate(), failing_tests=(FailedTest("x", "tests/unit/x.tcl"),))
+    publish_candidate(gh, task, named, git_env={})
+    assert ("**Open pull requests that name the same test:** #11, #4179. The agent was shown #11 and did not find "
+            "this failure's fix there. It was not shown #4179.\n") in create.call_args.kwargs["body"]
 
 
 def test_permanent_push_refusal_is_a_refused_result(

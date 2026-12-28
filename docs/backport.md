@@ -206,8 +206,9 @@ A sweep PR carries only backports, and its failures are fixed on unstable
 first when they can be. When a PR into unstable already fixes the failure, the
 bot says on the sweep PR which one to backport: a merged one, or an open one
 once it merges. The agent is shown the open PRs into unstable that name the
-failing test or close its detector issue. Otherwise the agent writes a fix on
-the sweep PR's latest commit. When unstable has the failing test, the fix is
+failing test or close its detector issue, and the ones that change a file the
+failure names, [as for a detector issue's fix](ci-fix.md#fixing-detector-issues).
+Otherwise the agent writes a fix on the sweep PR's latest commit. When unstable has the failing test, the fix is
 made there too, in a second fix job: unstable's own CI job of the same name,
 with its setup and build, or the bot's runner when that job cannot host a fix
 (one that builds inside `docker run`). The agent writes that fix for unstable's

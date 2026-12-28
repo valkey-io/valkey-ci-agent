@@ -142,7 +142,7 @@ def plan(
     # plan that contains the job log.
     save(out / PLAN_FILE, planned)
     try:
-        return _plan_job(gh, artifact_client, planned, out)
+        return _plan_job(gh, artifact_client, planned, out, bot_login=bot_login)
     except NothingToFix as exc:
         # Nothing in the repository for the fix engine to change. Refused
         # like a fix the engine declines, so that the front door retires the job.
@@ -161,7 +161,7 @@ def plan(
         return {"mode": "done", "action": ResultKind.FAILED.value}
 
 
-def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dict[str, str]:
+def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path, *, bot_login: str) -> dict[str, str]:
     """Save ``planned`` with its job log, and how its fix runs: in the failed job, or not."""
     if planned.task.revision is not None:
         # No job failed: the pull request's fix is revised on the bot's runner.
@@ -177,7 +177,18 @@ def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dic
     # branch that failed: one already open may be that fix. A labelled issue has its own lookup.
     if fix_plan.task.request is None and (target.upstream_branch or target.kind is TargetKind.DRAFT_PR):
         # Read from the log, as the engine reads them: the fix job has no GitHub token.
-        open_fixes = upstream.find_open_fixes(gh, fix_plan.task, failed_tests(fix_plan.task, job_log))
+        tests = failed_tests(fix_plan.task, job_log)
+        open_fixes = upstream.find_open_fixes(gh, fix_plan.task, tests)
+        # One that already makes the fix may not name the test, so the ones that change a file the failure names
+        # are shown too. Anyone can open one: only a committer's or the bot's own is shown with what its author wrote.
+        is_committer = labelled.committer_check(gh.get_repo(failure.repo_full_name))
+        named = {fix.number for fix in open_fixes}
+        open_fixes += tuple(
+            fix for fix in upstream.find_file_changes(
+                gh, fix_plan.task, tests, job_log, lambda login: login == bot_login or is_committer(login),
+            )
+            if fix.number not in named
+        )
         fix_plan = replace(fix_plan, task=replace(fix_plan.task, open_fixes=open_fixes))
     save(out / PLAN_FILE, fix_plan)
     return {

@@ -348,18 +348,25 @@ same job have issues of their own.
 
 Before Claude starts, the bot looks up the open pull requests into that
 branch that name the failing test or close its issue, and shows Claude each
-with its diff. When Claude finds that one of them fixes the failure, the bot
-names it on the issue and opens no second pull request. It looks them up
-again when it publishes a fix, and the description names them, saying which
-Claude was shown.
+with its diff. A pull request that already makes the fix need not name the
+test, so the bot also lists the ones, anyone's, that change the failing
+test's file, or a file under `tests/support/` or `src/` that the log names
+with a line number. Anyone can open a pull request to such a file, so Claude
+sees the title and the diff only of one a committer or the bot itself
+opened. Anyone else's is its number and those files. When Claude finds that
+one it was shown the diff of fixes the failure, the bot names it on the
+issue and opens no second pull request. It looks up the ones that name the
+test again when it publishes a fix, and the description names them, saying
+which Claude was shown.
 
 A failing test's name does not always say which fix is which: two tests that
-fail on one check of a helper they share each get a fix to that check. So
-before the bot opens a pull request for a fix, it reads its own open pull
-requests for failures into the same branch, and opens none when one of them
-already rewrites a line this fix rewrites: the two are one change or they
-conflict. It says which pull request that is, where it reports the fix, and
-a sweep waits for that one's backport.
+fail on one check of a helper they share each get a fix to that check, and a
+person's pull request that already changes the check may name neither. So
+before the bot opens a pull request for a fix, it reads the open pull
+requests into the same branch, whoever opened them, and opens none when one
+of them already rewrites a line this fix rewrites: the two are one change or
+they conflict. It says which pull request that is, where it reports the fix,
+and a sweep waits for that one's backport.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short
