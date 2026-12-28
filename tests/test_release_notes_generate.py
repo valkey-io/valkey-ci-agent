@@ -145,9 +145,27 @@ class TestBuildPrompt:
         assert "build/tooling-only note" in prompt
         assert "flag it for maintainer review" in prompt
 
+    def test_patch_prompt_words_corrections_as_fixes(self) -> None:
+        # Committers kept rewording patch notes that read like a new feature or
+        # only repeated the PR title. The patch policy must keep asking for the
+        # fix itself: `Fix`, the fault as a user met it, and what triggers it.
+        # Locate the rule and assert each part *within it*, not merely somewhere
+        # in the prompt.
+        prompt = build_prompt([_pr(1)], categories=_CATEGORIES, patch_release=True)
+        assert "Word a correction as the fix it is" in prompt, "the fix-wording rule is gone"
+        # The rule is the last bullet of the patch policy, so it runs to the next heading.
+        rule = prompt.split("Word a correction as the fix it is", 1)[1].split("\n## ", 1)[0]
+        assert "Start with `Fix`" in rule
+        assert "the fault as a user or operator met it" in rule
+        assert "condition the evidence says triggers it" in rule
+        assert "adds or now supports" in rule
+        assert "restate the PR title" in rule
+        assert "Fix an out-of-bounds write in the crash report's fast memory test on Linux" in rule
+
     def test_nonpatch_prompt_omits_patch_policy(self) -> None:
         prompt = build_prompt([_pr(1)], categories=_CATEGORIES)
         assert "This is a patch release" not in prompt
+        assert "Word a correction as the fix it is" not in prompt
 
     def test_prompt_forbids_final_sentence_punctuation(self) -> None:
         prompt = build_prompt([_pr(1)], categories=_CATEGORIES)

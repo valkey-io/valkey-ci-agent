@@ -98,9 +98,12 @@ _MATERIAL_SCOPE_RULES: tuple[
     ),
 )
 
+# The category bullets place a patch note; the last bullet words it. Without it,
+# committers kept rewriting patch notes that read like a new feature, or only
+# repeated the PR title, into "Fix <fault> <what triggers it>".
 _PATCH_RELEASE_GUIDANCE = """\
 
-## Patch-release category policy
+## Patch-release category and wording policy
 - This is a patch release. Patch releases generally correct shipped behavior;
   they do not introduce features. Prefer `Bug Fixes` for corrections even when
   the affected surface is commands, cluster/replication, configuration,
@@ -116,6 +119,13 @@ _PATCH_RELEASE_GUIDANCE = """\
 - Treat a generated build/tooling-only note without a `release-notes` label as
   exceptional and flag it for maintainer review. Test-only and CI-only changes
   remain skipped.
+- Word a correction as the fix it is. Start with `Fix` (or `Restore`,
+  `Correct`), then give the fault as a user or operator met it, the exact
+  condition the evidence says triggers it (command, option, config, build flag,
+  platform) and, when it is not obvious, the consequence. Do not present the
+  corrected code as something the release adds or now supports, and do not
+  restate the PR title in place of the fault. A good note reads:
+    Fix an out-of-bounds write in the crash report's fast memory test on Linux when the process has more anonymous memory mappings than the test can track
 """
 
 _PATCH_FIX_DEFAULT_CATEGORIES = frozenset({
