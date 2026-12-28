@@ -9,12 +9,15 @@ attacker-influenceable clone content.
 from __future__ import annotations
 
 import logging
+import os
 import re
-from dataclasses import replace
+import subprocess
+from dataclasses import dataclass, replace
 from typing import Callable, Sequence
 
 from scripts.ai.runtime import run_prompt
 from scripts.common.ai_output import extract_json_object
+from scripts.common.proc import git_output
 from scripts.release_notes.ai_inputs import (
     PRDiffCollector,
     build_prompt_payload,
@@ -98,7 +101,28 @@ _MATERIAL_SCOPE_RULES: tuple[
     ),
 )
 
-# The category bullets place a patch note; the last bullet words it. Without it,
+# Where a repository says what it calls things. valkey keeps one JSON file per
+# command ("cluster-migrateslots.json" for CLUSTER MIGRATESLOTS) whose arguments
+# carry each option as a "token", and creates each config by name in config.c.
+# A commit without these files has nothing to look a name up in.
+_COMMAND_FILES_DIR = "src/commands"
+_CONFIG_FILE = "src/config.c"
+_ARGUMENT_TOKEN_RE = re.compile(r'"token"\s*:\s*"([^"]+)"')
+_CONFIG_NAME_RE = re.compile(
+    r'\bcreate[A-Za-z]+Config\(\s*"([^"]+)"(?:\s*,\s*"([^"]+)")?'
+)
+# How a note gives a name: in backticks, or in capitals the way commands are
+# written (SET, GEORADIUS_RO, NO-EVICT). Two characters or more, so the "A" that
+# opens a sentence is not one.
+_BACKTICK_SPAN_RE = re.compile(r"`([^`]+)`")
+_CAPITAL_NAME_RE = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]+(?:-[A-Z0-9_]+)*(?![\w-])")
+
+# The category bullets place a patch note; the last two word it. Without the
+# backport one, notes named a command or option that the source PR's title and
+# body gave for the development branch and the release line never had. It can
+# only ask the model to follow a diff that shows less: for a cherry-pick the
+# diff inlined is the source PR's own merge (see MergedPR), so the check in
+# apply_line_names_guardrail is what catches the rest. Without the last bullet,
 # committers kept rewriting patch notes that read like a new feature, or only
 # repeated the PR title, into "Fix <fault> <what triggers it>".
 _PATCH_RELEASE_GUIDANCE = """\
@@ -119,6 +143,11 @@ _PATCH_RELEASE_GUIDANCE = """\
 - Treat a generated build/tooling-only note without a `release-notes` label as
   exceptional and flag it for maintainer review. Test-only and CI-only changes
   remain skipped.
+- Most changes in a patch release are backports. A backport keeps the title
+  and body its PR was merged with on the development branch, which can have a
+  command, subcommand, option or config this release line does not; only the
+  "diff" can show what this line got. When the title or body names one and
+  the diff leaves that part of the change out, leave it out of the note too.
 - Word a correction as the fix it is. Start with `Fix` (or `Restore`,
   `Correct`), then give the fault as a user or operator met it, the exact
   condition the evidence says triggers it (command, option, config, build flag,
@@ -390,6 +419,190 @@ def _apply_factual_scope_guardrail(
         uncertain=True,
         uncertain_reason=reason,
     )
+
+
+@dataclass(frozen=True)
+class SurfaceNames:
+    """The command, option and config names the repository has at one commit.
+
+    ``commands`` are command file names without the extension (``set``,
+    ``cluster-migrateslots``), ``options`` are argument tokens as the files spell
+    them (``IFEQ``), and ``configs`` are config names and their aliases. A set is
+    empty when the commit has no such file, or it could not be read.
+    """
+
+    commands: frozenset[str] = frozenset()
+    options: frozenset[str] = frozenset()
+    configs: frozenset[str] = frozenset()
+
+    def has_command(self, name: str) -> bool:
+        """Whether *name* (``SET``, ``CLUSTER MIGRATESLOTS``) has a command file."""
+        return name.lower().replace(" ", "-") in self.commands
+
+
+def _git_read(repo_dir: str, *args: str) -> str:
+    """Output of a local git read, or "" when it fails or finds nothing."""
+    try:
+        return git_output(repo_dir, *args)
+    except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
+        logger.debug("git %s read nothing: %s", args[0], exc)
+        return ""
+
+
+def read_surface_names(repo_dir: str, ref: str) -> SurfaceNames:
+    """Read the names the repository has at *ref*, from the clone.
+
+    Three local reads and nothing checked out: the command files' names, the
+    argument tokens in them, and the configs ``config.c`` creates. Never raises:
+    what cannot be read is left empty, like a repository that has no such file.
+    """
+    files = _git_read(
+        repo_dir, "ls-tree", "-r", "--name-only", ref, "--", _COMMAND_FILES_DIR
+    )
+    commands = frozenset(
+        os.path.basename(path)[: -len(".json")].lower()
+        for path in files.splitlines()
+        if path.endswith(".json")
+    )
+    tokens = ""
+    if commands:
+        # git grep exits 1 when no command file has a token, which reads as none.
+        tokens = _git_read(
+            repo_dir, "grep", "-h", "-F", "-e", '"token"', ref, "--", _COMMAND_FILES_DIR
+        )
+    config = _git_read(repo_dir, "show", f"{ref}:{_CONFIG_FILE}")
+    return SurfaceNames(
+        commands=commands,
+        options=frozenset(_ARGUMENT_TOKEN_RE.findall(tokens)),
+        configs=frozenset(
+            name for names in _CONFIG_NAME_RE.findall(config) for name in names if name
+        ),
+    )
+
+
+def names_missing_from_line(
+    text: str, line: SurfaceNames, elsewhere: SurfaceNames
+) -> tuple[str, ...]:
+    """Names *text* gives that another branch has and this release line does not.
+
+    A name is a command or subcommand, in capitals or backticks, or an option or
+    config in backticks, that *elsewhere* defines. Looking up only what some
+    branch defines is what tells ``IFNE`` from ``AOF`` or ``PEL``: all three are
+    capitals in a note, and only the first is in any branch's command files. An
+    option or config must be in backticks because prose capitals are mostly
+    acronyms and config names are mostly plain words, and a newer branch can
+    come to use either as an argument token or a config.
+
+    Each kind is looked up only when *line* has names of that kind, so a
+    repository without the files, or a read that failed, flags nothing.
+    """
+    quoted = [span.span(1) for span in _BACKTICK_SPAN_RE.finditer(text)]
+    missing: list[str] = []
+    if line.commands:
+        previous: re.Match[str] | None = None
+        for match in _CAPITAL_NAME_RE.finditer(text):
+            word = match.group(0)
+            # "CLUSTER MIGRATESLOTS": a subcommand is named after its container.
+            pair = ""
+            if previous is not None and text[previous.end():match.start()].isspace():
+                pair = f"{previous.group(0)} {word}"
+            previous = match
+            if (
+                line.has_command(word)
+                or word in line.options
+                or (pair and line.has_command(pair))
+            ):
+                continue
+            if pair and elsewhere.has_command(pair):
+                missing.append(pair)
+            elif elsewhere.has_command(word):
+                missing.append(word)
+            elif line.options and word in elsewhere.options and any(
+                start <= match.start() < end for start, end in quoted
+            ):
+                missing.append(word)
+    if line.configs:
+        for start, end in quoted:
+            for word in text[start:end].split():
+                if word in elsewhere.configs and word not in line.configs:
+                    missing.append(word)
+    return tuple(dict.fromkeys(missing))
+
+
+def line_name_check(
+    repo_dir: str, head_ref: str, other_refs: Sequence[str]
+) -> Callable[[str], tuple[str, ...]] | None:
+    """Build the lookup for names a note gives that the release line does not have.
+
+    The line is read at *head_ref*, the commit the cut pinned. *other_refs* are
+    the branches a wrong name is copied from: the development branch, which a
+    backport's title and body describe, and the sibling release lines, whose
+    published wording is reused (see :func:`names_missing_from_line`).
+
+    Returns ``None`` when the repository has neither command files nor config
+    names at *head_ref*, so there is nothing to look a name up in.
+    """
+    line = read_surface_names(repo_dir, head_ref)
+    if not (line.commands or line.configs):
+        logger.info(
+            "No command files or config names at %s; notes are not checked for "
+            "names the release line lacks",
+            head_ref[:12],
+        )
+        return None
+    commands: set[str] = set()
+    options: set[str] = set()
+    configs: set[str] = set()
+    for ref in other_refs:
+        if not ref:
+            continue
+        names = read_surface_names(repo_dir, ref)
+        commands |= names.commands
+        options |= names.options
+        configs |= names.configs
+    elsewhere = SurfaceNames(
+        commands=frozenset(commands),
+        options=frozenset(options),
+        configs=frozenset(configs),
+    )
+    logger.info(
+        "Checking notes against the %d command file(s), %d option(s) and %d "
+        "config(s) at %s",
+        len(line.commands), len(line.options), len(line.configs), head_ref[:12],
+    )
+
+    def missing_names(text: str) -> tuple[str, ...]:
+        return names_missing_from_line(text, line, elsewhere)
+
+    return missing_names
+
+
+def apply_line_names_guardrail(
+    bullet: CategorizedBullet,
+    missing_names: Callable[[str], Sequence[str]] | None,
+) -> CategorizedBullet:
+    """Flag a note that names a command, option or config the line does not have.
+
+    The model writes from the source PR's title and body, which describe the
+    development branch, so a backport's note can name what only a newer branch
+    ships. *missing_names* looks the note's names up in the release line itself
+    (see :func:`line_name_check`); a flagged note names what was not found and
+    holds the release PR for review instead of publishing it.
+
+    Unlike the guardrails in :func:`_review_bullet`, the evidence here is the
+    release line, not the PR, so the pipeline applies this to the wording the
+    cut ends up publishing, after any sibling line's wording was carried.
+    """
+    missing = missing_names(bullet.text) if missing_names is not None else ()
+    if not missing:
+        return bullet
+    correction = "names what this release line does not have: {}".format(
+        ", ".join(missing)
+    )
+    reason = "; ".join(
+        part for part in (bullet.uncertain_reason, correction) if part
+    )
+    return replace(bullet, uncertain=True, uncertain_reason=reason)
 
 
 def _apply_patch_category_bias(

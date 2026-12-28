@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from functools import partial
 
+import pytest
+
+from scripts.release_notes import generate as generate_mod
 from scripts.release_notes.generate import build_prompt as _build_prompt
 from scripts.release_notes.generate import generate as _generate
-from scripts.release_notes.models import MergedPR
+from scripts.release_notes.models import CategorizedBullet, MergedPR
 from scripts.release_notes.projects import VALKEY_PROFILE
 
 # Use the real core profile so direct helper tests exercise the same explicit
@@ -161,6 +165,22 @@ class TestBuildPrompt:
         assert "adds or now supports" in rule
         assert "restate the PR title" in rule
         assert "Fix an out-of-bounds write in the crash report's fast memory test on Linux" in rule
+
+    def test_patch_prompt_says_a_backport_is_described_for_the_development_branch(self) -> None:
+        # Committers kept striking a command or option from patch notes that the
+        # release line never had: the model took it from the source PR's title and
+        # body, which describe the development branch. Locate the rule and assert
+        # each part *within it*, not merely somewhere in the prompt.
+        prompt = build_prompt([_pr(1)], categories=_CATEGORIES, patch_release=True)
+        opening = "Most changes in a patch release are backports"
+        assert opening in prompt, "the backport rule is gone"
+        # The rule runs to the next "- " bullet; it is wrapped, so compare unwrapped.
+        rule = " ".join(prompt.split(opening, 1)[1].split("\n- ", 1)[0].split())
+        assert "title and body its PR was merged with on the development branch" in rule
+        assert "command, subcommand, option or config this release line does not" in rule
+        assert 'only the "diff" can show what this line got' in rule
+        assert "leave it out of the note too" in rule
+        assert opening not in build_prompt([_pr(1)], categories=_CATEGORIES)
 
     def test_nonpatch_prompt_omits_patch_policy(self) -> None:
         prompt = build_prompt([_pr(1)], categories=_CATEGORIES)
@@ -739,3 +759,165 @@ class TestFactualScopeGuardrail:
 
         (bullet,) = result.bullets
         assert not bullet.uncertain
+
+
+def _command_file(name: str, *tokens: str) -> str:
+    """A command file as valkey writes one: each option is an argument's token."""
+    arguments = [
+        {"name": token.lower(), "type": "pure-token", "token": token} for token in tokens
+    ]
+    return json.dumps({name: {"arguments": arguments}}, indent=4) + "\n"
+
+
+def _config_c(*names: str) -> str:
+    """config.c as valkey writes it: one ``create...Config("name", alias, ...)`` each."""
+    return "\n".join([
+        "#define createBoolConfig(name, alias, flags, config_addr, default, is_valid, apply) /* ... */",
+        "standardConfig static_configs[] = {",
+        '    createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", '
+        "MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),",
+        *(
+            f'    createIntConfig("{name}", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, '
+            "server.value, 0, INTEGER_CONFIG, NULL, NULL),"
+            for name in names
+        ),
+        "};",
+        "",
+    ])
+
+
+class TestLineNamesGuardrail:
+    """A note must not name a command, option or config the release line lacks.
+
+    A real repository stands in for the cut's clone: ``9.0`` is the release line
+    and ``unstable`` has what a backport's title and body were written for.
+    """
+
+    @pytest.fixture
+    def repo(self, tmp_path) -> str:
+        from scripts.common.proc import run_git
+
+        repo = str(tmp_path)
+        run_git(repo, "init", "-q", "-b", "9.0")
+        run_git(repo, "config", "user.email", "t@t")
+        run_git(repo, "config", "user.name", "t")
+        commands = tmp_path / "src" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "set.json").write_text(_command_file("SET", "NX", "XX", "IFEQ", "GET"))
+        (commands / "get.json").write_text(_command_file("GET"))
+        (commands / "cluster.json").write_text(_command_file("CLUSTER"))
+        (commands / "cluster-slots.json").write_text(_command_file("SLOTS"))
+        (commands / "client-list.json").write_text(_command_file("LIST", "ID"))
+        (tmp_path / "src" / "config.c").write_text(_config_c("appendonly"))
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "the release line")
+
+        run_git(repo, "checkout", "-q", "-b", "unstable")
+        (commands / "set.json").write_text(
+            _command_file("SET", "NX", "XX", "IFEQ", "IFNE", "GET")
+        )
+        (commands / "cluster-migrateslots.json").write_text(
+            _command_file("MIGRATESLOTS", "SLOTSRANGE", "NODE")
+        )
+        (commands / "client-list.json").write_text(_command_file("LIST", "ID", "IP"))
+        (tmp_path / "src" / "config.c").write_text(
+            _config_c("appendonly", "cluster-slot-migration-log-max-len")
+        )
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "the development branch")
+        return repo
+
+    @staticmethod
+    def _lookup(repo: str):
+        """The lookup a cut of 9.0 builds, with unstable as the development branch."""
+        return generate_mod.line_name_check(repo, "9.0", ["unstable"])
+
+    def test_names_are_read_from_the_command_files_and_config(self, repo) -> None:
+        names = generate_mod.read_surface_names(repo, "9.0")
+        assert names.commands == {"set", "get", "cluster", "cluster-slots", "client-list"}
+        assert names.options == {"NX", "XX", "IFEQ", "GET", "ID"}
+        # An alias is a config name too; the macro that defines the creator is not.
+        assert names.configs == {
+            "replica-serve-stale-data", "slave-serve-stale-data", "appendonly",
+        }
+
+    def test_option_only_the_development_branch_has_is_named(self, repo) -> None:
+        # 9.0.9 and 9.1.5: "9.0 doesn't have IFNE, only IFEQ."
+        assert self._lookup(repo)(
+            "Fix replicas and the AOF diverging from the primary when `SET` with "
+            "`GET` uses an `IFEQ` or `IFNE` comparison value spelled `GET`"
+        ) == ("IFNE",)
+
+    def test_subcommand_in_capitals_is_named_with_its_container(self, repo) -> None:
+        # 8.0.14 and 7.2.17: "8.0 doesn't have CLUSTER MIGRATESLOTS."
+        assert self._lookup(repo)(
+            "Fix AOF rewrite and CLUSTER MIGRATESLOTS dropping consumer group "
+            "pending entries (PEL)"
+        ) == ("CLUSTER MIGRATESLOTS",)
+
+    def test_config_only_the_development_branch_has_is_named(self, repo) -> None:
+        assert self._lookup(repo)(
+            "Fix `CONFIG SET` of `cluster-slot-migration-log-max-len` being ignored"
+        ) == ("cluster-slot-migration-log-max-len",)
+
+    def test_note_naming_only_what_the_line_has_is_clean(self, repo) -> None:
+        # The wordings the committers asked for. AOF and PEL are capitals too, but
+        # no branch has them as a command or an option, so they are not names.
+        missing_names = self._lookup(repo)
+        for text in (
+            "Fix AOF rewrite dropping consumer group pending entries (PEL) whose "
+            "stream entry was deleted or trimmed",
+            "Fix replicas and the AOF diverging from the primary when `SET` with "
+            "`GET` uses an `IFEQ` comparison value spelled `GET`",
+            "Fix `CLUSTER SLOTS` reply while `appendonly` is being turned on",
+        ):
+            assert missing_names(text) == (), text
+
+    def test_prose_capitals_are_not_read_as_an_option(self, repo) -> None:
+        # The development branch takes IP as a CLIENT LIST option here. In prose it
+        # is an acronym; only backticks make it the option.
+        missing_names = self._lookup(repo)
+        assert missing_names("Fix the announced IP of a replica being dropped") == ()
+        assert missing_names("Fix `CLIENT LIST` ignoring the `IP` filter") == ("IP",)
+
+    def test_repository_without_such_files_is_not_checked(self, tmp_path) -> None:
+        from scripts.common.proc import run_git
+
+        repo = str(tmp_path)
+        run_git(repo, "init", "-q", "-b", "main")
+        run_git(repo, "config", "user.email", "t@t")
+        run_git(repo, "config", "user.name", "t")
+        (tmp_path / "README").write_text("a module\n")
+        run_git(repo, "add", "README")
+        run_git(repo, "commit", "-q", "-m", "base")
+
+        assert generate_mod.line_name_check(repo, "main", ["main"]) is None
+        # Nor does a clone that cannot be read fail the cut.
+        assert generate_mod.line_name_check(str(tmp_path / "nope"), "main", []) is None
+
+    def test_note_naming_what_the_line_lacks_is_flagged_with_the_name(self, repo) -> None:
+        bullet = CategorizedBullet(
+            pr_number=40, author="alice", category="Bug Fixes",
+            text="Fix `SET` with `GET` taking an `IFNE` comparison value for the option",
+            uncertain=True, uncertain_reason="could be Behavior Changes",
+        )
+
+        flagged = generate_mod.apply_line_names_guardrail(bullet, self._lookup(repo))
+
+        assert flagged.uncertain
+        assert flagged.uncertain_reason == (
+            "could be Behavior Changes; "
+            "names what this release line does not have: IFNE"
+        )
+        # Only the flag changes: the note still renders as the model wrote it.
+        assert replace(flagged, uncertain_reason=bullet.uncertain_reason) == bullet
+
+    def test_clean_note_is_not_flagged(self, repo) -> None:
+        bullet = CategorizedBullet(
+            pr_number=40, author="alice", category="Bug Fixes",
+            text="Fix `SET` with `GET` taking an `IFEQ` comparison value for the option",
+        )
+        assert generate_mod.apply_line_names_guardrail(bullet, self._lookup(repo)) == bullet
+        # No lookup (a repository that is not checked) flags nothing either.
+        unchecked = replace(bullet, text="Fix `SET` with an `IFNE` comparison value")
+        assert generate_mod.apply_line_names_guardrail(unchecked, None) == unchecked
