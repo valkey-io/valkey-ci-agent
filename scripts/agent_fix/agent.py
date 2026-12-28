@@ -144,12 +144,10 @@ Publication:
 {context}
 Normal target-repository CI is authoritative. {test_guidance}
 {feedback}
-The log is complete and can be very large: search it for the failing test's
-name, `[err]`, `[exception]` and the server output around them rather than
-reading it from the top.
+The log is complete and can be very large: search it rather than reading it
+from the top.
 
-Aim for the fix a maintainer would write, one that removes the cause: waiting
-for the condition a test depends on, say, instead of for a length of time.
+Aim for the fix a maintainer would write, one that removes the cause.
 Never make a test or the harness ignore what it reports, or accept an outcome
 it rejected, to make it pass: remove why the report happens.
 When the evidence narrows the cause to a few possibilities and one change is

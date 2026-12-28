@@ -47,4 +47,7 @@ treats what the server did as within what it promises. Say in
 does it, and why that is so: a reviewer checks it against the code.
 
 A test that fails once in many runs is still a bug. Find the race in the log
-(`--dump-logs` prints each server's log after a failure) before editing.
+(`--dump-logs` prints each server's log after a failure) before editing. The
+log marks a failed test `[err]` and a test client's failure `[exception]`:
+search it for those and for the failing test's name, and read the server
+output around them.

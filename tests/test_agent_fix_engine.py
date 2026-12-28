@@ -1882,7 +1882,9 @@ def test_the_guide_for_a_failed_job_says_where_a_server_defect_is_fixed_and_how_
     guide = " ".join(engine_mod.guide_for("valkey-io/valkey", failed_job=True).split())
 
     assert "fix the server and leave the test as its coverage" in guide
+    # What only this repository can say: which programs the server is, and how its log marks a failure.
     assert "The server here is every program built from `src/`, a command-line tool that a test runs" in guide
+    assert "The log marks a failed test `[err]` and a test client's failure `[exception]`" in guide
     assert "no correct test could pass without it" not in guide
     assert "Comments follow `DEVELOPMENT_GUIDE.md`" in guide and "one to three lines" not in guide
     # The rule as code holds it: every Tcl file under tests/, a helper's too, and not the two it leaves.
