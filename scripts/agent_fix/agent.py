@@ -624,8 +624,7 @@ def _context_prompt(context: FixContext, context_dir: Path, allows_port: bool) -
         history.write_text(context.test_history, encoding="utf-8")
         sections.append(
             "### The failing test's history\n"
-            f"The test file's recent commits, and the diff of the newest commit that added or changed the test, are in {history}. "
-            "A test added recently often fails because of what that commit assumed."
+            f"The test file's recent commits, and the diff of the newest commit that added or changed the test, are in {history}."
         )
     if context.ci_history:
         record = context_dir / "ci-history.md"
@@ -1519,7 +1518,7 @@ _FOR_MAINTAINERS = (
 # that turns it down for its design (a tolerance where it would rather have
 # an exact value) leaves the release branch with no fix at all.
 _REVIEW_A_PATCH = """\
-Be skeptical: approve only a
+Approve only a
 change that fixes the root cause the log shows. Reject one that weakens a
 test, skips one that can apply, hides a product defect, or changes more than
 the failure needs;
