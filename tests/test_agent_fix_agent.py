@@ -1606,6 +1606,19 @@ def test_the_review_says_when_it_rejects_the_diagnosis_and_not_the_patch(tmp_pat
     assert "grounds" not in seen["prompt"]
 
 
+def test_a_rejection_reaches_its_author_with_the_change_the_reviewer_would_approve(tmp_path, monkeypatch) -> None:
+    from scripts.agent_fix.models import FixCandidate, FixContext
+
+    # A rejection ends with the change its reviewer would approve: one cut short loses it.
+    said = "The patch strands a client. " * 100 + "I would approve the same drain with the hold removed."
+    _capture(monkeypatch, {"approved": False, "reasoning": said})
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch="diff", failing_check="t", root_cause="race")
+
+    approved, reasoning = agent_mod.review_candidate(candidate, str(tmp_path), "log", context=FixContext())
+
+    assert not approved and reasoning.endswith("I would approve the same drain with the hold removed.")
+
+
 def test_reply_metadata_dependency_survives_the_fix_job(tmp_path, monkeypatch) -> None:
     from scripts.agent_fix.models import FixOutcome
     from scripts.agent_fix.state import decode, encode

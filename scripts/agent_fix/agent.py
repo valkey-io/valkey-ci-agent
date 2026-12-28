@@ -1502,6 +1502,10 @@ for a state that cannot happen, an exact assertion on state the server is
 still changing, a new helper where an existing one does the job, and comments
 that narrate the fix or its history."""
 
+# The bound on what a reviewer says of a change. A rejection ends with the change it would approve, and its
+# author is sent back with it: a bound a rejection reaches cuts that off.
+_REVIEW_CHARS = 4_000
+
 # What a review writes for the people who read the pull request, which is all of it that is published when it
 # approves. Its reasoning is for the bot and the change's author: it names them, the author's notes and what the
 # reviewer could not run, none of which a maintainer has.
@@ -1780,7 +1784,7 @@ def review_candidate(
     payload = extract_json_object(result.stdout, required_key="approved", strict=True)
     if payload is None:
         raise ValueError("the review returned no verdict")
-    approved, reasoning = payload.get("approved") is True, _text(payload.get("reasoning"), 2_000)
+    approved, reasoning = payload.get("approved") is True, _text(payload.get("reasoning"), _REVIEW_CHARS)
     if approved:
         # Why it approves stays with the session's record: what it wrote for the pull request's readers is published.
         return approved, _given(payload.get("for_maintainers"), 1_000)
@@ -1936,7 +1940,7 @@ def find_counterexample(
         raise RuntimeError(f"the review agent failed (exit {result.returncode}): {result.stderr.strip()[:300]}")
     payload = extract_json_object(result.stdout, required_key="verdict", strict=True)
     verdict = _text(payload.get("verdict"), 32).lower() if payload else ""
-    reasoning = _text(payload.get("reasoning"), 2_000) if payload else ""
+    reasoning = _text(payload.get("reasoning"), _REVIEW_CHARS) if payload else ""
     if payload is None or verdict not in ("approve", "counterexample", "reject") or not reasoning:
         raise ValueError("the review returned no verdict")
     grounds = _text(payload.get("grounds"), 32).lower()
