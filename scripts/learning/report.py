@@ -76,7 +76,7 @@ logger = logging.getLogger(__name__)
 
 _DOC = "https://github.com/valkey-io/valkey-ci-agent/blob/main/docs/learning.md"
 # The review's pull request: its title, what its body opens with, and the trailer that names a commit's point.
-PULL_TITLE = "Learning from review: the changes committers' feedback asks for"
+PULL_TITLE = "Apply lessons from committers' review feedback"
 POINT_TRAILER = "Learning-Point"
 _PULL_INTRO = (
     f"The changes the weekly review of committers' feedback proposes ([how]({_DOC})), one commit for each point "
