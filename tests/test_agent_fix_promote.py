@@ -23,6 +23,12 @@ _NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 _BODY = "EXISTS says 0 on the replica.\n\n**To reproduce**\n\nvalkey-cli -p 7001 EXISTS bk"
 
 
+@pytest.fixture(autouse=True)
+def _no_pause(monkeypatch):
+    """A call GitHub failed is made again after a pause, which no test waits for."""
+    monkeypatch.setattr("scripts.common.github_client.time.sleep", lambda _seconds: None)
+
+
 def _ago(**age):
     return _NOW - timedelta(**age)
 
@@ -350,8 +356,14 @@ def _published_earlier(number, issue=4000):
 
 @pytest.mark.parametrize("fails, error", [
     ("get_events", GithubException(502, {"message": "Bad Gateway"}, None)),
+    # What the bot's client raises for a GET that is answered 502 every time: its own retries ran out.
+    ("get_events", requests.exceptions.RetryError("too many 502 error responses")),
     ("edit", requests.exceptions.ReadTimeout("no answer")),
-], ids=["its history is not given", "the close times out"])
+    ("edit", requests.exceptions.ConnectionError("reset")),
+], ids=[
+    "its history is not given", "its history is not given after the client's retries", "the close times out",
+    "the close is cut off",
+])
 def test_a_report_that_could_not_be_closed_does_not_keep_the_next_from_being_published(fails, error, caplog):
     """The run ended on the first report, with the second still waiting."""
     first, second = _published_earlier(1), _report(2)
@@ -366,6 +378,40 @@ def test_a_report_that_could_not_be_closed_does_not_keep_the_next_from_being_pub
     assert decisions == [promote.Decision(2, "published", "valkey-io/valkey#5001")]
     assert (first.state, second.state) == ("open", "closed") and len(created) == 1
     assert "Report #1 was published but not closed" in caplog.text
+
+
+def test_a_report_published_in_this_run_is_closed_without_reading_its_history_again():
+    """Its history was read once, for how long it has waited. A second read that failed left it open for a day."""
+    report = _report(1)
+    history, reads = report.get_events, []
+
+    def once():
+        if reads:
+            raise requests.exceptions.RetryError("too many 502 error responses")
+        reads.append(1)
+        return history()
+
+    report.get_events = once
+
+    decisions, _created, _asked = _promote(report)
+
+    assert decisions == [promote.Decision(1, "published", "valkey-io/valkey#5001")]
+    assert report.state == "closed"
+
+
+@pytest.mark.parametrize("in_the_listing", [True, False], ids=["before the listing", "after it"])
+def test_a_published_report_labelled_a_vulnerability_since_stays_open_without_a_word(in_the_listing, caplog):
+    """The public issue does not track a vulnerability, and a run can take most of an hour after its listing."""
+    listed, relabelled = _published_earlier(1), _published_earlier(1)
+    relabelled.labels.append(SimpleNamespace(name="impact:security"))
+    source, client, created, _asked = _repos(relabelled if in_the_listing else listed)
+    source.get_issue = lambda _number: relabelled
+
+    with caplog.at_level("INFO"):
+        assert _run(source, client) == [] and _run(source, client, dry_run=True) == []
+
+    assert created == [] and (listed.state, relabelled.state) == ("open", "open")
+    assert "#1" not in caplog.text
 
 
 def test_too_many_requests_while_closing_stops_the_run_before_the_next_report():
@@ -398,6 +444,10 @@ def test_a_report_a_person_opened_again_is_not_closed_a_second_time():
 
     assert _run(source, client) == [promote.Decision(1, "skipped", "it was opened again after the bot closed it")]
     assert report.state == "open" and len(created) == 1
+    # Nor does a dry run list it as one it would close.
+    assert _run(source, client, dry_run=True) == [
+        promote.Decision(1, "skipped", "it was opened again after the bot closed it"),
+    ]
     # One that somebody else closed and opened again was never closed by the bot, and still is.
     theirs = _published_earlier(2)
     theirs.events.append(SimpleNamespace(
@@ -427,6 +477,8 @@ def test_a_rate_limit_while_closing_stops_the_run():
     # A rate limit says nothing about what the bot may do there, and the issue may exist.
     GithubException(403, {"message": "You have exceeded a secondary rate limit."}, None),
     RateLimitExceededException(403, {"message": "API rate limit exceeded"}, None),
+    # A 429 is the bot's rate whatever its message says: it is not a refusal, and the run stops.
+    GithubException(429, {"message": "Too Many Requests"}, None),
 ])
 def test_an_issue_that_may_exist_is_created_once_and_keeps_its_claim(error):
     report = _report(1)

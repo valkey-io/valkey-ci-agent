@@ -614,6 +614,9 @@ def promote(
     A report whose fault an open pull request there already fixes, or an
     open issue there already reports, is held (:func:`public_already`), and
     one that could not be judged waits for the next run.
+
+    A report that is published, in this run or an earlier one, is then
+    closed (:func:`_close`), which does not count in the day.
     """
     now = now or datetime.now(timezone.utc)
     left = max_per_day - published_since(source, bot_login, now - _DAY)
@@ -651,7 +654,7 @@ def promote(
             if not claims[-1].group("issue"):
                 decisions.append(Decision(number, "skipped", "an earlier run started publishing it and did not finish"))
             else:
-                decisions += _close(report, number, claims[-1].group("issue"), bot_login, dry_run=dry_run)
+                decisions += _close(source, report, number, claims[-1].group("issue"), bot_login, dry_run=dry_run)
             continue
         why = held(report, public, full_name) or waiting(report, now) or (
             "a comment already names a public issue or pull request"
@@ -760,42 +763,54 @@ def promote(
             listed[name].append({"number": int(issue.number), **opened})
         logger.info("Published report #%d as %s#%d", number, name, issue.number)
         decisions.append(Decision(number, "published", f"{name}#{issue.number}"))
-        _close(report, number, str(issue.number), bot_login, dry_run=False)
+        _close(source, report, number, str(issue.number), bot_login, dry_run=False, published_now=True)
     return decisions
 
 
-# GitHub refused, or did not answer at all.
-_NOT_DONE = (GithubException, requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+# GitHub refused, did not answer at all, or failed a GET until the client's own retries of it ran out.
+_NOT_DONE = (
+    GithubException, requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+    requests.exceptions.RetryError,
+)
 
 
-def _close(report: Any, number: int, issue: str, bot_login: str, *, dry_run: bool) -> list[Decision]:
+def _close(
+    source: Any, report: Any, number: int, issue: str, bot_login: str, *, dry_run: bool, published_now: bool = False,
+) -> list[Decision]:
     """Close ``report``, published as ``issue``, as completed, once: what was decided, if anything was.
 
     One the bot has closed before is open because a person opened it again,
-    and stays open. One whose history GitHub would not give, or that it would
+    and stays open. So does one labelled a vulnerability since the listing,
+    without a word. One whose history GitHub would not give, or that it would
     not close, stays open with its comment for a later run, and the run goes
-    on. A refusal for the bot's rate is raised: it stops the run.
+    on. A refusal for the bot's rate is raised: it stops the run. One
+    published in this run (``published_now``) was read right before it went
+    public and was not closed before: it is closed without either read.
     """
     try:
-        events = retry_github_call(
-            lambda: list(report.get_events()), retries=2, description=f"read report #{number} events",
-        )
-        if any(
-            str(getattr(event, "event", "") or "") == "closed"
-            and str(getattr(getattr(event, "actor", None), "login", "") or "") == bot_login
-            for event in events
-        ):
-            return [Decision(number, "skipped", "it was opened again after the bot closed it")]
+        if not published_now:
+            events = retry_github_call(
+                lambda: list(report.get_events()), description=f"read report #{number} events",
+            )
+            if any(
+                str(getattr(event, "event", "") or "") == "closed"
+                and str(getattr(getattr(event, "actor", None), "login", "") or "") == bot_login
+                for event in events
+            ):
+                return [Decision(number, "skipped", "it was opened again after the bot closed it")]
+            # The sessions of the reports before it took their time.
+            report = retry_github_call(lambda: source.get_issue(number), description=f"read report #{number} again")
+            if SECURITY_LABEL in _labels(report):
+                return []
         if dry_run:
             return [Decision(number, "would close", f"published as issue {issue}")]
         retry_github_call(
-            lambda: report.edit(state="closed", state_reason="completed"), retries=2,
-            description=f"close report #{number}",
+            lambda: report.edit(state="closed", state_reason="completed"), description=f"close report #{number}",
         )
     except _NOT_DONE as exc:
         if isinstance(exc, GithubException) and _rate_limited(exc):
             raise
-        answer = f"GitHub answered {exc.status}" if isinstance(exc, GithubException) else "GitHub did not answer"
+        answer = f"GitHub answered {exc.status}" if isinstance(exc, GithubException) else type(exc).__name__
         logger.warning("Report #%d was published but not closed (%s)", number, answer)
         return []
     logger.info("Closed report #%d", number)
