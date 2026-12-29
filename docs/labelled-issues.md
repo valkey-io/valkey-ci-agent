@@ -19,7 +19,7 @@ bug is for CI fixes only.
 ## Asking for a change
 
 Put `needs-agent-fix` on the issue. The bot looks for labelled issues every
-five minutes, bugs before feature requests, and works on two at a time. Only
+five minutes, bugs before feature requests, and works on ten at a time. Only
 issues in `valkey-io` repositories are answered. The run that looks queues its
 own next run as it starts, as the release pull requests' watcher does, so the
 five minutes do not depend on GitHub's schedule.
@@ -84,6 +84,32 @@ off first. It also stays private while it is a
 `status:needs-release`), came in by mail (`email`: its text is a reporter's own
 letter), already names a public issue or pull request, or holds what looks like
 a credential.
+
+A report whose fault is public already is not published either, so that no
+second issue is opened for it. A fault that is public has a pull request open
+that changes code the report names (a file by its path and, in it, a function
+by its name), or an open issue that has what the report names: a function, a
+config, a command, a file, however either writes it. So do many pull requests
+and issues that have nothing to do with it, so code only finds them: up to
+twenty pull requests, the most recently updated first, and up to twenty
+issues, those that share the rarest names with the report first. A Claude
+session without tools reads the report, as it would be published, beside what
+each pull request and the issues it closes say, and each issue, and judges
+whether one fixes or reports the same fault. The issues are compared in the
+bot's own job: the report's words are not sent to GitHub's search. When a pull
+request fixes the fault, the report gets `status:pr-open` and a comment that
+names it; when an issue reports it, `duplicate` and a comment that names the
+issue. The bot does not judge that report again: a person who finds it is
+another fault, or sees that pull request closed without being merged, takes
+the label off, and the next run publishes the report, unless a comment on it
+links the issue or the pull request: a report with a link to a public issue or
+pull request in a comment is not published. A report the session gave no
+answer for, or whose pull requests or open issues could not be read, is not
+published in that run: the run fails and names the report, so that someone
+looks, and the next one tries again. What the session writes stays out of the
+run's log, which is public while the report is not. Not found this way: a pull
+request for a fault whose report names no file by its path, and an issue for
+one whose report names nothing but in prose.
 
 The public issue has the report's title and text without what belongs to the
 private repository: who reported it (the usual lines, and a whole section
@@ -204,9 +230,9 @@ Some changes are sent back before they are run:
 - a new command, which is the project's to decide, unless a committer put
   `major-decision-approved` on the issue
 - more than 300 lines of product source, which is more than a reviewer reads
-  in one sitting (tests are not counted). Claude has no `git diff` to count
-  with, so code tells it the number once, in the same round, and only a
-  change still over the cap after that costs the round.
+  in one sitting (tests are not counted). Code counts them, tells Claude the
+  number once, in the same round, and only a change still over the cap after
+  that costs the round.
 - a test that waits with a fixed sleep instead of on a condition, and a
   comment of more than three lines in a Tcl test or helper. Every fix is held
   to both
@@ -310,14 +336,14 @@ wrote. One kind stops the change: an open pull request that rewrites the same
 lines may be the fix of what the issue reports, so the bot's is not opened
 beside it, as a CI fix is not. The issue is told which one, and the label
 comes off. A committer who wants the bot's change as well puts the label on
-again, and it is then opened with the open ones named. Beside any other, the
-pull request is opened all the same, and which of two changes to one function
-is right is a reviewer's to say. An open pull request that fixes the same
-fault in other lines is not found this way. Two runs that start together do
-not see each other until one has opened its pull request, which the other then
-names. The commit ends with `Assisted-by: valkeyrie-ops:<model-id>` and is not
-signed off: a committer signs it before the pull request merges, with the
-commands its description ends with ([Who signs the bot's
+again, and for that labelling it is opened with the open ones named. Beside
+any other, the pull request is opened all the same, and which of two changes
+to one function is right is a reviewer's to say. An open pull request that
+fixes the same fault in other lines is not found this way. Two runs that start
+together do not see each other until one has opened its pull request, which
+the other then names. The commit ends with `Assisted-by: valkeyrie-ops:<model-
+id>` and is not signed off: a committer signs it before the pull request
+merges, with the commands its description ends with ([Who signs the bot's
 commits](backport.md#who-signs-the-bots-commits)). A change the bot could not
 run here is never pushed: it is posted on the issue as a patch instead, with
 the root cause and what it checked.
@@ -482,7 +508,7 @@ To stop one queue and keep the others, disable its workflow in the Actions tab.
 
 ## Running it by hand
 
-To answer one labelled issue now instead of waiting for the next hour:
+To answer one labelled issue now instead of waiting for the next look:
 
 ```bash
 gh workflow run agent-fix-labelled.yml --repo valkey-io/valkey-ci-agent --field issue=1234

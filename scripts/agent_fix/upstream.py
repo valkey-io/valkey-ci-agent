@@ -19,7 +19,7 @@ import logging
 import re
 from dataclasses import replace
 from itertools import islice
-from typing import Any, Callable, Collection, Iterable
+from typing import Any, Callable, Collection, Iterable, Iterator
 
 from github.GithubException import GithubException
 
@@ -288,7 +288,7 @@ query($owner: String!, $name: String!, $branch: String!, $after: String) {
                  orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         number title headRefName isDraft mergeable author { __typename login }
-        files(first: 100) { nodes { path } }
+        files(first: 100) { nodes { path } pageInfo { hasNextPage } }
       }
       pageInfo { hasNextPage endCursor }
     }
@@ -351,7 +351,10 @@ def find_overlapping_changes(gh: Any, task: FixTask, patch: str) -> tuple[OpenFi
     """
     places = changed_places(patch)
     files = {path for path, _function in places}
-    return _open_changes(gh, task, files.__contains__, lambda path, function: (path, function) in places)
+    return _open_changes(
+        gh, task.failure.repo_full_name, task.failure.base_branch, files.__contains__,
+        lambda path, function: (path, function) in places, own=task.target.branch,
+    )
 
 
 def find_named_changes(gh: Any, task: FixTask, vouched: Callable[[str], bool]) -> tuple[OpenFix, ...]:
@@ -372,66 +375,131 @@ def find_named_changes(gh: Any, task: FixTask, vouched: Callable[[str], bool]) -
     if request is None:
         raise ValueError("only a labelled issue names the code it is about")
     text = "\n".join((request.title, request.body, *request.comments))
+    return _open_changes(
+        gh, task.failure.repo_full_name, task.failure.base_branch, *_named_in(text), vouched, own=task.target.branch,
+    )
 
-    def named(_path: str, function: str) -> bool:
+
+def _named_in(text: str) -> tuple[Callable[[str], bool], Callable[[str, str], bool]]:
+    """Whether ``text`` names a file, and a place in one: its function, or the file's own lines where git names none."""
+    def place(_path: str, function: str) -> bool:
         return not function or re.search(rf"\b{re.escape(function)}\b", text) is not None
 
-    return _open_changes(gh, task, lambda path: path in text, named, vouched)
+    return lambda path: path in text, place
+
+
+def changes_named_in(gh: Any, repo_full_name: str, branch: str, text: str) -> Iterator[OpenFix]:
+    """The open pull requests into ``branch`` that change code ``text`` names, as :func:`find_named_changes`
+    reads an issue: for a report that is not an issue yet (:mod:`scripts.agent_fix.promote`).
+
+    Not the few a fix session is shown: each one that shares a file is read,
+    as it is asked for. Each is its number and the place, the most recently
+    updated first. When they cannot be listed this raises: what holds a
+    report back must not pass for there being none. Nor is one passed over
+    for what GitHub does not give of it (``_changes``, ``read``).
+    """
+    return _changes(gh, repo_full_name, branch, *_named_in(text))
 
 
 def _open_changes(
     gh: Any,
-    task: FixTask,
+    repo_full_name: str,
+    branch: str,
     in_file: Callable[[str], bool],
     in_place: Callable[[str, str], bool],
     vouched: Callable[[str], bool] | None = None,
+    *,
+    own: str = "",
 ) -> tuple[OpenFix, ...]:
-    """The open pull requests into ``task``'s branch that change a place ``in_place`` accepts.
+    """The open pull requests into ``branch``, but the one from ``own``, that change a place ``in_place`` accepts.
 
-    Only one that changes a file ``in_file`` accepts has its diff read. The
-    most recently updated come first, each with the places named
-    (``OpenFix.where``), and with its title and its diff to those files when
-    ``vouched`` accepts its author's login. When they cannot be read, none
-    are found: the change is made and opened all the same.
+    ``_MAX_OPEN_FIXES`` of them (:func:`_changes`), from the
+    ``_MAX_SHARING_A_FILE`` whose diffs are read. When they cannot be read,
+    none are found: the change is made and opened all the same.
     """
-    repo_full_name, branch = task.failure.repo_full_name, task.failure.base_branch
     try:
-        repo = gh.get_repo(repo_full_name)
-        changes: list[OpenFix] = []
-        sharing = _sharing_a_file(repo, branch, in_file, lambda pull: pull["headRefName"] != task.target.branch)
-        for pull in sharing[:_MAX_SHARING_A_FILE]:
-            number = int(pull["number"])
-            files = retry_github_call(
-                lambda: list(repo.get_pull(number).get_files()), description=f"list #{number}'s files",
-            )
-            diffs = {file.filename: _file_diff(file) for file in files if in_file(file.filename)}
-            places = sorted(
-                place for diff in diffs.values() for place in changed_places(diff) if in_place(*place)
-            )
-            if not places:
-                continue
-            where = ", ".join(
-                f"`{function}` in `{path}`" if function else f"`{path}`" for path, function in places[:_MAX_PLACES]
-            )
-            title = diff = ""
-            if vouched is not None and vouched(_author(pull)):
-                title = str(pull["title"])
-                diff = "".join(diffs[path] for path in dict.fromkeys(path for path, _function in places))
-            changes.append(OpenFix(number=number, title=title, diff=diff[:_MAX_DIFF_CHARS], where=where))
-            if len(changes) == _MAX_OPEN_FIXES:
-                break
-        return tuple(changes)
+        changes = _changes(gh, repo_full_name, branch, in_file, in_place, vouched, own=own, read=_MAX_SHARING_A_FILE)
+        return tuple(islice(changes, _MAX_OPEN_FIXES))
     except Exception as exc:  # noqa: BLE001 - without them the change is made and opened all the same
         logger.warning("Could not read the open pull requests into %s: %s", branch, exc)
         return ()
 
 
+def _changes(
+    gh: Any,
+    repo_full_name: str,
+    branch: str,
+    in_file: Callable[[str], bool],
+    in_place: Callable[[str, str], bool],
+    vouched: Callable[[str], bool] | None = None,
+    *,
+    own: str = "",
+    read: int | None = None,
+) -> Iterator[OpenFix]:
+    """Each open pull request into ``branch``, but the one from ``own``, that changes a place ``in_place`` accepts.
+
+    Only one that changes a file ``in_file`` accepts has its diff read: the
+    ``read`` most recently updated of them, or all. The most recently
+    updated come first, each with the places named (``OpenFix.where``), and
+    with its title and its diff to those files when ``vouched`` accepts its
+    author's login.
+
+    Read all (``read`` is None), none is passed over for what GitHub leaves
+    out: a pull request whose files the listing does not give whole has them
+    read here, a file whose diff GitHub does not give is itself the place,
+    and more open pull requests than the listing reads is an error. One that
+    the listing gives no files of, and whose files cannot be read here either,
+    is given without a place: anyone can open one, and as an error it would
+    hold every report until it closes.
+    """
+    # Imported here: the engine imports this module, for the test a fix branch was made for.
+    from scripts.agent_fix.engine import is_test_path
+
+    repo = gh.get_repo(repo_full_name)
+    sharing = _sharing_a_file(repo, branch, in_file, lambda pull: pull["headRefName"] != own, every=read is None)
+    for pull in sharing[:read]:
+        number = int(pull["number"])
+        try:
+            files = retry_github_call(
+                lambda: list(repo.get_pull(number).get_files()), description=f"list #{number}'s files",
+            )
+        except Exception as exc:  # noqa: BLE001 - one pull request must not hold what the others say
+            if read is not None or pull["files"]:
+                raise
+            logger.warning("Could not read the files of #%d: %s", number, exc)
+            files = []
+        if read is None and not files:
+            yield OpenFix(number=number, title="", diff="", where="files that could not be read")
+            continue
+        diffs = {file.filename: _file_diff(file) for file in files if in_file(file.filename)}
+        places = sorted(
+            place for diff in diffs.values() for place in changed_places(diff) if in_place(*place)
+        )
+        if read is None:
+            unread = {file.filename for file in files if in_file(file.filename) and not file.patch}
+            places = sorted({*places, *((path, "") for path in unread if not is_test_path(path))})
+        if not places:
+            continue
+        where = ", ".join(
+            f"`{function}` in `{path}`" if function else f"`{path}`" for path, function in places[:_MAX_PLACES]
+        )
+        title = diff = ""
+        if vouched is not None and vouched(_author(pull)):
+            title = str(pull["title"])
+            diff = "".join(diffs[path] for path in dict.fromkeys(path for path, _function in places))
+        yield OpenFix(number=number, title=title, diff=diff[:_MAX_DIFF_CHARS], where=where)
+
+
 def _sharing_a_file(
-    repo: Any, branch: str, in_file: Callable[[str], bool], wanted: Callable[[dict[str, Any]], bool],
+    repo: Any, branch: str, in_file: Callable[[str], bool], wanted: Callable[[dict[str, Any]], bool], *,
+    every: bool = False,
 ) -> list[dict[str, Any]]:
     """The open pull requests into ``branch`` that ``wanted`` accepts and that change a file ``in_file`` accepts.
 
-    The most recently updated first.
+    The most recently updated first. With ``every``, also one whose files
+    the listing does not give whole, which may change such a file among the
+    rest; and it is an error when there are more open pull requests than
+    are listed.
     """
     owner, name = repo.full_name.split("/", 1)
     sharing: list[dict[str, Any]] = []
@@ -449,18 +517,24 @@ def _sharing_a_file(
             pull for pull in found["nodes"]
             if wanted(pull)
             # GitHub gives no files for a pull request whose diff it cannot compute.
-            and any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
+            and (
+                any(in_file(file["path"]) for file in (pull["files"] or {}).get("nodes") or ())
+                or every and (not pull["files"] or (pull["files"].get("pageInfo") or {}).get("hasNextPage"))
+            )
         ]
         if not found["pageInfo"]["hasNextPage"]:
             break
         after = found["pageInfo"]["endCursor"]
+    else:
+        if every:
+            raise RuntimeError(f"more open pull requests into {branch} than the {_MAX_SEARCH_PAGES} pages read")
     return sharing
 
 
 SAME_LINES = (
-    "#{number}, open into `{branch}`, already rewrites lines of `{path}` that this fix rewrites, so no second "
-    "pull request was opened: the two are one change or they conflict. If that one does not fix this "
-    "failure, it is the place to say so."
+    "#{number}, open into `{branch}`, already rewrites lines of `{path}` that this change rewrites, so no second "
+    "pull request was opened: the two are one change or they conflict. If that one does not fix this, it is the "
+    "place to say so."
 )
 
 

@@ -1414,3 +1414,80 @@ def test_open_pull_requests_that_cannot_be_read_are_none_and_stop_nothing() -> N
 
     assert upstream.find_overlapping_changes(gh, _change_task(), _patch(("src/cluster.c", _MIGRATE))) == ()
     assert upstream.find_named_changes(gh, _change_task(body="migrateCommand in src/cluster.c"), _vouched) == ()
+
+
+def test_a_report_is_compared_with_every_open_pull_request_that_changes_code_it_names() -> None:
+    """A report that is not an issue yet is held for a pull request that fixes its fault: the one that does may be
+    older than the few a fix session is shown, and a listing that failed must not read as there being none."""
+    pulls = [(5700 + at, f"branch-{at}", {"src/cluster.c": _MIGRATE}) for at in range(30)]
+    gh, repo = _open_pulls(*pulls, (5800, "elsewhere", {"src/db.c": _MIGRATE}))
+    text = "The lookup is in src/cluster.c, which migrateCommand() calls."
+
+    found = list(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", text))
+
+    assert [fix.number for fix in found] == [number for number, _head, _files in pulls]
+    # Anyone can open one: each is its number and the place, in words the report already has.
+    assert found[0] == OpenFix(number=5700, title="", diff="", where="`migrateCommand` in `src/cluster.c`")
+    # Each is read as it is asked for.
+    repo.get_pull.reset_mock()
+    assert next(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", text)).number == 5700
+    assert repo.get_pull.call_count == 1
+    repo.requester.graphql_query.side_effect = RuntimeError("down")
+    with pytest.raises(RuntimeError):
+        next(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", text))
+
+
+def test_a_report_is_compared_with_a_pull_request_whatever_githubs_listing_leaves_out_of_it() -> None:
+    """A fix that touches a hundred files, or rewrites a large one, is still the fix: left out, the report it would
+    have held is published. A fix session's few are found as before, by what the listing gives."""
+    gh, repo = _open_pulls(
+        (5700, "many-files", {"src/cluster.c": _MIGRATE}),
+        (5701, "no-files", {"src/cluster.c": _MIGRATE}),
+        (5702, "large-diff", {"src/cluster.c": None}),
+        (5703, "elsewhere", {"src/db.c": _MIGRATE}),
+    )
+    nodes = repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"]
+    # The listing gives the first hundred of a pull request's files, none where GitHub cannot compute its diff,
+    # and no hunks for a file whose diff is large.
+    nodes[0]["files"] = {"nodes": [{"path": "deps/a.c"}], "pageInfo": {"hasNextPage": True}}
+    nodes[1]["files"] = None
+    text = "The lookup is in src/cluster.c, which migrateCommand() calls."
+
+    found = list(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", text))
+
+    assert [(fix.number, fix.where) for fix in found] == [
+        (5700, "`migrateCommand` in `src/cluster.c`"), (5701, "`migrateCommand` in `src/cluster.c`"),
+        (5702, "`src/cluster.c`"),
+    ]
+    task = _change_task(title=text)
+    assert upstream.find_named_changes(gh, task, lambda _login: False) == ()
+
+
+@pytest.mark.parametrize("files", [lambda: [], MagicMock(side_effect=RuntimeError("GitHub answered 422"))])
+def test_a_pull_request_whose_files_cannot_be_read_is_shown_and_holds_no_other_up(monkeypatch, files) -> None:
+    """Anyone can open one. As an error it held every report until it closed, and with no files it was passed over."""
+    monkeypatch.setattr("scripts.common.github_client.time.sleep", lambda _seconds: None)
+    gh, repo = _open_pulls((5700, "unread", {}), (5701, "named", {"src/cluster.c": _MIGRATE}))
+    repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]["nodes"][0]["files"] = None
+    named = repo.get_pull(5701)
+    repo.get_pull.side_effect = {5700: SimpleNamespace(get_files=files), 5701: named}.__getitem__
+
+    found = list(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", "src/cluster.c in migrateCommand"))
+
+    assert [(fix.number, fix.where) for fix in found] == [
+        (5700, "files that could not be read"), (5701, "`migrateCommand` in `src/cluster.c`"),
+    ]
+    # One whose files GitHub lists, and cannot be asked for now, is not one without any: the report waits.
+    failing = SimpleNamespace(get_files=MagicMock(side_effect=RuntimeError("GitHub answered 502")))
+    repo.get_pull.side_effect = {5700: SimpleNamespace(get_files=files), 5701: failing}.__getitem__
+    with pytest.raises(RuntimeError, match="502"):
+        list(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", "src/cluster.c in migrateCommand"))
+
+
+def test_a_report_is_not_compared_with_a_part_of_the_open_pull_requests() -> None:
+    gh, repo = _open_pulls((5700, "one", {"src/cluster.c": _MIGRATE}))
+    listing = repo.requester.graphql_query.return_value[1]["data"]["repository"]["pullRequests"]
+    listing["pageInfo"] = {"hasNextPage": True, "endCursor": "next"}
+
+    with pytest.raises(RuntimeError, match="more open pull requests into unstable than"):
+        list(upstream.changes_named_in(gh, "valkey-io/valkey", "unstable", "src/cluster.c in migrateCommand"))

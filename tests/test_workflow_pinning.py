@@ -605,6 +605,27 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         assert upload["with"]["name"] == "${{ inputs.result }}", job_id
 
 
+def test_the_publisher_reaches_the_model_that_judges_a_report_and_ends_before_its_tokens_do():
+    from scripts.agent_fix.promote import _JUDGE_SECONDS
+
+    path = Path(".github/workflows/agent-fix-promote.yml")
+    job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["promote"]
+    steps = {step["name"]: step for step in job["steps"]}
+
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert job["env"]["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert steps["Set up agent dependencies"]["with"] == {"install-claude": "true"}
+    assert steps["Configure AWS credentials"]["with"]["role-to-assume"] == "${{ secrets.AWS_ROLE_ARN }}"
+    # The open pull requests a report is compared with are read, and nothing of theirs is written.
+    token = steps["Generate organisation token"]["with"]
+    assert {name: level for name, level in token.items() if name.startswith("permission-")} == {
+        "permission-issues": "write", "permission-pull-requests": "read", "permission-metadata": "read",
+    }
+    # Longer than one session, and shorter than the hour the App's token and the role last: a run that outlived
+    # them would stop wherever it was.
+    assert _JUDGE_SECONDS < job["timeout-minutes"] * 60 < 3600
+
+
 def test_the_bots_runner_takes_over_a_fix_job_that_stopped_before_the_fix_started():
     jobs = _fix_jobs()
     in_job, in_container, local = (jobs[job_id] for job_id in _FIX_JOBS)
