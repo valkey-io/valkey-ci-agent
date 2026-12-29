@@ -321,6 +321,19 @@ def request_again(repo: Any, pull: Any, bot_login: str) -> IssueRequest | None:
     None when its issue is closed, or was edited after the labelling the pull
     request answers: the text is then not the one a committer vouched for.
     """
+    issue = _vouched_issue(repo, pull)
+    if issue is None:
+        return None
+    files = retry_github_call(lambda: list(pull.get_files()), description=f"read #{pull.number}'s diff")
+    return replace(
+        labelled.issue_request(repo, issue, labelled.issue_of(pull)[1], bot_login),
+        pr_number=int(pull.number),
+        earlier="".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}\n" for file in files),
+    )
+
+
+def _vouched_issue(repo: Any, pull: Any) -> Any | None:
+    """The issue ``pull`` was opened for, or None when it is closed or was edited after its labelling."""
     number, label_event = labelled.issue_of(pull)
     issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
     if str(getattr(issue, "state", "") or "") != "open":
@@ -329,24 +342,25 @@ def request_again(repo: Any, pull: Any, bot_login: str) -> IssueRequest | None:
     applied = next((event for event in events if int(event.id) == label_event), None)
     if applied is None or labelled.edited_since(repo, issue, applied.created_at):
         return None
-    files = retry_github_call(lambda: list(pull.get_files()), description=f"read #{pull.number}'s diff")
-    return replace(
-        labelled.issue_request(repo, issue, label_event, bot_login),
-        pr_number=int(pull.number),
-        earlier="".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}\n" for file in files),
-    )
+    return issue
 
 
 def taken_over_since(gh: Any, plan: FixPlan) -> str:
     """Why the push ``plan`` prepared is no longer the bot's to make, or "".
 
     The run took hours. A committer who reviewed the pull request or pushed
-    to it meanwhile has taken it over, and the bot acts only when asked.
+    to it meanwhile has taken it over, and the bot acts only when asked. A
+    change made again was made from its issue's text, which is checked as it
+    was when the run was planned (:func:`request_again`).
     """
     failure = plan.task.failure
     repo = retry_github_call(lambda: gh.get_repo(failure.repo_full_name), description="get the repository")
     pull = retry_github_call(lambda: repo.get_pull(failure.pr_number), description=f"get #{failure.pr_number}")
-    return "A committer has reviewed this pull request or pushed to it since." if taken_over(repo, pull) else ""
+    if taken_over(repo, pull):
+        return "A committer has reviewed this pull request or pushed to it since."
+    if plan.task.target.replaces and _vouched_issue(repo, pull) is None:
+        return "Its issue was closed or edited since."
+    return ""
 
 
 def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:

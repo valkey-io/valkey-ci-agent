@@ -356,6 +356,8 @@ after it, one thing an hour:
   only time the bot rebases it, because every push runs CI again. It is made
   again rather than rebased with the conflicts resolved, so that what is
   pushed has been seen to fail and pass on the code it will merge into.
+  Right before the push its issue is read again: closed or edited since the
+  run started, the change is not pushed.
 - If a job of its CI failed and `unstable`'s own CI does not fail the same
   job, the bot fixes that failure the way it fixes a backport PR's. A failure
   `unstable` has without the change is not this pull request's to fix, and

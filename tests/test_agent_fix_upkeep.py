@@ -212,11 +212,31 @@ def test_a_committers_review_or_anyone_elses_push_takes_it_over(pull):
 def test_a_push_is_rechecked_against_a_committer_taking_over_during_the_run():
     """The run took hours: a review that arrived meanwhile stops the push."""
     def plan_for(pull):
-        task = SimpleNamespace(failure=SimpleNamespace(repo_full_name=_REPO, pr_number=77))
+        task = SimpleNamespace(
+            failure=SimpleNamespace(repo_full_name=_REPO, pr_number=77), target=SimpleNamespace(replaces=""),
+        )
         return upkeep.taken_over_since(_gh(pull), SimpleNamespace(task=task))
 
     assert plan_for(_pull()) == ""
     assert "A committer has reviewed this pull request or pushed to it since." == plan_for(_pull(reviewers=("committer",)))
+
+
+@pytest.mark.parametrize(("issue", "last_edited", "refused"), [
+    (_issue(), None, ""),
+    (_issue(state="closed"), None, "Its issue was closed or edited since."),
+    (_issue(), "2026-11-20T13:00:00Z", "Its issue was closed or edited since."),
+])
+def test_a_change_made_again_is_rechecked_against_its_issue_changing_during_the_run(issue, last_edited, refused):
+    """It was made from the issue's text as a committer labelled it, hours ago. A fix for the pull request's own
+    CI is not made from that text, and is pushed whatever became of the issue."""
+    def plan_for(replaces):
+        task = SimpleNamespace(
+            failure=SimpleNamespace(repo_full_name=_REPO, pr_number=77), target=SimpleNamespace(replaces=replaces),
+        )
+        return upkeep.taken_over_since(_gh(_pull(), issue, last_edited=last_edited), SimpleNamespace(task=task))
+
+    assert plan_for(_HEAD) == refused
+    assert plan_for("") == ""
 
 
 def test_a_pull_request_a_committer_has_is_left_alone(monkeypatch):
