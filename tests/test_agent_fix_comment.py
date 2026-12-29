@@ -582,7 +582,10 @@ def test_a_refusal_after_rounds_says_why_in_short_and_folds_what_the_last_round_
     assert "make line 100" in folded and "[err]: the case in tests/unit/x.tcl" in folded
     assert "make line 60\n" not in folded and "make line 61\n" not in folded and "make line 62\n" in folded
     assert "ASSERTION FAILED" not in body
-    assert "Every word of it is in the `agent-fix-result` artifact of [this run](https://github.com/o/agent/actions/runs/46769716486)." in folded
+    assert (
+        "Every word of it is in an artifact of [this run](https://github.com/o/agent/actions/runs/46769716486): the one "
+        "whose name starts with `agent-fix-upstream-result` or, when it has none, with `agent-fix-result`."
+    ) in folded
     assert len(body) < 7_000
 
 

@@ -641,7 +641,8 @@ def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():
         assert job["permissions"] == {"contents": "read", "id-token": "write"}
         assert job["secrets"] == {"AWS_ROLE_ARN": "${{ secrets.AWS_ROLE_ARN }}"}
         assert job["with"] == {
-            "plan": f"{artifacts[0]}-${{{{ inputs.key }}}}", "result": f"{artifacts[1]}-${{{{ inputs.key }}}}",
+            "plan": f"{artifacts[0]}-${{{{ inputs.key }}}}",
+            "result": f"{artifacts[1]}-${{{{ inputs.key }}}}-${{{{ needs.{plan_job}.outputs.attempt }}}}",
             **{name: f"${{{{ needs.{plan_job}.outputs.{name} }}}}" for name in outputs},
         }
         assert set(jobs[plan_job]["outputs"]) >= set(outputs)
@@ -654,9 +655,28 @@ def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():
     # A sweep's outcome is the one plan-upstream passed on or unstable's job made, never the release branch's.
     download = next(step for step in jobs["publish"]["steps"] if step.get("name") == "Download the fix")
     assert download["with"]["name"] == (
-        "${{ needs.plan.outputs.upstream == 'true' && format('agent-fix-upstream-result-{0}', inputs.key)"
-        " || format('agent-fix-result-{0}', inputs.key) }}"
+        "${{ needs.plan.outputs.upstream == 'true'"
+        " && format('agent-fix-upstream-result-{0}-{1}', inputs.key, needs.plan.outputs.attempt)"
+        " || format('agent-fix-result-{0}-{1}', inputs.key, needs.plan.outputs.attempt) }}"
     )
+
+
+def test_a_result_is_named_by_the_attempt_its_plan_was_made_in():
+    """A run started again makes a new plan. When its fix job then uploads nothing, publish must find no result:
+    under one name for every attempt, it found the earlier attempt's, made from another plan."""
+    jobs = _run_jobs()
+    attempt = "${{ needs.plan.outputs.attempt }}"
+    # The plan job's own attempt, which a later attempt that does not run it again still reads.
+    assert jobs["plan"]["outputs"]["attempt"] == "${{ github.run_attempt }}"
+    assert jobs["plan-upstream"]["outputs"]["attempt"] == attempt
+    results = [
+        str(step["with"]["name"])
+        for job in jobs.values() for step in job.get("steps", ())
+        if "-result-" in str(step.get("with", {}).get("name", ""))
+    ]
+    # plan-upstream reads the fix's and writes its own; publish reads one of the two.
+    assert len(results) == 3 and all("needs.plan.outputs.attempt" in name for name in results)
+    assert "github.run_attempt" not in _RUN.read_text().replace(jobs["plan"]["outputs"]["attempt"], "")
 
 
 def test_every_fix_job_uses_the_same_isolated_lifecycle():

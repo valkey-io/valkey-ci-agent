@@ -103,5 +103,8 @@ def counts_unlinked(text: str, referred: frozenset[int] = frozenset()) -> str:
 
 
 def undefused(text: str) -> str:
-    """``text`` as it was before :func:`defused`, for where it is shown as code that nothing acts on."""
+    """``text`` without the breaks :func:`defused` put in it, for where it is shown as code that nothing acts on.
+
+    A link it rewrote stays rewritten, and what it took out is not put back.
+    """
     return text.replace(_BREAK, "")

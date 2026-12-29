@@ -81,6 +81,10 @@ jobs:
       ci_changes: ${{ steps.plan.outputs.ci_changes }}
       upstream: ${{ steps.plan.outputs.upstream }}
       push_repo: ${{ steps.plan.outputs.push_repo }}
+      # The attempt of this run the plan was made in. A result is named by
+      # it: when the run is started again and its new fix job uploads
+      # nothing, publish finds no result, not the one of the plan before.
+      attempt: ${{ github.run_attempt }}
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -152,7 +156,7 @@ jobs:
     uses: ./.github/workflows/agent-fix-job.yml
     with:
       plan: agent-fix-plan-${{ inputs.key }}
-      result: agent-fix-result-${{ inputs.key }}
+      result: agent-fix-result-${{ inputs.key }}-${{ needs.plan.outputs.attempt }}
       mode: ${{ needs.plan.outputs.mode }}
       job: ${{ needs.plan.outputs.job }}
       runs_on: ${{ needs.plan.outputs.runs_on }}
@@ -189,6 +193,8 @@ jobs:
       extra_repository: ${{ steps.plan.outputs.extra_repository }}
       extra_ref: ${{ steps.plan.outputs.extra_ref }}
       extra_path: ${{ steps.plan.outputs.extra_path }}
+      # For the default branch's job, which needs this job alone.
+      attempt: ${{ needs.plan.outputs.attempt }}
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -222,7 +228,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
-          name: agent-fix-result-${{ inputs.key }}
+          name: agent-fix-result-${{ inputs.key }}-${{ needs.plan.outputs.attempt }}
           path: agent-fix-result
 
       - name: Plan the fix for the default branch
@@ -247,7 +253,7 @@ jobs:
         if: always() && hashFiles('agent-fix-upstream-result/outcome.json') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: agent-fix-upstream-result-${{ inputs.key }}
+          name: agent-fix-upstream-result-${{ inputs.key }}-${{ needs.plan.outputs.attempt }}
           path: agent-fix-upstream-result/
           retention-days: 30
           overwrite: true
@@ -262,7 +268,7 @@ jobs:
     uses: ./.github/workflows/agent-fix-job.yml
     with:
       plan: agent-fix-upstream-plan-${{ inputs.key }}
-      result: agent-fix-upstream-result-${{ inputs.key }}
+      result: agent-fix-upstream-result-${{ inputs.key }}-${{ needs.plan-upstream.outputs.attempt }}
       mode: ${{ needs.plan-upstream.outputs.mode }}
       job: ${{ needs.plan-upstream.outputs.job }}
       runs_on: ${{ needs.plan-upstream.outputs.runs_on }}
@@ -307,7 +313,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
-          name: ${{ needs.plan.outputs.upstream == 'true' && format('agent-fix-upstream-result-{0}', inputs.key) || format('agent-fix-result-{0}', inputs.key) }}
+          name: ${{ needs.plan.outputs.upstream == 'true' && format('agent-fix-upstream-result-{0}-{1}', inputs.key, needs.plan.outputs.attempt) || format('agent-fix-result-{0}-{1}', inputs.key, needs.plan.outputs.attempt) }}
           path: agent-fix-result
 
       - name: Generate target repository token

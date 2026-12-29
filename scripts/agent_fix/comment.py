@@ -279,8 +279,9 @@ def refusal_lines(opening: str, summary: str, found: str = "") -> list[str]:
     build's log run together in one paragraph. The reason (``summary`` up to
     ``_LAST``) and the last round's first sentence stay in view; the rest of
     that round's feedback and the end of its output go in a collapsed
-    block, capped, with the run whose ``agent-fix-result`` artifact holds
-    every word of it. ``found`` is the cause the last patch was written
+    block, capped, with the artifact of the run that holds every word of it.
+    A run that went on to the default branch has two, and its result is in the
+    ``upstream`` one. ``found`` is the cause the last patch was written
     for: no check or review took the patch, so it is given as that and not
     as the root cause.
     """
@@ -306,7 +307,8 @@ def refusal_lines(opening: str, summary: str, found: str = "") -> list[str]:
     return lines + [
         "<details><summary>What the last attempt was sent back with</summary>", "",
         *"\n\n".join(folded).splitlines(), "",
-        f"Every word of it is in the `agent-fix-result` artifact of {where}.", "",
+        f"Every word of it is in an artifact of {where}: the one whose name starts with `agent-fix-upstream-result` or, "
+        "when it has none, with `agent-fix-result`.", "",
         "</details>", "",
     ]
 
@@ -654,7 +656,7 @@ def _check_item(line: str) -> list[str]:
     else:
         first = before + "this command" + after
     # The command follows the sentence it backs; any later sentence, the block.
-    # In its own fence the command acts on nothing, and is the one a person pastes: as code ran it.
+    # In its own fence the command acts on nothing, and is the one a person pastes: without ``defused``'s breaks.
     block = _fenced(undefused(command.group(1)), lang="sh", indent="  ").splitlines()
     item = [f"- {first.rstrip().rstrip('.:')}:", "", *block]
     if rest.strip():

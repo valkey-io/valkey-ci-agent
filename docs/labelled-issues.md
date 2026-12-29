@@ -453,7 +453,9 @@ next is turned on.
 1. **Replay.** Run **Agent Fix Labelled** by hand with `replay` set to a commit.
    The change is made on that commit for any issue, open or closed, and
    nothing is written to Valkey. The result is the run's
-   `agent-fix-result-label-<issue>` artifact. Replaying a closed bug on the commit before its fix shows what
+   `agent-fix-result-label-<issue>-1` artifact (the number is the attempt
+   of the run its plan was made in). Replaying a closed bug on the commit
+   before its fix shows what
    the bot would have done, to compare with what was merged. A replay reads
    the issue's text and none of its comments, which would say how it was
    fixed. The commit has to be one of `unstable`'s own.
