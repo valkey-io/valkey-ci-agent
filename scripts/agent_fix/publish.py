@@ -526,8 +526,10 @@ def _publish_ci_sweep(
     """
     target = task.target
     fixed = candidate.failing_check or task.failure.job_name
+    reported: FixCandidate | None = candidate
     try:
         pull, onto = _ci_sweep_pr(gh, task)
+        left, fixes = _left_fix(gh, task, onto) if pull is None and onto else ("", [])
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         return _failed(task, candidate, f"The CI-sweep branch {target.fix_branch} could not be checked: {exc}")
     if pull is not None:
@@ -540,21 +542,33 @@ def _publish_ci_sweep(
     def check() -> str:
         return _validate_pr_target(gh, task, require_bot=True)
 
-    try:
-        commit_sha = push_candidate(
-            candidate,
-            target,
-            git_env=git_env,
-            pre_push_check=check,
-            allow_ci_changes=allows_ci_changes(task),
-            onto=onto,
-            trailers=ci_sweep.trailers(task.failure.job_name, task.failure.run_url),
-        )
-    except PushRefused as exc:
-        return _refused(task, candidate, str(exc))
-    except PushFailed as exc:
-        return _failed(task, candidate, str(exc))
-    text = _ci_sweep_body(gh, task, candidate, commit_sha)
+    if left:
+        # The branch has the fix an earlier attempt made for this failure, and only its pull request is missing.
+        # Nothing more is pushed, so what this attempt prepared is not what is reported.
+        try:
+            rejection = check()
+        except TargetRevalidationFailed as exc:
+            return _failed(task, candidate, str(exc))
+        if rejection:
+            return _refused(task, candidate, f"Not opening the pull request of {target.fix_branch}: {rejection}.")
+        commit_sha, reported, fixed = left, None, f"{task.failure.job_name} that an earlier attempt pushed"
+        text = ci_sweep.body(task.failure.base_branch, task.failure.pr_number, fixes)
+    else:
+        try:
+            commit_sha = push_candidate(
+                candidate,
+                target,
+                git_env=git_env,
+                pre_push_check=check,
+                allow_ci_changes=allows_ci_changes(task),
+                onto=onto,
+                trailers=ci_sweep.trailers(task.failure.job_name, task.failure.run_url),
+            )
+        except PushRefused as exc:
+            return _refused(task, candidate, str(exc))
+        except PushFailed as exc:
+            return _failed(task, candidate, str(exc))
+        text = _ci_sweep_body(gh, task, candidate, commit_sha)
     if pull is None:
         try:
             pull = retry_github_call(
@@ -572,7 +586,7 @@ def _publish_ci_sweep(
             )
         except Exception as exc:  # noqa: BLE001 - the next attempt opens it from the pushed branch
             return _failed(
-                task, candidate,
+                task, reported,
                 f"The fix is on {target.fix_branch} ({commit_sha[:12]}), but its PR could not be opened: {exc}",
                 commit_sha=commit_sha,
             )
@@ -585,7 +599,7 @@ def _publish_ci_sweep(
             logger.warning("Could not update #%s's table: %s", pull.number, exc)
         kind, summary = ResultKind.PUSHED, f"Pushed a fix for {fixed} to the CI-sweep PR #{int(pull.number)}."
     return FixResult(
-        kind=kind, summary=summary, task=task, candidate=candidate, commit_sha=commit_sha,
+        kind=kind, summary=summary, task=task, candidate=reported, commit_sha=commit_sha,
         pr_number=int(pull.number), pr_url=str(getattr(pull, "html_url", "") or ""),
     )
 
@@ -621,6 +635,30 @@ def _ci_sweep_pr(gh: Any, task: FixTask) -> tuple[Any | None, str]:
         delete_stale_backport_branch(gh, target.repo_full_name, target.fix_branch)
         return None, ""
     return None, head
+
+
+def _left_fix(gh: Any, task: FixTask, head: str) -> tuple[str, list[ci_sweep.Fix]]:
+    """The commit that fixes ``task``'s failure on a CI-sweep branch at ``head`` that has no pull request, with
+    every fix the branch has; or "" and none.
+
+    An earlier attempt at the same job of the same run pushed it and could
+    not open the pull request. The fix made again does not apply on its own
+    earlier copy: pushed, it would be refused, the job counted as handled,
+    and the fix left on a branch nobody is shown. None when the branch is
+    not the sweep's head with the bot's fixes alone on top: the push
+    rebuilds such a branch, or refuses it.
+    """
+    compared = retry_github_call(
+        lambda: gh.get_repo(task.target.repo_full_name).compare(task.target.expected_sha, head),
+        description=f"compare {task.target.fix_branch} with its sweep",
+    )
+    commits = list(compared.commits)
+    fixes = ci_sweep.commit_fixes(commits)
+    failure = (task.failure.job_name, task.failure.run_url)
+    left = next((fix.sha for fix in reversed(fixes) if (fix.job, fix.run_url) == failure), "")
+    if not left or int(compared.behind_by) or len(fixes) != len(commits):
+        return "", []
+    return left, fixes
 
 
 def _ci_sweep_body(gh: Any, task: FixTask, candidate: FixCandidate, commit_sha: str) -> str:

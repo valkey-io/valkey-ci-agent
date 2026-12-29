@@ -885,8 +885,11 @@ def _ci_sweep_pr(*, author: str | None = None, commits=()) -> SimpleNamespace:
 _PUSHED = _commit("d" * 40, f"Fix unit/x\n\nCI-Fix-Job: unit tests\nCI-Fix-Run: {_RUN}")
 
 
-def _ci_sweep_gh(*, branch_sha: str = "", closed=(), pushed=(_PUSHED,)):
-    """A repository whose CI-sweep branch, after the push, adds ``pushed`` to the sweep's head."""
+_OTHER_JOBS = _commit("c" * 40, f"Fix unit/y\n\nCI-Fix-Job: sanitizer tests\nCI-Fix-Run: {_RUN}")
+
+
+def _ci_sweep_gh(*, branch_sha: str = "", closed=(), pushed=(_PUSHED,), behind_by: int = 0):
+    """A repository whose CI-sweep branch adds ``pushed`` to the sweep's head, ``behind_by`` commits behind it."""
     sweep = _pr()
     sweep.body = "# Backport sweep for 9.0\n\n## Applied\n\n| a |\n\n---\n*Generated*"
     sweep.edit = MagicMock()
@@ -899,7 +902,7 @@ def _ci_sweep_gh(*, branch_sha: str = "", closed=(), pushed=(_PUSHED,)):
 
     repo.get_branch.side_effect = get_branch
     repo.get_pulls.return_value = list(closed)
-    repo.compare.return_value = SimpleNamespace(commits=list(pushed))
+    repo.compare.return_value = SimpleNamespace(commits=list(pushed), behind_by=behind_by)
     return gh, repo, sweep
 
 
@@ -1022,7 +1025,7 @@ def test_a_ci_sweep_branch_whose_pr_was_closed_is_deleted_and_started_again(
 def test_a_ci_sweep_branch_left_without_a_pr_is_continued(monkeypatch: pytest.MonkeyPatch) -> None:
     """Even when an earlier CI-sweep PR from the same branch was closed: its fix was pushed after."""
     closed = [SimpleNamespace(number=50, head=SimpleNamespace(sha="a" * 40))]
-    gh, _repo, _sweep = _ci_sweep_gh(branch_sha="e" * 40, closed=closed)
+    gh, _repo, _sweep = _ci_sweep_gh(branch_sha="e" * 40, closed=closed, pushed=(_OTHER_JOBS,))
     seen: dict = {}
     deleted = MagicMock()
     monkeypatch.setattr(publish_mod, "push_candidate", _push_recording(seen))
@@ -1037,6 +1040,64 @@ def test_a_ci_sweep_branch_left_without_a_pr_is_continued(monkeypatch: pytest.Mo
 
     assert result.kind is ResultKind.OPENED
     deleted.assert_not_called()
+    assert seen["onto"] == "e" * 40
+
+
+def test_a_fix_pushed_before_its_pull_request_could_be_opened_gets_it_on_the_next_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next attempt makes the fix again, and it does not apply on its own earlier copy. Pushed, it was refused,
+    the job counted as handled, and the fix stayed on a branch nobody is shown."""
+    task = _sweep_task()
+    # Another job's fix went on top of this one's before any pull request could be opened.
+    gh, repo, sweep = _ci_sweep_gh(branch_sha="c" * 40, pushed=(_PUSHED, _OTHER_JOBS))
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("pushed"))
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
+    create = MagicMock(return_value=SimpleNamespace(number=62, html_url=""))
+    monkeypatch.setattr(publish_mod, "create_pull_from_push_repo", create)
+
+    result = publish_candidate(gh, task, _candidate(), git_env={})
+
+    # The commit of this failure's fix, and the pull request with every fix the branch has up to its head.
+    assert (result.kind, result.pr_number, result.commit_sha) == (ResultKind.OPENED, 62, "d" * 40)
+    repo.compare.assert_called_once_with(task.target.expected_sha, "c" * 40)
+    assert create.call_args.kwargs["head_branch"] == _CI_SWEEP
+    assert create.call_args.kwargs["body"] == ci_sweep.body("9.0", 7, [
+        ci_sweep.Fix("d" * 40, "Fix unit/x", "unit tests", _RUN),
+        ci_sweep.Fix("c" * 40, "Fix unit/y", "sanitizer tests", _RUN),
+    ])
+    assert "CI fixes for this sweep are in #62." in sweep.edit.call_args.kwargs["body"]
+    # What this attempt prepared was not pushed, and is not reported as the fix.
+    assert result.candidate is None
+    assert result.summary == "Opened the CI-sweep PR #62 with a fix for unit tests that an earlier attempt pushed."
+    # Not for a sweep PR that closed or moved meanwhile, as nothing is pushed to one.
+    sweep.state = "closed"
+    create.reset_mock()
+    refused = publish_candidate(gh, task, _candidate(), git_env={})
+    assert refused.kind is ResultKind.REFUSED and "is no longer open" in refused.summary
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("branch", [
+    {"pushed": (_OTHER_JOBS,)},  # other jobs' fixes alone: this one's goes on top
+    # The job's fix for another run's failure: this one may be another test's, and goes on top too.
+    {"pushed": (_commit("9" * 40, f"Fix unit/z\n\nCI-Fix-Job: unit tests\nCI-Fix-Run: {_RUN}9"),)},
+    {"behind_by": 2},  # on an earlier head of the sweep: the push rebuilds it
+    {"pushed": (_PUSHED, _commit("f" * 40, "A maintainer's change"))},  # not the bot's fixes alone: the push refuses
+])
+def test_a_branch_left_without_a_pr_is_pushed_to_unless_it_has_this_jobs_fix_as_it_stands(
+    monkeypatch: pytest.MonkeyPatch, branch,
+) -> None:
+    gh, _repo, _sweep = _ci_sweep_gh(branch_sha="e" * 40, **branch)
+    seen: dict = {}
+    monkeypatch.setattr(publish_mod, "push_candidate", _push_recording(seen))
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        publish_mod, "create_pull_from_push_repo", MagicMock(return_value=SimpleNamespace(number=62, html_url="")),
+    )
+
+    publish_candidate(gh, _sweep_task(), _candidate(), git_env={})
+
     assert seen["onto"] == "e" * 40
 
 
