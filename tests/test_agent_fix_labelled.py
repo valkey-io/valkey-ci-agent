@@ -344,7 +344,7 @@ def test_a_labelling_that_is_not_acted_on_loses_its_label_with_the_reason(monkey
     assert result["action"] == ResultKind.REFUSED.value and reason in result["summary"]
     assert len(issue.comments) == 1 and issue.removed == [AGENT_LABEL]
     assert issue.comments[0].body.startswith("No change was prepared. ") and reason in issue.comments[0].body
-    assert issue.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="refused"))
+    assert issue.comments[0].body.endswith(labelled._MARKER.format(label=500, outcome="untaken"))
     # The answer is the labelling's: the same run is not planned again.
     assert labelled.answered(issue, 500, _BOT)
 
@@ -602,6 +602,37 @@ def _reported(monkeypatch, kind, *, attempt=0, candidate=None, replay=False, **r
         kind=kind, summary=result.pop("summary", "done"), task=plan.task, candidate=candidate, **result,
     ))
     return issue, record
+
+
+def test_a_label_put_on_again_after_the_bot_named_an_open_pull_request_asks_for_the_change_beside_it(monkeypatch):
+    """The first label did not ask for a second change to the same lines: the one after the bot said so does."""
+    same = "#31, open into `unstable`, already rewrites lines of `src/a.c` that this change rewrites."
+    issue, _record = _reported(monkeypatch, ResultKind.REFUSED, summary=same, same_lines="src/a.c")
+    # The bot's answer says so where the bot reads it again, and took the label off.
+    marker = "<!-- valkey-ci-agent:agent-fix label=500 outcome=beside -->"
+    assert issue.comments[0].body.endswith(f"\n\n{marker}") and issue.removed == [AGENT_LABEL]
+    assert not _plan(_issue(), monkeypatch).task.request.asked_beside_open
+
+    issue.events.append(_event(501, at=_AT + timedelta(hours=1)))
+
+    assert _plan(issue, monkeypatch).task.request.asked_beside_open
+    # Nor does an answer to no change end it: attempts that failed, and a labelling that was not taken up, say
+    # themselves to put the label on again.
+    labelled.give_up(issue, SimpleNamespace(event=501), 3)
+    issue.events.append(_event(502, actor="stranger", at=_AT + timedelta(hours=2)))
+    assert _plan(issue, monkeypatch)["action"] == "refused"
+    assert [comment.body.rsplit("outcome=", 1)[1] for comment in issue.comments] == [
+        "beside -->", "failed -->", "untaken -->",
+    ]
+    issue.events.append(_event(503, at=_AT + timedelta(hours=3)))
+    assert _plan(issue, monkeypatch).task.request.asked_beside_open
+    # It asked for one change: once one is answered, the next is held to the rule again.
+    issue.comments.append(_comment(_BOT, "Opened PR #40.\n\n<!-- valkey-ci-agent:agent-fix label=501 outcome=opened -->"))
+    issue.events.append(_event(504, at=_AT + timedelta(hours=4)))
+    assert not _plan(issue, monkeypatch).task.request.asked_beside_open
+    # The marker is the bot's word only where the bot puts it: at the end of its own comment.
+    for comment in (_comment("stranger", marker), _comment(_BOT, f"{marker}\nThe issue says so.")):
+        assert not _plan(_issue(comments=[comment]), monkeypatch).task.request.asked_beside_open
 
 
 @pytest.mark.parametrize("cancel", [

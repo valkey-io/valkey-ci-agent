@@ -296,27 +296,31 @@ the unchanged code when the issue's own test did not.
 
 The bot pushes a branch named `agent/fix/issue-<issue>-<labelling>` and opens
 a pull request, ready for review unless its last round was not accepted (then
-a draft that says why), and one comment on the issue names it. The
-pull request's description starts with a short summary fit for the squash
-commit and the line that closes the issue. The root cause, the acceptance
-criteria if there were any, the checks and Claude's own notes follow under
-"AI generated details", folded under one line of what the checks showed.
-Those details start with the open pull requests that
-change the same code as this one, when there are any: the same function of
-the same file, by the name git gives a hunk, or the same file where git names
-none. The bot looks for them, among everyone's, right before it pushes. A
-file in common is not enough, and test files are not compared. They are
-named by number and place, never by a title somebody else wrote, and
-nothing more: the pull request is opened all the same, and which
-of two changes to one function is right is a reviewer's to say. Two runs
-that start together do not see each other until one has opened its pull
-request, which the other then names. The commit ends with
-`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
-signs it before the pull request merges, with the commands its description
-ends with
-([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
-A change the bot could not run here is never pushed: it is posted on the
-issue as a patch instead, with the root cause and what it checked.
+a draft that says why), and one comment on the issue names it. The pull
+request's description starts with a short summary fit for the squash commit
+and the line that closes the issue. The root cause, the acceptance criteria if
+there were any, the checks and Claude's own notes follow under "AI generated
+details", folded under one line of what the checks showed. Those details start
+with the open pull requests that change the same code as this one, when there
+are any: the same function of the same file, by the name git gives a hunk, or
+the same file where git names none. The bot looks for them, among everyone's,
+right before it pushes. A file in common is not enough, and test files are not
+compared. They are named by number and place, never by a title somebody else
+wrote. One kind stops the change: an open pull request that rewrites the same
+lines may be the fix of what the issue reports, so the bot's is not opened
+beside it, as a CI fix is not. The issue is told which one, and the label
+comes off. A committer who wants the bot's change as well puts the label on
+again, and it is then opened with the open ones named. Beside any other, the
+pull request is opened all the same, and which of two changes to one function
+is right is a reviewer's to say. An open pull request that fixes the same
+fault in other lines is not found this way. Two runs that start together do
+not see each other until one has opened its pull request, which the other then
+names. The commit ends with `Assisted-by: valkeyrie-ops:<model-id>` and is not
+signed off: a committer signs it before the pull request merges, with the
+commands its description ends with ([Who signs the bot's
+commits](backport.md#who-signs-the-bots-commits)). A change the bot could not
+run here is never pushed: it is posted on the issue as a patch instead, with
+the root cause and what it checked.
 
 When there is no change, the comment says why in a line, and names what
 stopped the last attempt (a reviewer's rejection, a build that broke). What
@@ -324,10 +328,10 @@ that attempt was sent back with, and the last 40 lines of its output, are folded
 it; every word of them is in the run's `agent-fix-result` artifact, which
 the comment links.
 
-Every labelled issue gets its pull request: a committer's label is what asks
-for one, and one labelling is answered once, with at most
-`MAX_FAILED_ATTEMPTS` runs. There is no cap on how many are open at once and
-no pause after closed ones. If the bot's changes are not wanted, turn the
+Every labelled issue gets its pull request, unless an open one rewrites the
+same lines: a committer's label is what asks for one, and one labelling is
+answered once, with at most `MAX_FAILED_ATTEMPTS` runs. There is no cap on
+how many are open at once and no pause after closed ones. If the bot's changes are not wanted, turn the
 label off with `AGENT_FIX_DISPATCH` while that is looked into.
 
 If `AGENT_FIX_PUSH_REPO` names a fork, the branch is pushed there and the

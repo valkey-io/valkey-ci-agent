@@ -280,6 +280,10 @@ class IssueRequest:
     # is another private report: what the agent writes about the issue is
     # kept from linking an issue of that number (``labelled.unlinked_candidate``).
     promoted: bool = False
+    # The bot's last answer on the issue was that an open pull request rewrites the lines its change rewrites,
+    # and how a committer asks for the change all the same (``publish.ASK_AGAIN``). The label came off with that
+    # answer, so this labelling is a committer's asking: the change is opened beside that pull request.
+    asked_beside_open: bool = False
     # A committer put ``major-decision-approved`` on the issue: the project
     # decided to do what it asks for, so a new command it asks for may be added.
     decision_approved: bool = False

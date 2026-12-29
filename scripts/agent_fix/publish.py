@@ -637,6 +637,11 @@ def _ci_sweep_pr(gh: Any, task: FixTask) -> tuple[Any | None, str]:
     return None, head
 
 
+# How a committer gets the bot's change for an issue when it was not opened beside another's
+# (``labelled.asked_beside_open``).
+ASK_AGAIN = "A committer who wants the bot's change as well applies the label again."
+
+
 def _left_fix(gh: Any, task: FixTask, head: str) -> tuple[str, list[ci_sweep.Fix]]:
     """The commit that fixes ``task``'s failure on a CI-sweep branch at ``head`` that has no pull request, with
     every fix the branch has; or "" and none.
@@ -719,7 +724,8 @@ def _publish_draft(
     if rejection:
         return _refused(task, None if task.request is not None else candidate, rejection)
     if task.request is not None:
-        # Named in the pull request's description (``_change_body``). None of them keeps it from being opened.
+        # Named in the pull request's description (``_change_body``). One that rewrites the same lines keeps
+        # it from being opened, below; none of the others does.
         task = replace(task, open_fixes=upstream.find_overlapping_changes(gh, task, candidate.patch))
     else:
         # Looked up again: one may have been opened while the fix was made. Named in the description too.
@@ -734,11 +740,17 @@ def _publish_draft(
         task = replace(task, open_fixes=tuple(
             replace(fix, where="" if fix.number in shown else _NOT_SHOWN) for fix in found
         ))
-        # An open one may be this fix under another test's name: no second one for the same lines.
+    if task.request is None or not task.request.asked_beside_open:
+        # An open one may be this fix under another test's name, or the fix of the fault a labelled issue
+        # reports: no second one for the same lines. A label did not ask for one beside it. A committer who
+        # is told of the open one and labels the issue again did.
         base = upstream.fix_base(task)
         number, path = upstream.open_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
         if number:
-            return _refused(task, candidate, upstream.SAME_LINES.format(number=number, branch=base, path=path))
+            same = upstream.SAME_LINES.format(number=number, branch=base, path=path)
+            if task.request is None:
+                return _refused(task, candidate, same)
+            return replace(_refused(task, None, f"{same} {ASK_AGAIN}"), same_lines=path)
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)
@@ -1097,7 +1109,7 @@ def _change_body(
             ]
         lines += verdict(candidate)
         lines += folded(candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True))
-    # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
+    # The bot's own label stands on an issue it published from a private report (``labelled._published_by_bot``).
     labelled = (
         "which it published from a report classed a bug in private" if request.promoted
         else "which a committer labelled for it"

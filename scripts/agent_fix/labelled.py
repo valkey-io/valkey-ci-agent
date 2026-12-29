@@ -84,6 +84,10 @@ _GAVE_UP = "No change was prepared: {attempts} attempts stopped with an error. A
 # and no more: not where it stopped, not the test, not the output.
 _ENDED = "No change was prepared: the attempt ended without a result. A maintainer should look at this issue."
 _MARKER_RE = re.compile(r"<!-- valkey-ci-agent:agent-fix label=(?P<label>\d+) outcome=(?P<outcome>[a-z]+) -->")
+# The outcome of an answer that names the open pull request a change was not opened beside (``publish.ASK_AGAIN``).
+_BESIDE = "beside"
+# The outcome of an answer given before any change was made: the labelling was not taken up.
+_NOT_TAKEN_UP = "untaken"
 _BRANCH_RE = re.compile(rf"^{re.escape(CHANGE_BRANCH_PREFIX)}(?P<issue>\d+)-(?P<label>\d+)$")
 _BUG_TITLE_RE = re.compile(r"^\s*\[(?:BUG|CRASH)\]", re.IGNORECASE)
 _CRASH_TITLE_RE = re.compile(r"^\s*\[CRASH\]", re.IGNORECASE)
@@ -301,7 +305,7 @@ def plan_request(
         return report_result(gh, plan, recovered)
     rejection = _intake_rejection(repo, issue, applied, bot_login)
     if rejection:
-        _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
+        _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}", _NOT_TAKEN_UP)
         return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
     # Somebody's open pull request may change the code the issue is about without saying it fixes the issue.
     # The session is shown those: the job it runs in holds no token to look with. Anyone can open one, so only
@@ -344,6 +348,24 @@ def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str)
     return ""
 
 
+def asked_beside_open(issue: Any, bot_login: str) -> bool:
+    """Whether the bot's last answer to a change on ``issue`` was that it was not opened beside an open pull request.
+
+    Every answer takes the label off, so the label put on after that one is
+    a committer's asking for the bot's change all the same (``publish.ASK_AGAIN``).
+    It asks for one change: after any other answer to one, the next is held
+    to the rule again. Attempts that failed or ended, and a labelling that was
+    not taken up, answered none.
+    By the marker the bot ends its own answers with, and not by their words,
+    which repeat what the issue says.
+    """
+    comments = retry_github_call(lambda: list(issue.get_comments()), description=f"read issue #{issue.number} comments")
+    outcomes = [match.group("outcome") for match in bot_markers(comments, bot_login, _MARKER_RE)]
+    no_change = {ResultKind.FAILED.value, ResultKind.ENDED.value, _NOT_TAKEN_UP}
+    of_a_change = [outcome for outcome in outcomes if outcome not in no_change]
+    return of_a_change[-1:] == [_BESIDE]
+
+
 def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
     """Whether the bot published ``issue`` from a private report and labelled it itself.
 
@@ -381,7 +403,10 @@ def _task(repo: Any, issue: Any, applied: Labelling, replay: str = "", *, bot_lo
     sha = replay or str(retry_github_call(
         lambda: repo.get_branch(branch), description=f"get {repo_full_name}:{branch}",
     ).commit.sha)
-    request = issue_request(repo, issue, applied.event, bot_login, replay=bool(replay))
+    request = replace(
+        issue_request(repo, issue, applied.event, bot_login, replay=bool(replay)),
+        asked_beside_open=not replay and asked_beside_open(issue, bot_login),
+    )
     target = FixTarget(
         kind=TargetKind.DRAFT_PR, repo_full_name=push_repo() or repo_full_name, base_repo_full_name=repo_full_name,
         branch=f"{CHANGE_BRANCH_PREFIX}{number}-{applied.event}", expected_sha=sha,
@@ -489,13 +514,13 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         body = _ENDED
     else:
         body = render_change(result)
-    _answer(issue, request.label_event, result.kind, body)
+    _answer(issue, request.label_event, result.kind, body, _BESIDE if result.same_lines else "")
     return record
 
 
-def _answer(issue: Any, label_event: int, kind: ResultKind, body: str) -> None:
+def _answer(issue: Any, label_event: int, kind: ResultKind, body: str, outcome: str = "") -> None:
     """Post the bot's answer to one labelling, and take the label off: the request is done."""
-    marker = _MARKER.format(label=label_event, outcome=kind.value)
+    marker = _MARKER.format(label=label_event, outcome=outcome or kind.value)
     retry_github_call(
         lambda: issue.create_comment(f"{body}\n\n{marker}"),
         description=f"answer the labelling of issue #{issue.number}",

@@ -1400,8 +1400,11 @@ def test_a_labelled_issues_pull_request_names_the_open_ones_that_change_the_same
         publish_mod.upstream, "find_overlapping_changes",
         lambda _gh, task, patch: asked.append((task.target.branch, patch)) or overlapping,
     )
+    # A committer who was told of the open one labelled the issue again: whether another rewrites its lines is
+    # not looked up, and stops nothing.
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: pytest.fail("looked up"))
     # What the plan showed the session, by the issue's text, is not what the change turned out to share.
-    task = replace(_request_task(), open_fixes=(OpenFix(number=12, title="Named by the issue"),))
+    task = replace(_request_task(asked_beside_open=True), open_fixes=(OpenFix(number=12, title="Named by the issue"),))
 
     result = publish_candidate(gh, task, _candidate(), git_env={})
 
@@ -1415,6 +1418,31 @@ def test_a_labelled_issues_pull_request_names_the_open_ones_that_change_the_same
     ) in body
     # Their titles are anyone's text, and are not repeated.
     assert "someone" not in body and "#12" not in body
+
+
+def test_a_labelled_issues_change_is_not_opened_beside_a_pull_request_that_rewrites_its_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The open one may be the fix of what the issue reports: a label did not ask for a second beside it."""
+    gh, repo = _gh(issue=_labelled_issue())
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: _NEW)
+    monkeypatch.setattr(publish_mod.upstream, "find_overlapping_changes", lambda *_a, **_k: ())
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (6119, "src/expire.c"))
+    repo.create_pull.return_value = _draft_pr()
+
+    # Whoever put the label on, a committer or the bot on a report it published.
+    refused = publish_candidate(gh, _request_task(), _candidate(), git_env={})
+
+    assert refused.kind is ResultKind.REFUSED and refused.candidate is None
+    assert refused.summary.startswith("#6119, open into `unstable`, already rewrites lines of `src/expire.c`")
+    assert refused.summary.endswith(publish_mod.ASK_AGAIN)
+    # Told apart from any other refusal, for the labelling that follows it (``labelled.asked_beside_open``).
+    assert refused.same_lines == "src/expire.c"
+    repo.create_pull.assert_not_called()
+    # Beside one that only changes the same function, it is opened like any other.
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (0, ""))
+    assert publish_candidate(gh, _request_task(), _candidate(), git_env={}).kind is ResultKind.OPENED
 
 
 def test_a_labelled_issues_pull_request_names_no_other_when_none_changes_the_same_code() -> None:
