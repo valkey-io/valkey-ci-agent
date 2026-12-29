@@ -57,14 +57,13 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from github import Auth, Github, GithubRetry, RateLimitExceededException
+from github import RateLimitExceededException
 from github.GithubException import GithubException
-from urllib3.util.retry import Retry
 
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER, utc
 from scripts.agent_fix.policy import MAX_PER_DAY, MAX_PER_DAY_ENV, ORG, number_from_env
 from scripts.agent_fix.publish import secret_in
-from scripts.common.github_client import retry_github_call
+from scripts.common.github_client import retry_github_call, write_once_client
 from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.logging_utils import configure_logging
 from scripts.common.text_utils import defused, unlinked
@@ -319,15 +318,17 @@ def published_since(source: Any, bot_login: str, since: datetime) -> int:
 
     By when its comment on the report was last written, not created: a
     report GitHub refused is published later in the comment it already has.
+    By report, not by comment: a claim GitHub took and answered with an
+    error is made again, and the report then has two.
     """
     comments = retry_github_call(
         lambda: list(source.get_issues_comments(since=since)), description=f"list {source.full_name}'s recent comments",
     )
-    return sum(
-        1 for comment in comments
+    return len({
+        str(comment.issue_url) for comment in comments
         if str(getattr(getattr(comment, "user", None), "login", "") or "") == bot_login
         and utc(comment.updated_at) >= since and _CLAIM_RE.search(str(comment.body or ""))
-    )
+    })
 
 
 def promote(
@@ -513,10 +514,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"only {ORG}'s repositories are read and published to, not {', '.join(outside)}")
     configure_logging()
 
-    # PyGithub retries a POST on a 5xx by default: one issue could then be opened two or more times.
-    client = Github(
-        auth=Auth.Token(os.environ["PROMOTE_TOKEN"]), retry=GithubRetry(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS),
-    )
+    # One issue could otherwise be opened two or more times.
+    client = write_once_client(os.environ["PROMOTE_TOKEN"])
     decisions = promote(
         client.get_repo(args.source), client, labelled=args.labelled, bot_login=APP_BOT_LOGIN,
         max_per_day=number_from_env(MAX_PER_DAY_ENV, MAX_PER_DAY), dry_run=args.dry_run,

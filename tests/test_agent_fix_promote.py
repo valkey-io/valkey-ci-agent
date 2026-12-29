@@ -78,12 +78,17 @@ def _repos(*reports):
 
         return SimpleNamespace(full_name=f"valkey-io/{name}", create_issue=create_issue)
 
+    def get_issues_comments(since):
+        # As GitHub lists them, each naming its report.
+        for report in reports:
+            for comment in report.comments:
+                comment.issue_url = f"https://api.github.com/repos/{_PRIVATE}/issues/{report.number}"
+        return [comment for report in reports for comment in report.comments if comment.updated_at >= since]
+
     source = SimpleNamespace(
         full_name=_PRIVATE, get_issues=get_issues,
         get_issue=lambda number: next(report for report in reports if report.number == number),
-        get_issues_comments=lambda since: [
-            comment for report in reports for comment in report.comments if comment.updated_at >= since
-        ],
+        get_issues_comments=get_issues_comments,
     )
     # The organisation's repositories, as the bot's token opens them.
     repos = {f"valkey-io/{name}": target(name) for name in ("valkey", "valkey-json")}
@@ -382,7 +387,7 @@ def test_no_more_are_published_in_a_run_than_a_days_worth_oldest_first():
 def test_a_days_worth_is_what_the_repository_variable_says(monkeypatch):
     """One variable sets it, so that changing it takes no commit: unset or empty, it is five."""
     given = []
-    monkeypatch.setattr(promote, "Github", lambda **_kwargs: SimpleNamespace(get_repo=lambda _name: None))
+    monkeypatch.setattr(promote, "write_once_client", lambda _token: SimpleNamespace(get_repo=lambda _name: None))
     monkeypatch.setattr(promote, "promote", lambda *_args, **kwargs: given.append(kwargs["max_per_day"]) or [])
     monkeypatch.setenv("PROMOTE_TOKEN", "x")
     arguments = ["--source", _PRIVATE, "--labelled", "valkey-io/valkey"]
@@ -427,6 +432,19 @@ def test_the_days_worth_is_counted_over_the_last_day_whoever_started_the_runs():
     today = [published(number, 1) for number in range(1, 1 + promote.MAX_PER_DAY)]
     source, client, created, asked = _repos(*today, _report(99))
     assert _run(source, client) == [] and created == [] and asked == {}
+
+
+def test_a_report_claimed_twice_counts_once_towards_the_day():
+    """A claim GitHub took and answered with an error is made again: one report, two comments of the bot's."""
+    twice = _report(1, comments=[
+        _comment(promote._CLAIM.format(target="valkey-io/valkey"), at=_ago(hours=1)),
+        _comment("Published.\n<!-- valkey-ci-agent:promoted issue=1 -->", at=_ago(hours=1)),
+    ])
+    source, _client, _created, _asked = _repos(twice, _report(2, comments=[
+        _comment("Published.\n<!-- valkey-ci-agent:promoted issue=2 -->", at=_ago(hours=1)),
+    ]))
+
+    assert promote.published_since(source, _BOT, _ago(hours=20)) == 2
 
 
 def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():
@@ -595,18 +613,15 @@ def test_a_report_whose_title_is_a_line_the_text_would_lose_stays_private(title)
 
 def test_the_issue_is_created_with_one_request_whatever_github_answers(monkeypatch):
     """PyGithub's default retry repeats a POST on a 5xx: the bot's client must not, or one report opens two issues."""
-    from urllib3.util.retry import Retry
-
-    built = {}
-    monkeypatch.setattr(promote, "Github", lambda **kwargs: built.update(kwargs) or SimpleNamespace(get_repo=lambda _name: None))
-    monkeypatch.setattr(promote, "promote", lambda *_args, **_kwargs: [])
+    built = []
+    client = SimpleNamespace(get_repo=lambda _name: None)
+    monkeypatch.setattr(promote, "write_once_client", lambda token: built.append(token) or client)
+    monkeypatch.setattr(promote, "promote", lambda _source, given, **_kwargs: built.append(given) or [])
     monkeypatch.setenv("PROMOTE_TOKEN", "x")
 
     promote.main(["--source", _PRIVATE, "--labelled", "valkey-io/valkey"])
 
-    retry = built["retry"]
-    assert not retry.is_retry("POST", 502) and retry.is_retry("GET", 502)
-    assert retry.allowed_methods == Retry.DEFAULT_ALLOWED_METHODS
+    assert built == ["x", client]
 
 
 def test_a_report_waits_seven_days_after_it_was_last_judged_a_bug():

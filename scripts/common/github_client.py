@@ -6,10 +6,12 @@ import logging
 import random
 import time
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import requests
+from github import Auth, Github, GithubRetry
 from github.GithubException import GithubException
+from urllib3.util.retry import Retry
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,21 @@ def _retry_delay(exc: Exception, attempt: int) -> float:
         except (TypeError, ValueError):
             pass
     return transient_backoff_delay(attempt)
+
+
+def write_once_client(token: str, **options: Any) -> Github:
+    """A client that sends a POST once, for the writes that must not happen twice.
+
+    PyGithub retries a POST on a 5xx by default, and GitHub may have done
+    what the first one asked: an issue is then opened twice, or a workflow
+    started twice. A call that must not be made twice also takes
+    ``retries=1`` (:func:`retry_github_call`).
+
+    A GET is still retried. A POST GitHub refused for its rate is not waited
+    out and sent again, as the default client does, and a read made as a
+    POST (a GraphQL query) loses the client's retries too.
+    """
+    return Github(auth=Auth.Token(token), retry=GithubRetry(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS), **options)
 
 
 def retry_github_call(
