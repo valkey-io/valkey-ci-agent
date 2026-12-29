@@ -400,7 +400,8 @@ jobs:
           python -m scripts.agent_fix.run publish --plan agent-fix-plan --outcome agent-fix-result
 
       # The plan is the ledger of failed attempts. One whose fix job failed
-      # before the engine started is marked so, and is not counted.
+      # before the engine started is marked so, and is counted apart by the
+      # front doors that read it.
       - name: Record an attempt that never started
         if: always() && steps.publish.outputs.never_started == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

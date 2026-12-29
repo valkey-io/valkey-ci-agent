@@ -490,10 +490,13 @@ runs started before it are active, labelled runs and detector issues' fixes
 together, it stops at once and leaves the label on, for the dispatcher to
 start later. The dispatcher kept to the bound when it started its runs, and
 says so with the workflow's `dispatched` input; a run without it checks for
-itself (`issue_dispatch.deferral`). The bound is one for both queues because
-hosted runners are one pool for the whole organization, shared with Valkey's
-own CI: ten runs hold half of the smallest pool GitHub offers, whatever the
-mix of labelled and detector work, so the other workflows keep theirs.
+itself (`issue_dispatch.deferral`). The two queues' dispatchers do not wait
+for each other: each counts the places left once, as its pass starts, so
+when their passes overlap each can start that many runs, and the bound is
+passed until runs end. The bound is one for both queues because hosted
+runners are one pool for the whole organization, shared with Valkey's own
+CI: ten runs hold half of the smallest pool GitHub offers, whatever the mix
+of labelled and detector work, so the other workflows keep theirs.
 
 To replay an issue on a commit, writing nothing to Valkey:
 

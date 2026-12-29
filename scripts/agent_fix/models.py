@@ -697,7 +697,11 @@ class FixPlan:
     markers: tuple[str, ...] = ()
     # Set by the publish job when the fix job failed before the engine started
     # (a runner that could not install or build): such an attempt says nothing
-    # about the failure, so no front door counts it.
+    # about the failure. The front doors that read their earlier plans count
+    # it apart, to a bound of its own (``ci_followup.MAX_UNSTARTED_PER_HEAD``).
+    # An issue's dispatcher and the review poller read no plan, and count
+    # its failed run like any other (``issue_dispatch.failed_attempts``,
+    # ``review_poll.why_not_started``).
     never_started: bool = False
     # LABEL: which attempt at the labelling this is. Only the last one's failure is reported.
     attempt: int = 0

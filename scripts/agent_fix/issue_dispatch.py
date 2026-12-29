@@ -91,6 +91,10 @@ LABELLED_RUN_NAME = re.compile(r"^Agent fix issue #(?P<issue>\d+)(?: \(label (?P
 # the dispatchers and valkey's CI keep the rest. Each dispatcher counts the
 # other queue's live runs with its own, and a labelled run started by hand
 # keeps to the bound as well (``deferral``, by the ``dispatched`` input).
+# The two dispatchers do not wait for each other: each counts the places
+# free once, as its pass starts, and starts that many runs as it goes, so
+# two passes that overlap can start that many each, and the bound is passed
+# until runs end. That is runners, and no work is done twice.
 MAX_RUNS = 10
 # The workflow this runs in: a run that reads the labelled queue for most of
 # an hour queues its next run as it starts (``queue_next``).
@@ -121,7 +125,8 @@ def deferral(workflow: Any, other: Any, *, max_runs: int, run_id: int) -> str:
     The runs started before it count, the detector queue's (``other``) with
     the labelled queue's, not the ones after: of many started at once, the
     first ``max_runs`` go on. The dispatcher's own runs are not checked
-    again, as it kept to the bound when it started them.
+    again: it kept to the bound when it started them, or passed it by what
+    the other dispatcher started during the same pass (``MAX_RUNS``).
     """
     ahead = active_runs(workflow, LABELLED_RUN_NAME, before=run_id) + active_runs(other, before=run_id)
     if len(ahead) >= max_runs:
@@ -134,6 +139,10 @@ def failed_attempts(workflow: Any, run_name: re.Pattern[str] = RUN_NAME) -> Coun
 
     A failed attempt is not commented on its issue, so its failed run is the
     record. Runs dispatched before the run id was in their name match nothing.
+    A run whose fix job never started (a runner that could not be set up)
+    counts like any other: a runner that stays broken is then not tried
+    every hour, and the count starts again at the issue's next occurrence or
+    labelling.
     """
     runs = retry_github_call(
         lambda: list(islice(workflow.get_runs(status="failure"), _RECENT_RUNS)),
