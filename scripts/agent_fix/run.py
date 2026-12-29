@@ -80,7 +80,7 @@ from scripts.ai.runtime import spent_usd
 from scripts.backport import ci_followup
 from scripts.common.git_auth import GitAuth
 from scripts.common.identity import APP_BOT_LOGIN
-from scripts.common.text_utils import counts_unlinked
+from scripts.common.text_utils import counts_unlinked, without_redis_sources
 from scripts.common.workflow_artifacts import ArtifactClient
 
 logger = logging.getLogger(__name__)
@@ -396,6 +396,8 @@ def fix(plan_dir: Path, out: Path, *, repo_dir: str = "") -> FixOutcome:
             # "Node #1" in a job's log is the first node: published as the agent repeats it, it would link issue 1.
             referred = _referred(fix_plan.task)
             candidate = labelled.unlinked_candidate(candidate, lambda text: counts_unlinked(text, referred))
+        # An issue or a log may point to Redis's sources, and the agent repeats what it read: nothing it wrote does.
+        candidate = labelled.unlinked_candidate(candidate, without_redis_sources)
         outcome = FixOutcome(candidate=candidate, started=True)
     except UnexpectedCrash as exc:
         # Ended by a rule, not failed: publish answers the request, and says no more than this.

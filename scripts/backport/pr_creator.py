@@ -16,6 +16,7 @@ from scripts.backport.models import (
 from scripts.backport.utils import build_branch_name, build_pr_title
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_BEFORE_MERGE
+from scripts.common.text_utils import without_redis_sources
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def pull_matches_push_repo(pr: Any, push_repo: str) -> bool:
 
 def _escape_table_cell(value: object) -> str:
     """Return markdown-table-safe text."""
-    text = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = without_redis_sources(str(value)).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return ""
     return text.replace("|", "\\|").replace("\n", "<br>")
@@ -349,7 +350,7 @@ class BackportPRCreator:
             )
 
         if ai_summary and any_ai_changes:
-            sections.append("### AI Adaptation\n\n" + ai_summary)
+            sections.append("### AI Adaptation\n\n" + without_redis_sources(ai_summary))
 
         if any_ai_changes:
             sections.append(

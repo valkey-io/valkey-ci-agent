@@ -43,6 +43,7 @@ from scripts.common.github_client import retry_github_call
 from scripts.common.identity import BOT_NAME
 from scripts.common.job_summary import emit_job_summary
 from scripts.common.logging_utils import configure_logging, log_outcome
+from scripts.common.text_utils import without_redis_sources
 
 logger = logging.getLogger(__name__)
 
@@ -486,14 +487,18 @@ def run_backport(
 
 
 def _post_comment(repo: object, pr_number: int, body: str) -> None:
-    """Post a comment on a pull request (best-effort)."""
+    """Post a comment on a pull request (best-effort).
+
+    Without a pointer to Redis's sources: a failed validation is shown with
+    what the session that tried to repair it said.
+    """
     try:
         pr = retry_github_call(
             lambda: repo.get_pull(pr_number),  # type: ignore[attr-defined]
             description=f"get PR #{pr_number} for comment",
         )
         retry_github_call(
-            lambda: pr.create_issue_comment(f"{body}\n\n{RESULT_MARKER}"),
+            lambda: pr.create_issue_comment(f"{without_redis_sources(body)}\n\n{RESULT_MARKER}"),
             description=f"post comment on PR #{pr_number}",
         )
         logger.info("Posted comment on PR #%d.", pr_number)

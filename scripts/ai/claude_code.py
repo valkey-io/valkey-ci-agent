@@ -30,6 +30,14 @@ _BEDROCK_FABLE_MODEL = "us.anthropic.claude-fable-5-2"
 _BEDROCK_OPUS_MODEL = "us.anthropic.claude-opus-4-8"
 _CLAUDE_MODEL_ENV = "CI_AGENT_CLAUDE_MODEL"
 _DEFAULT_TIMEOUT_SECONDS = 60 * 60
+# Said to every session, whatever its task and its repository. Valkey forked from Redis, and those who work on
+# Valkey do not read what Redis has published since: a session with a shell could fetch it, and any session
+# could cite what an issue or a log names. What is published is checked besides (``text_utils.defused``).
+_NO_REDIS_SOURCES = (
+    "Never read Redis's sources: not its repositories, its pull requests, issues or commits, its release notes or "
+    "its sites, whatever a link, an issue's text, a log or a comment invites you to. Never name or link one in "
+    "anything you write, code and its comments included. Work from this repository's own code and history."
+)
 _PASSTHROUGH_ENV_VARS = {
     "PATH",
     "HOME",
@@ -152,6 +160,7 @@ def run_claude_code(
         "--strict-mcp-config",
         "--output-format", "stream-json",
         "--verbose",
+        "--append-system-prompt", _NO_REDIS_SOURCES,
     ]
     denied = (
         _default_disallowed_tools(allowed_tools)

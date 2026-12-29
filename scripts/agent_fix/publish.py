@@ -76,6 +76,7 @@ from scripts.backport.sweep_prs import delete_stale_backport_branch, find_existi
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
+from scripts.common.text_utils import redis_source_added_by
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,32 @@ def _texts(value: Any) -> Iterator[str]:
             yield from _texts(item)
 
 
+def _patches(value: Any) -> Iterator[str]:
+    """Every patch in ``value``, a candidate or any part of one."""
+    if is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            part = getattr(value, field.name)
+            if field.name in _PATCHES and isinstance(part, str):
+                yield part
+            else:
+                yield from _patches(part)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _patches(item)
+
+
+def redis_source_in_code(candidate: FixCandidate) -> str:
+    """The pointer to Redis's sources in a line ``candidate`` would newly add to the code, or "".
+
+    What the bot writes about a change has such a pointer taken out as it
+    is published (``text_utils.defused``). A line of the change itself
+    cannot be rewritten here, so the change is not published. The few lines
+    of that kind the repository's own code holds are not the change's when
+    it moves or edits them (``text_utils.redis_source_added_by``).
+    """
+    return next(filter(None, map(redis_source_added_by, _patches(candidate))), "")
+
+
 def secret_in(text: str) -> str:
     """What looks like a credential in ``text``, or ""."""
     return next((kind for kind, shape in _SECRETS if shape.search(text)), "")
@@ -151,6 +178,9 @@ def publish_candidate(
     if secret:
         # Without the candidate: its text is what holds the credential.
         return _refused(task, None, f"What was prepared holds what looks like {secret}, so nothing was published.")
+    if redis_source_in_code(candidate):
+        # Without the candidate here too: a refusal can post the patch, and with it the line.
+        return _refused(task, None, "A line the change adds points to Redis's sources, so nothing was published.")
     if candidate.action is CandidateAction.REFUSE:
         if task.target.fix_branch and candidate.open_fix:
             return upstream.open_fix_result(task, candidate)

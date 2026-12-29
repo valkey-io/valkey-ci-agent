@@ -172,6 +172,10 @@ def is_crash_report(title: str) -> bool:
 def unlinked_candidate(candidate: FixCandidate, unlink: Callable[[str], str] = unlinked) -> FixCandidate:
     """``candidate`` with no ``#12`` in what the agent wrote that would link issue 12.
 
+    With another ``unlink``, every text the agent wrote read by that rule
+    instead, as for a pointer to Redis's sources
+    (:func:`scripts.common.text_utils.without_redis_sources`).
+
     For an issue the bot published from a private report
     (``IssueRequest.promoted``): the issue's text keeps its references to
     other private reports from linking, and the agent, which read them,

@@ -28,6 +28,7 @@ from scripts.backport.sweep_reporting import _esc
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.common.proc import git_output, run_git
+from scripts.common.text_utils import without_redis_sources
 
 logger = logging.getLogger(__name__)
 
@@ -367,7 +368,7 @@ def with_sweep_line(text: str, number: int) -> str:
 def dropped_comment(dropped: tuple[tuple[str, str, str, str], ...]) -> str:
     lines = ["Dropped from this PR on the sweep's new head:", ""]
     lines += [f"- {sha} {_esc(subject)} (`{_esc(job)}`): {why}." for sha, subject, job, why in dropped]
-    return "\n".join(lines)
+    return without_redis_sources("\n".join(lines))
 
 
 def apply(

@@ -183,6 +183,10 @@ class TestEscapeCell:
         # not "a\\|b" (literal backslash + a live delimiter that splits the row).
         assert escape_cell("a\\|b") == "a\\\\\\|b"
 
+    def test_cell_points_to_none_of_redis_sources(self) -> None:
+        # A cell holds what a pull request's title or the model says.
+        assert escape_cell("Port redis/redis#123 to redis-cli") == "Port (reference removed) to redis-cli"
+
     def test_lone_backslash_escaped(self) -> None:
         assert escape_cell("C:\\path") == "C:\\\\path"
 

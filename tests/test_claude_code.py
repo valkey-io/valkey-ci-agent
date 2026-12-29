@@ -79,6 +79,9 @@ def test_run_claude_code_streams_json_and_uses_bedrock_env(monkeypatch, caplog):
         captured["cmd"][captured["cmd"].index("--output-format") + 1] == "stream-json"
     )
     assert "--verbose" in captured["cmd"]
+    # Every session is told never to read Redis's sources or cite them, whatever it works on.
+    told = captured["cmd"][captured["cmd"].index("--append-system-prompt") + 1]
+    assert told.startswith("Never read Redis's sources") and "Never name or link one" in told
     tools = captured["cmd"][captured["cmd"].index("--tools") + 1]
     assert "Edit" in tools
     assert "MultiEdit" in tools

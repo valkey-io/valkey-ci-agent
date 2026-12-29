@@ -11,6 +11,8 @@ import datetime
 import re
 from typing import Dict, List, Optional, Sequence
 
+from scripts.common.text_utils import without_redis_sources
+
 # Canonical category order; dated sections render in this order.
 # Render order. Features lead: the notes open with what the release ADDS, per
 # maintainer review of the first 9.2.0-rc1 cut. Behavior Changes sits at the
@@ -254,7 +256,9 @@ def render_version_section(
     def emit_category(name: str, bullets: Sequence[str]) -> None:
         out.append("### {}".format(name))
         for bullet in bullets:
-            out.append("* " + _strip_bullet(bullet))
+            # A note is a model's words over a pull request, or a security fix in the words of a maintainer or
+            # an advisory: of this release's, none points to Redis's sources.
+            out.append("* " + without_redis_sources(_strip_bullet(bullet)))
         out.append("")
 
     if security_fixes:

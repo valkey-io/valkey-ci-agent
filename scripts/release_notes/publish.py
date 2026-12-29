@@ -12,6 +12,7 @@ from typing import Any
 
 from scripts.backport.pr_creator import build_pull_create_head_ref, build_pull_search_head_ref
 from scripts.common.github_client import retry_github_call
+from scripts.common.text_utils import without_redis_sources
 
 logger = logging.getLogger(__name__)
 
@@ -118,5 +119,5 @@ _LINEBREAK_RE = re.compile(r"[\r\n]+")
 
 def escape_cell(text: str) -> str:
     """Escape pipes and line breaks for a markdown table cell."""
-    escaped = text.replace("\\", "\\\\").replace("|", "\\|")
+    escaped = without_redis_sources(text).replace("\\", "\\\\").replace("|", "\\|")
     return _LINEBREAK_RE.sub(" ", escaped).strip()

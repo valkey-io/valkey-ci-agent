@@ -1294,6 +1294,24 @@ def test_code_reads_as_the_report_wrote_it(code):
     assert undefused(text).startswith(f"Repro:\n\n{code}\n\n---")
 
 
+def test_a_report_is_published_without_its_pointers_to_redis_sources():
+    """A report names the change a fault came in with by its Redis pull request; the commit is in Valkey's history."""
+    body = (
+        "Reprocessing dates from 0123abc (redis/redis#123), in every release.\n\n"
+        '- 0123abc (redis/redis#123, "reprocess command when client is unblocked on keys").\n'
+    )
+
+    text = undefused(promote.public_text(body, _PRIVATE))
+
+    assert text.startswith(
+        "Reprocessing dates from 0123abc, in every release.\n\n"
+        '- 0123abc ((reference removed), "reprocess command when client is unblocked on keys").'
+    )
+    assert undefused(promote.public_title("[audit] as before redis/redis#123", _PRIVATE)) == (
+        "[audit] as before (reference removed)"
+    )
+
+
 def test_a_link_keeps_its_text_and_links_nothing():
     text = promote.public_text("See [the spec](https://example.com/x).\n", _PRIVATE)
 

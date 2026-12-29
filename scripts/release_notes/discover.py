@@ -21,6 +21,7 @@ from github.GithubException import GithubException, UnknownObjectException
 
 from scripts.common.github_client import retry_github_call
 from scripts.common.proc import git_output
+from scripts.common.text_utils import without_redis_sources
 from scripts.release_notes.backport_refs import (
     applied_revert_source_prs_from_body,
     applied_source_prs_from_body,
@@ -757,7 +758,9 @@ def _expected_source_titles(backport_pull: Any) -> set[str]:
     """Return normalized distinctive source-title cores embedded in backport_pull.
 
     Extracts from the [Backport ...] prefix and ## Backport Summary Source title row.
-    Empty set means nothing distinctive to cross-check (fail-closed).
+    Empty set means nothing distinctive to cross-check (fail-closed). The bot embeds a
+    title without its pointers to Redis's sources, and one written by hand may keep
+    them, so this and _titles_consistent compare titles without them.
     """
     titles: set[str] = set()
     for raw in (
@@ -769,7 +772,7 @@ def _expected_source_titles(backport_pull: Any) -> set[str]:
             else None
         ),
     ):
-        normalized = _norm_title(_title_core(raw)) if raw else ""
+        normalized = _norm_title(_title_core(without_redis_sources(raw))) if raw else ""
         if normalized and _is_distinctive_title(normalized):
             titles.add(normalized)
     return titles
@@ -777,7 +780,7 @@ def _expected_source_titles(backport_pull: Any) -> set[str]:
 
 def _titles_consistent(expected: set[str], actual: Any) -> bool:
     """True if actual title matches any in expected (exact or >= 0.90 similarity)."""
-    a = _norm_title(_title_core(actual))
+    a = _norm_title(_title_core(without_redis_sources(actual or "")))
     if not a:
         return False
     for e in expected:

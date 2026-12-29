@@ -1258,6 +1258,31 @@ def test_nothing_that_looks_like_a_credential_is_published(monkeypatch: pytest.M
     assert result.candidate is None
 
 
+def test_a_change_whose_own_lines_point_to_redis_sources_is_not_published(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What is written about a change has such a pointer taken out; a line of the change cannot be rewritten here."""
+    gh, _repo = _gh()
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: pytest.fail("nothing is pushed"))
+    patch = "+++ b/src/blocked.c\n+/* As before redis/redis#123. */\n"
+
+    result = publish_candidate(gh, _task(TargetKind.UPDATE_PR), replace(_candidate(), patch=patch), git_env={})
+
+    assert result.kind is ResultKind.REFUSED and "points to Redis's sources" in result.summary
+    # Not even the candidate is reported: a refusal can post its patch, and with it the line.
+    assert result.candidate is None
+    # A line the repository already has is not the change's, in its place or moved and indented again; neither
+    # is what is written about the change.
+    kept = replace(
+        _candidate(), reasoning="redis/redis#1",
+        patch="+++ b/x\n /* See redis/redis#123. */\n-wget https://download.redis.io/x.tar.gz\n"
+              "+    wget https://download.redis.io/x.tar.gz\n+int x;\n",
+    )
+    assert publish_mod.redis_source_in_code(kept) == ""
+    # The test it comes with and the fix made for the default branch are published too.
+    assert publish_mod.redis_source_in_code(replace(_candidate(), test_patch=patch)) == "redis/redis#123"
+    made = UpstreamRun(sha=_NEW, tests=(), verification="", patch=patch)
+    assert publish_mod.redis_source_in_code(replace(_candidate(), upstream=made)) == "redis/redis#123"
+
+
 _KEY = "AKIAABCDEFGHIJKLMNOP"
 
 

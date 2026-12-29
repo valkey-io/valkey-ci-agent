@@ -204,7 +204,8 @@ class TestSourcePrFromBranch:
 
 
 class TestSourceTitleFromBackportTitle:
-    # build_pr_title embeds the source title verbatim after "[Backport <branch>] ".
+    # build_pr_title embeds the source title after "[Backport <branch>] ", without
+    # its pointers to Redis's sources.
     def test_extracts_embedded_source_title(self) -> None:
         assert source_title_from_backport_title(
             "[Backport 9.1] Fix a memory leak"

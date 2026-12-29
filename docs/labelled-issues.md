@@ -467,6 +467,19 @@ separate account without credentials. On top of that:
   descriptions and commit messages, for CI fixes too.
 - Nothing is published that looks like a credential: an AWS key, a GitHub
   token, a private key.
+- What the bot writes does not point to Redis's sources. A reference to one
+  of its repositories (`redis/redis#123`) or a URL into them or its sites is
+  replaced by `[reference removed]` in comments, pull request titles and
+  descriptions, commit messages and the issues published from private
+  reports, whatever text the bot was handed. A change that leaves a file
+  with more lines holding one than it had is not published. That holds for
+  CI fixes too, and for what the backport bot, the release notes and the
+  fuzzer reports say in a model's words or copy from a title. It does not
+  cover what is the target's own: a merged commit's message, the lines of a
+  diff or a log shown as they are, the notes of earlier releases. Nor a
+  reference written as prose with no repository named. Every Claude session
+  is told never to read Redis's sources or cite them; where a session has a
+  shell that is told and not enforced, as a command there has the network.
 - The head of the bot's own pull request is a change nobody has reviewed yet.
   When the bot works on it again, it is built only by the separate account on
   the bot's own runner, never by a replayed CI job's setup, which runs with

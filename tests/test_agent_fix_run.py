@@ -987,6 +987,23 @@ def test_a_ci_fix_is_written_without_a_link_from_a_count_in_the_log(monkeypatch,
     assert candidate.patch == written.patch
 
 
+@pytest.mark.parametrize("plan", [_sweep_plan(), _label_plan()])
+def test_nothing_an_agent_wrote_about_a_change_points_to_redis_sources(monkeypatch, tmp_path, plan):
+    """An issue or a log may name a Redis pull request, and the agent repeats what it read."""
+    save(tmp_path / run.PLAN_FILE, plan)
+    written = replace(
+        _RELEASE_FIX, reasoning="The group is kept as it was before redis/redis#123.",
+        root_cause="Reprocessing dates from 0123abc (redis/redis#123).",
+    )
+    for prepare in ("prepare_fix", "prepare_change"):
+        monkeypatch.setattr(run, prepare, lambda *_a, **_k: written)
+
+    candidate = run.fix(tmp_path, tmp_path / "out", repo_dir="/checkout").candidate
+
+    assert candidate.reasoning == "The group is kept as it was before (reference removed)."
+    assert candidate.root_cause == "Reprocessing dates from 0123abc."
+
+
 def test_only_what_a_reviewer_the_bot_listens_to_wrote_is_a_reference_a_revision_may_repeat():
     from scripts.agent_fix.models import ReviewThread, Revision, ThreadComment
 

@@ -24,6 +24,7 @@ from typing import Any
 
 from scripts.backport.models import ResolutionResult
 from scripts.common.github_client import retry_github_call
+from scripts.common.text_utils import without_redis_sources
 
 _MARKER_PREFIX = "valkey-ci-agent:ai-diff"
 
@@ -69,7 +70,7 @@ def _files_changed_url(pr_html_url: str, path: str) -> str | None:
 
 
 def _safe_text(value: str, *, limit: int | None = None) -> str:
-    text = " ".join(value.replace("\r\n", "\n").replace("\r", "\n").split())
+    text = " ".join(without_redis_sources(value).replace("\r\n", "\n").replace("\r", "\n").split())
     if limit is not None and len(text) > limit:
         text = text[:limit].rstrip() + "..."
     return html.escape(text, quote=False)
@@ -83,7 +84,7 @@ def _summary_block(results: list[ResolutionResult]) -> str:
     summary = next((r.llm_summary for r in results if r.llm_summary), None)
     if not summary:
         return ""
-    text = summary.strip()
+    text = without_redis_sources(summary).strip()
     if len(text) > _MAX_SUMMARY_CHARS:
         text = text[:_MAX_SUMMARY_CHARS].rstrip() + "\n... summary truncated."
     quoted = "\n".join(f"> {html.escape(line, quote=False)}" for line in text.splitlines())

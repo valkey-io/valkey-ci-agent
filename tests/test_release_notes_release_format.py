@@ -227,6 +227,15 @@ class TestRenderVersionSection:
         assert "### Networking\n* net (#2)" in out
         assert out.index("### Bug Fixes") < out.index("### Networking")
 
+    def test_note_points_to_none_of_redis_sources(self) -> None:
+        # The model writes over a pull request that can cite them. The word Redis
+        # and a file of that name stay.
+        out = render_version_section(
+            "9.1.1", "ga", "LOW", "2026-06-02",
+            {"Bug Fixes": ["* Fix a crash loading redis.conf, as in redis/redis#123 by @alice (#1)"]},
+        )
+        assert "* Fix a crash loading redis.conf, as in (reference removed) by @alice (#1)\n" in out
+
 
 class TestRenderReleaseNotes:
     def test_first_cut_no_prior_text(self) -> None:

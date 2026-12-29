@@ -88,6 +88,7 @@ from scripts.common.github_client import retry_github_call
 from scripts.common.job_summary import emit_job_summary
 from scripts.common.logging_utils import configure_logging, log_outcome
 from scripts.common.proc import git_output, is_ancestor
+from scripts.common.text_utils import without_redis_sources
 from scripts.release.versioning import parse_release_branch
 from scripts.release_notes.ai_inputs import PRDiffCollector, build_prompt_payload, exact_pr_number
 from scripts.release_notes.code_age import OriginsUnknown, line_origins
@@ -1003,9 +1004,10 @@ def _inert_reason(reason: str) -> str:
 
     Escaping link, image, HTML, and code-span syntax and breaking autolinks
     and mentions leaves nothing the bot could be made to publish but text,
-    while keeping the wording (parentheses included) readable.
+    while keeping the wording (parentheses included) readable. A pointer to
+    Redis's sources is taken out first.
     """
-    text = " ".join(reason.split()).lstrip("#>-+*= ")[:_MAX_REASON_CHARS].strip()
+    text = " ".join(without_redis_sources(reason).split()).lstrip("#>-+*= ")[:_MAX_REASON_CHARS].strip()
     text = _MARKUP_RE.sub(r"\\\1", text)
     text = text.replace("@", "@\u200b").replace("://", ":\u200b//")
     return re.sub(r"(?i)\bwww\.", "www\u200b.", text)

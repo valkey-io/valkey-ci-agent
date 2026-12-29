@@ -27,6 +27,7 @@ from scripts.common.proc import (
     run_git,
     worktree_changed_paths,
 )
+from scripts.common.text_utils import redis_source_added_by
 from scripts.release_notes.review import (
     ReleasePR,
     ReviewRefused,
@@ -197,6 +198,8 @@ def publish_patch(
             ).split("\0")
             if path
         )
+        if redis_source_added_by(patch):
+            raise ReviewRefused("approved patch adds a pointer to Redis's sources")
         if staged != (release.notes_path,):
             raise ReviewRefused(f"approved patch staged unexpected paths: {staged!r}")
         if _read_file(str(repo_dir), release.notes_path) != candidate:
