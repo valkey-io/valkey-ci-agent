@@ -372,7 +372,7 @@ _FIXTURES = Path(__file__).parent / "fixtures" / "test_failure_detector"
 
 
 def test_a_reply_schema_mismatch_reraised_by_the_pool_is_a_job_failure():
-    """Daily run 50189757748: the pool worker's report was lost, only its RuntimeError reached the log."""
+    """In Daily run 50189757748 the pool worker's report was lost and only its RuntimeError reached the log."""
     log = (_FIXTURES / "reply-schemas-validator-50189757748.txt").read_text()
 
     tests, (failure,) = _find([_job(1, "reply-schemas-validator", step="validator")], {1: log})
@@ -386,7 +386,7 @@ def test_a_reply_schema_mismatch_reraised_by_the_pool_is_a_job_failure():
 
 @pytest.mark.parametrize("report_first", [True, False])
 def test_a_reply_schema_mismatch_reported_twice_is_one_cause_named_by_its_command(report_first):
-    """When the worker's report is flushed too, its argv names the command; the bare re-raise adds nothing."""
+    """When the worker's report is flushed too, its argv names the command and the bare re-raise is dropped."""
     reraised = (_FIXTURES / "reply-schemas-validator-50189757748.txt").read_text()
     report = (
         "JSON schema validation error on /home/runner/work/valkey/valkey/tests/tmp/server.10481.41/stdout.reqres: "
@@ -421,7 +421,7 @@ def test_reply_schema_mismatches_of_two_commands_stay_two_causes():
 
 
 def test_a_runner_shutdown_is_a_job_failure_of_its_job_and_step():
-    """Daily run 50189757748: unit tests were killed with the runner, so no test failed."""
+    """In Daily run 50189757748 the unit tests were killed with the runner, so no test failed."""
     log = (_FIXTURES / "sanitizer-large-memory-50189757748.txt").read_text()
     jobs = [_job(1, "test-sanitizer-undefined-large-memory (clang)", step="unittest"),
             _job(2, "test-sanitizer-undefined-large-memory (gcc)", step="unittest")]

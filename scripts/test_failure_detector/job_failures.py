@@ -16,8 +16,8 @@ job.
 
 One cause is one job-level failure, however many jobs and steps it fails:
 failures are the same when they print the same cause. The exception is a job
-whose runner shut down, which GitHub reports in the log: its cause is the job
-and step it shut down in. A failed job that printed no cause at all (a unit
+whose runner shut down, whose cause is the job and step it shut down in.
+A failed job that printed no cause at all (a unit
 test, a build break, a crash, a package mirror) is not filed: nothing
 identifies what failed, and grouping such jobs by step or job would merge
 unrelated causes or file an issue per job. Those
@@ -78,17 +78,16 @@ _REPORT_LINES = 400
 # The reply-schema validator prints a stable error followed by the request and
 # response that disagreed with commands.def. It is not a runtest result, but it
 # is precise enough to file and fix instead of leaving the failed job
-# unexplained. It prints from a pool worker whose unflushed output is lost when
-# the pool is torn down, so the log may hold only the RuntimeError the parent
-# re-raises with the same error, without the request.
+# unexplained. The pool's parent re-raises it as a RuntimeError, which may be
+# the only copy in the log when the worker's output is lost.
 _REPLY_SCHEMA_ERROR_RE = re.compile(
     r"^(?:RuntimeError: )?JSON schema validation error on \S+: (?P<error>.+)$"
 )
 _REPLY_SCHEMA_ARGV_RE = re.compile(r"^argv: (?P<argv>\[.*\])$")
 _REPLY_SCHEMA_RESPONSE_RE = re.compile(r"^Response: (?P<response>.+)$")
 _REPLY_SCHEMA_LINES = 20
-# GitHub kills the job with the runner, so nothing else says why it failed.
-# Naming the job and step tells one job's recurring shutdown from another's.
+# Nothing else in the log says why a job killed with its runner failed, so its
+# cause is named by job and step.
 _RUNNER_SHUTDOWN_RE = re.compile(r"^##\[error\]The runner has received a shutdown signal\b")
 # The leak check runtest runs at each server's shutdown is reported as a test
 # named by that server's pid ("Check for memory leaks (pid 4321)"). Like a
@@ -294,8 +293,8 @@ def _failure_summary(
             name, step = str(getattr(job, "name", "") or ""), _failed_step(job)
             lines.append(_LogFinding("err", f"Runner shut down during step {step} of {name}" if step
                                      else f"Runner shut down during {name}"))
-    # The worker's report and the re-raise of the same error are one failure,
-    # and the report names the command.
+    # Drop a re-raised error when the worker's report of it, which names the
+    # command, is also in the log.
     return [
         finding for index, finding in enumerate(lines)
         if bare_reply_schema_errors.get(index) not in named_reply_schema_errors
