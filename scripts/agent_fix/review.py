@@ -12,7 +12,8 @@ as a new commit.
 A thread is unanswered while it is unresolved and its last comment is from
 someone whose word the bot takes on that pull request (:func:`authorizer`).
 The bot answers every thread it takes up, in the thread, so its own reply is
-what marks one as answered, and a maintainer who replies again asks again. A
+what marks one as answered, and a maintainer who replies again asks again:
+one who does so while the revision runs is left unanswered by it. A
 failed attempt answers nothing, and is tried again. The bot resolves no
 thread: the reviewer decides whether the answer settles it.
 
@@ -404,15 +405,17 @@ def plan_request(
     return FixPlan(front_door=FrontDoor.REVIEW, task=task, comment_id=int(status.id))
 
 
-def answer_threads(gh: Any, task: FixTask, result: FixResult) -> None:
+def answer_threads(gh: Any, task: FixTask, result: FixResult, *, again: frozenset[str] = frozenset()) -> None:
     """Answer each thread ``task`` took up, after the pull request's own report of the attempt is posted.
 
     A failed attempt answers no thread, so they still wait and it is tried
-    again; anything else answers every one of them. A reply that cannot be
-    made is logged and the others are still made; then the run fails
-    (:class:`ReplyFailed`), so that the thread left unanswered counts as a
-    failed attempt (``review_poll.why_not_started``) and is not started
-    again every hour. The report stands either way: it was posted first.
+    again; anything else answers every one of them but those asked in
+    ``again`` during the run (:func:`asked_again`), which wait for the next
+    revision. A reply that cannot be made is logged and the others are still
+    made; then the run fails (:class:`ReplyFailed`), so that the thread left
+    unanswered counts as a failed attempt (``review_poll.why_not_started``)
+    and is not started again every hour. The report stands either way: it
+    was posted first.
     """
     failure, revision = task.failure, task.revision
     if revision is None:
@@ -420,7 +423,7 @@ def answer_threads(gh: Any, task: FixTask, result: FixResult) -> None:
     if result.kind is ResultKind.FAILED:
         return
     # A request with no place in the diff is answered in the pull request's own comment (``report_body``).
-    threads = [thread for thread in revision.threads if thread.comment_id]
+    threads = [thread for thread in revision.threads if thread.comment_id and thread.node_id not in again]
     pr = retry_github_call(
         lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number),
         description=f"get PR #{failure.pr_number}",
@@ -442,25 +445,79 @@ def answer_threads(gh: Any, task: FixTask, result: FixResult) -> None:
         )
 
 
+def asked_again(task: FixTask, result: FixResult) -> frozenset[str]:
+    """Which threads ``task`` took up were written in again since by someone the bot answers, by node id.
+
+    The run took hours, and what was added then is a request it never saw:
+    a reply now would be the bot's answer after it
+    (:func:`select_unanswered`), and nothing would read it. Such a thread
+    gets no reply, and the report says that it waits. A thread resolved
+    meanwhile is not one of these, and still gets its answer.
+
+    Whom the bot answers is taken from the comments the run was given: the
+    token that publishes cannot read the team's members. A follow-up from
+    someone who had written in none of the threads is so not seen. When the
+    threads cannot be read again, none is held back; a failed attempt
+    answers none anyway.
+    """
+    failure, revision = task.failure, task.revision
+    if revision is None:
+        raise ValueError("only a revision is reported to its review threads")
+    threads = [thread for thread in revision.threads if thread.comment_id]
+    if not threads or result.kind is ResultKind.FAILED:
+        return frozenset()
+    answered = {comment.author for thread in revision.threads for comment in thread.comments if comment.authorized}
+    try:
+        listed = tuple(release_review.list_review_threads(
+            GitHubGraphQLClient(os.environ["TARGET_TOKEN"]), failure.repo_full_name, failure.pr_number,
+        ))
+        waiting = select_unanswered(listed, answered.__contains__, limit=len(listed))
+    except Exception as exc:  # noqa: BLE001 - the answers are still made
+        logger.warning(
+            "Could not read PR #%s's review threads again before answering them: %s", failure.pr_number, exc,
+        )
+        return frozenset()
+    asked = {thread.node_id: thread.asked_at for thread in waiting}
+    # Later than the request the run took up: one deleted since leaves an earlier comment as the last.
+    again = frozenset(thread.node_id for thread in threads if asked.get(thread.node_id, "") > thread.asked_at)
+    if again:
+        logger.info("%d review thread(s) on PR #%s were asked in again during the run", len(again), failure.pr_number)
+    return again
+
+
 class ReplyFailed(RuntimeError):
     """A reply the bot could not make, after the report was posted: the run fails, and the attempt counts."""
 
 
-def report_body(task: FixTask, result: FixResult) -> str:
+def report_body(task: FixTask, result: FixResult, *, again: frozenset[str] = frozenset()) -> str:
     """The pull request's own report of the attempt, with the answers to the requests that have no thread in it:
-    a review's summary, and what was added to the command."""
+    a review's summary, and what was added to the command. It says how many threads were asked in ``again``
+    during the run and got no answer (:func:`asked_again`)."""
     revision = task.revision
     if revision is None:
         raise ValueError("only a revision is reported to its review threads")
-    body = render_revision(result, comment_count(revision.threads))
+    body = render_revision(result, comment_count(revision.threads), waiting=len(again))
+    if again:
+        # The bot's own fix is revised again by the next pass; a labelled issue's change only when a committer asks.
+        nxt = "The next revision" if task.request is None else "A revision asked for with `@valkeyrie-ops address`"
+        body = _after_lead(body, (
+            f"1 thread got a new comment while this ran and has no answer yet. {nxt} takes it up."
+            if len(again) == 1 else
+            f"{len(again)} threads got new comments while this ran and have no answer yet. {nxt} takes them up."
+        ))
     asked = [thread for thread in revision.threads if not thread.comment_id]
     if not asked or result.kind is ResultKind.FAILED:
         return body
     # They have no thread to be answered in: they are answered here, on any result.
     answer = "\n\n".join(f"On {_named(thread)}: {thread_reply(thread, result)}" for thread in asked)
-    body = body.replace("\n\n", f"\n\n{answer}\n\n", 1) if "\n\n" in body else f"{body}\n\n{answer}"
+    body = _after_lead(body, answer)
     reviews = [thread.node_id.removeprefix(SUMMARY_THREAD) for thread in asked if thread.node_id != COMMAND_THREAD]
     return f"{body}\n\n{_ANSWERED.format(reviews=','.join(reviews))}" if reviews else body
+
+
+def _after_lead(body: str, text: str) -> str:
+    """``body`` with ``text`` as its second paragraph."""
+    return body.replace("\n\n", f"\n\n{text}\n\n", 1) if "\n\n" in body else f"{body}\n\n{text}"
 
 
 def _named(thread: ReviewThread) -> str:
@@ -483,13 +540,14 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
     the run (``answer_threads``), so the attempt counts.
     """
     failure = plan.task.failure
-    body = report_body(plan.task, result)
+    again = asked_again(plan.task, result)
+    body = report_body(plan.task, result, again=again)
     issue = gh.get_repo(failure.repo_full_name).get_issue(failure.pr_number)
     retry_github_call(
         lambda: issue.get_comment(plan.comment_id).edit(body) if plan.comment_id else issue.create_comment(body),
         description=f"report on PR #{failure.pr_number}",
     )
-    answer_threads(gh, plan.task, result)
+    answer_threads(gh, plan.task, result, again=again)
     if result.kind is ResultKind.FAILED:
         level = logging.ERROR
     elif result.kind.successful:

@@ -117,11 +117,12 @@ def _plan_review(
 def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
     failure = plan.task.failure
     revision = plan.task.revision is not None
-    body = review.report_body(plan.task, result) if revision else render_result(result)
+    again = review.asked_again(plan.task, result) if revision else frozenset()
+    body = review.report_body(plan.task, result, again=again) if revision else render_result(result)
     record = _report(gh, failure.repo_full_name, failure.pr_number, plan.comment_id, body, result.kind, result.summary)
     if revision:
         # A revision answers in its threads too, once its report is up (``review.report_result``).
-        review.answer_threads(gh, plan.task, result)
+        review.answer_threads(gh, plan.task, result, again=again)
     return record
 
 

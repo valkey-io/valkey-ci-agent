@@ -12,9 +12,10 @@ fails leaves the threads unanswered, so the next pass starts another,
 counted from the newest unanswered comment, so a maintainer who replies
 again is heard again. A run that ended well answered what it took up, and
 counts for nothing against what it left for the next: the threads past the
-cap. The runs are every pull request's together, read once a pass from before
-the oldest comment that waits, so however many other revisions ran in between,
-a pull request's own are seen. Past ``_MAX_RUNS`` of them, a pull request whose
+cap, and those written in again while it ran. The runs are every pull
+request's together, read once a pass from before the oldest comment that
+waits, so however many other revisions ran in between, a pull request's own
+are seen. Past ``_MAX_RUNS`` of them, a pull request whose
 comment is older than the ones read waits, rather than count short and try
 again, until a newer comment moves its window past them.
 """
@@ -124,7 +125,7 @@ def why_not_started(threads: tuple[ReviewThread, ...], runs: list[Any]) -> str:
         return "one is queued or running"
     asked = max(timestamp(thread.asked_at) for thread in threads)
     # A run that failed after the request left it unanswered. One that ended well answered what it took up, and
-    # what it left (the threads past the cap) is the next run's.
+    # what it left (the threads past the cap, and those written in again while it ran) is the next run's.
     attempts = sum(
         1 for run in runs
         if timestamp(getattr(run, "created_at", None)) > asked

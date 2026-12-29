@@ -544,11 +544,14 @@ replies in the thread to disagree. A question or a doubt is not enough for
 this: it gets an answer.
 
 The bot replies in every thread it picked up, with what changed and the
-commit, or with why nothing did. After a reply of a revision that pushed
-nothing, the bot says what it did to the PR itself: which of the title and
-the description it changed, or that nothing was changed. Claude writes a
-reply before anything is done, and nothing else reads one when no file
-changes. A review's summary has no thread, so it is
+commit, or with why nothing did. When a maintainer who asked for something
+in this revision writes in one of its threads again while it runs, that
+thread gets no reply from it: the bot's comment on the PR says that the
+thread waits, and the next revision reads what was added. After a reply of a
+revision that pushed nothing, the bot says what it did to the PR itself:
+which of the title and the description it changed, or that nothing was
+changed. Claude writes a reply before anything is done, and nothing else
+reads one when no file changes. A review's summary has no thread, so it is
 answered in the bot's comment on the PR. A question gets an answer and no
 change.
 When no revision could be made at all, for example because none passed its

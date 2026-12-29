@@ -115,16 +115,17 @@ def read_not_run(result: FixResult) -> bool:
     return result.candidate is not None and bool(result.candidate.backport_commit)
 
 
-def render_revision(result: FixResult, count: int) -> str:
+def render_revision(result: FixResult, count: int, *, waiting: int = 0) -> str:
     """The pull request's report of one attempt to address ``count`` review comments.
 
     Each thread has its own answer (``scripts/agent_fix/review.py``); this says
-    what was pushed and what the bot checked.
+    what was pushed and what the bot checked. Not that each has its answer
+    when ``waiting`` of them were left without one, which the caller says.
     """
     comments = f"{count} review {'comment' if count == 1 else 'comments'}" if count else "what was added to the command"
     candidate = result.candidate
     if result.kind is ResultKind.PUSHED:
-        answered = " Each thread has its answer." if count else ""
+        answered = " Each thread has its answer." if count and not waiting else ""
         body = [f"Pushed {result.commit_sha} to this branch for {comments}.{answered}", ""]
         if result.described:
             body += [result.described, ""]
