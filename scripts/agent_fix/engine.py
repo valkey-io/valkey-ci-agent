@@ -166,7 +166,7 @@ _MAX_AGENT_ROUND_S = 2 * 60 * 60
 # loops as fit (a 79s test cannot loop 40 times in the time kept back).
 _LOOP_BUDGET_S = 45 * 60
 # What the loops of all the tests a patch adds may take together. They come after the failing test's
-# own loops and before the review, and are not what a fix is for: a little of the round, never its rest.
+# own loops, and are not what a fix is for: a little of the round, never its rest.
 _ADDED_LOOPS_S = 10 * 60
 _TEST_OUTPUT_CHARS = 40_000
 
@@ -309,7 +309,8 @@ def prepare_upstream(
     fix there with the release branch's as evidence, not as the change to
     make: that one was held to tests and to the release branch's helpers. It
     is checked and reviewed like any other, looped at least
-    ``UPSTREAM_MIN_LOOPS`` times, and is ``release.upstream``. When
+    ``UPSTREAM_MIN_LOOPS`` times unless it is a draft
+    (``FixCandidate.draft_why``), and is ``release.upstream``. When
     the agent shows from the default branch's code that it needs none
     (``FixCandidate.unaffected``), ``release`` is the release branch's own
     fix, and says why in its verification, unless the agent names as the
@@ -1226,6 +1227,17 @@ def _fix_loop(
     patched = False
     # The last candidate that passed its own tests in a round that then failed (``FixCandidate.draft_why``).
     best: FixCandidate | None = None
+    best_tree = ""
+
+    def draft_of_a_round() -> FixCandidate:
+        """``best``, with the tree as it was for it, and not as a later round left it.
+
+        A labelled issue's change is read from the tree (:mod:`scripts.agent_fix.change`).
+        """
+        assert best is not None
+        _put_back(repo_dir, best_tree)
+        return best
+
     # The session that writes the fix may have its change run as it goes, where code has a command for that.
     check: CheckFunc | None = None
     if run_test is not None and plan is not None:
@@ -1252,7 +1264,7 @@ def _fix_loop(
             # failure: it is a failed attempt, which may be retried, not a refusal.
             if attempt > 1 and remaining < _MIN_ROUND_S:
                 if best is not None:
-                    return best
+                    return draft_of_a_round()
                 raise RuntimeError(f"Ran out of time after {attempt - 1} round(s). Last: {last}")
             # What comes after the agent: verification and review, or review
             # alone. In a short budget, at most half of what is left.
@@ -1274,12 +1286,17 @@ def _fix_loop(
                 # Report that as a refusal, which ends this occurrence.
                 logger.info("Agent-fix round %d: the agent found no fix within its session", attempt)
                 if best is not None:
-                    return best
+                    return draft_of_a_round()
                 return _refusal(
                     "The fix agent investigated for its whole session without finding an "
                     "evidence-backed fix. No change was made.",
                     verification="\n".join([*established, *([f"An earlier attempt: {last}"] if attempt > 1 else [])]),
                 )
+            except _OutOfTime:
+                # The session was still at its change when the runs it asked for had used the time.
+                if best is not None:
+                    return draft_of_a_round()
+                raise
             except Exception as exc:
                 if attempt == 1:
                     raise
@@ -1350,7 +1367,8 @@ def _fix_loop(
             # What the tree holds now is what the candidate is: the build and the
             # test commands run as the account that owns the tree, and could
             # rewrite the tracked files they run on. Only this exact change is
-            # accepted; a changed tree is a changed candidate, and goes back.
+            # accepted; a changed tree is a changed candidate, and goes back
+            # without what was written to it.
             checked_tree = tree_patch(repo_dir)
             touches: tuple[int, ...] = ()
             restart = False
@@ -1367,19 +1385,26 @@ def _fix_loop(
                 loops_follow = ci_fix and round_plan is not None and not round_plan.build_only
                 # Where the lines of the tests' runs begin and end: looped, they are written again.
                 ran = held = len(checks)
+                # What the build and one run of the tests take.
+                took = 0.0
                 if replan is not None and round_plan is None:
                     failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
                 elif run_test is not None and round_plan is not None:
+                    started = time.monotonic()
                     failed = _passes(
                         task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
                         job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow,
                     )
+                    took = time.monotonic() - started
                     held = len(checks)
                     if not failed:
                         failed, lacking = _holds(
                             task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
                             job=job, also=also, last_round=last_round,
                         )
+                # Before the review, which reads the tree and may leave a test of its own in it.
+                written = _put_back(repo_dir, checked_tree)
+                failed = failed or written
                 if not failed:
                     # A patch written here that its own tests were run on: not one only built or only read, which
                     # is posted when it is approved and is nothing when it is not; nor a merged commit adapted.
@@ -1401,18 +1426,40 @@ def _fix_loop(
                             # answered. The attempt failed.
                             raise
                         # Its tests passed, and its review used all the time that was left. As a failed attempt,
-                        # hours of loops went with it, and the next attempt made the same patch from the start.
+                        # the patch went with it, and the next attempt made the same one from the start. What a
+                        # reviewer that was cut off had written to the tree is nobody's.
+                        _put_back(repo_dir, checked_tree)
                         unread, approved, reasoning, grounds = ran_out, False, _UNREAD, []
                     if loops_follow and run_test is not None and round_plan is not None and (approved or unread):
                         # Nothing has turned the candidate down, so it is looped: what its loops show takes the
                         # place of the one run, before what the other checks found.
-                        after = checks[held:]
+                        once, after = checks[ran:held], checks[held:]
+                        loops_needed = min_loops if approved and not lacking else 1
+                        left = deadline - time.monotonic()
                         del checks[ran:]
-                        failed = _passes(
-                            task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
-                            job=job, min_loops=min_loops, unfixed=unfixed, reviewed=True,
-                        )
+                        try:
+                            failed = _passes(
+                                task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
+                                # A draft is held to no number of loops: one the review turned down has none.
+                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True,
+                            )
+                        except _OutOfTime as stopped:
+                            if loops_needed > 1:
+                                # The attempt failed. A draft that a review turned down is no answer in place of a
+                                # fix that one approved.
+                                best = None
+                                raise
+                            if _hung(left, took):
+                                failed = (
+                                    f"With your change, {stopped} Before the review, the build and a run of the tests "
+                                    f"took {took:.0f}s together. A run that waits for ever is the test failing."
+                                )
+                            # Else its review left no time to build it and loop its test: it stands on the run it has.
+                            checks[ran:] = [*once, *([] if failed else [_NOT_LOOPED])]
+                            _put_back(repo_dir, checked_tree)
                         checks.extend(after)
+                        written = _put_back(repo_dir, checked_tree)
+                        failed = failed or written
                         if failed:
                             # Whatever was said of it, or not read of it, its loops do not pass: it goes back on those.
                             unread = None
@@ -1434,9 +1481,8 @@ def _fix_loop(
                     # While the change is still in the tree: a port's cherry-pick
                     # is undone below, and its patch is the one it applied.
                     touches = other_issues_touched(task, reviewed, repo_dir)
-                if not failed and tree_patch(repo_dir) != checked_tree:
-                    failed = _TREE_CHANGED
-                    logger.info("Agent-fix round %d: the tree changed during verification", attempt)
+                if not failed:
+                    failed = _put_back(repo_dir, checked_tree)
                 if restart:
                     # A diagnosis the review turned down leaves no earlier patch standing either.
                     best = None
@@ -1447,14 +1493,19 @@ def _fix_loop(
                         candidate, verification="\n".join(checks), draft_why=draft,
                         also_touches=other_issues_touched(task, reviewed, repo_dir),
                     )
+                    best_tree = checked_tree
+            except (AgentTimeout, _OutOfTime) as ran_out:
+                # Nothing is known of this round's candidate: an earlier round's draft stands, as it does when a
+                # session runs out of time.
+                if best is None:
+                    raise
+                logger.info("Agent-fix round %d: %s", attempt, ran_out)
+                return draft_of_a_round()
             finally:
                 # A patch that rests on a wrong diagnosis is not one to revise: the next round starts without it.
                 if candidate.action is CandidateAction.PORT or restart:
                     restore(repo_dir)
             if unread:
-                if best is None:
-                    # The tree changed under it, and no earlier round left a draft.
-                    raise unread
                 # The review had all the time there was, so no round can follow: the rounds end here.
                 break
             if failed:
@@ -1480,7 +1531,7 @@ def _fix_loop(
         # Its tests passed, and what stopped it is said first where it is opened: a round that got
         # that far was thrown away with the rounds that did not.
         logger.info("Agent-fix: no round was accepted; the last one that passed its tests is a draft (%s)", best.draft_why)
-        return best
+        return draft_of_a_round()
     return _refusal(
         (_UNDIAGNOSED if undiagnosed else f"None of {MAX_ROUNDS} attempts passed its test and review.")
         # Without what was for the agent alone.
@@ -1508,11 +1559,26 @@ def _passes(
 
     Looped, and the failing test's loops then run without the candidate. With
     ``once``, each is run once and no more: what a reviewer that only reads
-    is shown, before the loops that follow it. With ``reviewed``, the review
-    is over, and the loops of the added tests keep none of the time back for it.
+    is shown, before the loops that follow it.
+
+    With ``reviewed``, the review is over and this is all that follows it,
+    each part on time that no later one needs. The build again and the
+    failing test's first run take what they take. Its loops are the ones
+    that fit before the time kept for the tests the candidate adds, or the
+    ``min_loops`` the fix requires where those need more. The loops without
+    the candidate, which are evidence and send nothing back, have what the
+    loops with it leave before that time. The added tests come last, each
+    built, run once and looped: they passed once before the review, so
+    running out of time for them costs the candidate nothing.
     """
+    kept = 0.0
+    if reviewed and set(added_tests(candidate.patch, limit=None)) - set(plan.tests):
+        # The share of their loops and as much again, which those end before the deadline
+        # (``_verify_added_tests``). In a short budget, at most half of what is left.
+        kept = min(2 * _ADDED_LOOPS_S, max(0.0, deadline - time.monotonic()) / 2)
     failed = _verify(
         candidate, repo_dir, plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed, once=once,
+        kept=kept,
     )
     return failed or _verify_added_tests(
         task, candidate, repo_dir, run_test, deadline, checks, job, plan.tests, once=once, reviewed=reviewed,
@@ -1562,11 +1628,12 @@ def _not_shown(candidate: FixCandidate) -> str:
 
 
 def _review_time(deadline: float, loops_follow: bool) -> int:
-    """What a review may use: the rest of the deadline, less what the loops that follow its approval keep.
+    """What a review may use: the rest of the deadline, less what the runs that follow its approval keep.
 
-    The loops keep their budget while that leaves the review its own. A
-    review is never cut short for them: an approved candidate with fewer
-    loops is worth more than a looped one nobody read.
+    They keep the loops' budget while that leaves the review its own, and
+    share it between them (:func:`_passes`). A review is never cut short for
+    them: an approved candidate with fewer loops is worth more than a looped
+    one nobody read.
     """
     left = deadline - time.monotonic()
     kept = min(_LOOP_BUDGET_S, max(0.0, left - _REVIEW_RESERVE_S)) if loops_follow else 0.0
@@ -1585,6 +1652,8 @@ def _written_with_checks(
     same conversation, as often as it likes inside ``timeout``, which is for
     the session and its runs together. A run gets half of what is left: one
     that hangs then leaves the session the time to answer with what it has.
+    Where it leaves none, the attempt failed: a session that waits to see
+    its change run is not one that found nothing to change.
     """
     until = time.monotonic() + timeout
     kept = session.id
@@ -1604,15 +1673,15 @@ def _written_with_checks(
         shown = check(time.monotonic() + (until - time.monotonic()) / 2)
         left = int(until - time.monotonic())
         if left < _LEAST_S:
-            raise AgentTimeout("The fix agent's session and the runs it asked for used all of its time")
+            raise _OutOfTime("The runs the fix agent's session asked for left it no time to answer")
         logger.info("Agent-fix: the session asked for a run of its change; %d minutes are left to it", left // 60)
         candidate = session_run(timeout=left, session=session, checked=shown)
     return candidate
 
 
 _NOT_CHECKABLE = (
-    "Code cannot run this change before your answer: it changes a line that ends in a carriage return, which "
-    "the patch code keeps of your change does not carry. Give your final answer, and code verifies it then."
+    "Code cannot run this change before your answer: the patch code keeps of it does not come off the tree again, "
+    "as when a line it changes ends in a carriage return. Give your final answer, and code verifies it then."
 )
 
 
@@ -1631,8 +1700,9 @@ def _shown(
     took it out again.
     What the run wrote to the tree is not the session's change, which the
     session has no tool to take out again: the tree is put back as it was.
-    A change that a patch does not carry whole (a carriage return in a line
-    it changes) could not be put back, so it is not run before the answer.
+    A change that a patch does not carry whole (such as a carriage return in
+    a line it changes) could not be put back, so it is not run before the
+    answer.
     """
     before = tree_patch(repo_dir)
     if before:
@@ -1658,16 +1728,45 @@ def _shown(
         )
     except RuntimeError as exc:
         failed = f"The run did not finish: {exc}"
-    if tree_patch(repo_dir) != before:
-        logger.info("Agent-fix: the run changed the tree, which is put back as the session left it")
-        restore(repo_dir)
-        if before:
-            run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=before)
+    _put_back(repo_dir, before)
     if failed:
         return failed
     # After what code says, as a failing run's is: the output is the checkout's, and could be written to read
     # as more of it.
     return "\n\n".join(["\n".join(notes) or "It passed.", *(f"Its output:\n{output}" for output in printed)])
+
+
+def _hold(repo_dir: str, patch: str) -> None:
+    """Make ``patch`` all that the working tree holds besides the working commit."""
+    restore(repo_dir)
+    if patch:
+        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
+
+
+def _put_back(repo_dir: str, patch: str) -> str:
+    """What was written to the working tree since it held ``patch``, as feedback for the patch's author; "" for nothing.
+
+    The tree then holds ``patch`` alone again. A build may write a file of
+    the repository's from the ones a fix changes, as Valkey's makefile does
+    the list of its C unit tests: it belongs to the fix then, whose author has
+    to be told which file it is and what was written to it.
+    """
+    now = tree_patch(repo_dir)
+    if now == patch:
+        return ""
+    held, holds = (dict(_FILE_RE.findall(text)) for text in (patch, now))
+    written = [path for path in {**held, **holds} if held.get(path) != holds.get(path)]
+    logger.info("Agent-fix: the tree changed since the patch was read, and is put back: %s", ", ".join(written))
+    _hold(repo_dir, patch)
+    diff = "".join(f"diff --git {path}{holds[path]}" for path in written if path in holds)
+    # Both halves of a file's header name it, in quotes where its name has a character git escapes.
+    names = [path[: len(path) // 2].strip('"').removeprefix("a/") for path in written]
+    return (
+        f"{_TREE_CHANGED}" + ", ".join(f"`{name}`" for name in names) + ", so the tree no longer held the patch "
+        "that was checked. That was taken out again. When such a file is the repository's own and is generated from "
+        "what you changed, write the same to it yourself, as part of your change. Otherwise make the change so that "
+        f"nothing is written there.\n\nThe tree's diff of it was:\n{diff[:_MAX_WRITTEN_CHARS] or '(none: your edits to it were undone)'}"
+    )
 
 
 @dataclass(frozen=True)
@@ -1818,11 +1917,12 @@ def _commit_diff(repo_dir: str, commit: str) -> str:
 
 _KEPT_TREE = "The working tree still holds your previous edits; revise them."
 _RESET_TREE = "The working tree was reset to the working commit; it holds no earlier edits."
-_TREE_CHANGED = (
-    "The build or the tests changed tracked files while the candidate was being "
-    "verified, so the tree no longer matches the patch that was checked. Make the fix "
-    "itself: nothing the build or a test writes can be part of it."
-)
+# How the feedback of a run that changed the tree begins (:func:`_put_back`).
+_TREE_CHANGED = "Building your change or running its tests wrote to "
+_MAX_WRITTEN_CHARS = 6000
+# Each file of a patch, and what the patch has of it.
+_FILE_RE = re.compile(r"^diff --git (.+)((?:\n(?!diff --git ).*)*\n?)", re.MULTILINE)
+_NOT_LOOPED = "No time was left after the review to build it again and loop its test."
 # Of the hand-written fixes people pushed to backport branches, eleven of
 # thirteen were for a flake the release branch already had, in a file the
 # backport never touched.
@@ -2259,8 +2359,10 @@ def _verify_added_tests(
     loops share ``_ADDED_LOOPS_S`` between all the added tests and never
     reach into the time of a review that follows them (none does with
     ``reviewed``), so that they cannot cost a fix its round: with none of it
-    left a test is run once, as before. A test of ``planned``, the round's
-    own plan, was looped with it already.
+    left a test is run once, as before. With ``reviewed``, each has passed
+    once before the review, and one there is no time to run again is named in
+    the report. A test of ``planned``, the round's own plan, was looped with
+    it already.
     """
     # A looped run that stalls is cut off one more ``_ADDED_LOOPS_S`` after the loops were to end
     # (``_verify_with_plan``): that too stays out of the review's time, so the loops end that much before it.
@@ -2274,9 +2376,15 @@ def _verify_added_tests(
         if plan is None:
             checks.append(f"The patch adds {named}, which no command here can run.")
             continue
-        failed = _verify_with_plan(
-            plan, repo_dir, run_test, deadline, checks, loop_until=None if once else loop_until, once=once,
-        )
+        try:
+            failed = _verify_with_plan(
+                plan, repo_dir, run_test, deadline, checks, loop_until=None if once else loop_until, once=once,
+            )
+        except _OutOfTime:
+            if not reviewed:
+                raise
+            checks.append(f"The patch adds {named}, which passed once. No time was left to loop it.")
+            continue
         if failed:
             return f"Your patch adds {named}, which does not pass. {failed}"
     return ""
@@ -2548,6 +2656,7 @@ def _verify(
     min_loops: int = 1,
     unfixed: dict[str, TestRun] | None = None,
     once: bool = False,
+    kept: float = 0.0,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
@@ -2557,12 +2666,13 @@ def _verify(
     (a stand-in for the job, a run_solo file) go with what ran. With
     ``unfixed``, the loops the candidate passed are also run without it
     (:func:`_without_fix`). With ``once``, the test is run once and no more.
+    ``kept`` is the time of what follows the loops (:func:`_verify_with_plan`).
     """
     checks.extend(plan.notes)
     _from_source(repo_dir, candidate.patch)
     return _verify_with_plan(
         plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
-        patch=candidate.patch, unfixed=None if once else unfixed, once=once,
+        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept,
     )
 
 
@@ -2597,6 +2707,7 @@ def _verify_with_plan(
     passed: list[VerifyPlan] | None = None,
     loop_until: float | None = None,
     once: bool = False,
+    kept: float = 0.0,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -2613,7 +2724,14 @@ def _verify_with_plan(
     the test's own failure in them sends the patch back: a run of them that
     the harness or the clock ended says nothing of the test. With ``once``,
     that first run is all: for the session still writing the change, and
-    for a reviewer that reads a candidate before it is looped.
+    for a reviewer that reads a candidate before it is looped. The loops,
+    with ``patch`` and without it, end ``kept`` seconds before ``deadline``,
+    for what follows them, unless the fix requires more loops than fit
+    before that. A looped run that is stopped by then has passed the loops
+    it finished, unless it had several times what those and one more take: one
+    hangs then, and the patch goes back. Where its output counts none,
+    the first run is the one it passed. Only a fix that requires more loops
+    than those is out of time.
     """
     built = _run(run_test, repo_dir, plan.build, deadline)
     if not built.passed:
@@ -2625,12 +2743,12 @@ def _verify_with_plan(
     # The first plan whose run showed the test itself failing, with that run.
     own: tuple[VerifyPlan, TestRun] | None = None
     while True:
-        first = _run(run_test, repo_dir, current.command(1), deadline)
+        first = _run(run_test, repo_dir, current.command(1), deadline, current)
         if first.passed and current.ran(first):
             break
         if own is None and current.failed(first):
             own = (current, first)
-        if current.fallback is None:
+        if current.fallback is None or first.timed_out:
             return _not_passing(current, current.quoted(1), 1, first)
         current = current.fallback
     if once:
@@ -2653,27 +2771,47 @@ def _verify_with_plan(
             f"Run without the rest of its file, the test failed with the fix, so the whole file was run "
             f"{EVIDENCE_RUNS} times, and the test passed each. Check that it cannot run without the rest."
         )
-    loops = _loops_that_fit(current, first.seconds, deadline if loop_until is None else min(deadline, loop_until))
+    ends = deadline - kept if loop_until is None else min(deadline, loop_until)
+    # What follows keeps its time from the loops a fix may have, not from the ones it requires.
+    loops = max(
+        _loops_that_fit(current, first.seconds, ends), min(min_loops, _loops_that_fit(current, first.seconds, deadline)),
+    )
     if loops < min_loops:
         # Nothing is known about the change: the attempt failed, and is retried.
-        raise RuntimeError(f"Only {loops} loop(s) of `{current.quoted(1)}` can be checked. This fix requires {min_loops}.")
+        raise _OutOfTime(f"Only {loops} loop(s) of `{current.quoted(1)}` can be checked. This fix requires {min_loops}.")
     seen: int | None = 1
+    stopped = False
+    unfinished = f"`{current.quoted(loops)}` passed once, and its loops did not finish: they show nothing of it."
     if loops > 1:
-        try:
-            # Loops slower than the first run are cut off, not left to run to the round's own deadline.
-            until = deadline if loop_until is None else min(deadline, loop_until + _ADDED_LOOPS_S)
-            looped = _run(run_test, repo_dir, current.command(loops), until)
-        except RuntimeError:
-            if loop_until is None:
-                raise
-            looped = None
-        if looped is None or (loop_until is not None and not looped.passed and not current.failed(looped)):
-            checks.append(f"`{current.quoted(loops)}` passed once, and its loops did not finish: they show nothing of it.")
+        # Loops slower than the first run are cut off where the time of what follows begins, not left to run to
+        # the round's own deadline, unless the fix requires them.
+        until = ends if min_loops == 1 else deadline
+        if loop_until is not None:
+            until = min(deadline, loop_until + _ADDED_LOOPS_S)
+        given = _timeout(until)
+        looped = run_test(repo_dir, current.command(loops), given)
+        if loop_until is not None and not looped.passed and not current.failed(looped):
+            checks.append(unfinished)
             return ""
-        if not (looped.passed and current.ran(looped)):
+        stopped = looped.timed_out and not current.failed(looped)
+        if not stopped and not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
         seen = _loops_seen(current, looped, loops)
-    if seen is None:
+        if stopped and seen is not None and _hung(given, (seen + 1) * first.seconds):
+            return (
+                f"With your change, `{current.quoted(loops)}` passed once in {first.seconds:.0f}s, and then finished "
+                f"{seen} of its {loops} loop(s) in {given // 60} minutes. A loop that waits for ever, or many times "
+                f"longer than the first, is the test failing.\n\nIts output:\n{looped.report or looped.output}"
+            )
+        # The first run is one passed loop, where the output of the stopped one counts none.
+        if stopped and (seen or 1) < min_loops:
+            raise _OutOfTime(
+                f"`{current.quoted(loops)}` did not finish in the time left: it passed {seen or 1} of its {loops} loop(s), "
+                f"and this fix requires {min_loops}."
+            )
+    if stopped and not seen:
+        checks.append(unfinished)
+    elif seen is None:
         if min_loops > 1:
             raise RuntimeError(f"`{current.quoted(loops)}` cannot confirm {min_loops} loops from its output.")
         checks.append(f"With the fix, `{current.quoted(loops)}` passed, but its output does not count completed loops.")
@@ -2682,13 +2820,15 @@ def _verify_with_plan(
             raise RuntimeError(f"`{current.quoted(loops)}` shows {seen} of its {loops} loop(s), not {min_loops}.")
         checks.append(
             f"With the fix, `{current.quoted(loops)}` passed {seen} loop(s)"
-            + (f": its output shows {seen} of the {loops} asked for." if seen < loops else ".")
+            + ("." if seen == loops else
+               f" of the {loops} asked for before its time was up." if stopped else
+               f": its output shows {seen} of the {loops} asked for.")
         )
     if loops < current.loops:
         checks.append(f"One loop takes {first.seconds:.0f}s, so the command requested {loops} of {current.loops} loop(s).")
     if unfixed is not None:
         # The initial one-loop invocation passed even if the later batch reported no count.
-        checks.append(_without_fix(patch, repo_dir, current, seen or 1, first.seconds, run_test, deadline, unfixed))
+        checks.append(_without_fix(patch, repo_dir, current, seen or 1, first.seconds, run_test, ends, unfixed))
     if passed is not None:
         passed.append(current)
     return ""
@@ -2718,10 +2858,11 @@ def _without_fix(
     runs once more without the patch, to the end of its loops and not to the
     first that fails, so that each failing loop is counted. As many loops as
     the fix passed, when one took ``seconds``, or as many as fit in the time
-    a looped run may take. The review has read the fix by then. No
-    result sends the fix back, since a flaky test rarely fails on demand: the
-    line says what was seen. ``unfixed`` keeps each run for the later rounds,
-    where the code without the fix is the same.
+    a looped run may take before ``deadline``, where the time of what follows
+    begins (:func:`_passes`). No result sends the fix back, since a flaky
+    test rarely fails on demand: the line says what was seen. ``unfixed``
+    keeps each run for the later rounds, where the code without the fix is
+    the same.
     """
     available = min(_LOOP_BUDGET_S, deadline - time.monotonic())
     if available < max(seconds, _LEAST_S):
@@ -2764,13 +2905,24 @@ def _without_fix(
     return "Without the fix, the same command could not run the failing test, so nothing was compared."
 
 
-def _run(run_test: TestFunc, repo_dir: str, command: str, deadline: float) -> TestRun:
+def _run(
+    run_test: TestFunc, repo_dir: str, command: str, deadline: float, plan: VerifyPlan | None = None,
+) -> TestRun:
+    """One run of ``command``, which has to end in time, unless ``plan``'s test failed before it was stopped."""
     result = run_test(repo_dir, command, _timeout(deadline))
-    if result.timed_out:
+    if result.timed_out and not (plan is not None and plan.failed(result)):
         # Nothing is known about the change, and nothing the agent can do
         # about it: the attempt failed, and is retried.
-        raise RuntimeError(f"`{command}` did not finish in the time left ({result.output}).")
+        raise _OutOfTime(f"`{command}` did not finish in the time left ({result.output}).")
     return result
+
+
+def _hung(given: float, expected: float) -> bool:
+    """Whether a run stopped after ``given`` seconds waits for ever: it had several times what it was ``expected`` to take.
+
+    A loop on a busier machine is slower than the one it is measured by.
+    """
+    return given > 3 * expected
 
 
 def _loops_that_fit(plan: VerifyPlan, seconds: float, deadline: float) -> int:
@@ -2791,7 +2943,7 @@ def _not_passing(plan: VerifyPlan, command: str, loops: int, result: TestRun) ->
     if plan.failed(result):
         return (
             f"With your change, the failing test still fails within {loops} loop(s): `{command}`.\n\n"
-            f"Its output:\n{result.output}"
+            f"Its output:\n{result.report if result.timed_out else result.output}"
         )
     return (
         f"With your change, `{command}` could not run the tests (a server or test client "
@@ -2840,20 +2992,23 @@ def restore(repo_dir: str) -> None:
 
 @contextmanager
 def _taken_out(repo_dir: str, patch: str) -> Iterator[None]:
-    """The working tree without ``patch``, which is put back on the way out.
+    """The working tree without ``patch``, and as it was before on the way out.
+
+    Not by ``patch`` alone: a build without it may write the files it is in.
 
     A patch under ``deps/`` makes the next build on either side rebuild them:
     the run without it must not link the library built with it, nor a later
     run the one built without.
     """
     in_deps = any(path.startswith("deps/") for path in changed_lines(patch))
+    before = tree_patch(repo_dir)
     run_git(repo_dir, "apply", "-R", "--whitespace=nowarn", "-", input=patch)
     try:
         if in_deps:
             _rebuild_dependencies(repo_dir)
         yield
     finally:
-        run_git(repo_dir, "apply", "--whitespace=nowarn", "-", input=patch)
+        _hold(repo_dir, before)
         if in_deps:
             _rebuild_dependencies(repo_dir)
 
@@ -3100,8 +3255,9 @@ def _tcl_lines(patch: str) -> list[tuple[str, str, bool]]:
     move anywhere in its file. A sleep may not move into another test: that
     test waits on time where it did not. The test is the one whose first
     line the patch last shows above the line, in whichever hunk: between two
-    places in one test there is no other. A lone brace or a blank line says
-    nothing, and is new.
+    places in one test there is no other. After a hunk that adds, takes out
+    or renames a test, the next is in one that the patch does not name. A
+    lone brace or a blank line says nothing, and is new.
     """
     keyed: list[tuple[str, str, tuple[str, str, str]]] = []
     file, before, after = "", "", ""
@@ -3109,6 +3265,9 @@ def _tcl_lines(patch: str) -> list[tuple[str, str, bool]]:
         text = line[1:].strip()
         if path != file:
             file, before, after = path, "", ""
+        if line.startswith("@@") and before != after:
+            # Each hunk's own: not the test that a line above it was in.
+            before = after = line
         if _TEST_START_RE.match(line[1:]):
             before = before if line.startswith("+") else text
             after = after if line.startswith("-") else text
@@ -3347,9 +3506,11 @@ def run_test_command(
                 )
         else:
             result = _run_in_own_group(argv, repo_dir, env, timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as stopped:
         logger.info("Test command timed out after %ds: %s", timeout, command)
-        return TestRun(passed=False, output=f"timed out after {timeout}s", timed_out=True)
+        # What it had printed by then: a looped run shows the loops it finished.
+        printed = strip_ansi(((stopped.output or b"") + (stopped.stderr or b"")).decode("utf-8", errors="replace"))
+        return TestRun(passed=False, output=f"timed out after {timeout}s", report=failure_report(printed), timed_out=True)
     seconds = time.monotonic() - started
     output = strip_ansi((result.stdout + result.stderr).decode("utf-8", errors="replace"))
     logger.info("Test command exited %d after %.0fs%s", result.returncode, seconds, "" if quiet else f": {command}")
@@ -3431,3 +3592,7 @@ class _Rejected(Exception):
 
 class _Reworded(_Rejected):
     """How the patch or its account is written goes back, or what it leaves: what it changes was not looked at yet."""
+
+
+class _OutOfTime(RuntimeError):
+    """The time left could not hold the runs a candidate needs: nothing is known of it, and the attempt failed."""

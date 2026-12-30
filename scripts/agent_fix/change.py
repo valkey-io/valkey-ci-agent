@@ -47,7 +47,6 @@ from scripts.agent_fix.engine import (
     _MIN_ROUND_S,
     _RESET_TREE,
     _TEST_OUTPUT_CHARS,
-    _TREE_CHANGED,
     EVIDENCE_RUNS,
     NO_TEST_LEFT,
     PREPARE_BUDGET_S,
@@ -63,7 +62,9 @@ from scripts.agent_fix.engine import (
     _ignore_generated_copies,
     _in_tree,
     _log_failed_output,
+    _OutOfTime,
     _passing,
+    _put_back,
     _refusal,
     _retried,
     _run,
@@ -711,8 +712,9 @@ def _evidence_of(
     problem = _not_failing(plan, runs, patch)
     if problem:
         return None, problem
-    if tree_patch(repo_dir) != patch:
-        return None, _TREE_CHANGED
+    changed = _put_back(repo_dir, patch)
+    if changed:
+        return None, changed
     if commit:
         run_git(repo_dir, "add", "--", *paths)
         run_git(
@@ -978,7 +980,7 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
     """
 
     def author(
-        task: FixTask, repo_dir: str, job_log: str, *, session: WritingSession, **options: object,
+        task: FixTask, repo_dir: str, job_log: str, *, session: WritingSession | None = None, **options: object,
     ) -> FixCandidate:
         candidate = agent_func(task, repo_dir, job_log, session=session, **options)
         if candidate.action is CandidateAction.PATCH:
@@ -994,13 +996,15 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
                     **{name: value for name, value in options.items() if name != "checked"},
                     "feedback": "\n\n".join(part for part in (too_large, _earlier_diagnosis(candidate), _KEPT_TREE) if part),
                 })
+                trim_s = _trim_timeout(options.get("timeout"), deadline)
                 try:
                     # Its answer is for the change as it trimmed it, also where it asks for a run first: the one
-                    # before tells the pull request's readers of what the trim may have taken out.
-                    candidate = _written_with_checks(
-                        trim, session, _trim_timeout(options.get("timeout"), deadline), lambda _until: _TRIM_NOT_RUN,
+                    # before tells the pull request's readers of what the trim may have taken out. No session is
+                    # kept where there is nothing to run for one (``engine.agent_round``).
+                    candidate = trim(timeout=trim_s) if session is None else _written_with_checks(
+                        trim, session, trim_s, lambda _until: _TRIM_NOT_RUN,
                     )
-                except AgentTimeout:
+                except (AgentTimeout, _OutOfTime):
                     # The trim ran out: the change goes back as it was, and the rule costs the round as before.
                     logger.info("Agent-fix correction: the session ran out; the change goes back as it is")
                     _reset_to(repo_dir, checked)
@@ -1110,11 +1114,14 @@ def _counterexample_review(
                         f"A reviewer wrote a test for a case the change gets wrong, and it fails: {found.reasoning}\n\n"
                         "The test is in the working tree, in " + ", ".join(f"`{path}`" for path in wrote) + ". Make "
                         "the change handle that case. If the test itself expects the wrong behaviour, correct the "
-                        f"test and say why in `validation`.\n\nIts output:\n{result.output}"
+                        "test and say why in `validation`.\n\nIts output:\n"
+                        + (result.report if result.timed_out else result.output)
                     ), ""
                 note = (
                     " The reviewer wrote a test for a case it expected the change to get wrong, and it passed."
                     if result.passed and plan.ran(result)
+                    else " The reviewer's test did not finish in the time that was left, and was dropped."
+                    if result.timed_out
                     else " The reviewer's test did not fail on its own assertion, and was dropped."
                 )
             _reset_to(repo_dir, checked)
@@ -1149,11 +1156,16 @@ def _reviewers_run(
     issue reports none, ends the attempt with nothing logged, as the test's
     first runs would (``stopping_at_crash``). None there pins the crash on
     the change, which is put back and run again, logged this time, so that
-    its output goes back to the change's author.
+    its output goes back to the change's author. A first run that is stopped
+    before it shows a failure says nothing of the change, whose own tests have
+    passed. A crash that there is no time to run without the change is the
+    attempt failing.
     """
     command = plan.command(1)
     try:
-        return _run(stopping_at_crash, repo_dir, command, deadline)
+        return _run(stopping_at_crash, repo_dir, command, deadline, plan)
+    except _OutOfTime:
+        return TestRun(False, "", timed_out=True)
     except UnexpectedCrash:
         pass
     kept = {path: _contents(repo_dir, path) for path in wrote}
@@ -1164,8 +1176,12 @@ def _reviewers_run(
     finally:
         _reset_to(repo_dir, checked)
         _write_contents(repo_dir, kept)
-    logger.info("Counterexample review: the server crashed with the change and not without it")
-    return _run(run_test, repo_dir, command, deadline)
+    crashed = "the server crashed with the change and not without it"
+    logger.info("Counterexample review: %s", crashed)
+    try:
+        return _run(run_test, repo_dir, command, deadline, plan)
+    except _OutOfTime:
+        return TestRun(False, f"In this test {crashed}. No time was left to run it again for its output.", crashed=True)
 
 
 def _contents(repo_dir: str, path: str) -> bytes | None:

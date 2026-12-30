@@ -2537,3 +2537,163 @@ def test_a_ci_fix_on_the_bots_own_pull_request_runs_off_the_network(tmp_path, mo
 
     assert candidate.action is CandidateAction.PATCH
     assert seen and all(kwargs == how for kwargs in seen)
+
+
+def test_a_review_is_answered_where_none_of_the_tests_the_pull_request_changes_can_be_run(tmp_path, monkeypatch):
+    """The tests a revision is run with are the first ones the pull request changes. Where no command here runs
+    those, its session has nothing to ask a run of: the reviewer is answered all the same."""
+    source, _head = _source_repo(tmp_path)
+    git(source, "branch", "upstream")
+    base = git(source, "rev-parse", "HEAD")
+    (source / _TEST_FILE).parent.mkdir(parents=True, exist_ok=True)
+    (source / _TEST_FILE).write_text(f'test "{_TEST_NAME}" {{\n}}\n', encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request")
+    _install_clone(monkeypatch, source)
+    # The engine's own plan, of the tests the pull request changes: none of them can be run.
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: None)
+    asked = []
+
+    def answers(_task, _repo_dir, _job_log, **options):
+        asked.append(options)
+        return FixCandidate(
+            CandidateAction.REFUSE, "It is right as it is.",
+            replies=(ThreadReply(node_id="T1", addressed=False, reply="It is right as it is."),),
+        )
+
+    candidate = change_mod.prepare_review(
+        _review_task(git(source, "rev-parse", "HEAD"), base), agent_func=answers, review_func=_approves,
+        test_func=_value_test(),
+    )
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert [reply.reply for reply in candidate.replies] == ["It is right as it is."]
+    assert [options.get("session") for options in asked] == [None]
+
+
+def _on_a_clock(monkeypatch, values):
+    """A clock for the engine and the change flow, and an agent that writes ``values`` in turn, five minutes each. A
+    value that is an error is a session cut off with its file half written."""
+    now, left = [1000.0], iter(values)
+    for module in (engine_mod, change_mod):
+        monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+
+    def agent(_task, repo_dir, _job_log, **_options):
+        now[0] += 300.0
+        value = next(left)
+        (Path(repo_dir) / "value.txt").write_text(f"{value}\n" if isinstance(value, str) else "half\n", encoding="utf-8")
+        if isinstance(value, Exception):
+            raise value
+        return FixCandidate(CandidateAction.PATCH, f"Says {value}.", root_cause="stale", changed_paths=("value.txt",))
+
+    return now, agent
+
+
+@pytest.mark.parametrize("ends", ["its rounds", "its session", "its build"])
+def test_a_draft_is_opened_with_its_own_change_and_not_a_later_rounds(tmp_path, monkeypatch, ends):
+    """What is opened is read from the tree, which held what the last round had left: a patch that failed its test,
+    or half of one, under the summary and the checks of the round that passed."""
+    later = {"its rounds": ["wrong"] * 9, "its session": [AgentTimeout("ran out")], "its build": ["right, half wrong"]}
+    now, agent = _on_a_clock(monkeypatch, ["right one", *later[ends]])
+    rounds, passes = [], _value_test()
+
+    def counted(*args, **kwargs):
+        rounds.append(args)
+        return agent(*args, **kwargs)
+
+    def run(repo_dir, command, timeout):
+        if ends == "its build" and len(rounds) == 2:
+            now[0] += timeout
+            return TestRun(False, f"timed out after {timeout}s", timed_out=True)
+        return passes(repo_dir, command, timeout)
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=counted, test=run,
+        review=lambda *_args, **_kwargs: (False, "It hides the failure."),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and candidate.draft_why.endswith("It hides the failure.")
+    assert candidate.summary == "Says right one."
+    assert "+right one\n" in candidate.patch and "half" not in candidate.patch and "wrong" not in candidate.patch
+    assert _TEST_NAME in candidate.patch
+
+
+def test_a_reviewers_test_that_there_is_no_time_to_run_shows_nothing_of_the_change(tmp_path, monkeypatch):
+    """The review had approved the change, which was then lost with the run of a test of the reviewer's own."""
+    now, agent = _on_a_clock(monkeypatch, ["right"])
+    passes, wrote = _value_test(), []
+
+    def reviewer(_task, _candidate, repo_dir, _job_log, **_options):
+        with (Path(repo_dir) / _TEST_FILE).open("a", encoding="utf-8") as tests:
+            tests.write('test "a case nobody checked" {\n    reviewer\n}\n')
+        wrote.append(repo_dir)
+        return agent_mod.Review("approve", "Every caller is covered.", tests=(FailedTest("a case nobody checked", _TEST_FILE),))
+
+    def run(repo_dir, command, timeout):
+        if wrote and "reviewer" in (Path(repo_dir) / _TEST_FILE).read_text(encoding="utf-8"):
+            now[0] += timeout
+            return TestRun(False, f"timed out after {timeout}s", timed_out=True)
+        return passes(repo_dir, command, timeout)
+
+    monkeypatch.setattr(change_mod._counterexample_review, "__defaults__", (reviewer,))
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent, test=run, review=None,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and candidate.draft_why == "" and wrote
+    assert "+right\n" in candidate.patch and "reviewer" not in candidate.patch
+
+
+def test_a_trim_whose_session_asks_for_a_run_as_its_time_ends_costs_the_round_not_the_run(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    now, _agent = _on_a_clock(monkeypatch, [])
+    large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
+    calls = []
+
+    def author(_task, repo_dir, _job_log, *, session=None, timeout=0, **_options):
+        calls.append(timeout)
+        session.id = session.id or "s-1"
+        (Path(repo_dir) / "value.txt").write_text(f"{large if len(calls) == 1 else 'right'}\n", encoding="utf-8")
+        if len(calls) == 2:
+            now[0] += timeout - 30
+            return FixCandidate(CandidateAction.CHECK)
+        return FixCandidate(CandidateAction.PATCH, "Says right.", changed_paths=("value.txt",))
+
+    candidate, _head = _prepare_change(
+        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=author,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "line 0;" not in candidate.patch and calls[1] == change_mod._TRIM_S
+    assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
+
+
+@pytest.mark.parametrize("stopped", ["shows its failure", "without the change", "for its output"])
+def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(tmp_path, monkeypatch, stopped):
+    """Any run of it that was stopped counted as one that had shown nothing, a crash of the change's among them."""
+    plan = VerifyPlan(build="make", test="case --loops 1", tests=(FailedTest("a case", "tests/unit/more.tcl"),))
+    out_of_time = TestRun(False, "timed out after 60s", timed_out=True)
+    runs = {
+        "shows its failure": [replace(out_of_time, report="[err]: a case in tests/unit/more.tcl")],
+        "without the change": [change_mod.UnexpectedCrash(), out_of_time],
+        "for its output": [change_mod.UnexpectedCrash(), TestRun(True, "", "[ok]: a case (1 ms)"), out_of_time],
+    }[stopped]
+    for name in ("_reset_to", "_write_contents"):
+        monkeypatch.setattr(change_mod, name, lambda *_args: None)
+
+    def run(*_args):
+        ran = runs.pop(0)
+        if isinstance(ran, Exception):
+            raise ran
+        return ran
+
+    def reviewers_run():
+        return change_mod._reviewers_run(plan, str(tmp_path), "", [], run, run, time.monotonic() + 600)
+
+    if stopped == "without the change":
+        # Whose crash it is was not seen: the attempt failed, and is made again.
+        with pytest.raises(RuntimeError, match="did not finish in the time left"):
+            reviewers_run()
+    else:
+        assert change_mod._shows_failure(plan, reviewers_run())
+    assert runs == []

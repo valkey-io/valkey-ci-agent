@@ -598,9 +598,22 @@ def test_a_sleep_taken_out_of_one_test_is_not_the_one_put_into_another() -> None
     assert engine_mod._test_lint("\n".join([*looped, "+        after 100", "+    }", " }", ""])).startswith(
         "Your patch adds a fixed sleep",
     )
-    # Nor is the one a later hunk adds: what the patch shows of that place is not the test the sleep came out of.
+    # The one a later hunk adds is the one that was taken out: no test the patch shows begins between the two.
     apart = "\n".join([*header, "-    after 100", " }", "@@ -40,2 +39,3 @@", "     r del k", "+    after 100", " }", ""])
-    assert engine_mod._test_lint(apart).startswith("Your patch adds a fixed sleep")
+    assert engine_mod._test_lint(apart) == ""
+    # Nor is one that is only indented again below a hunk that adds, takes out or renames a test: the test it is in
+    # is the same before and after, and the patch does not name it.
+    again = ["@@ -40,3 +44,5 @@", "-    after 100", "+    foreach x {1 2} {", "+        after 100", "+    }", " }", ""]
+    for hunk in (
+        ['+test "New" {', "+    r get k", "+}", " proc helper {} {}"],
+        ['-test "Old" {', "-    r get k", "-}", " proc helper {} {}"],
+        ['-test "Old" {', '+test "Renamed" {', "     r get k"],
+    ):
+        assert engine_mod._test_lint("\n".join([*header[:3], *hunk, *again])) == ""
+    # Which is not the one that a hunk above took a sleep out of.
+    moved = [*header[:3], "-    after 100", '+test "New" {', "+    r get k", "+}", "@@ -40,2 +44,3 @@", "     r del k",
+             "+    after 100", " }", ""]
+    assert engine_mod._test_lint("\n".join(moved)).startswith("Your patch adds a fixed sleep")
 
 
 def test_a_link_is_not_written_into_the_paragraphs_that_open_a_description() -> None:

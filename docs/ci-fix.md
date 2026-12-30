@@ -279,8 +279,12 @@ alone (with `--only`, runtest skips the other tests but still runs the code
 between them, which may need what a skipped test set up), it is run in its
 own top-level block, then its whole file once. Whichever passed is then run
 in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
-when one loop is slow. The test has to run and pass every loop. A whole-file
-run is not looped.
+when one loop is slow. The test has to run and pass every loop. When the time
+for them is up first, the ones it finished count, and the report says how many
+they were, unless they had more than three times the time that those and one
+more should take: that is a loop that hangs, and the fix goes back to Claude.
+When the review leaves no time to loop a fix it approved, the report says that
+instead. A whole-file run is not looped.
 
 Valkey tags a test that needs more than 100MB `large-memory`, and runtest
 skips it unless it is given `--large-memory`; a C unit test skips itself
@@ -398,8 +402,9 @@ is posted there as a patch with the same line and not pushed. When the last
 round ended on a rejected diagnosis, the report says that the cause was not
 established, not that no fix passed. A Claude session
 that ends on a model API error judged nothing, so it is run once more, on a
-clean tree. If the bot runs out
-of time or crashes, that isn't treated as declining: the CI follow-up and
+clean tree. When the bot runs out of time and an earlier round left a draft,
+the draft is what it opens. If it runs out with none,
+or crashes, that isn't treated as declining: the CI follow-up and
 detector issues get one more attempt at the same failure, and nothing is
 posted about the failed attempt.
 
