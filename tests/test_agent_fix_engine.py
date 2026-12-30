@@ -2328,6 +2328,36 @@ def test_a_session_that_died_on_a_model_api_error_is_run_once_more_on_a_clean_tr
     assert "half an edit" not in candidate.patch
 
 
+def test_a_session_sent_back_that_died_on_a_model_api_error_is_run_once_more_on_the_tree_it_was_told_of(tmp_path, monkeypatch):
+    """The tree was reset to the working commit: a reviewer's failing test, which the session was told to make pass,
+    was gone, and a change without the case that test showed was approved."""
+    from scripts.agent_fix.agent import ModelUnavailable
+
+    monkeypatch.setattr(engine_mod, "API_ERROR_PAUSE_S", 0)
+    writes, found = _value_agent("right", "right\nfor the case too"), []
+
+    def review(_candidate, repo_dir, _job_log, **_kwargs):
+        if len(found) > 1:
+            return True, "fine"
+        (Path(repo_dir) / "case.txt").write_text("the reviewer's test\n", encoding="utf-8")
+        return False, "It is wrong for a case of mine."
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        case = Path(repo_dir) / "case.txt"
+        found.append((git(Path(repo_dir), "diff", "--", "value.txt").splitlines()[-1:], case.exists(), feedback))
+        if len(found) == 2:
+            case.unlink()
+            (Path(repo_dir) / "value.txt").write_text("half an edit\n", encoding="utf-8")
+            raise ModelUnavailable("the fix agent's session ended on a model API error (API Error: 503)")
+        return writes(task, repo_dir, job_log, feedback=feedback, **kwargs)
+
+    candidate = _prepare(tmp_path, monkeypatch, agent, review=review)
+
+    assert found[0] == ([], False, "") and found[1] == found[2]
+    assert found[2][:2] == (["+right"], True) and found[2][2].endswith(engine_mod._KEPT_TREE)
+    assert "+right\n+for the case too" in candidate.patch and "+the reviewer's test" in candidate.patch
+
+
 def test_a_session_that_died_on_a_model_api_error_does_not_leave_its_conversation_to_be_taken_up(tmp_path, monkeypatch):
     """The tree was put back to the working commit: a conversation that remembers its edits would build on
     what is no longer there."""

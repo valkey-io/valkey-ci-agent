@@ -403,8 +403,8 @@ pull request that is already in review, a CI-sweep's or a contributor's, it
 is posted there as a patch with the same line and not pushed. When the last
 round ended on a rejected diagnosis, the report says that the cause was not
 established, not that no fix passed. A Claude session
-that ends on a model API error judged nothing, so it is run once more, on a
-clean tree. When the bot runs out of time and an earlier round left a draft,
+that ends on a model API error judged nothing, so it is run once more, on the
+tree it was given. When the bot runs out of time and an earlier round left a draft,
 the draft is what it opens. If it runs out with none,
 or crashes, that isn't treated as declining: the CI follow-up and
 detector issues get one more attempt at the same failure, and nothing is

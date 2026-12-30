@@ -790,18 +790,19 @@ def _retried(
     """Run ``session`` with ``feedback``; when it ends on a model API error, once more.
 
     The session judged nothing, and may have died mid-edit: the second one
-    runs on the tree as the working commit has it, ``afresh`` when a
-    conversation was being kept for it.
+    runs on the tree the first was given, which ``feedback`` tells it of,
+    ``afresh`` when a conversation was being kept for it.
     """
+    given = tree_patch(repo_dir)
     try:
         return session(feedback, timeout())
     except ModelUnavailable as exc:
         logger.warning("%s: %s; running the session once more", label, exc)
-        restore(repo_dir)
+        _hold(repo_dir, given)
         if afresh is not None:
             afresh()
         time.sleep(API_ERROR_PAUSE_S)
-        return session(feedback.replace(_KEPT_TREE, _RESET_TREE), timeout())
+        return session(feedback, timeout())
 
 
 _COMMITTED = "The agent created a commit. Fix agents may edit files but may not commit or push."
