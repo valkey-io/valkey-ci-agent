@@ -701,3 +701,196 @@ class TestPriorWordingAlignment:
         assert r.aligned == ()
         assert r.prior_lines_read == ()
 
+
+class TestNamesTheLineLacks:
+    """Each note is checked against the release line at the commit the cut pinned.
+
+    As for wording alignment, a real local "remote" stands in for the cut's own
+    clone: ``8.0`` is the line being cut and has no ``CLUSTER MIGRATESLOTS``;
+    ``9.0`` has the command, and has published one note that names it (#40) and
+    one that does not (#41).
+    """
+
+    _NAMING = "Fix AOF rewrite and CLUSTER MIGRATESLOTS dropping consumer group pending entries"
+    _CLEAN = "Fix AOF rewrite dropping consumer group pending entries"
+    _FLAG = "names what this release line does not have: CLUSTER MIGRATESLOTS"
+
+    @pytest.fixture
+    def clone(self, tmp_path):
+        from scripts.common.proc import run_git
+
+        remote = str(tmp_path / "remote")
+        commands = tmp_path / "remote" / "src" / "commands"
+        os.makedirs(commands)
+        run_git(remote, "init", "-q", "--initial-branch", "8.0")
+        run_git(remote, "config", "user.email", "t@e")
+        run_git(remote, "config", "user.name", "t")
+        (commands / "cluster.json").write_text('{"CLUSTER": {}}\n', encoding="utf-8")
+        run_git(remote, "add", "src")
+        run_git(remote, "commit", "-q", "-m", "8.0")
+
+        run_git(remote, "checkout", "-q", "-b", "9.0", "8.0")
+        (commands / "cluster-migrateslots.json").write_text(
+            '{"MIGRATESLOTS": {"container": "CLUSTER"}}\n', encoding="utf-8"
+        )
+        heading = "Valkey 9.0.9  -  Released Tue 21 July 2026"
+        (tmp_path / "remote" / "00-RELEASENOTES").write_text(
+            "\n".join([
+                heading, "-" * len(heading), "",
+                "Upgrade urgency LOW.", "",
+                "### Bug Fixes",
+                f"* {self._NAMING} by @a (#40)",
+                f"* {self._CLEAN} by @a (#41)",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        run_git(remote, "add", "src", "00-RELEASENOTES")
+        run_git(remote, "commit", "-q", "-m", "9.0")
+
+        clone = str(tmp_path / "clone")
+        run_git(None, "clone", "-q", "--branch", "8.0", remote, clone)
+        # The fixture data files the cut reads live alongside the git metadata.
+        shutil.copytree(_FIXTURE_CLONE, clone, dirs_exist_ok=True)
+        return clone
+
+    def _regen(self, monkeypatch, clone, generated):
+        """Cut 8.0 with *generated* as the model's wording, by PR number."""
+        prs = tuple(
+            MergedPR(number=number, title="Fix AOF rewrite dropping PEL entries",
+                     author="a", url="u", labels=("release-notes",))
+            for number in generated
+        )
+        monkeypatch.setattr(
+            pipeline_mod.discover_mod, "discover",
+            lambda *a, **k: DiscoveryResult(base_tag="8.0.0", head_ref="8.0", prs=prs),
+        )
+        monkeypatch.setattr(
+            pipeline_mod.generate_mod, "generate",
+            lambda *a, **k: GenerationResult(
+                bullets=tuple(
+                    CategorizedBullet(
+                        pr_number=number, author="a", category="Bug Fixes", text=text,
+                    )
+                    for number, text in generated.items()
+                ),
+                skipped=(),
+            ),
+        )
+        monkeypatch.setattr(
+            pipeline_mod.triage_mod, "triage",
+            lambda candidates, **k: TriageResult(),
+        )
+        return pipeline_mod.regenerate_unreleased(
+            object(), clone, head_ref="8.0", tag_glob=None,
+            release_branch="8.0", profile=projects.VALKEY_PROFILE,
+        )
+
+    def test_note_naming_what_the_line_lacks_is_flagged(self, monkeypatch, clone):
+        # No other line published a note for #42, so the generated wording is the
+        # one this cut publishes. The note still renders, with the flag on it.
+        r = self._regen(monkeypatch, clone, {42: self._NAMING})
+
+        assert r.grouped["Bug Fixes"] == [f"* {self._NAMING} by @a (#42)"]
+        assert [(n.pr_number, n.reason) for n in r.uncertain] == [(42, self._FLAG)]
+
+    def test_note_naming_only_what_the_line_has_is_not_flagged(self, monkeypatch, clone):
+        # AOF is in capitals too, but no branch has it as a command.
+        r = self._regen(monkeypatch, clone, {42: self._NAMING, 43: self._CLEAN})
+
+        assert [n.pr_number for n in r.uncertain] == [42]
+
+    def test_sibling_wording_naming_what_the_line_lacks_is_not_carried(self, monkeypatch, clone):
+        # 9.0 published a note for #40 that names its own command. Carrying it
+        # would put CLUSTER MIGRATESLOTS in 8.0's notes, so 8.0 keeps the wording
+        # it wrote for itself, which names nothing it lacks and holds nothing.
+        own = "Fix AOF rewrite losing the pending entries of a consumer group"
+        r = self._regen(monkeypatch, clone, {40: own})
+
+        assert r.grouped["Bug Fixes"] == [f"* {own} by @a (#40)"]
+        assert r.aligned == ()
+        assert [d.pr_number for d in r.declined_alignments] == [40]
+        assert "CLUSTER MIGRATESLOTS" in r.declined_alignments[0].reason
+        assert not r.declined_alignments[0].needs_review
+        assert r.uncertain == ()
+
+    def test_carried_wording_is_the_one_checked(self, monkeypatch, clone):
+        # The check runs on what the cut publishes. #41 takes 9.0's wording, which
+        # names nothing 8.0 lacks, so it is not held for the name its own draft
+        # gave; #42 has no wording to take and keeps both its draft and the flag.
+        r = self._regen(monkeypatch, clone, {41: self._NAMING, 42: self._NAMING})
+
+        assert r.grouped["Bug Fixes"] == [
+            f"* {self._CLEAN} by @a (#41)",
+            f"* {self._NAMING} by @a (#42)",
+        ]
+        assert [n.pr_number for n in r.aligned] == [41]
+        assert [(n.pr_number, n.reason) for n in r.uncertain] == [(42, self._FLAG)]
+
+    def test_name_only_the_development_branch_has_is_flagged(self, monkeypatch, tmp_path, clone):
+        # No release line has the command yet: a backport's title and body are
+        # written for the development branch, which does.
+        from scripts.common.proc import run_git
+
+        remote = str(tmp_path / "remote")
+        run_git(remote, "checkout", "-q", "-b", "unstable", "8.0")
+        (tmp_path / "remote" / "src" / "commands" / "cluster-syncslots.json").write_text(
+            '{"SYNCSLOTS": {"container": "CLUSTER"}}\n', encoding="utf-8"
+        )
+        run_git(remote, "add", "src")
+        run_git(remote, "commit", "-q", "-m", "unstable")
+        run_git(clone, "fetch", "-q", "origin")
+        run_git(clone, "remote", "set-head", "origin", "unstable")
+
+        r = self._regen(monkeypatch, clone, {42: "Fix a hang in CLUSTER SYNCSLOTS when the target restarts"})
+
+        assert [n.reason for n in r.uncertain] == [
+            "names what this release line does not have: CLUSTER SYNCSLOTS"
+        ]
+
+    def test_name_only_a_newer_release_line_has_is_flagged(self, monkeypatch, tmp_path, clone):
+        # The development branch does not have the command: the newer release
+        # line, whose published wording is reused, is compared as well.
+        from scripts.common.proc import run_git
+
+        run_git(str(tmp_path / "remote"), "branch", "unstable", "8.0")
+        run_git(clone, "fetch", "-q", "origin")
+        run_git(clone, "remote", "set-head", "origin", "unstable")
+
+        r = self._regen(monkeypatch, clone, {42: self._NAMING})
+
+        assert [(n.pr_number, n.reason) for n in r.uncertain] == [(42, self._FLAG)]
+
+    def test_development_branch_that_cannot_be_told_is_said(self, monkeypatch, clone, caplog):
+        # The clone does not say which branch is the default one. The newer
+        # release line is still compared, and the log says what was left out.
+        from scripts.common.proc import run_git
+
+        run_git(clone, "remote", "set-head", "origin", "--delete")
+
+        with caplog.at_level("WARNING"):
+            r = self._regen(monkeypatch, clone, {42: self._NAMING})
+
+        assert [(n.pr_number, n.reason) for n in r.uncertain] == [(42, self._FLAG)]
+        assert "Could not tell the clone's development branch; notes are not compared with it" in [
+            record.getMessage() for record in caplog.records
+        ]
+
+    def test_name_only_an_older_line_has_is_not_flagged(self, monkeypatch, tmp_path, clone):
+        # 7.2 still has a command 8.0 took out. A note on 8.0 that says so names
+        # what the line lacks, and copied it from no newer branch.
+        from scripts.common.proc import run_git
+
+        remote = str(tmp_path / "remote")
+        run_git(remote, "checkout", "-q", "-b", "7.2", "8.0")
+        (tmp_path / "remote" / "src" / "commands" / "cluster-legacy.json").write_text(
+            '{"LEGACY": {"container": "CLUSTER"}}\n', encoding="utf-8"
+        )
+        run_git(remote, "add", "src")
+        run_git(remote, "commit", "-q", "-m", "7.2")
+        run_git(clone, "fetch", "-q", "origin")
+
+        r = self._regen(monkeypatch, clone, {42: "Remove CLUSTER LEGACY, which no client has called since 7.2"})
+
+        assert r.uncertain == ()
+

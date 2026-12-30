@@ -21,12 +21,15 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.backport.utils import (
+    STATUS_FIELD,
+    TO_BACKPORT_STATUS,
     pr_numbers_from_commit_messages,
     source_pr_from_backport_commit_subject,
 )
@@ -41,9 +44,14 @@ from scripts.common.polling import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_STATUS_FIELD = "Status"
-_DEFAULT_FROM_STATUS = "To be backported"
 _DEFAULT_DONE_STATUS = "Done"
+
+# The board's own rules that give a status to a merged pull request that is added, each a moment after the item
+# is there, and so over a status set before it has run. Both run where both are on, mostly within a second, and
+# the second up to three seconds after the first.
+_RULES_ON_ADD = frozenset({"Item added to project", "Pull request merged"})
+_FIRST_RULE_SECONDS = 60
+RULES_SECONDS = 12
 
 # Depth of the shallow verification clone. A release branch accumulates backports
 # steadily, so a few thousand commits comfortably covers any PR still sitting in
@@ -213,8 +221,8 @@ def mark_backport_items_done(
     source_repo: str,
     source_pr_numbers: list[int],
     project_owner_type: str = "organization",
-    status_field: str = _DEFAULT_STATUS_FIELD,
-    from_status: str = _DEFAULT_FROM_STATUS,
+    status_field: str = STATUS_FIELD,
+    from_status: str = TO_BACKPORT_STATUS,
     done_status: str = _DEFAULT_DONE_STATUS,
     verified_pr_numbers: set[int],
     project: dict[str, Any] | None = None,
@@ -299,8 +307,8 @@ def reconcile_project_board(
     source_repo: str,
     target_branch: str,
     project_owner_type: str = "organization",
-    status_field: str = _DEFAULT_STATUS_FIELD,
-    from_status: str = _DEFAULT_FROM_STATUS,
+    status_field: str = STATUS_FIELD,
+    from_status: str = TO_BACKPORT_STATUS,
     done_status: str = _DEFAULT_DONE_STATUS,
     token: str = "",
     git_env: dict[str, str] | None = None,
@@ -523,6 +531,139 @@ mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
     )
 
 
+def backport_board(
+    gql: GitHubGraphQLClient,
+    *,
+    project_owner: str,
+    project_number: int,
+    project_owner_type: str = "organization",
+    status_field: str = STATUS_FIELD,
+    status: str = TO_BACKPORT_STATUS,
+) -> dict[str, Any]:
+    """What :func:`add_to_board` and :func:`queue_on_board` need of a board.
+
+    Raises when the board cannot take a backport. Read before anything is
+    written, so that a board that is gone, or has no ``status`` option, stops
+    a pull request from being queued on the others.
+    """
+    owner_field = "user" if project_owner_type == "user" else "organization"
+    query = f"""
+query($owner: String!, $number: Int!) {{
+  {owner_field}(login: $owner) {{
+    projectV2(number: $number) {{
+      id
+      closed
+      fields(first: 100) {{
+        nodes {{
+          __typename
+          ... on ProjectV2SingleSelectField {{
+            id
+            name
+            options {{ id name }}
+          }}
+        }}
+      }}
+      workflows(first: 50) {{ nodes {{ name enabled }} }}
+    }}
+  }}
+}}
+"""
+    data = gql.execute(query, {"owner": project_owner, "number": project_number})
+    project = (data.get(owner_field) or {}).get("projectV2")
+    if not project or not project.get("id"):
+        raise RuntimeError(f"Project {project_owner}/{project_number} not found")
+    if project.get("closed"):
+        raise RuntimeError(f"Project {project_owner}/{project_number} is closed")
+    fields = (project.get("fields") or {}).get("nodes") or []
+    field_id, option_id = _find_status_field_and_option(
+        fields,
+        status_field=status_field,
+        done_status=status,
+    )
+    return {
+        "id": str(project["id"]),
+        # As the board spells it: the field is found whatever its case, and an item's value is read by its name.
+        "status_field": next(str(node["name"]) for node in fields if node.get("id") == field_id),
+        "field_id": field_id,
+        "option_id": option_id,
+        "status": status,
+        "rules_on_add": sum(
+            rule.get("name") in _RULES_ON_ADD and bool(rule.get("enabled"))
+            for rule in (project.get("workflows") or {}).get("nodes") or []
+            if isinstance(rule, dict)
+        ),
+    }
+
+
+def add_to_board(gql: GitHubGraphQLClient, board: dict[str, Any], content_id: str) -> str:
+    """Put the pull request ``content_id`` on ``board`` (:func:`backport_board`), and return its item.
+
+    Not for one that is there already, unless its item got no further than
+    this: the board answers with that item. An error does not mean that
+    nothing was added, since the answer may be all that was lost.
+    """
+    mutation = """
+mutation($projectId: ID!, $contentId: ID!) {
+  addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
+    item { id }
+  }
+}
+"""
+    data = gql.execute(mutation, {"projectId": board["id"], "contentId": content_id})
+    item_id = str(((data.get("addProjectV2ItemById") or {}).get("item") or {}).get("id") or "")
+    if not item_id:
+        raise RuntimeError("GitHub returned no project item")
+    return item_id
+
+
+def queue_on_board(gql: GitHubGraphQLClient, board: dict[str, Any], item_id: str) -> None:
+    """Give the item :func:`add_to_board` returned its status: waiting to be backported.
+
+    Where the board's own rules set a new item's status, this waits for one
+    of them to have run. Where it has two, this then sets the status again
+    for as long as the other may still write over it.
+    """
+    try:
+        if board["rules_on_add"]:
+            deadline = time.monotonic() + _FIRST_RULE_SECONDS
+            while not _item_status(gql, item_id, board["status_field"]) and time.monotonic() < deadline:
+                time.sleep(2)
+
+        def queue() -> None:
+            _set_project_item_status(
+                gql,
+                project_id=board["id"],
+                item_id=item_id,
+                field_id=board["field_id"],
+                option_id=board["option_id"],
+            )
+
+        queue()
+        if board["rules_on_add"] > 1:
+            for _ in range(RULES_SECONDS // 3):
+                time.sleep(3)
+                if _normalize(_item_status(gql, item_id, board["status_field"])) != _normalize(board["status"]):
+                    queue()
+    except Exception as exc:
+        raise RuntimeError(f"its status could not be set: {exc}") from exc
+
+
+def _item_status(gql: GitHubGraphQLClient, item_id: str, status_field: str) -> str:
+    query = """
+query($item: ID!, $field: String!) {
+  node(id: $item) {
+    ... on ProjectV2Item {
+      fieldValueByName(name: $field) {
+        ... on ProjectV2ItemFieldSingleSelectValue { name }
+      }
+    }
+  }
+}
+"""
+    data = gql.execute(query, {"item": item_id, "field": status_field})
+    return str((((data.get("node") or {}).get("fieldValueByName")) or {}).get("name") or "")
+
+
 def _project_query(owner_field: str) -> str:
     return f"""
 query($owner: String!, $number: Int!, $cursor: String) {{
@@ -578,8 +719,8 @@ def main() -> None:
         "configured for the repo.",
     )
     parser.add_argument("--target-token", required=True)
-    parser.add_argument("--status-field", default=_DEFAULT_STATUS_FIELD)
-    parser.add_argument("--from-status", default=_DEFAULT_FROM_STATUS)
+    parser.add_argument("--status-field", default=STATUS_FIELD)
+    parser.add_argument("--from-status", default=TO_BACKPORT_STATUS)
     parser.add_argument("--done-status", default=_DEFAULT_DONE_STATUS)
     parser.add_argument(
         "--dry-run",

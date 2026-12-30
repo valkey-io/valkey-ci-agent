@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Callable
 
 from scripts.common.issue_dedup import IssueContent
+from scripts.common.text_utils import without_redis_sources
 from scripts.fuzzer.models import FuzzerRunAnalysis
 
 MARKER_NAMESPACE = "valkey-ci-agent:fuzzer-issue"
@@ -19,9 +20,10 @@ def render_for(analysis: FuzzerRunAnalysis) -> Callable[[str, int], IssueContent
     """Return the render callable expected by ``IssueDedupPublisher.upsert``."""
     def _render(marker: str, occurrences: int) -> IssueContent:
         return IssueContent(
-            title=_build_title(analysis),
-            body=_render_body(analysis, marker, occurrences=occurrences),
-            comment=_render_comment(analysis, occurrences),
+            # The analysis is a model's, over a run's logs: no pointer to Redis's sources is published.
+            title=without_redis_sources(_build_title(analysis)),
+            body=without_redis_sources(_render_body(analysis, marker, occurrences=occurrences)),
+            comment=without_redis_sources(_render_comment(analysis, occurrences)),
             labels=tuple(analysis.suggested_labels),
         )
     return _render

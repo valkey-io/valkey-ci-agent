@@ -4,6 +4,12 @@ from __future__ import annotations
 
 import re
 
+from scripts.common.text_utils import without_redis_sources
+
+# The project board's field for where a backport stands, and the option it waits in to be picked.
+STATUS_FIELD = "Status"
+TO_BACKPORT_STATUS = "To be backported"
+
 _CONFLICT_MARKERS = re.compile(
     r"^(<{7} \S|={7}$|>{7} \S|<{7}$|>{7}$)",
     re.MULTILINE,
@@ -93,7 +99,7 @@ def _terminal_trailer_block(lines: list[str]) -> list[str]:
 
 
 def build_pr_title(source_pr_title: str, target_branch: str) -> str:
-    return f"[Backport {target_branch}] {source_pr_title}"
+    return f"[Backport {target_branch}] {without_redis_sources(source_pr_title)}"
 
 
 def has_conflict_markers(content: str) -> bool:

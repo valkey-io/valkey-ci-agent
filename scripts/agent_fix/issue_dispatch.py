@@ -51,9 +51,9 @@ from scripts.agent_fix.issues import IssueFailure, fix_reported, open_detector_i
 from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS
 from scripts.agent_fix.policy import ORG
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.common.logging_utils import configure_logging
-from scripts.common.polling import LIVE, env_seconds, lined_up, run_poll_loop
+from scripts.common.polling import LIVE, MAX_POLL_SECONDS, env_seconds, lined_up, run_poll_loop
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +87,14 @@ LABELLED_RUN_NAME = re.compile(r"^Agent fix issue #(?P<issue>\d+)(?: \(label (?P
 # 60 on Team. A run's jobs (plan, fix, publish, and the default branch's fix
 # for a release branch's) follow one another, so a run holds one runner at a
 # time: ten runs hold half of the smallest pool, whatever the mix of labelled
-# and detector work, and the backport poller, the release-notes watchers,
+# and detector work, and the release-notes watchers,
 # the dispatchers and valkey's CI keep the rest. Each dispatcher counts the
 # other queue's live runs with its own, and a labelled run started by hand
 # keeps to the bound as well (``deferral``, by the ``dispatched`` input).
+# The two dispatchers do not wait for each other: each counts the places
+# free once, as its pass starts, and starts that many runs as it goes, so
+# two passes that overlap can start that many each, and the bound is passed
+# until runs end. That is runners, and no work is done twice.
 MAX_RUNS = 10
 # The workflow this runs in: a run that reads the labelled queue for most of
 # an hour queues its next run as it starts (``queue_next``).
@@ -99,16 +103,11 @@ DISPATCH_WORKFLOW = "agent-fix-labelled-dispatch.yml"
 # a run reads it once.
 POLL_INTERVAL_ENV = "AGENT_FIX_DISPATCH_INTERVAL_SECONDS"
 POLL_DURATION_ENV = "AGENT_FIX_DISPATCH_DURATION_SECONDS"
-_MAX_POLL_SECONDS = 55 * 60
 
 
 def active_runs(workflow: Any, run_name: re.Pattern[str] = RUN_NAME, *, before: int = 0) -> list[int]:
     """The issue of each queued or running run of ``workflow`` (0 when unnamed), started before run ``before`` if set."""
-    runs = retry_github_call(
-        lambda: list(islice(workflow.get_runs(), _RECENT_RUNS)),
-        retries=2,
-        description="list workflow runs",
-    )
+    runs = retry_github_call(lambda: list(islice(workflow.get_runs(), _RECENT_RUNS)), description="list workflow runs")
     active = []
     for run in runs:
         if str(getattr(run, "status", "") or "") not in LIVE:
@@ -126,7 +125,8 @@ def deferral(workflow: Any, other: Any, *, max_runs: int, run_id: int) -> str:
     The runs started before it count, the detector queue's (``other``) with
     the labelled queue's, not the ones after: of many started at once, the
     first ``max_runs`` go on. The dispatcher's own runs are not checked
-    again, as it kept to the bound when it started them.
+    again: it kept to the bound when it started them, or passed it by what
+    the other dispatcher started during the same pass (``MAX_RUNS``).
     """
     ahead = active_runs(workflow, LABELLED_RUN_NAME, before=run_id) + active_runs(other, before=run_id)
     if len(ahead) >= max_runs:
@@ -139,10 +139,13 @@ def failed_attempts(workflow: Any, run_name: re.Pattern[str] = RUN_NAME) -> Coun
 
     A failed attempt is not commented on its issue, so its failed run is the
     record. Runs dispatched before the run id was in their name match nothing.
+    A run whose fix job never started (a runner that could not be set up)
+    counts like any other: a runner that stays broken is then not tried
+    every hour, and the count starts again at the issue's next occurrence or
+    labelling.
     """
     runs = retry_github_call(
         lambda: list(islice(workflow.get_runs(status="failure"), _RECENT_RUNS)),
-        retries=2,
         description="list failed workflow runs",
     )
     counts: Counter[tuple[int, int]] = Counter()
@@ -271,7 +274,7 @@ def queue_next(dispatcher: Any, ref: str) -> bool:
     that broke.
     """
     runs = retry_github_call(
-        lambda: list(islice(dispatcher.get_runs(), _RECENT_RUNS)), retries=2, description="list dispatcher runs",
+        lambda: list(islice(dispatcher.get_runs(), _RECENT_RUNS)), description="list dispatcher runs",
     )
     waiting = lined_up(
         [run for run in runs if str(getattr(run, "status", "") or "") in LIVE], successor=True,
@@ -281,7 +284,6 @@ def queue_next(dispatcher: Any, ref: str) -> bool:
         return False
     queued = retry_github_call(
         lambda: dispatcher.create_dispatch(ref, {"sustained": "true", "dry_run": "false"}),
-        retries=2,
         description=f"queue the next {DISPATCH_WORKFLOW} run",
     )
     if not queued:
@@ -311,14 +313,13 @@ def main(argv: list[str] | None = None) -> int:
     workflow = agent.get_workflow(name)
     # The other queue's runs hold runners from the same pool, and count.
     other = agent.get_workflow(WORKFLOW if args.queue == "labelled" else LABELLED_WORKFLOW)
-    bot_login = f"{APP_LOGIN}[bot]"
+    bot_login = APP_BOT_LOGIN
 
     def start(issue: int, inputs: dict[str, str]) -> None:
         if args.dry_run:
             return
         dispatched = retry_github_call(
             lambda: workflow.create_dispatch(ref, {"issue": str(issue), **inputs}),
-            retries=2,
             description=f"dispatch {name} for issue #{issue}",
         )
         if not dispatched:
@@ -326,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.queue == "labelled":
         interval = env_seconds(POLL_INTERVAL_ENV, 0, minimum=0)
-        duration = env_seconds(POLL_DURATION_ENV, 0, minimum=0, maximum=_MAX_POLL_SECONDS)
+        duration = env_seconds(POLL_DURATION_ENV, 0, minimum=0, maximum=MAX_POLL_SECONDS)
         if interval > 0 and duration > 0 and not args.dry_run:
             # Before this run does any work: a failure in it cannot then break the chain.
             queue_next(agent.get_workflow(DISPATCH_WORKFLOW), ref)

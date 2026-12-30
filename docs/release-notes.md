@@ -150,8 +150,13 @@ doesn't give a verdict for it, the PR goes in anyway and is flagged for a
 maintainer.
 
 **Writing the notes.** Claude writes one line per PR, grouped into
-categories, describing the change from a user's point of view. Code then
-cleans up after it: it moves generic logging, metrics and INFO changes into
+categories, describing the change from a user's point of view. For patch
+releases, Claude is told to word a correction as the fix it is: "Fix", then
+the fault as a user met it and what triggers it, not the PR title or
+something the release now supports. It is also told that a backport keeps the
+title and description its PR was merged with on the development branch, so a
+command or option they name may not be on this release line. Code then cleans
+up after it: it moves generic logging, metrics and INFO changes into
 "Observability and Logging" and flags that it did so, and it adds the PR
 number and author itself, so they are always right.
 
@@ -161,8 +166,27 @@ new one, keeping its own category, credit and PR number. It only reuses notes
 the agent itself wrote, so older hand-written sections are left alone. If
 the two lines disagree about something more than wording, such as who wrote
 the change or which platforms it affects, it doesn't reuse the other line's
-note and holds the PR for a maintainer to decide. The PR lists everything that
-was and wasn't reused.
+note and holds the PR for a maintainer to decide. It also keeps its own
+wording, without holding the PR, when the other line's note names a command,
+option or config this line doesn't have. The PR lists everything that was and
+wasn't reused.
+
+**Checking names against the release line.** A backport can be written up with
+a command, subcommand, option or config that only a newer branch has. So code
+looks up the names each note gives in the release branch itself, at the commit
+it pinned: the command files and their argument tokens under `src/commands/`,
+and the config names in `src/config.c`. A name counts when the development
+branch or a newer release line has it, which is what tells `IFNE` from an
+acronym such as AOF. A name that only an older line has was removed since, so
+a note that deprecates or removes it is not held. Commands and subcommands are
+recognised in capitals, and so is an option of a command the note names. A
+config, an option whose command the note does not name, and a word the release
+line also uses for a value (the `IP` of `CLUSTER MEET`) count only in
+backticks. If the release line doesn't have a name, the note is flagged with
+that name and the PR is held. A word in backticks is not read together with
+its command: one that a newer branch uses as an option of some other command
+is flagged too, and a person clears it. A repository without those files is
+not checked.
 
 **Updating the files.** The agent adds a new dated section to the top of
 `00-RELEASENOTES`, refreshes the contributor list at the bottom, and bumps
@@ -195,6 +219,8 @@ The PR is held as a draft when:
   none were included;
 - a PR is credited twice, an included PR has no note, or Claude was unsure
   about a note;
+- a note names a command, subcommand, option or config that the release
+  branch doesn't have;
 - Claude decided whether to include a PR that had no label, which a
   maintainer should confirm, or couldn't decide at all;
 - a PR shows signs of being important to the release but was going to be left

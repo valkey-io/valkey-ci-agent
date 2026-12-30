@@ -59,6 +59,7 @@ permissions below.
 | `valkey-fuzzer` | read actions and contents; write issues | the fuzzer monitor |
 | `valkey-container` | write actions; read contents and metadata | starting CVE rebuilds |
 | `valkey-ci-agent` | write actions, contents, issues and pull requests; read metadata | release tracking issues, registry PRs, and starting the release PR review watchers and their edits |
+| `valkey-security`, and each repository a report can be published in | write issues; read pull requests and metadata | publishing the bug reports made in private, and comparing each with the open pull requests and issues first |
 | `valkey-release-automation` | read actions, contents and metadata | release automation |
 | the organization | read members; read and write organization projects | checking who may ask for fixes and releases, and reading and updating backport boards |
 
@@ -81,13 +82,13 @@ securing releases, including the tag ruleset.
 | Workflow | When (UTC) | More |
 |---|---|---|
 | Backport Sweep | every day at 09:00 | [Backports](backport.md) |
-| Backport Poll | every hour, and again half an hour later | [Backports](backport.md#keeping-the-next-pull-request-coming) |
 | Backport CI Follow-up | every hour at :20 | [Backports](backport.md#when-a-backport-prs-own-ci-fails) |
 | Backport Mark Done Poll | every hour at :30 | [Backports](backport.md#how-a-fix-gets-backported) |
-| Backport Eligibility | every day at 00:30 | [Backports](backport.md#suggesting-backports) |
+| Backport Eligibility | every day at 00:30 | [Backports](backport.md#queueing-backports) |
 | Agent Fix Comment Poll | every hour; also starts Agent Fix Review for the bot's fix PRs with unanswered review comments | [Fixing CI failures](ci-fix.md#asking-for-a-fix) |
 | Agent Fix CI Issue Dispatch | every hour at :23, once switched on | [Fixing CI failures](ci-fix.md#fixing-detector-issues) |
 | Agent Fix Labelled Dispatch | every hour at :41, once switched on | [Making the change an issue asks for](labelled-issues.md) |
+| Agent Fix Promote | every day at 09:17, once switched on | [Making the change an issue asks for](labelled-issues.md) |
 | Test Failure Detector | every day at 23:00 | [Test Failure Detector](test-failure-detector.md) |
 | Monitor Valkey Fuzzer Runs | every four hours at :41 | [Fuzzer monitor](fuzzer-monitor.md) |
 | Watch Release PR Reviews | one per release PR, started by the cut; holds a runner for 55 minutes checking every five minutes, with the next hour's run queued, until the PR closes or is three days old | [Release notes](release-notes.md#applying-review-comments) |

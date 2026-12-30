@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 
+from scripts.ai import claude_code
 from scripts.ai import runtime as agent_runtime
 
 
@@ -64,6 +65,41 @@ def test_run_agent_reads_what_the_session_cost_and_adds_it_to_the_processs_total
     assert agent_runtime.spent_usd() - before == 1.75
 
 
+def test_a_session_taken_up_again_is_counted_for_what_each_run_added(monkeypatch) -> None:
+    """The CLI reports a resumed session's cost from its start: summed as it came, the first run counted twice."""
+    streams = iter([
+        '{"type":"system","subtype":"init","session_id":"s-1"}\n{"type":"result","total_cost_usd":0.25}\n',
+        '{"type":"system","subtype":"init","session_id":"s-1"}\n{"type":"result","total_cost_usd":0.375}\n',
+        '{"type":"system","subtype":"init","session_id":"s-2"}\n{"type":"result","total_cost_usd":0.5}\n',
+    ])
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (next(streams), "", 0))
+    before = agent_runtime.spent_usd()
+
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept", resume="s-1")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/other")
+
+    assert round(agent_runtime.spent_usd() - before, 4) == 0.875
+
+
+def test_a_run_that_could_not_take_a_session_up_takes_nothing_off_what_was_spent(monkeypatch) -> None:
+    """It reports a cost of its own, of nothing, and the kept session's whole cost was subtracted for it."""
+    streams = iter([
+        ('{"type":"system","subtype":"init","session_id":"s-7"}\n{"type":"result","total_cost_usd":0.5}\n', 0),
+        ('{"type":"result","is_error":true,"total_cost_usd":0,"errors":["No conversation found with session ID: s-7"]}\n', 1),
+        ('{"type":"system","subtype":"init","session_id":"s-8"}\n{"type":"result","total_cost_usd":0.25}\n', 0),
+    ])
+    monkeypatch.setattr(agent_runtime, "run_claude_code", lambda *_args, **_kwargs: (*(run := next(streams))[:1], "", run[1]))
+    before = agent_runtime.spent_usd()
+
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept")
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept", resume="s-7")
+    # The session that starts in its place.
+    agent_runtime.run_agent("conflict_resolve_edit_only", "x", cwd="/tmp", config_dir="/tmp/kept")
+
+    assert round(agent_runtime.spent_usd() - before, 4) == 0.75
+
+
 def test_run_agent_writes_default_github_actions_evidence(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
@@ -108,8 +144,8 @@ def test_agent_fix_profiles_match_their_publication_targets() -> None:
 
     assert edit.writes_allowed is True
     assert edit.confined is True
-    assert edit.disallowed_tools == "Bash,Glob"
-    assert "Bash" not in edit.allowed_tools
+    # What its shell runs is kept from the model's credentials (claude_code.run_claude_code).
+    assert "Bash" in edit.allowed_tools and edit.disallowed_tools == ""
     # Bounded by the engine's deadline alone: no session timeout or turn cap.
     assert edit.timeout is None and edit.max_turns is None
     assert edit.effort == "xhigh"
@@ -118,6 +154,31 @@ def test_agent_fix_profiles_match_their_publication_targets() -> None:
     assert suggest.disallowed_tools == "Bash,Glob"
     assert suggest.timeout is None and suggest.max_turns is None
     assert suggest.effort == "xhigh"
+
+
+def test_a_profile_has_a_shell_only_where_its_session_is_given_one(monkeypatch) -> None:
+    """A prompt says what its session can run, and a profile that lists a shell does not always get it."""
+    asked = []
+    for name in claude_code._CREDENTIAL_FILES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "fix-user")
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: asked.append(run_as) or True)
+
+    assert agent_runtime.has_shell("agent_fix_edit") and asked == ["fix-user"]
+    assert not agent_runtime.has_shell("agent_fix_suggest")
+    # As in a job's container: a confined session's shell is taken away, and no other's.
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: False)
+    assert not agent_runtime.has_shell("agent_fix_edit")
+    assert agent_runtime.has_shell("conflict_resolve_edit_only")
+    # Nor where no account is set aside for it: its commands would run as whoever started the agent.
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "")
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    assert not agent_runtime.has_shell("agent_fix_edit")
+    # Nor where the model's credentials are in a file, which the account's commands could read.
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "fix-user")
+    assert agent_runtime.has_shell("agent_fix_edit")
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/token")
+    assert not agent_runtime.has_shell("agent_fix_edit")
 
 
 def test_a_caller_cannot_extend_an_agent_profiles_timeout(monkeypatch) -> None:
@@ -170,8 +231,9 @@ def test_run_agent_warns_when_evidence_cannot_be_written(tmp_path, monkeypatch, 
 def test_evidence_names_its_run_and_keeps_a_stream_that_cannot_hold_a_credential(tmp_path, monkeypatch) -> None:
     """A session's evidence says which workflow run it was and which agent commit, so it can be found again.
 
-    Its event stream is kept only when the session could read no further
-    than its tree, or had no tools: evidence goes to a public artifact.
+    Its event stream is kept only when nothing the session could read held
+    the job's credentials, or it had no tools: evidence goes to a public
+    artifact.
     """
     stream = '{"type":"result","total_cost_usd":0.25}\n'
     calls: list[dict] = []

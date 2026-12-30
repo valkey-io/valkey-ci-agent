@@ -12,9 +12,10 @@ fails leaves the threads unanswered, so the next pass starts another,
 counted from the newest unanswered comment, so a maintainer who replies
 again is heard again. A run that ended well answered what it took up, and
 counts for nothing against what it left for the next: the threads past the
-cap. The runs are every pull request's together, read once a pass from before
-the oldest comment that waits, so however many other revisions ran in between,
-a pull request's own are seen. Past ``_MAX_RUNS`` of them, a pull request whose
+cap, and those written in again while it ran. The runs are every pull
+request's together, read once a pass from before the oldest comment that
+waits, so however many other revisions ran in between, a pull request's own
+are seen. Past ``_MAX_RUNS`` of them, a pull request whose
 comment is older than the ones read waits, rather than count short and try
 again, until a newer comment moves its window past them.
 """
@@ -69,7 +70,7 @@ def poll_once(
     ``gh`` and ``gql`` read the target repository; ``agent_gh`` reads the
     review workflow's runs in the agent repository.
     """
-    repo = retry_github_call(lambda: gh.get_repo(target_repo), retries=3, description=f"get {target_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(target_repo), description=f"get {target_repo}")
     # Not its pull requests for labelled issues: those are revised when a committer asks (``@valkeyrie-ops address``).
     # The first page of the search is enough here: a review comment updates its pull request, which puts it first.
     numbers = [
@@ -81,7 +82,7 @@ def poll_once(
     asking: list[tuple[int, tuple[ReviewThread, ...]]] = []
     for number in numbers:
         try:
-            pr = retry_github_call(lambda: repo.get_pull(number), retries=3, description=f"get PR #{number}")
+            pr = retry_github_call(lambda: repo.get_pull(number), description=f"get PR #{number}")
             if review.not_revisable(pr, repo):
                 continue
             threads = review.unanswered_threads(gql, target_repo, pr, authorized)
@@ -124,7 +125,7 @@ def why_not_started(threads: tuple[ReviewThread, ...], runs: list[Any]) -> str:
         return "one is queued or running"
     asked = max(timestamp(thread.asked_at) for thread in threads)
     # A run that failed after the request left it unanswered. One that ended well answered what it took up, and
-    # what it left (the threads past the cap) is the next run's.
+    # what it left (the threads past the cap, and those written in again while it ran) is the next run's.
     attempts = sum(
         1 for run in runs
         if timestamp(getattr(run, "created_at", None)) > asked
@@ -142,7 +143,6 @@ def dispatch_review(agent_gh: Any, *, agent_repo: str, ref: str) -> DispatchFn:
         workflow = agent_gh.get_repo(agent_repo).get_workflow(REVIEW_WORKFLOW)
         dispatched = retry_github_call(
             lambda: workflow.create_dispatch(ref, {"repo": repo_full_name, "pr": str(pr_number)}),
-            retries=2,
             description=f"dispatch {REVIEW_WORKFLOW} for {repo_full_name}#{pr_number}",
         )
         if not dispatched:
@@ -172,7 +172,6 @@ def _recent_runs(agent_gh: Any, agent_repo: str, *, since: str) -> tuple[list[An
     """
     workflow = retry_github_call(
         lambda: agent_gh.get_repo(agent_repo).get_workflow(REVIEW_WORKFLOW),
-        retries=3,
         description=f"get workflow {REVIEW_WORKFLOW}",
     )
     start = _window_start(since)
@@ -181,7 +180,6 @@ def _recent_runs(agent_gh: Any, agent_repo: str, *, since: str) -> tuple[list[An
         lambda: list(
             itertools.islice(workflow.get_runs(created=f">={created}") if created else workflow.get_runs(), _MAX_RUNS + 1)
         ),
-        retries=3,
         description="list review runs",
     )
     if len(runs) > _MAX_RUNS:

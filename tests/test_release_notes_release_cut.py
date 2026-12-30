@@ -1995,13 +1995,14 @@ class TestDedupAgainstDestination:
         assert not any("(#44)" in line for line in all_lines)
         assert captured["already"] == [44]
 
-    def test_alignment_results_for_a_dropped_pr_are_not_reported(self, clone, monkeypatch) -> None:
-        # Alignment ran before the already-credited drop. A carry or a
-        # contradiction for the dropped #44 must neither appear in the PR body
-        # nor hold the cut over a note it no longer publishes.
+    def test_reports_on_a_dropped_note_are_not_made(self, clone, monkeypatch) -> None:
+        # Alignment ran before the already-credited drop, and so did the checks
+        # that flag a note. A carry, a contradiction, a flag or a second bullet
+        # for the dropped #44 must neither appear in the PR body nor hold the
+        # cut over a note it no longer publishes.
         from scripts.release_notes import pipeline as pipeline_mod
         from scripts.release_notes import render as render_mod
-        from scripts.release_notes.models import CategorizedBullet
+        from scripts.release_notes.models import CategorizedBullet, UncertainNote
         from scripts.release_notes.pipeline import (
             AlignedNote,
             DeclinedAlignment,
@@ -2017,6 +2018,11 @@ class TestDedupAgainstDestination:
             lambda *a, **k: RegenResult(
                 base_tag="unstable", grouped=grouped,
                 included=1, bullet_count=1, skipped=(), triage=(), had_prs=True,
+                duplicate_prs=(44,),
+                uncertain=(UncertainNote(
+                    pr_number=44, category="Bug Fixes",
+                    reason="names what this release line does not have: IFNE",
+                ),),
                 prior_lines_read=("9.0",),
                 aligned=(AlignedNote(
                     pr_number=44, release_line="9.0", release_heading="Valkey 9.0.1",
@@ -2070,8 +2076,12 @@ class TestDedupAgainstDestination:
         assert regen.aligned == ()
         assert regen.declined_alignments == ()
         assert regen.consistent_alignments == ()
+        assert regen.uncertain == ()
+        assert regen.duplicate_prs == ()
         reasons = rc._hold_reasons(self._GA_PLAN, captured["meta"])
         assert "release lines contradict each other about a note" not in reasons
+        assert "notes flagged low-confidence" not in reasons
+        assert "a PR was noted more than once" not in reasons
 
 
 
@@ -2678,7 +2688,7 @@ class TestWordingAlignmentSections:
             ],
             categories=projects.VALKEY_PROFILE.categories,
         )
-        regen = rc._alignment_for_noted_prs(
+        regen = rc._reports_for_noted_prs(
             self._regen(
                 aligned=(self._aligned(pr_number=40), self._aligned(pr_number=42)),
                 declined_alignments=(self._declined(pr_number=40, needs_review=True),),

@@ -30,6 +30,9 @@ class CandidateAction(str, Enum):
     PATCH = "patch"
     PORT = "port"
     REFUSE = "refuse"
+    # Not an answer yet: the session asks for its change to be built and its test run, and goes on from
+    # what that shows.
+    CHECK = "check"
 
 
 class ResultKind(str, Enum):
@@ -187,11 +190,57 @@ class OpenFix:
 
     number: int
     title: str
-    # Its diff to the files the failure names, or its whole diff, shortened.
+    # Its diff to the files the failure names, or its whole diff, shortened; of one found by what it
+    # changes, its hunks that change the failing test.
     diff: str = ""
     # For a labelled issue's change: the functions it changes that the issue names, or that the change is in too.
     # There ``title`` and ``diff`` are a committer's or the bot's own, and "" for anyone else's pull request.
     where: str = ""
+
+
+@dataclass(frozen=True)
+class CiRun:
+    """One run of the failed job's workflow, as a :class:`CiHistory` lists it."""
+
+    run_id: int
+    # When it was created (UTC, to the minute).
+    created: str
+    # Its commit, a pull request's head where one started the run; "" where the job did not test that commit: a
+    # job of a workflow the run calls may be given another branch to check out, as a run of every release
+    # branch gives each of its jobs.
+    sha: str
+    # How the failed job, by name, ended in it, as GitHub says (``success``, ``failure``, ``skipped``); "" when
+    # it has no result there: the run had no such job, or the job had not ended.
+    job: str
+    # For each of ``CiHistory.tests``, in their order: the jobs whose log shows it failing.
+    failed_in: tuple[tuple[str, ...], ...] = ()
+    # Of ``CiHistory.tests``, the ones the failed job's log shows passing, where the job failed in this run too: one
+    # that failed before it ran a test says nothing about the test.
+    passed: tuple[FailedTest, ...] = ()
+    # The failed jobs whose log was not read: it has expired or could not be had, or the lookup had read as
+    # many as it reads.
+    unread: tuple[str, ...] = ()
+    # Which of the run's attempts this is. Of a run that was run again, only the last is read.
+    attempt: int = 1
+
+
+@dataclass(frozen=True)
+class CiHistory:
+    """The failed job's record, and its failing tests', in the runs of its workflow up to the failed one
+    (:mod:`scripts.agent_fix.ci_history`). Facts, as the agent is shown them: nothing in it says why a test fails."""
+
+    # The workflow, without ``.yml``, the event that started the runs and the branch they were started on.
+    workflow: str
+    event: str
+    branch: str
+    # The failed job by its own name. When the run calls the workflow it is in, the job that calls it
+    # (``run-daily-for-release-branches (8.0)``): only that caller's jobs are then listed.
+    job: str
+    caller: str
+    # The tests the failed job's log shows failing, or the one its detector issue records.
+    tests: tuple[FailedTest, ...]
+    # Newest first: the failed run, then the ones created before it.
+    runs: tuple[CiRun, ...]
 
 
 @dataclass(frozen=True)
@@ -231,6 +280,10 @@ class IssueRequest:
     # is another private report: what the agent writes about the issue is
     # kept from linking an issue of that number (``labelled.unlinked_candidate``).
     promoted: bool = False
+    # The bot's last answer on the issue was that an open pull request rewrites the lines its change rewrites,
+    # and how a committer asks for the change all the same (``publish.ASK_AGAIN``). The label came off with that
+    # answer, so this labelling is a committer's asking: the change is opened beside that pull request.
+    asked_beside_open: bool = False
     # A committer put ``major-decision-approved`` on the issue: the project
     # decided to do what it asks for, so a new command it asks for may be added.
     decision_approved: bool = False
@@ -261,6 +314,8 @@ class UpstreamRun:
 
 # One revision answers at most this many review threads; the rest wait for the next.
 MAX_REVIEW_THREADS = 20
+# At most this many of a job's failing tests are read from an answer, searched for and verified.
+MAX_TESTS = 3
 
 
 @dataclass(frozen=True)
@@ -343,10 +398,13 @@ class FixTask:
     # verified on its own before the PR claims to fix it.
     other_issues: tuple[OtherIssue, ...] = ()
     # Open pull requests into ``target.upstream_branch`` that name the failing
-    # test or close its detector issue: one may already fix the failure. For a
-    # labelled issue, the ones into its branch that change the code the issue
-    # names and, once its change is made, the ones that change the same code.
+    # test, close its detector issue or change it: one may already fix the
+    # failure. For a labelled issue, the ones into its branch that change the
+    # code the issue names and, once its change is made, the ones that change
+    # the same code.
     open_fixes: tuple[OpenFix, ...] = ()
+    # For a failed job: its record in CI up to the failed run, when it could be looked up.
+    ci_history: Optional[CiHistory] = None
     # Set for a labelled issue, which has no failed job: ``failure`` then
     # names the commit the change is made on and the CI job that hosts it.
     request: Optional[IssueRequest] = None
@@ -385,7 +443,7 @@ class FixCandidate:
     failing_tests: tuple[FailedTest, ...] = ()
     # What code established about the candidate (local test runs and the
     # review), for the maintainer report. Assembled by code, which quotes
-    # the reviewer session's reasoning in it.
+    # in it what the reviewer session wrote for the pull request's readers.
     verification: str = ""
     # Other detector issues whose test the patch changed, without showing
     # that it fixes them. Never written by the agent.
@@ -460,6 +518,11 @@ class FixCandidate:
     # The test that code saw fail before any change, as a patch: on a
     # refusal, what the next person starts from. Never written by the agent.
     test_patch: str = ""
+    # For a labelled issue's change its session gave up for its test (its
+    # ``retest``): the test code saw fail does not show what the issue
+    # reports. A refusal, whose summary says what is wrong with the test: it
+    # goes back to the session that wrote it (``change.prepare_change``).
+    retest: bool = False
 
     def with_pr_edit_result(self, message: str, *, complete: bool = False) -> FixCandidate:
         """Say in each reply that relies on a title or description edit what became of it, beside the reply's own
@@ -489,14 +552,15 @@ class FixCandidate:
 class FixContext:
     """What code established before the agent starts, for it and the reviewer."""
 
-    # Merged changes that may already fix the failure (``prior_fixes``), and
-    # whether the failure gave the search anything to look for.
-    prior_fixes: str = ""
+    # The merged changes that name the failing test, its files or its issue
+    # (``prior_fixes``), as a list for the agent: nothing ranks them.
     prior_fixes_detail: str = ""
-    prior_fixes_searched: bool = False
     # The failing test file's recent commits, with the diff of the one that
-    # added the test (the edit agent has no git).
+    # added the test (a session with no shell has no git).
     test_history: str = ""
+    # The failed job's record in CI, and its failing tests' (``FixTask.ci_history``), with the commits between
+    # the last run in which the failure did not show and the first in which it did.
+    ci_history: str = ""
     # The default branch's commits to the failure's files that the checkout
     # lacks, when one of those may fix it (``upstream_first``).
     unported_changes: str = ""
@@ -570,8 +634,8 @@ class FixResult:
     # fixes the failure, one this attempt opened or one already open: the
     # sweep backports it once it merges.
     open_upstream: bool = False
-    # The file whose lines ``pr_number``, the bot's own open pull request,
-    # already rewrites and this fix rewrites too: no second one was opened.
+    # The file whose lines ``pr_number``, an open pull request, already
+    # rewrites and this fix rewrites too: no second one was opened.
     same_lines: str = ""
     # Publisher's report on changes to the pull request title and description.
     described: str = ""
@@ -637,7 +701,11 @@ class FixPlan:
     markers: tuple[str, ...] = ()
     # Set by the publish job when the fix job failed before the engine started
     # (a runner that could not install or build): such an attempt says nothing
-    # about the failure, so no front door counts it.
+    # about the failure. The front doors that read their earlier plans count
+    # it apart, to a bound of its own (``ci_followup.MAX_UNSTARTED_PER_HEAD``).
+    # An issue's dispatcher and the review poller read no plan, and count
+    # its failed run like any other (``issue_dispatch.failed_attempts``,
+    # ``review_poll.why_not_started``).
     never_started: bool = False
     # LABEL: which attempt at the labelling this is. Only the last one's failure is reported.
     attempt: int = 0

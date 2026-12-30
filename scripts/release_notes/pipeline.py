@@ -12,8 +12,9 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
+from scripts.common.proc import default_branch_ref
 from scripts.release_notes import code_age as code_age_mod
 from scripts.release_notes import discover as discover_mod
 from scripts.release_notes import generate as generate_mod
@@ -98,6 +99,10 @@ def regenerate_unreleased(
     release line already published a note for takes that published wording
     verbatim, so a backported change reads identically on every line (see
     :mod:`scripts.release_notes.prior_notes`).
+
+    A note that names a command, option or config the line does not have at
+    *head_ref* is flagged uncertain, and a sibling line's wording that names one
+    is not taken (see :func:`scripts.release_notes.generate.line_name_check`).
     """
     discovery = discover_mod.discover(
         repo, clone_dir, head_ref, tag_glob=tag_glob, base_ref=base_ref,
@@ -195,6 +200,9 @@ def regenerate_unreleased(
     )
     # Keep one bullet per PR; prefer a renderable bullet over a reserved-category one.
     bullets, duplicate_prs = _dedup_bullets_by_pr(gen.bullets)
+    # What a note may not name: a command, option or config that another branch
+    # has and this line, at the commit the cut pinned, does not.
+    missing_names = _line_name_check(clone_dir, head_ref, release_branch)
     # Replace freshly-invented prose with the wording a sibling release line
     # already published for the same source PR, so a backported change reads the
     # same on every line. Runs before grouping so the carried text goes through
@@ -203,8 +211,15 @@ def regenerate_unreleased(
         bullets, clone_dir,
         profile=profile, release_branch=release_branch, discovery=discovery,
         impact_review=impact_review, enabled=align_prior_wording,
+        missing_names=missing_names,
     )
-    bullets = align.bullets
+    # Flag a note that names one. Checked after alignment, on the wording the cut
+    # publishes: a note that took a sibling line's wording is not held for a name
+    # only its own draft gave.
+    bullets = tuple(
+        generate_mod.apply_line_names_guardrail(b, missing_names)
+        for b in align.bullets
+    )
     grouped = render_mod.group_bullets(bullets, categories=profile.categories)
 
     # Only report uncertainty for bullets that survive into grouped.
@@ -275,9 +290,53 @@ def regenerate_unreleased(
     )
 
 
+def _line_name_check(
+    clone_dir: str, head_ref: str, release_branch: str | None
+) -> Callable[[str], tuple[str, ...]] | None:
+    """Build the lookup for names a note gives that the line being cut lacks.
+
+    The line is read at *head_ref*, the commit the cut pinned. It is compared
+    with the branches a wrong name is copied from, all of them already in the
+    cut's clone: the development branch, which a backport's title and body
+    describe, and the newer release lines, whose published wording is reused.
+    Not an older line: a name only it has was taken out since, and a note may
+    say so.
+
+    Returns ``None`` when there is nothing to check a note against: the
+    repository keeps no command files or config names, or none of those branches
+    could be read (see :func:`scripts.release_notes.generate.line_name_check`,
+    which leaves out a branch it cannot read and says so). And when building
+    the lookup raises: a guardrail with nothing to read must not fail a release
+    cut.
+    """
+    try:
+        cut = prior_notes_mod.release_line_key(release_branch or "")
+        development = default_branch_ref(clone_dir)
+        if not development:
+            logger.warning(
+                "Could not tell the clone's development branch; notes are not "
+                "compared with it"
+            )
+        other_refs = dict.fromkeys((
+            development,
+            *(
+                ref for ref, line in prior_notes_mod.release_line_refs(
+                    clone_dir, exclude=release_branch
+                )
+                if cut is not None
+                and (prior_notes_mod.release_line_key(line) or cut) > cut
+            ),
+        ))
+        return generate_mod.line_name_check(clone_dir, head_ref, tuple(other_refs))
+    except Exception as exc:  # noqa: BLE001 - never fail a cut over a guardrail's input
+        logger.warning("Could not read the release line's names: %s", exc)
+        return None
+
+
 def _align_prior_wording(
     bullets, clone_dir: str, *, profile: projects_mod.ProjectProfile,
     release_branch: str | None, discovery: Any, impact_review: Any, enabled: bool,
+    missing_names: Callable[[str], tuple[str, ...]] | None = None,
 ):
     """Carry sibling release lines' published wording onto *bullets*.
 
@@ -291,7 +350,8 @@ def _align_prior_wording(
     collision that reused a PR number) may not name the same change the sibling
     line noted, so its wording is not carried. A PR naming a CVE is worded per
     line by a human. ``material_scope_tokens`` supplies the one check that
-    distinguishes an adapted backport from a reworded one.
+    distinguishes an adapted backport from a reworded one. *missing_names*
+    refuses a wording that names a command, option or config this line lacks.
     """
     if not enabled or not bullets:
         return prior_notes_mod.AlignResult(bullets=tuple(bullets)), (), ()
@@ -320,6 +380,7 @@ def _align_prior_wording(
             bullets, index,
             prs_by_number={pr.number: pr for pr in discovery.prs},
             scope_tokens=generate_mod.material_scope_tokens,
+            missing_names=missing_names,
             unconfirmed_credit_prs=unconfirmed_credit,
             cve_prs={item.number for item in impact_review if item.cve},
         )

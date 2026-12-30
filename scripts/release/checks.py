@@ -66,9 +66,7 @@ class CandidateCI:
 def evaluate_candidate_ci(repo: Any, policy: ReleasePolicy, sha: str) -> CandidateCI:
     """Return the latest configured workflow and required-check state for *sha*."""
     workflow_runs = retry_github_call(
-        lambda: list(repo.get_workflow_runs(head_sha=sha)),
-        retries=2,
-        description=f"list workflow runs on {sha[:12]}",
+        lambda: list(repo.get_workflow_runs(head_sha=sha)), description=f"list workflow runs on {sha[:12]}",
     )
     matching_runs = [run for run in workflow_runs if (run.path or "").rsplit("/", 1)[-1] == policy.checks_workflow]
     if not matching_runs:
@@ -87,16 +85,8 @@ def evaluate_candidate_ci(repo: Any, policy: ReleasePolicy, sha: str) -> Candida
     suite_id = latest_workflow.check_suite_id
     latest: dict[str, Any] = {}
     if suite_id:
-        commit = retry_github_call(
-            lambda: repo.get_commit(sha),
-            retries=2,
-            description=f"get candidate {sha[:12]}",
-        )
-        check_runs = retry_github_call(
-            lambda: list(commit.get_check_runs()),
-            retries=2,
-            description=f"list checks on {sha[:12]}",
-        )
+        commit = retry_github_call(lambda: repo.get_commit(sha), description=f"get candidate {sha[:12]}")
+        check_runs = retry_github_call(lambda: list(commit.get_check_runs()), description=f"list checks on {sha[:12]}")
         for run in check_runs:
             if getattr(run, "check_suite_id", None) != suite_id:
                 continue

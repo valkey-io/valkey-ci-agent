@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scripts.backport.utils import build_pr_title
 from scripts.common.proc import git_output, run_git
 from scripts.release_notes import discover as discover_mod
 from scripts.release_notes.discover import (
@@ -1739,6 +1740,22 @@ class TestHydratePrsSourceValidation:
         assert [p.number for p in prs] == [7]
         assert prs[0].author == "alice"
         assert unresolved_backports == []
+
+    @pytest.mark.parametrize("title", [
+        "Fix XTRIM crash (redis/redis#12345)",
+        "Fix stream trim crash, ported from redis/redis#12345",
+        "Fix the reply of XTRIM, see https://redis.io/docs/latest/commands/xtrim/",
+        "Fix XTRIM crash (#77) (redis/redis#12345)",
+    ])
+    def test_source_whose_title_points_to_redis_is_trusted(self, title) -> None:
+        # The bot embeds the title without the pointer; a backport made by hand may keep it.
+        for embedded in (build_pr_title(title, "9.1").removeprefix("[Backport 9.1] "), title):
+            backport = self._backport(500, 7, source_title=embedded)
+            source = _pull(7, title=title, author="alice", labels=("release-notes",))
+            repo = self._repo({500: backport, 7: source})
+            prs, unresolved_backports, _ = hydrate_prs(repo, {500: "shaBackport"})
+            assert [p.number for p in prs] == [7]
+            assert unresolved_backports == []
 
     def test_title_mismatch_demotes_to_unresolved(self, caplog) -> None:
         # The recovered #7 resolves to a real PR whose title is unrelated to what the

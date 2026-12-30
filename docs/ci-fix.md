@@ -97,7 +97,30 @@ change its file or a source file the error points at, or reference its issue.
 On a release branch, the answer is often a fix that already landed on
 `unstable` and was never backported, and porting it is better than writing a
 new one. On `unstable`, a matching commit newer than the failure suggests the
-problem may already be fixed.
+problem may already be fixed. Claude gets what the search finds as a plain
+list, newest first, with why each commit is on it and the diffs of at most
+five that the branch lacks: first those whose message names the test or the
+issue, then those that name only the start of the test's name. Code does not
+rank the list or say that any commit on it is the fix, and the bot's report
+says nothing of the search: which commit fixes a failure is Claude's to say,
+and the reviewer's to check.
+
+**It looks up the failure's record in CI.** One job's log does not say since
+when a test has failed, or in which other jobs it fails, and that is the first
+thing a maintainer checks. The plan job reads the failed run and the runs of
+the same workflow before it, up to fourteen in all: when each ran, its commit,
+how the failed job ended in it, and which failed jobs' logs show the same test
+failing. It reads at most forty logs, the failed job's own in every run first,
+stops after three minutes with what it has, and names the failed jobs whose
+log it did not read. The fix job then lists, for each failing test, the
+commits between the last run in which it did not fail and the first in which
+it did, each with whether it changes `src/` or `tests/`. A run whose job
+failed counts as one the test did not fail in only when the job's log shows
+the test passing. Claude and the reviewer get this as a record: code does not
+say what it means. A job that Valkey's weekly run calls for a release branch
+is followed among that branch's jobs only, with no commits, since the run's
+own commit is `unstable`'s. A failure whose record cannot be looked up is
+fixed without one.
 
 **It works out how the fix will be checked.** The job's log is the evidence
 of what fails. The bot works out the command that will verify a fix (the
@@ -128,10 +151,12 @@ conventions: the bot's own guide in `scripts/agent_fix/guides/` (how to tell
 what a failed job is in `valkey-io__valkey.failed-job.md`, then what every
 change follows in `valkey-io__valkey.md`),
 which ends with Valkey's own guidelines (`AGENTS.md`, `DEVELOPMENT_GUIDE.md`,
-`tests/README.md` and `src/unit/README.md`). Those are taken from the default
-branch, so an older release branch gets the current ones and a pull request
-cannot change the rules its fix is judged by. The reviewer reads the same
-file. Claude then does one of three things: ports an existing fix (preferred
+`tests/README.md`, `src/unit/README.md` and what `.github/instructions/` tells
+Valkey's automated review to hold a pull request to). Those are taken from the
+default branch, so an older release branch gets the current ones and a pull
+request cannot change the rules its fix is judged by. They decide style and
+conventions: the bot's guide holds only what the bot adds, and says why where
+it is stricter. The reviewer reads the same file. Claude then does one of three things: ports an existing fix (preferred
 when one fits), writes a small patch, or declines. It is told to aim for the
 fix a maintainer would write. Where the evidence leaves a few possible causes
 and one change is right under each of them, it makes that change and says what
@@ -140,8 +165,8 @@ works in a scratch copy of the code. It can edit files there but cannot commit
 or push.
 
 On a backport branch a change that is merged upstream comes first. Claude
-ports the commit, or adapts it and names it. Claude cannot run git, so
-the bot gives it every commit the branch lacks with the files each changes,
+ports the commit, or adapts it and names it. The bot gives it every commit
+the branch lacks with the files each changes,
 the diffs of the newest ones to the files the failure names, and the diff of
 a port that did not apply. A patch is reported as adapting a commit only when
 the bot finds that it does: the named commit is merged, is not on the branch
@@ -173,6 +198,7 @@ already merged, so a build that fails there follows the rule like any other
 failure of the branch, whatever broke it.
 
 On every branch Claude first decides which is wrong, the server or the test,
+where the server is every program built from `src/`, its command-line tools too,
 from what the test is entitled to expect of the server and where the server
 implements it; it is not told to start from either. On `unstable`, when the
 server itself is wrong it fixes the server and keeps the test as its coverage,
@@ -186,22 +212,62 @@ add up: a commit Claude made itself, a fix with no root cause or reasoning, a
 port that isn't a real merged
 commit or is already on the branch, or a suggested patch that is too large.
 A patch Claude wrote is also sent back when it adds a comment longer than
-three lines to a Tcl test, a fixed `after N` sleep, or a `wait_for_condition`
-that only polls the clock, which is the same sleep: what reviewers sent
-back most often is checked in code, not left to Claude's instructions. So is
-a guess in Claude's own voice ("I estimate", "probably") in the root cause or
-the summary, which are published as what the log and the code show: what it
-infers goes in its notes. And so is a link in the paragraphs that open a
-pull request's description, which become the commit message. A revision is
-held to the wait on the clock and the link only: for the rest, a reviewer's
-own words decide it.
+three lines to a Tcl file under `tests/`, a helper's documentation too and
+all but the one a new file opens with, or a fixed `after N` sleep: what
+reviewers sent back most often is checked in code, not left to Claude's
+instructions. So is a link in the paragraphs that open a
+pull request's description, which become the commit message, and the name of
+a field of Claude's own answer (`adapts_commit`, say) in the summary, the
+cause, the reasoning or the notes, which are published for people who never
+saw that answer. A revision is held to the fixed sleep, the link and the
+field's name only, and may put back a sleep the base branch's test had: for
+the rest, a reviewer's own words decide it. A `wait_for_condition` that only
+polls the clock is the same sleep written another way, and no pattern looks
+for it: the review of a fix and of a revision is told to reject it. Nor does
+one look for a guess given as the cause: the root cause and the summary are
+published as what the log and the code show, and the review rejects a patch
+that states as fact what they do not.
+
+What reviewers asked for most often is the same fix in the tests beside the
+one that failed, which were copied from it. So a fix for the default branch
+is sent back once more: when a line it replaces in a test file still stands
+somewhere else in the tests, next to the same line it stood next to where it
+was replaced. Claude gets each place, with its file, line and test, and
+either makes the fix there too or says in its notes why that test is
+different. What it leaves after that is named in the checks, and the
+reviewer judges it against those notes. Only lines a patch takes out are
+looked for: a fix that only adds lines, a wait after a command, say, is left
+to the reviewer.
 
 ## How the fix is tested
 
 A fix for a bot PR or a detector issue has to pass a feedback loop before it
-is published. The loop runs at most three rounds within the fix's time
+is published. The loop runs at most seven rounds within the fix's time
 budget. One Claude session gets at most two hours of it, and 75 minutes are
 kept back for verification and review.
+
+Claude has a shell in the checkout, where it builds and runs tests, and reads
+the commits' messages with git (see [Keeping the bot
+contained](#keeping-the-bot-contained)). While it writes a fix that the bot
+has a command to check, it can also ask for a check: the bot runs that command
+once on the tree as Claude has left it, from source as the final verification
+will, then each test the change adds, and the same session carries on with the
+output, of a run that passed as of one that did not, and the time it has left.
+The session and its checks share the session's time, and one check gets at
+most half of what is left, so that a test that hangs still leaves time to
+answer. Whatever the run wrote to the tree is taken out again. Claude's
+process has ended before the command runs, so a check runs with no process
+beside it that holds the model's credentials, and the conversation is kept
+where the account the tests run as cannot reach it. A labelled issue's change
+is written the same way, but without the shell, and so is a revision for a
+review of one. A revision's check runs the tests its pull request has with the
+patch on, as its round does.
+
+The rounds of a fix share one conversation. A session
+whose answer is sent back, by one of the bot's rules or by the review, is
+taken up where it ended and told why: a new session read the log, the guide
+and the code again from the start. A diagnosis the review turns down starts
+a conversation of its own, on a clean tree.
 
 In each round, a port is first cherry-picked into the code. If it conflicts,
 Claude can adapt it into a patch instead. The fix is then built, and a build
@@ -214,8 +280,28 @@ alone (with `--only`, runtest skips the other tests but still runs the code
 between them, which may need what a skipped test set up), it is run in its
 own top-level block, then its whole file once. Whichever passed is then run
 in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
-when one loop is slow. The test has to run and pass every loop. A whole-file
-run is not looped.
+when one loop is slow. The test has to run and pass every loop. When the time
+for them is up first, the ones it finished count, and the report says how many
+they were, unless they had more than three times the time that those and one
+more should take: that is a loop that hangs, and the fix goes back to Claude.
+When the review leaves no time to loop a fix it approved, the report says that
+instead. A whole-file run is not looped.
+
+Valkey tags a test that needs more than 100MB `large-memory`, and runtest
+skips it unless it is given `--large-memory`; a C unit test skips itself
+unless `large_memory` is set. Where the job's own command does not pass the
+option, the bot passes it for such a test, and runs one copy at a time:
+several would not fit in the memory one of them is sized for. It does so on a
+machine with at least 15 GiB of memory, which is what the 16 GB runners of
+that job report: on less, a run the kernel ends for want of memory would be
+read as the test failing, so the bot has no command for the test there.
+
+For a fix to a failed CI job the loops come after the review, described
+below, and not at all for a fix it turned down. Most fixes that do not get
+through are turned down by the review, for what it reads in the patch and
+the log, and their loops had shown it nothing. So each test is first run
+once, the review reads the fix, and the loops follow. A fix that then fails
+a loop goes back to Claude like any other.
 
 A test that fails once in hundreds of runs passes 40 loops with no fix at
 all, so the loops the fix passed are then run without it. The fix is taken
@@ -229,12 +315,11 @@ says only that the loops did not pass without the fix.
 When no loop fails without the fix either, the report says so, and that
 passing them does not show that the fix works. That never holds a fix back.
 The failed job is still the evidence that the test fails, and a flaky test
-rarely fails on demand. It tells the reviewer how much the loops prove.
+rarely fails on demand. It tells the reader how much the loops prove.
 
 The run without the fix takes the loop count the fix passed: 40, or 4 under
 valgrind, or the fewer that fit when one loop is slow, as under a sanitizer.
-It may take the same 45 minutes, but never the last 30 minutes of the fix's
-time budget, which are kept for the review. When that leaves time for fewer
+It may take the same 45 minutes, of what the review has left. When that leaves time for fewer
 loops, fewer run, and the report gives the number that ran. When it leaves
 no time for one loop, or the run does not finish, the report says that and
 gives no figure. The run is made once for a fix, and a later round that
@@ -265,15 +350,25 @@ rule before it starts. It is not asked of a port or an adaptation of a merged
 upstream commit, which was reviewed where it merged, of a revision, of a
 labelled issue's change, or of a fix whose check is the job's build.
 
-Finally a second Claude session, which can read the code but not change it,
+A second Claude session, which can read the code but not change it,
 reviews the fix with the same conventions and the test results in front of
-it, and has to approve. It is told to check Claude's diagnosis against the
-log rather than take it as given, and to reject a longer timeout or a looser
-threshold that comes without a reason, and any change made so that a test can
-run alone. A port is reviewed differently: its commit is already merged
+it, and has to approve. It reads a fix to a failed CI job once each of its
+tests has run once, before they are looped, and the reviewer of a fix
+written here is told so. The loops' 45 minutes are kept back for them out of
+what is left, as long as that leaves the review 30. A revision and a
+labelled issue's change are reviewed last, after
+their loops. It is told to check Claude's diagnosis against the
+log rather than take it as given, and to reject time where the test could
+wait on a state (a sleep, more retries, a wider bound on elapsed time), though
+not a larger budget for a wait on state, and any change made only so that the
+bot's own command can run a test. A port is reviewed differently: its commit
+is already merged
 upstream, where maintainers reviewed it, so the reviewer only checks that it
 addresses this failure and brings nothing else. A reviewer that rejects a fix
-says what change it would approve. If the tests fail or the reviewer objects,
+says what change it would approve. Its reasoning is for the bot and for
+Claude, and names both: what a pull request shows of a review that approved
+is what the reviewer wrote for its readers, apart from that, such as a limit
+of the change or a case it leaves open. If the tests fail or the reviewer objects,
 the output or the reviewer's reasoning goes back to Claude, along with what
 its last session concluded, and it makes the fix that points to in the next
 round. If the build or the
@@ -293,12 +388,13 @@ this" and "the log does not establish the cause" are results: the bot reports
 them as what Claude found, with what the review said, and not as a fix that
 failed.
 
-A fix that doesn't pass within three rounds is declined, unless one of them
+A fix that doesn't pass within seven rounds is declined, unless one of them
 passed its own tests. The last round that did is then opened as a draft pull
 request, whose details say first what it did not get past: **Not approved by
 the bot's reviewer**, with the reviewer's objection, or **Not proven**, for a
 change to the server with no test that fails without it. That last case is
-still reviewed on its last round. One draft is unreviewed: a fix whose tests
+still reviewed on its last round. A draft the reviewer turned down carries
+one run of each of its tests and no loops. One draft is unreviewed: a fix whose tests
 passed and whose review then used all the time that was left. Its details say
 that nobody has read the change, and no round follows it. No draft is kept
 once the review has turned a diagnosis down. Where the fix would go onto a
@@ -307,8 +403,9 @@ is posted there as a patch with the same line and not pushed. When the last
 round ended on a rejected diagnosis, the report says that the cause was not
 established, not that no fix passed. A Claude session
 that ends on a model API error judged nothing, so it is run once more, on a
-clean tree. If the bot runs out
-of time or crashes, that isn't treated as declining: the CI follow-up and
+clean tree. When the bot runs out of time and an earlier round left a draft,
+the draft is what it opens. If it runs out with none,
+or crashes, that isn't treated as declining: the CI follow-up and
 detector issues get one more attempt at the same failure, and nothing is
 posted about the failed attempt.
 
@@ -346,20 +443,35 @@ normally `unstable`, using the original log and commit as evidence. Only the
 issue's own test is checked. Other tests that failed in the
 same job have issues of their own.
 
+A test the bot already has an open pull request for, opened for a release
+branch that failed it too, gets no second one: the bot names that pull
+request on the issue and starts no fix job. That note counts as one of the
+two answers an issue gets before a person has to comment.
+
 Before Claude starts, the bot looks up the open pull requests into that
 branch that name the failing test or close its issue, and shows Claude each
-with its diff. When Claude finds that one of them fixes the failure, the bot
-names it on the issue and opens no second pull request. It looks them up
-again when it publishes a fix, and the description names them, saying which
-Claude was shown.
+with its diff. A fix for a test does not always name it, so the bot also
+reads the open pull requests that change the test's file, the ones that
+change the fewest files first and no more than five pull requests in all,
+and shows Claude each one that changes the failing test itself, with that
+part of its diff. When Claude finds that one of them fixes the failure, the
+bot names it on the issue and opens no second pull request. Otherwise Claude
+says of each why it does not, and the reviewer of its fix reads them too.
+The bot looks them up again when it publishes a fix, and the description
+names them, saying which Claude was shown.
 
 A failing test's name does not always say which fix is which: two tests that
 fail on one check of a helper they share each get a fix to that check. So
-before the bot opens a pull request for a fix, it reads its own open pull
-requests for failures into the same branch, and opens none when one of them
-already rewrites a line this fix rewrites: the two are one change or they
-conflict. It says which pull request that is, where it reports the fix, and
-a sweep waits for that one's backport.
+before the bot opens a pull request for a fix, it reads the open pull
+requests into the same branch, whoever wrote them, and opens none when one
+of them already rewrites a line this fix rewrites: the two are one change or
+they conflict. A line is known by its text and the lines around it, so two
+changes made on different commits are still seen to share one, and a line
+whose text is in the file many times is seldom taken for another copy of
+itself. A person's pull request that cannot merge as it is, a draft or one
+with conflicts, is not waited for; the bot's own always counts. The bot
+names the earliest one that matches, where it reports the fix, and a sweep
+then leaves that failure to it for as long as the sweep is open.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short
@@ -439,7 +551,14 @@ replies in the thread to disagree. A question or a doubt is not enough for
 this: it gets an answer.
 
 The bot replies in every thread it picked up, with what changed and the
-commit, or with why nothing did. A review's summary has no thread, so it is
+commit, or with why nothing did. When a maintainer who asked for something
+in this revision writes in one of its threads again while it runs, that
+thread gets no reply from it: the bot's comment on the PR says that the
+thread waits, and the next revision reads what was added. After a reply of a
+revision that pushed nothing, the bot says what it did to the PR itself:
+which of the title and the description it changed, or that nothing was
+changed. Claude writes a reply before anything is done, and nothing else
+reads one when no file changes. A review's summary has no thread, so it is
 answered in the bot's comment on the PR. A question gets an answer and no
 change.
 When no revision could be made at all, for example because none passed its
@@ -528,6 +647,20 @@ started with only the AWS credentials it needs for the model, and build and
 test commands get no credentials at all. Valkey's build and test dependencies
 are installed before any credentials exist.
 
+Claude also has a shell of its own. The model's credentials are in Claude
+Code's own environment, so a command it runs is kept from them: Claude Code
+takes them out of the command's environment, and runs the command where it
+sees no process but its own, with bubblewrap, so it cannot read them from
+Claude Code's either. A command has the network, as the bot's own build and
+test commands do, and nothing to send over it. Where a command cannot be given
+a process namespace of its own, as in a job's container, where there is no
+separate account to run it as, or where the credentials are in a file that
+account can read, Claude gets no shell and works from the code and the bot's
+checks alone. A patch suggested on a contributor PR is written with no shell
+either, and so is the work on a labelled issue
+([Keeping the bot contained](labelled-issues.md#keeping-the-bot-contained)).
+Where Claude can ask for a check, its briefing says which it has.
+
 That account owns the code while it works, so the bot is careful when it takes
 the code back. It stops if `.git` was replaced, because a planted git
 configuration could otherwise run commands as the workflow user. Before
@@ -538,11 +671,12 @@ The bot pushes a change under `.github/` only to a backport branch it owns,
 where a release branch often needs an upstream CI fix; only that push gets a
 token with `workflows: write`. Anywhere else it refuses, and its tokens
 couldn't push one anyway. The PR's own CI and a maintainer's review always
-have the final say. The bot's comment lists everything it checked, including the history
-search and the verification.
+have the final say. The bot's comment lists everything it checked, including
+the verification.
 
-Each Claude session's full event stream is saved in the fix run's
-`agent-fix-result` artifact, next to the outcome (whose `cost_usd` is what
+Each Claude session's full event stream is saved in an artifact of the fix
+run, whose name starts with `agent-fix-result` (`agent-fix-upstream-result`
+for the default branch's fix), next to the outcome (whose `cost_usd` is what
 the fix job's sessions cost, as Claude Code reported it; the run's page and
 the publish job's result record show it too), so what the agent read and
 concluded can be looked at after the job's log is gone.
@@ -662,7 +796,7 @@ job's setup, and `job.sh` runs the fix inside that job. `engine.py` runs the
 fix itself, `prepare_fix`, from a failed job's log; `change.py` makes a
 labelled issue's change in the same loop, from a test written first. The
 engine calls `prior_fixes.py` to
-search the history, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
+search the history, `ci_history.py` for the failure's record in CI, `verification.py` to plan the command that verifies a fix, and `agent.py` for the Claude
 sessions that fix and review. `publish.py` and `push.py` check the destination again and publish.
 `comment.py` writes the bot's reply. `replay.py` tries a change on past
 failures. `policy.py` lists what each kind of

@@ -1007,3 +1007,7 @@ def test_a_comment_on_a_source_pull_request_ends_with_the_backport_marker() -> N
     main_module._post_comment(MagicMock(get_pull=lambda _number: pr), 3721, "Backport skipped: no branch.")
 
     assert posted == ["Backport skipped: no branch.\n\n<!-- valkey-ci-agent:backport-result -->"]
+
+    main_module._post_comment(MagicMock(get_pull=lambda _number: pr), 3721, "Claude repair diagnosis:\nAs redis/redis#123.")
+
+    assert posted[1] == "Claude repair diagnosis:\nAs (reference removed).\n\n<!-- valkey-ci-agent:backport-result -->"

@@ -13,7 +13,7 @@ from typing import Any
 
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 from scripts.release_notes import projects
 from scripts.release_notes import release_format as rn
 
@@ -169,7 +169,7 @@ def validate_release_pr(pr: Any, repo_full_name: str) -> ReleasePR:
     profile = projects.profile_for(repo_full_name)
     if str(getattr(pr, "state", "")).lower() != "open":
         raise ReviewRefused("release PR is not open")
-    if getattr(getattr(pr, "user", None), "login", "") != f"{APP_LOGIN}[bot]":
+    if getattr(getattr(pr, "user", None), "login", "") != APP_BOT_LOGIN:
         raise ReviewRefused("release PR was not opened by the release bot")
 
     head = getattr(pr, "head", None)
@@ -189,11 +189,7 @@ def validate_release_pr(pr: Any, repo_full_name: str) -> ReleasePR:
         raise ReviewRefused("release PR targets the wrong release line")
 
     files = list(
-        retry_github_call(
-            lambda: pr.get_files(),
-            retries=3,
-            description=f"list files for {repo_full_name}#{pr.number}",
-        )
+        retry_github_call(lambda: pr.get_files(), description=f"list files for {repo_full_name}#{pr.number}")
     )
     paths = [str(getattr(item, "filename", "")) for item in files]
     allowed = {profile.notes_file, profile.bumper.version_file}

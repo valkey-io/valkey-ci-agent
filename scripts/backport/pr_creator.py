@@ -16,6 +16,7 @@ from scripts.backport.models import (
 from scripts.backport.utils import build_branch_name, build_pr_title
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_BEFORE_MERGE
+from scripts.common.text_utils import without_redis_sources
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def pull_matches_push_repo(pr: Any, push_repo: str) -> bool:
 
 def _escape_table_cell(value: object) -> str:
     """Return markdown-table-safe text."""
-    text = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = without_redis_sources(str(value)).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return ""
     return text.replace("|", "\\|").replace("\n", "<br>")
@@ -137,9 +138,7 @@ class BackportPRCreator:
 
         """
         repo = retry_github_call(
-            lambda: self._github.get_repo(self._base_repo),
-            retries=3,
-            description=f"get repo {self._base_repo}",
+            lambda: self._github.get_repo(self._base_repo), description=f"get repo {self._base_repo}",
         )
 
         if branch_name is None:
@@ -179,7 +178,6 @@ class BackportPRCreator:
                 head_branch=branch_name,
                 base_branch=context.target_branch,
             ),
-            retries=3,
             description="create backport PR",
         )
 
@@ -193,11 +191,7 @@ class BackportPRCreator:
 
         try:
             logger.info("Applying labels %s to PR #%d", labels, pr.number)
-            retry_github_call(
-                lambda: pr.add_to_labels(*labels),
-                retries=3,
-                description="apply labels to backport PR",
-            )
+            retry_github_call(lambda: pr.add_to_labels(*labels), description="apply labels to backport PR")
         except Exception as exc:
             logger.warning("Failed to apply labels to PR #%d: %s", pr.number, exc)
 
@@ -212,11 +206,7 @@ class BackportPRCreator:
         will surface the same problem if it persists.
         """
         try:
-            retry_github_call(
-                lambda: repo.get_label(label),
-                retries=3,
-                description=f"check label {label!r}",
-            )
+            retry_github_call(lambda: repo.get_label(label), description=f"check label {label!r}")
             return
         except GithubException as exc:
             if exc.status != 404:
@@ -242,7 +232,6 @@ class BackportPRCreator:
                 lambda: repo.create_label(
                     name=label, color=color, description=description,
                 ),
-                retries=3,
                 description=f"create label {label!r}",
             )
         except GithubException as exc:
@@ -361,7 +350,7 @@ class BackportPRCreator:
             )
 
         if ai_summary and any_ai_changes:
-            sections.append("### AI Adaptation\n\n" + ai_summary)
+            sections.append("### AI Adaptation\n\n" + without_redis_sources(ai_summary))
 
         if any_ai_changes:
             sections.append(
@@ -389,9 +378,7 @@ class BackportPRCreator:
         branch_name = build_branch_name(source_pr_number, target_branch)
 
         repo = retry_github_call(
-            lambda: self._github.get_repo(self._base_repo),
-            retries=3,
-            description=f"get repo {self._base_repo}",
+            lambda: self._github.get_repo(self._base_repo), description=f"get repo {self._base_repo}",
         )
 
         # Check open PRs with matching head branch.
@@ -405,9 +392,7 @@ class BackportPRCreator:
             head_ref,
         )
         open_pulls = retry_github_call(
-            lambda: repo.get_pulls(state="open", head=head_ref),
-            retries=3,
-            description="search open PRs for duplicate",
+            lambda: repo.get_pulls(state="open", head=head_ref), description="search open PRs for duplicate",
         )
         expected_push_repo = self._push_repo or self._base_repo
         for pr in open_pulls:
@@ -422,9 +407,7 @@ class BackportPRCreator:
         # fresh backport. GitHub returns merged PRs as state=closed with
         # merged_at set.
         closed_pulls = retry_github_call(
-            lambda: repo.get_pulls(state="closed", head=head_ref),
-            retries=3,
-            description="search closed PRs for duplicate",
+            lambda: repo.get_pulls(state="closed", head=head_ref), description="search closed PRs for duplicate",
         )
         for pr in closed_pulls:
             if not pull_matches_push_repo(pr, expected_push_repo):

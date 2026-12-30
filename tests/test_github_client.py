@@ -6,7 +6,7 @@ import pytest
 import requests
 from github.GithubException import GithubException
 
-from scripts.common.github_client import retry_github_call
+from scripts.common.github_client import retry_github_call, write_once_client
 
 
 def test_retry_github_call_retries_retryable_errors(monkeypatch) -> None:
@@ -40,6 +40,21 @@ def test_retry_github_call_retries_a_connection_that_timed_out(monkeypatch) -> N
     monkeypatch.setattr("scripts.common.github_client.time.sleep", lambda _seconds: None)
 
     assert retry_github_call(operation, retries=2, description="test call") == "ok"
+    assert calls["count"] == 2
+
+
+def test_retry_github_call_makes_two_attempts_unless_told_otherwise(monkeypatch) -> None:
+    calls = {"count": 0}
+
+    def operation() -> str:
+        calls["count"] += 1
+        raise GithubException(502, {"message": "bad gateway"})
+
+    monkeypatch.setattr("scripts.common.github_client.time.sleep", lambda _seconds: None)
+
+    with pytest.raises(GithubException):
+        retry_github_call(operation, description="test call")
+
     assert calls["count"] == 2
 
 
@@ -115,3 +130,18 @@ def test_retry_github_call_does_not_log_permanent_errors(caplog) -> None:
 
     # A 404 probe is often expected; the caller decides whether it matters.
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_a_write_once_client_retries_a_read_and_no_post(monkeypatch) -> None:
+    """PyGithub's own client sends a POST again on a 5xx, which GitHub may have answered after doing the work."""
+    from urllib3.util.retry import Retry
+
+    built = {}
+    monkeypatch.setattr("scripts.common.github_client.Github", lambda **kwargs: built.update(kwargs) or "client")
+
+    assert write_once_client("token", per_page=100) == "client"
+
+    retry = built["retry"]
+    assert not retry.is_retry("POST", 502) and retry.is_retry("GET", 502)
+    assert retry.allowed_methods == Retry.DEFAULT_ALLOWED_METHODS
+    assert built["per_page"] == 100

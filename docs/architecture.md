@@ -39,7 +39,7 @@ that run Claude don't get a GitHub token at all.
 
 ```text
 scripts/
-  backport/              Backports, suggestions, CI follow-up, onboarding release lines
+  backport/              Backports, finding them, CI follow-up, onboarding release lines
   agent_fix/                The CI fix bot, and changes for labelled issues
   test_failure_detector/ Daily CI failures to issues
   fuzzer/                Fuzzer run triage
@@ -114,16 +114,17 @@ hard it should think. Each task gets the narrowest set of tools that works:
 | `validation_repair_edit_only` | Read, search and edit | Repairing a backport that failed its checks |
 | `test_adaptation_edit_only` | Read, search and edit | Porting a test an older branch can't run |
 | `fuzzer_analysis_readonly` | Read and search | Triaging fuzzer runs |
-| `agent_fix_edit` | Read, search, edit, create files and run commands, as a separate account; never commit or push | Fixing CI failures on the bot's own PRs; a labelled issue's test, its change, and the reviewer's counterexample test |
+| `agent_fix_edit` | Read, search, edit, create files and run commands, as a separate account; never commit or push | Fixing CI failures on the bot's own PRs; the same work as below for an issue that reports a crash |
 | `agent_fix_review` | Read and search, as a separate account | Reviewing a proposed CI fix |
-| `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs |
+| `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs; a labelled issue's test, its change, and the reviewer's counterexample test |
 | `release_notes_review_edit_only` | Read, search and edit | Applying review comments to release notes |
 | `learning_reflect_readonly` | Read and search the agent's own checkout | Finding what committers keep saying about the bot's work |
 | `learning_fix_edit` | Read, search, edit and create files in a copy of the agent's own checkout, but not run commands, as a separate account | Making the change a point of that review asks for |
 | `learning_fix_review` | Read and search that copy, as a separate account | Reviewing that change before it is proposed |
 
 Some tasks need no tools at all. When Claude decides which PRs belong in the
-release notes, writes them, or judges whether a PR should be backported,
+release notes, writes them, judges whether a PR should be backported, or
+judges whether a private report's fault is public already,
 everything it needs is put straight into the prompt, and `run_prompt` starts
 the session instead of `run_agent`. When Claude has to hand back a structured
 answer, `scripts/common/ai_output.py` pulls it out of Claude Code's output.
@@ -137,7 +138,8 @@ also keeps its event stream beside the record: what Claude read, ran and
 concluded. One that could run commands in the job's own account, or read any
 file, keeps only the record, since its stream could hold a credential. Each
 workflow uploads the evidence as an artifact and keeps it 90 days, the most
-GitHub allows.
+GitHub allows. The one that publishes private bug reports uploads none: its
+session reads a report that is not public.
 
 ## Shared code
 

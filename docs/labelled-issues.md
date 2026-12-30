@@ -19,7 +19,7 @@ bug is for CI fixes only.
 ## Asking for a change
 
 Put `needs-agent-fix` on the issue. The bot looks for labelled issues every
-five minutes, bugs before feature requests, and works on two at a time. Only
+five minutes, bugs before feature requests, and works on ten at a time. Only
 issues in `valkey-io` repositories are answered. The run that looks queues its
 own next run as it starts, as the release pull requests' watcher does, so the
 five minutes do not depend on GitHub's schedule.
@@ -85,6 +85,32 @@ off first. It also stays private while it is a
 letter), already names a public issue or pull request, or holds what looks like
 a credential.
 
+A report whose fault is public already is not published either, so that no
+second issue is opened for it. A fault that is public has a pull request open
+that changes code the report names (a file by its path and, in it, a function
+by its name), or an open issue that has what the report names: a function, a
+config, a command, a file, however either writes it. So do many pull requests
+and issues that have nothing to do with it, so code only finds them: up to
+twenty pull requests, the most recently updated first, and up to twenty
+issues, those that share the rarest names with the report first. A Claude
+session without tools reads the report, as it would be published, beside what
+each pull request and the issues it closes say, and each issue, and judges
+whether one fixes or reports the same fault. The issues are compared in the
+bot's own job: the report's words are not sent to GitHub's search. When a pull
+request fixes the fault, the report gets `status:pr-open` and a comment that
+names it; when an issue reports it, `duplicate` and a comment that names the
+issue. The bot does not judge that report again: a person who finds it is
+another fault, or sees that pull request closed without being merged, takes
+the label off, and the next run publishes the report, unless a comment on it
+links the issue or the pull request: a report with a link to a public issue or
+pull request in a comment is not published. A report the session gave no
+answer for, or whose pull requests or open issues could not be read, is not
+published in that run: the run fails and names the report, so that someone
+looks, and the next one tries again. What the session writes stays out of the
+run's log, which is public while the report is not. Not found this way: a pull
+request for a fault whose report names no file by its path, and an issue for
+one whose report names nothing but in prose.
+
 The public issue has the report's title and text without what belongs to the
 private repository: who reported it (the usual lines, and a whole section
 headed by it), mail addresses, the lines about the archive and the files it
@@ -142,13 +168,33 @@ that then sees the connection go fails on the drop, unless the test asserts on
 the server log itself, as a test about the drop does. When Claude wrote several
 tests, at most three, each of them has to fail, and one command has to run
 them all. A test that does not qualify
-goes back to Claude with the output, up to five times. After that the bot
-reports that it could not show the issue.
+goes back to Claude with the output, up to five times, in the conversation
+that wrote it. While it writes the test, Claude can also ask the bot to run
+it on the unchanged code, and reads in the output what it fails on. After
+five tests that did not qualify the bot reports that it could not show the
+issue, with what the last one was sent back with and the end of its output.
+
+A bug that shows only with a lot of memory gets its test like any other,
+under Valkey's `large-memory` tag: the bot runs a test under that tag with
+`--large-memory` ([How the fix is tested](ci-fix.md#how-the-fix-is-tested)).
+On a machine without the memory the test is not run, and a test nobody saw
+fail is not evidence: Claude is told why, and to write a test small enough to
+need no tag if the issue shows with one, and no change is made from it.
 
 **Claude makes the change.** It gets the failing run's output, the test, and
 the bot's guide for a change, which ends with Valkey's own guidelines. The
 test is frozen: the change may add tests, to the same file too. It may not
 remove a line of what code saw fail, or change anything inside that test.
+
+Code sees that a test fails, not what it fails on: a test can fail every run
+on an assertion of its own that is not the issue's. When the session that
+makes the change finds that the test does not show the issue, it says what
+is wrong with it and changes nothing. The test then goes back to the session
+that wrote it, with that and the output of its failing run, as one of the
+five attempts at the test, and the change is made from the test that comes
+back. Nobody is asked to correct a test the bot wrote. When that leaves no
+time for a round of the change, the attempt ends as one that ran out of
+time, which is tried again, and not as a refusal.
 
 Claude is also told of the open pull requests, anyone's, that change the code
 the issue is about: a function the issue or a committer's comment names, in a
@@ -184,15 +230,26 @@ Some changes are sent back before they are run:
 - a new command, which is the project's to decide, unless a committer put
   `major-decision-approved` on the issue
 - more than 300 lines of product source, which is more than a reviewer reads
-  in one sitting (tests are not counted). Claude has no `git diff` to count
-  with, so code tells it the number once, in the same round, and only a
-  change still over the cap after that costs the round.
-- a test that sleeps for a fixed time instead of waiting for a condition
-- an edit to documentation (a `.md` file, or anything under `docs/`) that the
-  issue does not name, in its text or in a committer's comment. Documentation
-  changes where it is wrong, not where it could be more precise, and Claude
-  is told to say in its notes what a person should correct instead. A page
-  the change adds is its own.
+  in one sitting (tests are not counted). Code counts them, tells Claude the
+  number once, in the same round, and only a change still over the cap after
+  that costs the round.
+- a test that waits with a fixed sleep instead of on a condition, and a
+  comment of more than three lines in a Tcl test or helper. Every fix is held
+  to both
+  ([What the bot does with a failure](ci-fix.md#what-the-bot-does-with-a-failure)),
+  and so is the test Claude writes first. A review round is held to the fixed
+  sleep alone, as any revision is, and may put back a sleep the base
+  branch's test had. A wait that only polls the clock is the same sleep, and
+  the review says so to maintainers
+- for a bug, an edit to documentation (a `.md` file, or anything under
+  `docs/`) that the issue does not name, in its text or in a committer's
+  comment. A bug's fix brings the code to what is documented, and code cannot
+  tell a page the fix makes wrong from one reworded to be more precise, which
+  maintainers send back: Claude is told so, and to say in its notes what a
+  person should correct instead. A page the change adds is its own. A feature
+  changes behaviour, and
+  Valkey asks for its documentation in the same pull request, so its change
+  updates the pages for what it changes.
 
 **A second session looks for a counterexample.** Its job is not to approve
 the change but to find a case it still gets wrong. If the issue reports a
@@ -208,12 +265,14 @@ its cause. Such a rejection stands whether or not the reviewer also wrote a
 test. A rejection on any other grounds is a note like a case without a test:
 the size of a change, its style and how it would backport are not grounds,
 and code holds the reviewer to that, not the prompt alone. It is asked to say
-which cases it examined when it approves. Each round's reviewer is a new
+which cases it examined when it approves. That is its reasoning, for the bot
+and the next reviewer: what the pull request shows of the review is what the
+reviewer wrote for its readers, apart from that. Each round's reviewer is a new
 session, and is shown what the earlier rounds' reviewers found and asked for:
 the author was sent back with that, so the shape one reviewer asked for is not
 what the next one sends the change back for.
 
-A change gets three rounds in all. One that does not pass is reported with
+A change gets seven rounds in all. One that does not pass is reported with
 the failing test and the analysis, so that the next person does not start
 from nothing. When a round passed its tests and the bot's reviewer did not
 approve it, the last such round is opened as a draft pull request that says
@@ -224,8 +283,9 @@ by the server crashing. An issue is a crash report by its title, `[CRASH]`,
 as Valkey's template writes it and as the committer who labelled it saw it. A
 crash log in the text does not make it one, or text hidden in an issue could
 switch this rule off. For any other issue, a server that crashes on code the
-bot has not changed may be a vulnerability: while the test is first run, or
-when a reviewer's counterexample crashes with the change taken out as well.
+bot has not changed may be a vulnerability: while the test is first run, in
+a run Claude asks for while the server's code is as it was, or when a
+reviewer's counterexample crashes with the change taken out as well.
 The attempt ends there. The sessions it kept are deleted, and the command and
 its output are not logged. The issue gets one comment in fixed words, that
 the attempt ended without a result and a maintainer should look, and loses
@@ -262,38 +322,42 @@ the unchanged code when the issue's own test did not.
 
 The bot pushes a branch named `agent/fix/issue-<issue>-<labelling>` and opens
 a pull request, ready for review unless its last round was not accepted (then
-a draft that says why), and one comment on the issue names it. The
-pull request's description starts with a short summary fit for the squash
-commit and the line that closes the issue. The root cause, the acceptance
-criteria if there were any, the checks and Claude's own notes follow under
-"AI generated details", folded under one line of what the checks showed.
-Those details start with the open pull requests that
-change the same code as this one, when there are any: the same function of
-the same file, by the name git gives a hunk, or the same file where git names
-none. The bot looks for them, among everyone's, right before it pushes. A
-file in common is not enough, and test files are not compared. They are
-named by number and place, never by a title somebody else wrote, and
-nothing more: the pull request is opened all the same, and which
-of two changes to one function is right is a reviewer's to say. Two runs
-that start together do not see each other until one has opened its pull
-request, which the other then names. The commit ends with
-`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer
-signs it before the pull request merges, with the commands its description
-ends with
-([Who signs the bot's commits](backport.md#who-signs-the-bots-commits)).
-A change the bot could not run here is never pushed: it is posted on the
-issue as a patch instead, with the root cause and what it checked.
+a draft that says why), and one comment on the issue names it. The pull
+request's description starts with a short summary fit for the squash commit
+and the line that closes the issue. The root cause, the acceptance criteria if
+there were any, the checks and Claude's own notes follow under "AI generated
+details", folded under one line of what the checks showed. Those details start
+with the open pull requests that change the same code as this one, when there
+are any: the same function of the same file, by the name git gives a hunk, or
+the same file where git names none. The bot looks for them, among everyone's,
+right before it pushes. A file in common is not enough, and test files are not
+compared. They are named by number and place, never by a title somebody else
+wrote. One kind stops the change: an open pull request that rewrites the same
+lines may be the fix of what the issue reports, so the bot's is not opened
+beside it, as a CI fix is not. The issue is told which one, and the label
+comes off. A committer who wants the bot's change as well puts the label on
+again, and for that labelling it is opened with the open ones named. Beside
+any other, the pull request is opened all the same, and which of two changes
+to one function is right is a reviewer's to say. An open pull request that
+fixes the same fault in other lines is not found this way. Two runs that start
+together do not see each other until one has opened its pull request, which
+the other then names. The commit ends with
+`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer signs it before
+the pull request merges, with the commands its description ends with ([Who
+signs the bot's commits](backport.md#who-signs-the-bots-commits)). A change
+the bot could not run here is never pushed: it is posted on the issue as a
+patch instead, with the root cause and what it checked.
 
 When there is no change, the comment says why in a line, and names what
-stopped the last round (a reviewer's rejection, a build that broke). What
-that round was told, and the last 40 lines of its output, are folded below
-it; every word of them is in the run's `agent-fix-result` artifact, which
-the comment links.
+stopped the last attempt (a reviewer's rejection, a build that broke). What
+that attempt was sent back with, and the last 40 lines of its output, are folded below
+it; every word of them is in the artifact of the run the comment links, whose
+name starts with `agent-fix-result`.
 
-Every labelled issue gets its pull request: a committer's label is what asks
-for one, and one labelling is answered once, with at most
-`MAX_FAILED_ATTEMPTS` runs. There is no cap on how many are open at once and
-no pause after closed ones. If the bot's changes are not wanted, turn the
+Every labelled issue gets its pull request, unless an open one rewrites the
+same lines: a committer's label is what asks for one, and one labelling is
+answered once, with at most `MAX_FAILED_ATTEMPTS` runs. There is no cap on
+how many are open at once and no pause after closed ones. If the bot's changes are not wanted, turn the
 label off with `AGENT_FIX_DISPATCH` while that is looked into.
 
 If `AGENT_FIX_PUSH_REPO` names a fork, the branch is pushed there and the
@@ -322,6 +386,8 @@ after it, one thing an hour:
   only time the bot rebases it, because every push runs CI again. It is made
   again rather than rebased with the conflicts resolved, so that what is
   pushed has been seen to fail and pass on the code it will merge into.
+  Right before the push its issue is read again: closed or edited since the
+  run started, the change is not pushed.
 - If a job of its CI failed and `unstable`'s own CI does not fail the same
   job, the bot fixes that failure the way it fixes a backport PR's. A failure
   `unstable` has without the change is not this pull request's to fix, and
@@ -387,12 +453,17 @@ Anyone can write an issue, including text meant to steer the model. The
 design assumes that will sometimes work, and limits what the model can reach
 and what its output can do. Everything in
 [Keeping the bot contained](ci-fix.md#keeping-the-bot-contained) applies: the
-job that runs Claude holds no GitHub token, Claude cannot run commands, commit
-or push, and every build and test runs as a separate account without
-credentials. On top of that:
+job that runs Claude holds no GitHub token, Claude cannot commit or push, and
+every build and test runs as a separate account without credentials. On top of
+that:
 
 - Tests written from an issue run without network access. They reach the
   servers they start on the loopback interface, and nothing else.
+- Claude has no shell while it works on an issue. Anyone can write one, and a
+  shell's commands would have the network. A server that crashes where the
+  issue says nothing of it may also be a vulnerability: the bot's own runs stop
+  there and say nothing of it in public, and a session that ran the server
+  itself could meet the crash first and write about it.
 - Text Claude wrote cannot act on GitHub when it is published. A mention, a
   link, an HTML tag and a closing keyword such as "fixes #12" read the same
   but are broken by an invisible character, so GitHub notifies nobody,
@@ -401,6 +472,19 @@ credentials. On top of that:
   descriptions and commit messages, for CI fixes too.
 - Nothing is published that looks like a credential: an AWS key, a GitHub
   token, a private key.
+- What the bot writes does not point to Redis's sources. A reference to one
+  of its repositories (`redis/redis#123`) or a URL into them or its sites is
+  replaced by `(reference removed)` in comments, pull request titles and
+  descriptions, commit messages and the issues published from private
+  reports, whatever text the bot was handed. A change that leaves a file
+  with more of them than it had is not published. That holds for
+  CI fixes too, and for what the backport bot, the release notes and the
+  fuzzer reports say in a model's words or copy from a title. It does not
+  cover what is the target's own: a merged commit's message, the lines of a
+  diff or a log shown as they are, the notes of earlier releases. Nor a
+  reference written as prose with no repository named. Every Claude session
+  is told never to read Redis's sources or cite them; where a session has a
+  shell that is told and not enforced, as a command there has the network.
 - The head of the bot's own pull request is a change nobody has reviewed yet.
   When the bot works on it again, it is built only by the separate account on
   the bot's own runner, never by a replayed CI job's setup, which runs with
@@ -419,7 +503,9 @@ next is turned on.
 1. **Replay.** Run **Agent Fix Labelled** by hand with `replay` set to a commit.
    The change is made on that commit for any issue, open or closed, and
    nothing is written to Valkey. The result is the run's
-   `agent-fix-result-label-<issue>` artifact. Replaying a closed bug on the commit before its fix shows what
+   `agent-fix-result-label-<issue>-1` artifact (the number is the attempt
+   of the run its plan was made in). Replaying a closed bug on the commit
+   before its fix shows what
    the bot would have done, to compare with what was merged. A replay reads
    the issue's text and none of its comments, which would say how it was
    fixed. The commit has to be one of `unstable`'s own.
@@ -440,7 +526,7 @@ To stop one queue and keep the others, disable its workflow in the Actions tab.
 
 ## Running it by hand
 
-To answer one labelled issue now instead of waiting for the next hour:
+To answer one labelled issue now instead of waiting for the next look:
 
 ```bash
 gh workflow run agent-fix-labelled.yml --repo valkey-io/valkey-ci-agent --field issue=1234
@@ -452,10 +538,13 @@ runs started before it are active, labelled runs and detector issues' fixes
 together, it stops at once and leaves the label on, for the dispatcher to
 start later. The dispatcher kept to the bound when it started its runs, and
 says so with the workflow's `dispatched` input; a run without it checks for
-itself (`issue_dispatch.deferral`). The bound is one for both queues because
-hosted runners are one pool for the whole organization, shared with Valkey's
-own CI: ten runs hold half of the smallest pool GitHub offers, whatever the
-mix of labelled and detector work, so the other workflows keep theirs.
+itself (`issue_dispatch.deferral`). The two queues' dispatchers do not wait
+for each other: each counts the places left once, as its pass starts, so
+when their passes overlap each can start that many runs, and the bound is
+passed until runs end. The bound is one for both queues because hosted
+runners are one pool for the whole organization, shared with Valkey's own
+CI: ten runs hold half of the smallest pool GitHub offers, whatever the mix
+of labelled and detector work, so the other workflows keep theirs.
 
 To replay an issue on a commit, writing nothing to Valkey:
 

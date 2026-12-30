@@ -473,3 +473,44 @@ def test_publish_applies_patch_in_clean_clone_and_pushes_normally(
         text=True, capture_output=True, check=True,
     ).stdout.strip()
     assert message == f"Address release note review comments\n\n{assisted_by()}"
+
+
+def test_publish_refuses_a_patch_that_adds_a_pointer_to_redis_sources(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    release = _release()
+    remote = tmp_path / "remote"
+    _init_repo(remote, release)
+    head_sha = git_output(str(remote), "rev-parse", "HEAD").strip()
+
+    edit = tmp_path / "edit"
+    run_git(None, "clone", str(remote), str(edit))
+    notes = edit / release.notes_path
+    # All else about the edit is in order: it changes the notes and nothing more.
+    candidate = notes.read_text(encoding="utf-8").replace(
+        "Current fix",
+        "Current fix, as in redis/redis#123,",
+    )
+    notes.write_text(candidate, encoding="utf-8")
+    patch = build_approved_patch(str(edit), (release.notes_path,))
+
+    monkeypatch.setattr(
+        review_handler,
+        "_clone",
+        lambda _release, destination: run_git(None, "clone", str(remote), str(destination)),
+    )
+    monkeypatch.setattr(review_handler, "github_https_url", lambda _repo: str(remote))
+    before_push = MagicMock()
+
+    with pytest.raises(ReviewRefused, match="adds a pointer to Redis's sources"):
+        publish_patch(
+            release,
+            patch=patch,
+            candidate=candidate,
+            token="token",
+            before_push=before_push,
+        )
+
+    before_push.assert_not_called()
+    assert git_output(str(remote), "rev-parse", release.head_branch).strip() == head_sha

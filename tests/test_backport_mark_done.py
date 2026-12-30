@@ -9,7 +9,10 @@ import pytest
 import scripts.backport.mark_done as mark_done
 from scripts.backport.mark_done import (
     BackportStatusUpdateResult,
+    add_to_board,
+    backport_board,
     mark_backport_items_done,
+    queue_on_board,
     reconcile_project_board,
 )
 from scripts.common.polling import PollLoopError
@@ -495,6 +498,154 @@ def test_main_surfaces_sustained_poll_failure(monkeypatch, capsys) -> None:
             "error": "transient graphql failure",
         },
     ]
+
+
+class _Board:
+    """One project behind the GraphQL API: its settings, and the status of the item added to it."""
+
+    def __init__(
+        self, *, rules: tuple[str, ...] = (), rule_runs_after: int | None = None, second_runs_after: int | None = None, **project,
+    ) -> None:
+        self.project = {
+            "id": "project-1",
+            "closed": False,
+            "fields": {"nodes": [{
+                "__typename": "ProjectV2SingleSelectField", "id": "status-field", "name": "Status",
+                "options": [{"id": "todo-option", "name": "Todo"}, {"id": "queue-option", "name": "To Be Backported"}],
+            }]},
+            # Every board has each of GitHub's rules, switched on or off.
+            "workflows": {"nodes": [
+                {"name": "Item added to project", "enabled": "Item added to project" in rules},
+                {"name": "Pull request merged", "enabled": "Pull request merged" in rules},
+                {"name": "Item closed", "enabled": True},
+            ]},
+            **project,
+        }
+        # The board's own rule sets "Todo" once the item's status was read this many times, over what was set.
+        self.rule_runs_after = rule_runs_after
+        # The other rule sets "Done" in the same way.
+        self.second_runs_after = second_runs_after
+        self.status = ""
+        self.calls: list[str] = []
+
+    def execute(self, query: str, variables: dict) -> dict:
+        if "addProjectV2ItemById" in query:
+            assert variables == {"projectId": "project-1", "contentId": "PR_7"}
+            self.calls.append("add")
+            return {"addProjectV2ItemById": {"item": {"id": "item-7"}}}
+        if "updateProjectV2ItemFieldValue" in query:
+            assert variables == {"projectId": "project-1", "itemId": "item-7",
+                                 "fieldId": "status-field", "optionId": "queue-option"}
+            self.calls.append("set")
+            self.status = "To Be Backported"
+            return {}
+        if "fieldValueByName" in query:
+            assert variables == {"item": "item-7", "field": self.project["fields"]["nodes"][0]["name"]}
+            self.calls.append("read")
+            if self.calls.count("read") == self.rule_runs_after:
+                self.status = "Todo"
+            if self.calls.count("read") == self.second_runs_after:
+                self.status = "Done"
+            return {"node": {"fieldValueByName": {"name": self.status} if self.status else None}}
+        owner = "user" if "user(login" in query else "organization"
+        return {owner: {"projectV2": self.project}}
+
+
+def queue_backport(gql: _Board) -> None:
+    board = backport_board(gql, project_owner="valkey-io", project_number=14)
+    queue_on_board(gql, board, add_to_board(gql, board, "PR_7"))
+
+
+def test_queue_backport_adds_the_pull_request_and_sets_its_status(monkeypatch) -> None:
+    gql = _Board()
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: pytest.fail("nothing to wait for"))
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "set"] and gql.status == "To Be Backported"
+
+
+def test_queue_backport_sets_its_status_after_the_boards_own_rule_has_set_one(monkeypatch) -> None:
+    """The rule for a new item runs a moment after the add, and writes over a status set before it."""
+    gql = _Board(rules=("Item added to project",), rule_runs_after=3)
+    slept: list[float] = []
+    monkeypatch.setattr(mark_done.time, "sleep", slept.append)
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "read", "read", "read", "set"] and slept == [2, 2]
+    assert gql.status == "To Be Backported"
+
+
+def test_queue_backport_reads_the_status_by_the_boards_own_name_for_its_field(monkeypatch) -> None:
+    """A field is found whatever its case, and an item's value is asked for by name."""
+    gql = _Board(rules=("Item added to project",), rule_runs_after=1)
+    gql.project["fields"]["nodes"][0]["name"] = "status"
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "read", "set"] and gql.status == "To Be Backported"
+
+
+def test_queue_backport_sets_its_status_again_where_a_second_rule_replaces_it(monkeypatch) -> None:
+    """GitHub ran one rule two seconds after another on a board that has both, and its "Done" stood over the status the
+    sweep looks for: the pull request was never picked, and nothing said so."""
+    gql = _Board(rules=("Item added to project", "Pull request merged"), rule_runs_after=1, second_runs_after=3)
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "read", "set", "read", "read", "set", "read", "read"] and gql.status == "To Be Backported"
+
+
+def test_queue_backport_waits_for_the_rule_for_merged_pull_requests_alone(monkeypatch) -> None:
+    """A board with that rule only was not waited for at all. Once it has run, no other can."""
+    gql = _Board(rules=("Pull request merged",), second_runs_after=2)
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "read", "read", "set"] and gql.status == "To Be Backported"
+
+
+def test_queue_backport_stops_waiting_for_a_rule_that_does_not_run(monkeypatch) -> None:
+    gql = _Board(rules=("Item added to project",))
+    clock = iter(range(0, 10_000, 25))
+    monkeypatch.setattr(mark_done.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
+
+    queue_backport(gql)
+
+    # The clock reads 0, 25, 50 and 75 seconds: three looks within the minute, and then its own status.
+    assert gql.calls == ["add", "read", "read", "read", "set"] and gql.status == "To Be Backported"
+
+
+def test_queue_backport_says_that_the_status_could_not_be_set(monkeypatch) -> None:
+    gql = _Board()
+    monkeypatch.setattr(mark_done, "_set_project_item_status", lambda *_, **__: (_ for _ in ()).throw(
+        RuntimeError("GraphQL failed: 502")))
+
+    with pytest.raises(RuntimeError, match="^its status could not be set: GraphQL failed: 502$"):
+        queue_backport(gql)
+    assert gql.calls == ["add"]
+
+
+def test_backport_board_reads_a_users_project() -> None:
+    board = backport_board(_Board(), project_owner="someone", project_number=3, project_owner_type="user")
+
+    assert (board["id"], board["field_id"], board["option_id"]) == ("project-1", "status-field", "queue-option")
+    assert board["rules_on_add"] == 0
+
+
+@pytest.mark.parametrize(("gql", "why"), [
+    (_Board(id=""), "Project valkey-io/14 not found"),
+    (_Board(closed=True), "Project valkey-io/14 is closed"),
+    (_Board(fields={"nodes": []}), "Project has no single-select status field 'Status'"),
+])
+def test_backport_board_refuses_a_project_that_cannot_take_a_backport(gql, why) -> None:
+    with pytest.raises(RuntimeError, match=why):
+        backport_board(gql, project_owner="valkey-io", project_number=14)
 
 
 class FakeGraphQLClient:

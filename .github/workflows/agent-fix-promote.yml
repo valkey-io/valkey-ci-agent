@@ -10,6 +10,15 @@ name: Agent Fix Promote
 # valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
 # flow picks it up.
 #
+# A report whose fault is public already is not published. Code finds the
+# open pull requests that change code it names and the open issues that
+# name what it names, and a Claude session without tools judges whether
+# one of them fixes or reports the same fault: the job assumes the model's
+# role for that. What the session writes is kept out of this run's log,
+# which is public while the report is not, and no evidence of it is
+# uploaded. A report that could not be judged waits for the next run, and
+# this one fails.
+#
 # Nothing is published unless the AGENT_FIX_DISPATCH repository variable is
 # "true", the switch that turns the label on and off: without it the
 # schedule does not run, and a run started by hand only lists what it would
@@ -37,12 +46,18 @@ jobs:
       github.repository == 'valkey-io/valkey-ci-agent'
       && (github.event_name == 'workflow_dispatch' || vars.AGENT_FIX_DISPATCH == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # A session of up to five minutes for each report that is judged, and less than the hour the tokens last.
+    timeout-minutes: 50
     concurrency:
       group: agent-fix-promote
       cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      CLAUDE_CODE_USE_BEDROCK: "1"
     permissions:
       contents: read
+      # For the model's role alone.
+      id-token: write
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -52,6 +67,15 @@ jobs:
 
       - name: Set up agent dependencies
         uses: ./.github/actions/setup-agent
+        with:
+          install-claude: "true"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: agent-fix-promote-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Generate organisation token
         id: token
@@ -59,12 +83,14 @@ jobs:
         with:
           app-id: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
           private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
-          # Every valkey-io repository the App is installed on, and issues
-          # alone: a report's label says which repository it goes to. Read
+          # Every valkey-io repository the App is installed on, and to write
+          # issues alone: a report's label says which repository it goes to. Read
           # the reports and their comments, open the public issue with its
           # label, and comment on the report with where it went.
           owner: valkey-io
           permission-issues: write
+          # The open pull requests a report's fault may already have a fix in, and what they change.
+          permission-pull-requests: read
           permission-metadata: read
 
       - name: Publish
@@ -75,12 +101,18 @@ jobs:
           # by hand publishes only with the switch on and dry_run off.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || vars.AGENT_FIX_DISPATCH != 'true') }}
           AGENT_FIX_MAX_PER_DAY: ${{ vars.AGENT_FIX_MAX_PER_DAY }}
+          # The model every session of the bot asks for, when the default is not to be had.
+          CI_AGENT_CLAUDE_MODEL: ${{ vars.CI_AGENT_CLAUDE_MODEL }}
         run: |
           set -euo pipefail
           args=(--source valkey-io/valkey-security --labelled valkey-io/valkey)
           if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
           fi
-          python -m scripts.agent_fix.promote "${args[@]}" > promoted.json
+          # A run that fails for a report it could not judge still says what
+          # it did with the others, and which report waits.
+          status=0
+          python -m scripts.agent_fix.promote "${args[@]}" > promoted.json || status=$?
           cat promoted.json
           { echo '```json'; cat promoted.json; echo '```'; } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${status}"

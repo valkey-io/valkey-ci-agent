@@ -16,7 +16,9 @@ from typing import Any, Literal
 from scripts.ai.claude_code import (
     DEFAULT_CLAUDE_ENV_ALLOWLIST,
     _resolve_claude_model,
+    gets_shell,
     run_claude_code,
+    session_id,
 )
 from scripts.common.isolation import isolated_user
 
@@ -130,15 +132,17 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=False,
         output_schema="text",
     ),
+    # It builds and runs tests as a person fixing the job would: what its
+    # shell runs gets none of the model's credentials
+    # (claude_code.run_claude_code).
     "agent_fix_edit": AgentProfile(
         name="agent_fix_edit",
-        allowed_tools="Read,Edit,MultiEdit,Write,Grep",
+        allowed_tools="Read,Edit,MultiEdit,Write,Grep,Glob,Bash",
         timeout=None,
         effort=_AGENT_FIX_EFFORT,
         max_turns=None,
         writes_allowed=True,
         output_schema="candidate-json",
-        disallowed_tools="Bash,Glob",
         confined=True,
         isolated=True,
     ),
@@ -155,6 +159,9 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         # left there must not reach this process's environment.
         isolated=True,
     ),
+    # It edits and runs nothing: for a pull request the bot does not own, and
+    # for a labelled issue's work, whose text is anyone's
+    # (agent._writing_profile).
     "agent_fix_suggest": AgentProfile(
         name="agent_fix_suggest",
         allowed_tools="Read,Edit,MultiEdit,Write,Grep",
@@ -225,6 +232,17 @@ def get_agent_profile(name: AgentProfileName) -> AgentProfile:
     return AGENT_PROFILES[name]
 
 
+def has_shell(profile_name: AgentProfileName) -> bool:
+    """Whether a session under this profile has a shell here, for a prompt that says what the session can run.
+
+    A profile that lists one may still get none (see claude_code.run_claude_code).
+    """
+    profile = get_agent_profile(profile_name)
+    return gets_shell(
+        profile.allowed_tools, profile.confined, isolated_user() if profile.isolated else "", profile.env_allowlist,
+    )
+
+
 def run_agent(
     profile_name: AgentProfileName,
     prompt: str,
@@ -235,11 +253,15 @@ def run_agent(
     evidence_dir: str | Path | None = None,
     extra_dirs: tuple[str, ...] = (),
     quiet: bool = False,
+    config_dir: str = "",
+    resume: str = "",
 ) -> AgentRunResult:
     """Run Claude Code under a named capability profile.
 
     The profile controls tool permissions, timeout, effort, and audit labels.
     ``extra_dirs`` are directories besides ``cwd`` a confined profile may read.
+    ``config_dir`` keeps the conversation for a later run to take up with
+    ``resume`` (see claude_code.run_claude_code).
     ``quiet`` keeps what the session writes out of the log
     (see claude_code.run_claude_code).
     Optional evidence is written after the process exits so generated files in
@@ -267,6 +289,8 @@ def run_agent(
         extra_dirs=extra_dirs,
         run_as=isolated_user() if profile.isolated else "",
         quiet=quiet,
+        config_dir=config_dir,
+        resume=resume,
     )
     finished_at = datetime.now(timezone.utc).isoformat()
     result = AgentRunResult(
@@ -283,7 +307,12 @@ def run_agent(
         cost_usd=session_cost(stdout),
     )
     if result.cost_usd is not None:
-        _spent.append(result.cost_usd)
+        # A session taken up again reports what it has cost since it started: only the rise is this run's.
+        # A run that could not take it up reports a cost of its own, of nothing: no less was spent for that.
+        kept = _kept_cost.get(resume, 0.0)
+        _spent.append(max(0.0, result.cost_usd - kept))
+        if config_dir:
+            _kept_cost[session_id(stdout) or resume] = max(kept, result.cost_usd)
     _write_evidence(
         profile_name, result.started_at, result.stdout, result.stderr,
         {
@@ -358,6 +387,8 @@ def session_cost(stdout: str) -> float | None:
 
 # What each session run in this process cost: a fix job's sessions, summed for its outcome (``spent_usd``).
 _spent: list[float] = []
+# What each kept session had cost by the end of its last run, by its id.
+_kept_cost: dict[str, float] = {}
 
 
 def spent_usd() -> float:
@@ -417,10 +448,12 @@ def _write_evidence(
 
     The stream is what the agent read and concluded, which is otherwise gone
     once the job's log is; the record holds only hashes of what it printed.
-    It is kept only for a session that could read no further than the tree
-    it was given, a confined one, or that had no tools: one that could run a
-    command in the job's own account, or read any file, could have printed
-    one of the job's credentials, and evidence goes to a public artifact.
+    It is kept only for a confined session, whose file tools read no further
+    than what it was given and whose commands, where it has a shell, run as
+    an account that holds none of the job's credentials
+    (claude_code.gets_shell), or for one that had no tools: one that could
+    run a command in the job's own account, or read any file, could have
+    printed a credential, and evidence goes to a public artifact.
     """
     configured_dir = evidence_dir or os.environ.get("CI_AGENT_EVIDENCE_DIR", "")
     if not configured_dir and os.environ.get("GITHUB_ACTIONS", "").lower() == "true":

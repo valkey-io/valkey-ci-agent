@@ -28,6 +28,7 @@ from scripts.backport.sweep_reporting import _esc
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.common.proc import git_output, run_git
+from scripts.common.text_utils import without_redis_sources
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ def closed_branches(gh: Any, repo: str, push_repo: str) -> tuple[str, ...]:
             return False
         pulls = retry_github_call(
             lambda: list(gh.get_repo(repo).get_pulls(state="closed", head=f"{owner}:{branch}")),
-            retries=2, description=f"list closed PRs from {branch}",
+            description=f"list closed PRs from {branch}",
         )
         # Not a fix pushed since, whose pull request could not be opened.
         return any(str(getattr(getattr(pull, "head", None), "sha", "") or "") == head for pull in pulls)
@@ -89,7 +90,7 @@ def closed_branches(gh: Any, repo: str, push_repo: str) -> tuple[str, ...]:
     try:
         refs = retry_github_call(
             lambda: list(gh.get_repo(push_repo).get_git_matching_refs(f"heads/{BRANCH_PREFIX}/")),
-            retries=2, description="list the CI-sweep branches",
+            description="list the CI-sweep branches",
         )
         return tuple(
             branch for ref in refs
@@ -367,7 +368,7 @@ def with_sweep_line(text: str, number: int) -> str:
 def dropped_comment(dropped: tuple[tuple[str, str, str, str], ...]) -> str:
     lines = ["Dropped from this PR on the sweep's new head:", ""]
     lines += [f"- {sha} {_esc(subject)} (`{_esc(job)}`): {why}." for sha, subject, job, why in dropped]
-    return "\n".join(lines)
+    return without_redis_sources("\n".join(lines))
 
 
 def apply(

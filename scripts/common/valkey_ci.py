@@ -179,17 +179,47 @@ def failed_instance_tests_in_log(log: str) -> list[str]:
     return found
 
 
+# The frames of a Tcl stack trace: the test an error was raised in, as the file has it, and that file.
+_TRACE_TEST_RE = re.compile(r'^"test (?:"(?P<quoted>[^"]+)"|\{(?P<braced>[^{}]+)\}) ')
+_TRACE_FILE_RE = re.compile(r'^\(file "(?P<file>tests/\S+\.tcl)" line \d+\)$')
+_MAX_TRACE_LINES = 200
+
+
+def _test_in_trace(lines: list[str]) -> tuple[str, str] | None:
+    """``(test name, file)`` from the stack trace in ``lines``, or None when it names no test.
+
+    An exception ends the run where it is raised, so no ``[err]`` line names
+    the test: the trace's innermost ``test`` frame does, before the frame of
+    the file it is in. None for an error outside any test, and for a name
+    the file builds from a variable or a command, which is not the name the
+    test runs under.
+    """
+    name = ""
+    for line in lines[:_MAX_TRACE_LINES]:
+        if not name and (test := _TRACE_TEST_RE.match(line)):
+            name = test.group("quoted") or test.group("braced")
+        elif file := _TRACE_FILE_RE.match(line):
+            return (name, file.group("file")) if name and not set(name) & set("$[\\") else None
+    return None
+
+
 def failed_tests_in_log(log: str) -> list[tuple[str, str]]:
     """``(test name, file)`` for each test a log shows failing, in order.
 
     A Tcl test's ``tests/...tcl`` file; a C unit test's file by base name (as
-    its first failed assertion printed it), or "" when none did.
+    its first failed assertion printed it), or "" when none did. A test an
+    exception was raised in is read from the stack trace that follows it.
     """
     found: list[tuple[str, str]] = []
     plain = [strip_log_prefix(raw) for raw in (log or "").splitlines()]
     for index, line in enumerate(plain):
         if (unit_test := gtest_failure(line)) is not None:
             entry = (unit_test, gtest_file_of(unit_test, plain[:index]))
+        elif line.startswith("[exception]:"):
+            in_trace = _test_in_trace(plain[index + 1:])
+            if in_trace is None:
+                continue
+            entry = in_trace
         else:
             result = parse_result_line(line)
             if result is None or result.status not in ("err", "TIMEOUT") or not result.file:

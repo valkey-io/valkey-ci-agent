@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from functools import partial
 
+import pytest
+
+from scripts.release_notes import generate as generate_mod
 from scripts.release_notes.generate import build_prompt as _build_prompt
 from scripts.release_notes.generate import generate as _generate
-from scripts.release_notes.models import MergedPR
+from scripts.release_notes.models import CategorizedBullet, MergedPR
 from scripts.release_notes.projects import VALKEY_PROFILE
 
 # Use the real core profile so direct helper tests exercise the same explicit
@@ -145,9 +149,43 @@ class TestBuildPrompt:
         assert "build/tooling-only note" in prompt
         assert "flag it for maintainer review" in prompt
 
+    def test_patch_prompt_words_corrections_as_fixes(self) -> None:
+        # Committers kept rewording patch notes that read like a new feature or
+        # only repeated the PR title. The patch policy must keep asking for the
+        # fix itself: `Fix`, the fault as a user met it, and what triggers it.
+        # Locate the rule and assert each part *within it*, not merely somewhere
+        # in the prompt.
+        prompt = build_prompt([_pr(1)], categories=_CATEGORIES, patch_release=True)
+        assert "Word a correction as the fix it is" in prompt, "the fix-wording rule is gone"
+        # The rule is the last bullet of the patch policy, so it runs to the next heading.
+        rule = prompt.split("Word a correction as the fix it is", 1)[1].split("\n## ", 1)[0]
+        assert "Start with `Fix`" in rule
+        assert "the fault as a user or operator met it" in rule
+        assert "condition the evidence says triggers it" in rule
+        assert "adds or now supports" in rule
+        assert "restate the PR title" in rule
+        assert "Fix an out-of-bounds write in the crash report's fast memory test on Linux" in rule
+
+    def test_patch_prompt_says_a_backport_is_described_for_the_development_branch(self) -> None:
+        # Committers kept striking a command or option from patch notes that the
+        # release line never had: the model took it from the source PR's title and
+        # body, which describe the development branch. Locate the rule and assert
+        # each part *within it*, not merely somewhere in the prompt.
+        prompt = build_prompt([_pr(1)], categories=_CATEGORIES, patch_release=True)
+        opening = "Most changes in a patch release are backports"
+        assert opening in prompt, "the backport rule is gone"
+        # The rule runs to the next "- " bullet; it is wrapped, so compare unwrapped.
+        rule = " ".join(prompt.split(opening, 1)[1].split("\n- ", 1)[0].split())
+        assert "title and body its PR was merged with on the development branch" in rule
+        assert "command, subcommand, option or config this release line does not" in rule
+        # A diff that is absent says nothing of what the line got.
+        assert 'names one and a "diff" is given that does not touch it, leave it out of the note too' in rule
+        assert opening not in build_prompt([_pr(1)], categories=_CATEGORIES)
+
     def test_nonpatch_prompt_omits_patch_policy(self) -> None:
         prompt = build_prompt([_pr(1)], categories=_CATEGORIES)
         assert "This is a patch release" not in prompt
+        assert "Word a correction as the fix it is" not in prompt
 
     def test_prompt_forbids_final_sentence_punctuation(self) -> None:
         prompt = build_prompt([_pr(1)], categories=_CATEGORIES)
@@ -721,3 +759,289 @@ class TestFactualScopeGuardrail:
 
         (bullet,) = result.bullets
         assert not bullet.uncertain
+
+
+def _command_file(name: str, *tokens: str, values: tuple[str, ...] = ()) -> str:
+    """A command file as valkey writes one: each option is an argument's token, and a value has a name only."""
+    arguments = [
+        {"name": token.lower(), "type": "pure-token", "token": token} for token in tokens
+    ] + [{"name": value, "type": "string"} for value in values]
+    return json.dumps({name: {"arguments": arguments}}, indent=4) + "\n"
+
+
+def _config_c(*names: str) -> str:
+    """config.c as valkey writes it: one ``create...Config("name", alias, ...)`` each."""
+    return "\n".join([
+        "#define createBoolConfig(name, alias, flags, config_addr, default, is_valid, apply) /* ... */",
+        "standardConfig static_configs[] = {",
+        '    createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", '
+        "MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),",
+        *(
+            f'    createIntConfig("{name}", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, '
+            "server.value, 0, INTEGER_CONFIG, NULL, NULL),"
+            for name in names
+        ),
+        "};",
+        "",
+    ])
+
+
+class TestLineNamesGuardrail:
+    """A note must not name a command, option or config the release line lacks.
+
+    A real repository stands in for the cut's clone: ``9.0`` is the release line
+    and ``unstable`` has what a backport's title and body were written for.
+    """
+
+    @pytest.fixture
+    def repo(self, tmp_path) -> str:
+        from scripts.common.proc import run_git
+
+        repo = str(tmp_path)
+        run_git(repo, "init", "-q", "-b", "9.0")
+        run_git(repo, "config", "user.email", "t@t")
+        run_git(repo, "config", "user.name", "t")
+        commands = tmp_path / "src" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "set.json").write_text(_command_file("SET", "NX", "XX", "IFEQ", "GET"))
+        (commands / "get.json").write_text(_command_file("GET"))
+        (commands / "cluster.json").write_text(_command_file("CLUSTER"))
+        (commands / "cluster-slots.json").write_text(_command_file("SLOTS"))
+        (commands / "cluster-meet.json").write_text(_command_file("MEET", values=("ip", "port")))
+        (commands / "commandlog-get.json").write_text(
+            _command_file("GET", values=("count", "large-reply"))
+        )
+        (commands / "client-list.json").write_text(_command_file("LIST", "ID"))
+        (commands / "geosearch.json").write_text(_command_file("GEOSEARCH", "BYRADIUS", "BYBOX"))
+        (commands / "copy.json").write_text(_command_file("COPY", "REPLACE"))
+        (commands / "move.json").write_text(_command_file("MOVE"))
+        (tmp_path / "src" / "config.c").write_text(_config_c("appendonly"))
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "the release line")
+
+        run_git(repo, "checkout", "-q", "-b", "unstable")
+        (commands / "set.json").write_text(
+            _command_file("SET", "NX", "XX", "IFEQ", "IFNE", "GET")
+        )
+        (commands / "cluster-migrateslots.json").write_text(
+            _command_file("MIGRATESLOTS", "SLOTSRANGE", "NODE")
+        )
+        (commands / "commandlog-get.json").write_text(
+            _command_file("GET", "large-reply", values=("count",))
+        )
+        (commands / "client-list.json").write_text(_command_file("LIST", "ID", "IP"))
+        (commands / "geosearch.json").write_text(
+            _command_file("GEOSEARCH", "BYRADIUS", "BYBOX", "BYPOLYGON")
+        )
+        (commands / "move.json").write_text(_command_file("MOVE", "REPLACE"))
+        (tmp_path / "src" / "config.c").write_text(
+            _config_c("appendonly", "cluster-slot-migration-log-max-len")
+        )
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "the development branch")
+        return repo
+
+    @staticmethod
+    def _lookup(repo: str):
+        """The lookup a cut of 9.0 builds, with unstable as the development branch."""
+        return generate_mod.line_name_check(repo, "9.0", ["unstable"])
+
+    def test_names_are_read_from_the_command_files_and_config(self, repo) -> None:
+        names = generate_mod.read_surface_names(repo, "9.0")
+        assert names.commands == {
+            "set", "get", "cluster", "cluster-slots", "cluster-meet", "commandlog-get", "client-list",
+            "geosearch", "copy", "move",
+        }
+        # Each command's own: REPLACE is an option of COPY here, and not of MOVE.
+        assert names.options == {
+            "set": {"NX", "XX", "IFEQ", "GET"},
+            "client-list": {"ID"},
+            "geosearch": {"BYRADIUS", "BYBOX"},
+            "copy": {"REPLACE"},
+        }
+        # The name of an option that has a token is not among them.
+        assert names.values == {"IP", "PORT", "COUNT", "LARGE-REPLY"}
+        # An alias is a config name too; the macro that defines the creator is not.
+        assert names.configs == {
+            "replica-serve-stale-data", "slave-serve-stale-data", "appendonly",
+        }
+
+    def test_option_only_the_development_branch_has_is_named(self, repo) -> None:
+        # An option a newer branch added to a command the line has.
+        assert self._lookup(repo)(
+            "Fix replicas and the AOF diverging from the primary when `SET` with "
+            "`GET` uses an `IFEQ` or `IFNE` comparison value spelled `GET`"
+        ) == ("IFNE",)
+
+    def test_option_in_plain_capitals_is_named_beside_its_command(self, repo) -> None:
+        # Notes write an option as the command takes it, in capitals and without
+        # backticks. Beside its command that is the option and not an acronym.
+        missing_names = self._lookup(repo)
+        assert missing_names(
+            "Fix replicas and the AOF diverging from the primary when SET with GET "
+            "uses an IFEQ or IFNE comparison value spelled GET"
+        ) == ("IFNE",)
+        assert missing_names(
+            "Fix a memory leak in GEOSEARCH BYPOLYGON when argument parsing fails, "
+            "such as on an invalid COUNT"
+        ) == ("BYPOLYGON",)
+        # Though another command of the line takes the word: MOVE does not.
+        assert missing_names("Fix MOVE with REPLACE keeping the TTL of the key it overwrites") == (
+            "REPLACE",
+        )
+
+    def test_capital_word_of_another_command_is_not_read_as_an_option(self, repo) -> None:
+        missing_names = self._lookup(repo)
+        for text in (
+            # The development branch gives IFNE to SET, which this note does not name.
+            "Fix GET returning a stale value after a failed IFNE comparison",
+            # No command is named at all.
+            "Fix a crash when an IFNE comparison value is empty",
+            # The line gives REPLACE to COPY, which the note names beside MOVE.
+            "Fix COPY with REPLACE leaving the old TTL, and MOVE between databases",
+        ):
+            assert missing_names(text) == (), text
+
+    def test_subcommand_is_named_though_its_own_word_is_a_command(self, repo, tmp_path) -> None:
+        # GET is a command of the line, and CLUSTER GET is not.
+        from scripts.common.proc import run_git
+
+        (tmp_path / "src" / "commands" / "cluster-get.json").write_text(_command_file("GET"))
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "a subcommand")
+
+        assert self._lookup(repo)("Fix CLUSTER GET returning stale values") == ("CLUSTER GET",)
+
+    def test_option_is_one_name_however_a_branch_spells_it(self, repo, tmp_path) -> None:
+        # The line's file has the token in lower case, the development branch's in capitals.
+        from scripts.common.proc import run_git
+
+        setinfo = tmp_path / "src" / "commands" / "client-setinfo.json"
+        setinfo.write_text(_command_file("SETINFO", "LIB-NAME"))
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "in capitals")
+        run_git(repo, "checkout", "-q", "9.0")
+        setinfo.write_text(_command_file("SETINFO", "lib-name"))
+        run_git(repo, "add", "src")
+        run_git(repo, "commit", "-q", "-m", "in lower case")
+
+        assert self._lookup(repo)("Fix `CLIENT SETINFO LIB-NAME` rejecting a name with a slash") == ()
+
+    def test_subcommand_in_capitals_is_named_with_its_container(self, repo) -> None:
+        # A subcommand only a newer branch has.
+        assert self._lookup(repo)(
+            "Fix AOF rewrite and CLUSTER MIGRATESLOTS dropping consumer group "
+            "pending entries (PEL)"
+        ) == ("CLUSTER MIGRATESLOTS",)
+
+    def test_config_only_the_development_branch_has_is_named(self, repo) -> None:
+        assert self._lookup(repo)(
+            "Fix `CONFIG SET` of `cluster-slot-migration-log-max-len` being ignored"
+        ) == ("cluster-slot-migration-log-max-len",)
+
+    def test_note_naming_only_what_the_line_has_is_clean(self, repo) -> None:
+        # The wordings the committers asked for. AOF and PEL are capitals too, but
+        # no branch has them as a command or an option, so they are not names.
+        missing_names = self._lookup(repo)
+        for text in (
+            "Fix AOF rewrite dropping consumer group pending entries (PEL) whose "
+            "stream entry was deleted or trimmed",
+            "Fix replicas and the AOF diverging from the primary when `SET` with "
+            "`GET` uses an `IFEQ` comparison value spelled `GET`",
+            "Fix `CLUSTER SLOTS` reply while `appendonly` is being turned on",
+        ):
+            assert missing_names(text) == (), text
+
+    def test_prose_capitals_are_not_read_as_an_option(self, repo) -> None:
+        # The development branch takes IP as a CLIENT LIST option here. In prose it
+        # is an acronym, and an address the line's CLUSTER MEET takes: its command
+        # beside it does not make it the option, only backticks do.
+        missing_names = self._lookup(repo)
+        assert missing_names("Fix the announced IP of a replica being dropped") == ()
+        assert missing_names("Fix `CLIENT LIST` ignoring the `IP` filter") == ("IP",)
+        assert missing_names("Fix a crash when a client has no `IP` to report") == ("IP",)
+        assert missing_names("Fix CLIENT LIST omitting clients that share an IP") == ()
+
+    def test_plain_capitals_the_line_gives_an_argument_by_name_are_not_flagged(self, repo) -> None:
+        # The line's COMMANDLOG GET takes LARGE-REPLY, though its command file has
+        # the word as an argument's name, and only the development branch's as a token.
+        assert self._lookup(repo)("Fix COMMANDLOG GET LARGE-REPLY returning nothing") == ()
+
+    def test_kind_of_name_the_line_has_none_of_is_not_looked_up(self, repo, tmp_path) -> None:
+        # A line whose command files give no option, or that has no config.c to
+        # read, says nothing of its options or configs: every one the development
+        # branch has would be flagged in its notes.
+        from scripts.common.proc import run_git
+
+        run_git(repo, "checkout", "-q", "-b", "8.1", "9.0")
+        for file in (tmp_path / "src" / "commands").glob("*.json"):
+            file.write_text(_command_file(file.stem.upper()))
+        run_git(repo, "rm", "-q", "src/config.c")
+        run_git(repo, "commit", "-q", "-am", "an older line")
+        missing_names = generate_mod.line_name_check(repo, "8.1", ["unstable"])
+
+        assert missing_names("Fix `SET` with an `IFNE` comparison value") == ()
+        assert missing_names("Fix `CONFIG SET` of `cluster-slot-migration-log-max-len`") == ()
+        # Its command files are still there to look a command up in.
+        assert missing_names("Fix CLUSTER MIGRATESLOTS dropping keys") == ("CLUSTER MIGRATESLOTS",)
+
+    def test_repository_without_such_files_is_not_checked(self, tmp_path) -> None:
+        from scripts.common.proc import run_git
+
+        repo = str(tmp_path)
+        run_git(repo, "init", "-q", "-b", "main")
+        run_git(repo, "config", "user.email", "t@t")
+        run_git(repo, "config", "user.name", "t")
+        (tmp_path / "README").write_text("a module\n")
+        run_git(repo, "add", "README")
+        run_git(repo, "commit", "-q", "-m", "base")
+
+        assert generate_mod.line_name_check(repo, "main", ["main"]) is None
+        # Nor does a clone that cannot be read fail the cut.
+        assert generate_mod.line_name_check(str(tmp_path / "nope"), "main", []) is None
+
+    def test_branch_that_cannot_be_read_is_said_and_left_out(self, repo, caplog) -> None:
+        # A wrong name is told by a branch that has it. One that cannot be read
+        # tells nothing: the log says so, and the others are still compared.
+        with caplog.at_level("INFO"):
+            missing_names = generate_mod.line_name_check(repo, "9.0", ["gone", "unstable"])
+        assert missing_names("Fix `SET` with an `IFNE` comparison value") == ("IFNE",)
+        assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+            "Could not read command files or config names at gone; notes are not compared with it",
+        ]
+
+    def test_no_branch_to_compare_with_is_no_check(self, repo, caplog) -> None:
+        # With none of them read no name could be flagged, and that is not checking.
+        with caplog.at_level("INFO"):
+            assert generate_mod.line_name_check(repo, "9.0", ["gone"]) is None
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any(message.startswith("Checking notes") for message in messages)
+        assert messages[-1].startswith("No branch to compare 9.0 with could be read")
+        assert caplog.records[-1].levelname == "WARNING"
+
+    def test_note_naming_what_the_line_lacks_is_flagged_with_the_name(self, repo) -> None:
+        bullet = CategorizedBullet(
+            pr_number=40, author="alice", category="Bug Fixes",
+            text="Fix `SET` with `GET` taking an `IFNE` comparison value for the option",
+            uncertain=True, uncertain_reason="could be Behavior Changes",
+        )
+
+        flagged = generate_mod.apply_line_names_guardrail(bullet, self._lookup(repo))
+
+        assert flagged.uncertain
+        assert flagged.uncertain_reason == (
+            "could be Behavior Changes; "
+            "names what this release line does not have: IFNE"
+        )
+        # Only the flag changes: the note still renders as the model wrote it.
+        assert replace(flagged, uncertain_reason=bullet.uncertain_reason) == bullet
+
+    def test_clean_note_is_not_flagged(self, repo) -> None:
+        bullet = CategorizedBullet(
+            pr_number=40, author="alice", category="Bug Fixes",
+            text="Fix `SET` with `GET` taking an `IFEQ` comparison value for the option",
+        )
+        assert generate_mod.apply_line_names_guardrail(bullet, self._lookup(repo)) == bullet
+        # No lookup (a repository that is not checked) flags nothing either.
+        unchecked = replace(bullet, text="Fix `SET` with an `IFNE` comparison value")
+        assert generate_mod.apply_line_names_guardrail(unchecked, None) == unchecked

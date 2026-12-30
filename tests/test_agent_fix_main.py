@@ -259,8 +259,13 @@ def test_a_revisions_result_is_answered_in_its_threads_and_on_the_pull_request(w
     task = replace(_task(), revision=Revision(title="t", body="", base_sha="b" * 40, threads=()))
     result = FixResult(kind=ResultKind.PUSHED, summary="pushed", task=task, commit_sha="c" * 40)
     order = []
-    monkeypatch.setattr(main_mod.review, "report_body", lambda answered, _result: f"report {answered is task}")
-    monkeypatch.setattr(main_mod.review, "answer_threads", lambda _gh, answered, _result: order.append(f"answered {answered is task}"))
+    # The threads asked in again while it ran are read once, for the report and for the answers.
+    monkeypatch.setattr(main_mod.review, "asked_again", lambda _task, _result: frozenset({"T2"}))
+    monkeypatch.setattr(main_mod.review, "report_body", lambda answered, _result, again: f"report {answered is task}")
+    monkeypatch.setattr(
+        main_mod.review, "answer_threads",
+        lambda _gh, answered, _result, again: order.append(f"answered {answered is task} but {sorted(again)}"),
+    )
     wired.posted.clear()
 
     report = main_mod.report_result(MagicMock(), FixPlan(front_door=FrontDoor.PR, task=task, comment_id=7), result)
@@ -268,7 +273,7 @@ def test_a_revisions_result_is_answered_in_its_threads_and_on_the_pull_request(w
     assert report["action"] == "pushed"
     # The report is up before the threads are answered, as on the review front door.
     assert wired.posted == [("valkey-io/valkey", 42, "report True")] and wired.reacted == [(7, ResultKind.PUSHED)]
-    assert order == ["answered True"]
+    assert order == ["answered True but ['T2']"]
 
 
 def test_an_answer_to_a_command_ends_with_its_marker() -> None:

@@ -84,6 +84,10 @@ _GAVE_UP = "No change was prepared: {attempts} attempts stopped with an error. A
 # and no more: not where it stopped, not the test, not the output.
 _ENDED = "No change was prepared: the attempt ended without a result. A maintainer should look at this issue."
 _MARKER_RE = re.compile(r"<!-- valkey-ci-agent:agent-fix label=(?P<label>\d+) outcome=(?P<outcome>[a-z]+) -->")
+# The outcome of an answer that names the open pull request a change was not opened beside (``publish.ASK_AGAIN``).
+_BESIDE = "beside"
+# The outcome of an answer given before any change was made: the labelling was not taken up.
+_NOT_TAKEN_UP = "untaken"
 _BRANCH_RE = re.compile(rf"^{re.escape(CHANGE_BRANCH_PREFIX)}(?P<issue>\d+)-(?P<label>\d+)$")
 _BUG_TITLE_RE = re.compile(r"^\s*\[(?:BUG|CRASH)\]", re.IGNORECASE)
 _CRASH_TITLE_RE = re.compile(r"^\s*\[CRASH\]", re.IGNORECASE)
@@ -112,7 +116,7 @@ def has_write_access(repo: Any, login: str) -> bool:
         return False
     try:
         permission = retry_github_call(
-            lambda: repo.get_collaborator_permission(login), retries=2, description=f"read {login}'s permission",
+            lambda: repo.get_collaborator_permission(login), description=f"read {login}'s permission",
         )
     except GithubException as exc:
         if exc.status == 404:
@@ -149,9 +153,7 @@ def bot_markers(comments: Iterable[Any], bot_login: str, marker: re.Pattern[str]
 
 def answered(issue: Any, label_event: int, bot_login: str) -> bool:
     """Whether the bot has reported on this labelling of ``issue``: a change, a refusal, or its last failure."""
-    comments = retry_github_call(
-        lambda: list(issue.get_comments()), retries=2, description=f"read issue #{issue.number} comments",
-    )
+    comments = retry_github_call(lambda: list(issue.get_comments()), description=f"read issue #{issue.number} comments")
     return any(int(match.group("label")) == label_event for match in bot_markers(comments, bot_login, _MARKER_RE))
 
 
@@ -169,6 +171,10 @@ def is_crash_report(title: str) -> bool:
 
 def unlinked_candidate(candidate: FixCandidate, unlink: Callable[[str], str] = unlinked) -> FixCandidate:
     """``candidate`` with no ``#12`` in what the agent wrote that would link issue 12.
+
+    With another ``unlink``, every text the agent wrote read by that rule
+    instead, as for a pointer to Redis's sources
+    (:func:`scripts.common.text_utils.without_redis_sources`).
 
     For an issue the bot published from a private report
     (``IssueRequest.promoted``): the issue's text keeps its references to
@@ -225,7 +231,6 @@ def open_requests(repo: Any, bot_login: str, *, limit: int) -> list[tuple[Any, L
     issues = retry_github_call(
         # islice, not a slice: PyGithub's slice raises IndexError when a page comes back short.
         lambda: list(islice(repo.get_issues(state="open", labels=[AGENT_LABEL]), limit)),
-        retries=2,
         description="list labelled issues",
     )
     waiting = []
@@ -273,15 +278,15 @@ def plan_request(
         raise ValueError("an explicit positive issue number is required")
     if replay and not is_full_sha(replay):
         raise ValueError(f"a replay names the full commit to make the change on, not {replay!r}")
-    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}")
-    issue = retry_github_call(lambda: repo.get_issue(number), retries=2, description=f"get issue #{number}")
+    repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
+    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
     skipped = {"repo": repo_full_name, "issue": number, "action": "skipped"}
     if getattr(issue, "pull_request", None) is not None:
         return {**skipped, "reason": f"#{number} is a pull request"}
     if replay:
         # The job's setup and build replay with the runner's privileges: only a commit the project merged.
         merged = retry_github_call(
-            lambda: repo.compare(replay, repo.default_branch), retries=2, description=f"compare {replay[:12]}",
+            lambda: repo.compare(replay, repo.default_branch), description=f"compare {replay[:12]}",
         )
         if str(getattr(merged, "status", "") or "") not in ("ahead", "identical"):
             raise ValueError(f"a replay is made on a commit of {repo.default_branch}, which {replay[:12]} is not")
@@ -304,7 +309,7 @@ def plan_request(
         return report_result(gh, plan, recovered)
     rejection = _intake_rejection(repo, issue, applied, bot_login)
     if rejection:
-        _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}")
+        _answer(issue, applied.event, ResultKind.REFUSED, f"No change was prepared. {rejection}", _NOT_TAKEN_UP)
         return {"repo": repo_full_name, "issue": number, "action": ResultKind.REFUSED.value, "summary": rejection}
     # Somebody's open pull request may change the code the issue is about without saying it fixes the issue.
     # The session is shown those: the job it runs in holds no token to look with. Anyone can open one, so only
@@ -347,6 +352,24 @@ def _intake_rejection(repo: Any, issue: Any, applied: Labelling, bot_login: str)
     return ""
 
 
+def asked_beside_open(issue: Any, bot_login: str) -> bool:
+    """Whether the bot's last answer to a change on ``issue`` was that it was not opened beside an open pull request.
+
+    Every answer takes the label off, so the label put on after that one is
+    a committer's asking for the bot's change all the same (``publish.ASK_AGAIN``).
+    It asks for one change: after any other answer to one, the next is held
+    to the rule again. Attempts that failed or ended, and a labelling that was
+    not taken up, answered none.
+    By the marker the bot ends its own answers with, and not by their words,
+    which repeat what the issue says.
+    """
+    comments = retry_github_call(lambda: list(issue.get_comments()), description=f"read issue #{issue.number} comments")
+    outcomes = [match.group("outcome") for match in bot_markers(comments, bot_login, _MARKER_RE)]
+    no_change = {ResultKind.FAILED.value, ResultKind.ENDED.value, _NOT_TAKEN_UP}
+    of_a_change = [outcome for outcome in outcomes if outcome not in no_change]
+    return of_a_change[-1:] == [_BESIDE]
+
+
 def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
     """Whether the bot published ``issue`` from a private report and labelled it itself.
 
@@ -361,9 +384,7 @@ def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
 
 def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:
     """Whether the issue's title or text changed after ``moment``."""
-    events = retry_github_call(
-        lambda: list(issue.get_events()), retries=2, description=f"read issue #{issue.number} events",
-    )
+    events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{issue.number} events")
     moment = utc(moment)
     if any(str(getattr(event, "event", "") or "") == "renamed" and utc(event.created_at) > moment for event in events):
         return True
@@ -372,7 +393,6 @@ def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:
         lambda: repo.requester.graphql_query(
             _LAST_EDIT_QUERY, {"owner": owner, "name": name, "number": int(issue.number)},
         ),
-        retries=2,
         description=f"read when issue #{issue.number} was last edited",
     )
     # Read as it is: an answer without it must not pass for an issue nobody edited.
@@ -385,9 +405,12 @@ def _task(repo: Any, issue: Any, applied: Labelling, replay: str = "", *, bot_lo
     repo_full_name, number = str(repo.full_name), int(issue.number)
     branch = str(repo.default_branch)
     sha = replay or str(retry_github_call(
-        lambda: repo.get_branch(branch), retries=2, description=f"get {repo_full_name}:{branch}",
+        lambda: repo.get_branch(branch), description=f"get {repo_full_name}:{branch}",
     ).commit.sha)
-    request = issue_request(repo, issue, applied.event, bot_login, replay=bool(replay))
+    request = replace(
+        issue_request(repo, issue, applied.event, bot_login, replay=bool(replay)),
+        asked_beside_open=not replay and asked_beside_open(issue, bot_login),
+    )
     target = FixTarget(
         kind=TargetKind.DRAFT_PR, repo_full_name=push_repo() or repo_full_name, base_repo_full_name=repo_full_name,
         branch=f"{CHANGE_BRANCH_PREFIX}{number}-{applied.event}", expected_sha=sha,
@@ -443,7 +466,7 @@ def committer_comments(repo: Any, issue: Any, bot_login: str) -> tuple[str, ...]
     issue it is the newest comments that are read: what was settled last.
     """
     comments = retry_github_call(
-        lambda: list(islice(issue.get_comments().reversed, _SCANNED_COMMENTS))[::-1], retries=2,
+        lambda: list(islice(issue.get_comments().reversed, _SCANNED_COMMENTS))[::-1],
         description=f"read issue #{issue.number} comments",
     )
     is_committer = committer_check(repo)
@@ -479,7 +502,7 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         logger.info("Issue #%s: the attempt failed; nothing is posted: %s", request.number, result.summary)
         return record
     issue = retry_github_call(
-        lambda: gh.get_repo(task.failure.repo_full_name).get_issue(request.number), retries=2,
+        lambda: gh.get_repo(task.failure.repo_full_name).get_issue(request.number),
         description=f"get issue #{request.number}",
     )
     if result.kind is not ResultKind.OPENED and (
@@ -495,21 +518,20 @@ def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
         body = _ENDED
     else:
         body = render_change(result)
-    _answer(issue, request.label_event, result.kind, body)
+    _answer(issue, request.label_event, result.kind, body, _BESIDE if result.same_lines else "")
     return record
 
 
-def _answer(issue: Any, label_event: int, kind: ResultKind, body: str) -> None:
+def _answer(issue: Any, label_event: int, kind: ResultKind, body: str, outcome: str = "") -> None:
     """Post the bot's answer to one labelling, and take the label off: the request is done."""
-    marker = _MARKER.format(label=label_event, outcome=kind.value)
+    marker = _MARKER.format(label=label_event, outcome=outcome or kind.value)
     retry_github_call(
-        lambda: issue.create_comment(f"{body}\n\n{marker}"), retries=2,
+        lambda: issue.create_comment(f"{body}\n\n{marker}"),
         description=f"answer the labelling of issue #{issue.number}",
     )
     try:
         retry_github_call(
-            lambda: issue.remove_from_labels(AGENT_LABEL), retries=2,
-            description=f"remove the label from issue #{issue.number}",
+            lambda: issue.remove_from_labels(AGENT_LABEL), description=f"remove the label from issue #{issue.number}",
         )
     except Exception as exc:  # noqa: BLE001 - the comment's marker already keeps the labelling from another run
         logger.warning("Could not remove `%s` from issue #%s: %s", AGENT_LABEL, issue.number, exc)

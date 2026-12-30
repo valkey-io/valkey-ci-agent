@@ -17,6 +17,7 @@ from scripts.backport.pr_creator import create_pull_from_push_repo
 from scripts.backport.registry import _parse_registry
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.backport.sweep_prs import find_existing_pr
+from scripts.backport.utils import STATUS_FIELD, TO_BACKPORT_STATUS
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import SIGN_BEFORE_MERGE
 from scripts.common.logging_utils import configure_logging
@@ -29,8 +30,6 @@ _MARKER_NAMESPACE = "valkey-ci-agent:backport-onboarding"
 _PR_MARKER_NAMESPACE = "valkey-ci-agent:backport-onboarding-pr"
 _ISSUE_GENERATED_START = f"<!-- {_MARKER_NAMESPACE}:generated:start -->"
 _ISSUE_GENERATED_END = f"<!-- {_MARKER_NAMESPACE}:generated:end -->"
-_PROJECT_STATUS_FIELD = "Status"
-_PROJECT_STATUS_OPTION = "To be backported"
 _BRANCH_PREFIX = "agent/backport/onboard"
 _FIRST_GA_RE = re.compile(r"^(\d+)\.(\d+)\.0$")
 _COMMIT_AUTHOR = InputGitAuthor(
@@ -188,8 +187,8 @@ def _has_backport_status(
         if not isinstance(field, dict) or field.get("__typename") != "ProjectV2SingleSelectField":
             continue
         options = field.get("options") or []
-        if field.get("name") == _PROJECT_STATUS_FIELD and any(
-            option.get("name") == _PROJECT_STATUS_OPTION
+        if field.get("name") == STATUS_FIELD and any(
+            option.get("name") == TO_BACKPORT_STATUS
             for option in options if isinstance(option, dict)
         ):
             return True
@@ -203,8 +202,8 @@ def _project_discovery_detail(
 ) -> str:
     rule = (
         f"an open {owner} Project whose title or short description contains the exact "
-        f"branch token `{branch}` and whose `{_PROJECT_STATUS_FIELD}` field has a "
-        f"`{_PROJECT_STATUS_OPTION}` option"
+        f"branch token `{branch}` and whose `{STATUS_FIELD}` field has a "
+        f"`{TO_BACKPORT_STATUS}` option"
     )
     if not matches:
         return f"No matching Project was found. Expected {rule}."
@@ -289,17 +288,13 @@ def onboard_first_ga(
             f"{agent_repo}/{_REGISTRY_PATH} after identifying its GitHub Project number"
         )
 
-    repo = retry_github_call(
-        lambda: gh_agent.get_repo(agent_repo), retries=2, description=f"get {agent_repo}",
-    )
+    repo = retry_github_call(lambda: gh_agent.get_repo(agent_repo), description=f"get {agent_repo}")
     default_branch = repo.default_branch
     base_sha = retry_github_call(
-        lambda: repo.get_branch(default_branch).commit.sha,
-        retries=2, description=f"resolve {agent_repo} {default_branch} head",
+        lambda: repo.get_branch(default_branch).commit.sha, description=f"resolve {agent_repo} {default_branch} head",
     )
     registry_file = retry_github_call(
-        lambda: repo.get_contents(_REGISTRY_PATH, ref=base_sha),
-        retries=2, description=f"read {agent_repo}/{_REGISTRY_PATH}",
+        lambda: repo.get_contents(_REGISTRY_PATH, ref=base_sha), description=f"read {agent_repo}/{_REGISTRY_PATH}",
     )
     registry_text = registry_file.decoded_content.decode("utf-8")
     registered = registry_project_number(registry_text, source_repo, branch)
@@ -417,8 +412,7 @@ def _upsert_issue(
 
     def find_owned() -> tuple[Any | None, list[Any]]:
         issues = retry_github_call(
-            lambda: list(repo.get_issues(state="open")), retries=2,
-            description="list open backport onboarding issues",
+            lambda: list(repo.get_issues(state="open")), description="list open backport onboarding issues",
         )
         plain_issues = [
             issue for issue in issues if getattr(issue, "pull_request", None) is None
@@ -472,7 +466,7 @@ def _upsert_issue(
     if existing.title != title or (existing.body or "") != merged_body:
         retry_github_call(
             lambda: existing.edit(title=title, body=merged_body),
-            retries=2, description=f"update backport onboarding issue #{existing.number}",
+            description=f"update backport onboarding issue #{existing.number}",
         )
     return existing.number, existing.html_url
 
@@ -542,7 +536,7 @@ def _ensure_registry_branch(
     try:
         retry_github_call(
             lambda: repo.create_git_ref(ref=f"refs/heads/{branch}", sha=base_sha),
-            retries=2, description=f"create branch {branch}",
+            description=f"create branch {branch}",
         )
         created = True
     except GithubException as exc:
@@ -555,8 +549,7 @@ def _ensure_registry_branch(
         )
 
     base_file = retry_github_call(
-        lambda: repo.get_contents(_REGISTRY_PATH, ref=branch),
-        retries=2, description=f"read {_REGISTRY_PATH} on {branch}",
+        lambda: repo.get_contents(_REGISTRY_PATH, ref=branch), description=f"read {_REGISTRY_PATH} on {branch}",
     )
     try:
         update = retry_github_call(
@@ -569,7 +562,7 @@ def _ensure_registry_branch(
                 author=_COMMIT_AUTHOR,
                 committer=_COMMIT_AUTHOR,
             ),
-            retries=2, description=f"update {_REGISTRY_PATH} on {branch}",
+            description=f"update {_REGISTRY_PATH} on {branch}",
         )
     except GithubException:
         # A concurrent idempotent run may have won the update race. Accept it
@@ -601,18 +594,13 @@ def _validate_existing_registry_branch(
     *,
     expected_head_sha: str | None = None,
 ) -> str:
-    head_sha = retry_github_call(
-        lambda: repo.get_branch(branch).commit.sha,
-        retries=2, description=f"resolve {branch} head",
-    )
+    head_sha = retry_github_call(lambda: repo.get_branch(branch).commit.sha, description=f"resolve {branch} head")
     if expected_head_sha is not None and head_sha != expected_head_sha:
         raise RuntimeError(
             f"deterministic branch {branch!r} moved after the generated commit was created; "
             "refusing to open a PR from an unvalidated head"
         )
-    commit = retry_github_call(
-        lambda: repo.get_commit(head_sha), retries=2, description=f"inspect branch {branch}",
-    )
+    commit = retry_github_call(lambda: repo.get_commit(head_sha), description=f"inspect branch {branch}")
     parents = list(commit.parents)
     files = list(commit.files)
     if len(parents) != 1 or [file.filename for file in files] != [_REGISTRY_PATH]:
@@ -627,7 +615,7 @@ def _validate_existing_registry_branch(
         )
     parent_file = retry_github_call(
         lambda: repo.get_contents(_REGISTRY_PATH, ref=parents[0].sha),
-        retries=2, description=f"read parent {_REGISTRY_PATH} for {branch}",
+        description=f"read parent {_REGISTRY_PATH} for {branch}",
     )
     expected = add_registry_branch(
         parent_file.decoded_content.decode("utf-8"),
@@ -637,17 +625,14 @@ def _validate_existing_registry_branch(
     )
     branch_file = retry_github_call(
         lambda: repo.get_contents(_REGISTRY_PATH, ref=head_sha),
-        retries=2, description=f"read branch {_REGISTRY_PATH} for {branch}",
+        description=f"read branch {_REGISTRY_PATH} for {branch}",
     )
     if branch_file.decoded_content.decode("utf-8") != expected:
         raise RuntimeError(
             f"existing deterministic branch {branch!r} does not contain the exact expected "
             f"{_REGISTRY_PATH} change; refusing to overwrite it"
         )
-    final_head_sha = retry_github_call(
-        lambda: repo.get_branch(branch).commit.sha,
-        retries=2, description=f"recheck {branch} head",
-    )
+    final_head_sha = retry_github_call(lambda: repo.get_branch(branch).commit.sha, description=f"recheck {branch} head")
     if final_head_sha != head_sha:
         raise RuntimeError(
             f"deterministic branch {branch!r} moved during validation; refusing to open a PR"

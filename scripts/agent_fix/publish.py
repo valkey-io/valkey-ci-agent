@@ -76,6 +76,7 @@ from scripts.backport.sweep_prs import delete_stale_backport_branch, find_existi
 from scripts.common.git_clone import is_full_sha
 from scripts.common.github_client import retry_github_call
 from scripts.common.identity import APP_LOGIN, SIGN_BEFORE_MERGE
+from scripts.common.text_utils import redis_source_added_by
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,32 @@ def _texts(value: Any) -> Iterator[str]:
             yield from _texts(item)
 
 
+def _patches(value: Any) -> Iterator[str]:
+    """Every patch in ``value``, a candidate or any part of one."""
+    if is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            part = getattr(value, field.name)
+            if field.name in _PATCHES and isinstance(part, str):
+                yield part
+            else:
+                yield from _patches(part)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _patches(item)
+
+
+def redis_source_in_code(candidate: FixCandidate) -> str:
+    """The pointer to Redis's sources in a line ``candidate`` would newly add to the code, or "".
+
+    What the bot writes about a change has such a pointer taken out as it
+    is published (``text_utils.defused``). A line of the change itself
+    cannot be rewritten here, so the change is not published. The few lines
+    of that kind the repository's own code holds are not the change's when
+    it moves or edits them (``text_utils.redis_source_added_by``).
+    """
+    return next(filter(None, map(redis_source_added_by, _patches(candidate))), "")
+
+
 def secret_in(text: str) -> str:
     """What looks like a credential in ``text``, or ""."""
     return next((kind for kind, shape in _SECRETS if shape.search(text)), "")
@@ -151,6 +178,9 @@ def publish_candidate(
     if secret:
         # Without the candidate: its text is what holds the credential.
         return _refused(task, None, f"What was prepared holds what looks like {secret}, so nothing was published.")
+    if redis_source_in_code(candidate):
+        # Without the candidate here too: a refusal can post the patch, and with it the line.
+        return _refused(task, None, "A line the change adds points to Redis's sources, so nothing was published.")
     if candidate.action is CandidateAction.REFUSE:
         if task.target.fix_branch and candidate.open_fix:
             return upstream.open_fix_result(task, candidate)
@@ -391,7 +421,7 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: 
         return "", True
     try:
         repo = gh.get_repo(task.failure.repo_full_name)
-        pull = retry_github_call(lambda: repo.get_pull(number), retries=2, description=f"get PR #{number}")
+        pull = retry_github_call(lambda: repo.get_pull(number), description=f"get PR #{number}")
         if "body" in wanted:
             wanted["body"] = _opened_again(str(pull.body or ""), candidate, pushed=pushed)
         wanted = {part: value for part, value in wanted.items() if value != (getattr(pull, part) or "")}
@@ -400,7 +430,7 @@ def _describe_again(gh: Any, task: FixTask, candidate: FixCandidate, *, pushed: 
         own = dict(zip(_PARTS, _own_words(repo, number)))
         written = {part: text for part, text in wanted.items() if own[part]}
         if written:
-            retry_github_call(lambda: pull.edit(**written), retries=2, description=f"describe PR #{number} again")
+            retry_github_call(lambda: pull.edit(**written), description=f"describe PR #{number} again")
     except Exception as exc:  # noqa: BLE001 - a metadata failure cannot undo a successful push
         if not pushed:
             raise
@@ -428,7 +458,6 @@ def _own_words(repo: Any, number: int) -> tuple[bool, bool]:
     owner, name = str(repo.full_name).split("/", 1)
     _headers, answer = retry_github_call(
         lambda: repo.requester.graphql_query(_WRITERS_QUERY, {"owner": owner, "name": name, "number": number}),
-        retries=2,
         description=f"read who edited PR #{number}",
     )
     # Read as it is: an answer without them must not pass for a pull request nobody edited.
@@ -505,7 +534,6 @@ def _upstream_pr(gh: Any, repo_full_name: str, commit: str) -> int:
     """The merged pull request that brought ``commit`` to the default branch, or 0."""
     pulls = retry_github_call(
         lambda: list(gh.get_repo(repo_full_name).get_commit(commit).get_pulls()),
-        retries=2,
         description=f"find the pull request of {commit[:12]}",
     )
     merged = [pull for pull in pulls if getattr(pull, "merged_at", None)]
@@ -528,8 +556,10 @@ def _publish_ci_sweep(
     """
     target = task.target
     fixed = candidate.failing_check or task.failure.job_name
+    reported: FixCandidate | None = candidate
     try:
         pull, onto = _ci_sweep_pr(gh, task)
+        left, fixes = _left_fix(gh, task, onto) if pull is None and onto else ("", [])
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         return _failed(task, candidate, f"The CI-sweep branch {target.fix_branch} could not be checked: {exc}")
     if pull is not None:
@@ -542,21 +572,33 @@ def _publish_ci_sweep(
     def check() -> str:
         return _validate_pr_target(gh, task, require_bot=True)
 
-    try:
-        commit_sha = push_candidate(
-            candidate,
-            target,
-            git_env=git_env,
-            pre_push_check=check,
-            allow_ci_changes=allows_ci_changes(task),
-            onto=onto,
-            trailers=ci_sweep.trailers(task.failure.job_name, task.failure.run_url),
-        )
-    except PushRefused as exc:
-        return _refused(task, candidate, str(exc))
-    except PushFailed as exc:
-        return _failed(task, candidate, str(exc))
-    text = _ci_sweep_body(gh, task, candidate, commit_sha)
+    if left:
+        # The branch has the fix an earlier attempt made for this failure, and only its pull request is missing.
+        # Nothing more is pushed, so what this attempt prepared is not what is reported.
+        try:
+            rejection = check()
+        except TargetRevalidationFailed as exc:
+            return _failed(task, candidate, str(exc))
+        if rejection:
+            return _refused(task, candidate, f"Not opening the pull request of {target.fix_branch}: {rejection}.")
+        commit_sha, reported, fixed = left, None, f"{task.failure.job_name} that an earlier attempt pushed"
+        text = ci_sweep.body(task.failure.base_branch, task.failure.pr_number, fixes)
+    else:
+        try:
+            commit_sha = push_candidate(
+                candidate,
+                target,
+                git_env=git_env,
+                pre_push_check=check,
+                allow_ci_changes=allows_ci_changes(task),
+                onto=onto,
+                trailers=ci_sweep.trailers(task.failure.job_name, task.failure.run_url),
+            )
+        except PushRefused as exc:
+            return _refused(task, candidate, str(exc))
+        except PushFailed as exc:
+            return _failed(task, candidate, str(exc))
+        text = _ci_sweep_body(gh, task, candidate, commit_sha)
     if pull is None:
         try:
             pull = retry_github_call(
@@ -570,12 +612,11 @@ def _publish_ci_sweep(
                     base_branch=target.branch,
                     draft=False,
                 ),
-                retries=2,
                 description=f"open the CI-sweep PR from {target.fix_branch}",
             )
         except Exception as exc:  # noqa: BLE001 - the next attempt opens it from the pushed branch
             return _failed(
-                task, candidate,
+                task, reported,
                 f"The fix is on {target.fix_branch} ({commit_sha[:12]}), but its PR could not be opened: {exc}",
                 commit_sha=commit_sha,
             )
@@ -583,12 +624,12 @@ def _publish_ci_sweep(
         _point_sweep_at(gh, task, int(pull.number))
     else:
         try:
-            retry_github_call(lambda: pull.edit(body=text), retries=2, description=f"describe #{int(pull.number)}")
+            retry_github_call(lambda: pull.edit(body=text), description=f"describe #{int(pull.number)}")
         except Exception as exc:  # noqa: BLE001 - the fix is on the branch and in a comment
             logger.warning("Could not update #%s's table: %s", pull.number, exc)
         kind, summary = ResultKind.PUSHED, f"Pushed a fix for {fixed} to the CI-sweep PR #{int(pull.number)}."
     return FixResult(
-        kind=kind, summary=summary, task=task, candidate=candidate, commit_sha=commit_sha,
+        kind=kind, summary=summary, task=task, candidate=reported, commit_sha=commit_sha,
         pr_number=int(pull.number), pr_url=str(getattr(pull, "html_url", "") or ""),
     )
 
@@ -605,13 +646,10 @@ def _ci_sweep_pr(gh: Any, task: FixTask) -> tuple[Any | None, str]:
     pull = find_existing_pr(gh, task.failure.repo_full_name, target.repo_full_name, target.fix_branch)
     if pull is not None:
         return pull, str(pull.head.sha)
-    repo = retry_github_call(
-        lambda: gh.get_repo(target.repo_full_name), retries=2, description=f"get {target.repo_full_name}",
-    )
+    repo = retry_github_call(lambda: gh.get_repo(target.repo_full_name), description=f"get {target.repo_full_name}")
     try:
         branch = retry_github_call(
-            lambda: repo.get_branch(target.fix_branch), retries=2,
-            description=f"get {target.repo_full_name}:{target.fix_branch}",
+            lambda: repo.get_branch(target.fix_branch), description=f"get {target.repo_full_name}:{target.fix_branch}",
         )
     except GithubException as exc:
         if exc.status == 404:
@@ -620,13 +658,42 @@ def _ci_sweep_pr(gh: Any, task: FixTask) -> tuple[Any | None, str]:
     owner = target.repo_full_name.split("/", 1)[0]
     closed = retry_github_call(
         lambda: list(repo.get_pulls(state="closed", head=f"{owner}:{target.fix_branch}")),
-        retries=2, description=f"list closed PRs from {target.fix_branch}",
+        description=f"list closed PRs from {target.fix_branch}",
     )
     head = str(branch.commit.sha)
     if any(str(getattr(getattr(pull, "head", None), "sha", "") or "") == head for pull in closed):
         delete_stale_backport_branch(gh, target.repo_full_name, target.fix_branch)
         return None, ""
     return None, head
+
+
+# How a committer gets the bot's change for an issue when it was not opened beside another's
+# (``labelled.asked_beside_open``).
+ASK_AGAIN = "A committer who wants the bot's change as well applies the label again."
+
+
+def _left_fix(gh: Any, task: FixTask, head: str) -> tuple[str, list[ci_sweep.Fix]]:
+    """The commit that fixes ``task``'s failure on a CI-sweep branch at ``head`` that has no pull request, with
+    every fix the branch has; or "" and none.
+
+    An earlier attempt at the same job of the same run pushed it and could
+    not open the pull request. The fix made again does not apply on its own
+    earlier copy: pushed, it would be refused, the job counted as handled,
+    and the fix left on a branch nobody is shown. None when the branch is
+    not the sweep's head with the bot's fixes alone on top: the push
+    rebuilds such a branch, or refuses it.
+    """
+    compared = retry_github_call(
+        lambda: gh.get_repo(task.target.repo_full_name).compare(task.target.expected_sha, head),
+        description=f"compare {task.target.fix_branch} with its sweep",
+    )
+    commits = list(compared.commits)
+    fixes = ci_sweep.commit_fixes(commits)
+    failure = (task.failure.job_name, task.failure.run_url)
+    left = next((fix.sha for fix in reversed(fixes) if (fix.job, fix.run_url) == failure), "")
+    if not left or int(compared.behind_by) or len(fixes) != len(commits):
+        return "", []
+    return left, fixes
 
 
 def _ci_sweep_body(gh: Any, task: FixTask, candidate: FixCandidate, commit_sha: str) -> str:
@@ -638,7 +705,7 @@ def _ci_sweep_body(gh: Any, task: FixTask, candidate: FixCandidate, commit_sha: 
     try:
         compared = retry_github_call(
             lambda: gh.get_repo(task.target.repo_full_name).compare(task.target.expected_sha, commit_sha),
-            retries=2, description=f"compare {task.target.fix_branch} with its sweep",
+            description=f"compare {task.target.fix_branch} with its sweep",
         )
         fixes = ci_sweep.commit_fixes(compared.commits)
     except Exception as exc:  # noqa: BLE001 - the fix is pushed either way
@@ -658,10 +725,10 @@ def _point_sweep_at(gh: Any, task: FixTask, number: int) -> None:
     try:
         sweep = retry_github_call(
             lambda: gh.get_repo(task.failure.repo_full_name).get_pull(task.failure.pr_number),
-            retries=2, description=f"get #{task.failure.pr_number}",
+            description=f"get #{task.failure.pr_number}",
         )
         text = ci_sweep.with_sweep_line(str(getattr(sweep, "body", "") or ""), number)
-        retry_github_call(lambda: sweep.edit(body=text), retries=2, description=f"point #{sweep.number} at #{number}")
+        retry_github_call(lambda: sweep.edit(body=text), description=f"point #{sweep.number} at #{number}")
     except Exception as exc:  # noqa: BLE001 - the CI-sweep PR names the sweep PR either way
         logger.warning("Could not point the sweep PR at #%s: %s", number, exc)
 
@@ -687,7 +754,8 @@ def _publish_draft(
     if rejection:
         return _refused(task, None if task.request is not None else candidate, rejection)
     if task.request is not None:
-        # Named in the pull request's description (``_change_body``). None of them keeps it from being opened.
+        # Named in the pull request's description (``_change_body``). One that rewrites the same lines keeps
+        # it from being opened, below; none of the others does.
         task = replace(task, open_fixes=upstream.find_overlapping_changes(gh, task, candidate.patch))
     else:
         # Looked up again: one may have been opened while the fix was made. Named in the description too.
@@ -702,11 +770,17 @@ def _publish_draft(
         task = replace(task, open_fixes=tuple(
             replace(fix, where="" if fix.number in shown else _NOT_SHOWN) for fix in found
         ))
-        # One of the bot's own may be this fix under another test's name: no second one for the same lines.
+    if task.request is None or not task.request.asked_beside_open:
+        # An open one may be this fix under another test's name, or the fix of the fault a labelled issue
+        # reports: no second one for the same lines. A label did not ask for one beside it. A committer who
+        # is told of the open one and labels the issue again did.
         base = upstream.fix_base(task)
-        number, path = upstream.own_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
+        number, path = upstream.open_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
         if number:
-            return _refused(task, candidate, upstream.SAME_LINES.format(number=number, branch=base, path=path))
+            same = upstream.SAME_LINES.format(number=number, branch=base, path=path)
+            if task.request is None:
+                return _refused(task, candidate, same)
+            return replace(_refused(task, None, f"{same} {ASK_AGAIN}"), same_lines=path)
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)
@@ -800,14 +874,10 @@ def reconcile_draft_pr(
     if not branch_sha:
         try:
             push_repo = retry_github_call(
-                lambda: gh.get_repo(target.repo_full_name),
-                retries=2,
-                description=f"get {target.repo_full_name}",
+                lambda: gh.get_repo(target.repo_full_name), description=f"get {target.repo_full_name}",
             )
             branch = retry_github_call(
-                lambda: push_repo.get_branch(target.branch),
-                retries=2,
-                description=f"get {target.repo_full_name}:{target.branch}",
+                lambda: push_repo.get_branch(target.branch), description=f"get {target.repo_full_name}:{target.branch}",
             )
         except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
             if isinstance(exc, GithubException) and exc.status == 404:
@@ -855,9 +925,7 @@ def reconcile_draft_pr(
 
     try:
         base_repo = retry_github_call(
-            lambda: gh.get_repo(task.failure.repo_full_name),
-            retries=2,
-            description=f"get {task.failure.repo_full_name}",
+            lambda: gh.get_repo(task.failure.repo_full_name), description=f"get {task.failure.repo_full_name}",
         )
         existing = retry_github_call(
             lambda: create_pull_from_push_repo(
@@ -878,7 +946,6 @@ def reconcile_draft_pr(
                 # A fix that passed its tests and not its last round is opened for a look, not for review.
                 draft=bool(left or (candidate is not None and candidate.draft_why)),
             ),
-            retries=2,
             description=f"open CI-fix PR for issue #{task.failure.issue_number}",
         )
     except Exception as exc:
@@ -917,7 +984,6 @@ def _validate_pr_target(gh: Any, task: FixTask, *, require_bot: bool) -> str:
     try:
         pr = retry_github_call(
             lambda: gh.get_repo(task.failure.repo_full_name).get_pull(task.failure.pr_number),
-            retries=2,
             description=f"revalidate PR #{task.failure.pr_number}",
         )
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
@@ -972,15 +1038,9 @@ def _validate_issue_target(gh: Any, task: FixTask) -> str:
     issue_number = task.failure.issue_number
     try:
         repo = retry_github_call(
-            lambda: gh.get_repo(task.failure.repo_full_name),
-            retries=2,
-            description=f"get {task.failure.repo_full_name}",
+            lambda: gh.get_repo(task.failure.repo_full_name), description=f"get {task.failure.repo_full_name}",
         )
-        issue = retry_github_call(
-            lambda: repo.get_issue(issue_number),
-            retries=2,
-            description=f"revalidate issue #{issue_number}",
-        )
+        issue = retry_github_call(lambda: repo.get_issue(issue_number), description=f"revalidate issue #{issue_number}")
     except Exception as exc:  # noqa: BLE001 - retry can recover GitHub API failures
         raise TargetRevalidationFailed(
             f"Issue #{issue_number} could not be revalidated ({exc})."
@@ -1079,7 +1139,7 @@ def _change_body(
             ]
         lines += verdict(candidate)
         lines += folded(candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True))
-    # The bot's own label stands on an issue it published from a private report (labelled._published_by_bot).
+    # The bot's own label stands on an issue it published from a private report (``labelled._published_by_bot``).
     labelled = (
         "which it published from a report classed a bug in private" if request.promoted
         else "which a committer labelled for it"
@@ -1147,7 +1207,7 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None, *, left: str = ""
         shown = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where != _NOT_SHOWN)
         unseen = ", ".join(f"#{fix.number}" for fix in task.open_fixes if fix.where == _NOT_SHOWN)
         lines += [
-            "**Open pull requests that name the same test:** "
+            "**Open pull requests for the same test:** "
             + ", ".join(f"#{fix.number}" for fix in task.open_fixes) + "."
             + (f" The agent was shown {shown} and did not find this failure's fix there." if shown else "")
             + (f" It was not shown {unseen}." if unseen else ""),

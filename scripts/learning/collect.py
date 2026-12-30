@@ -30,12 +30,13 @@ from typing import Any, Callable, Iterable
 
 from github import Auth, Github, GithubException
 
+from scripts.agent_fix.comment import UNFINISHED_RE
 from scripts.agent_fix.labelled import committer_check
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX, FIX_BRANCH_PREFIX, ORG
 from scripts.agent_fix.state import save
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
-from scripts.common.identity import APP_LOGIN, COMMIT_EMAIL, LEGACY_COMMIT_EMAIL
+from scripts.common.identity import APP_BOT_LOGIN, APP_LOGIN, COMMIT_EMAIL, LEGACY_COMMIT_EMAIL
 from scripts.common.logging_utils import configure_logging
 from scripts.learning.models import (
     BACKPORTS,
@@ -152,7 +153,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 def bot_logins() -> frozenset[str]:
     """The bot's names on GitHub: in GraphQL an App's author is its slug, in REST the slug with ``[bot]``."""
-    return frozenset({APP_LOGIN, f"{APP_LOGIN}[bot]"})
+    return frozenset({APP_LOGIN, APP_BOT_LOGIN})
 
 
 def search_items(gh: Any, since: str) -> list[Any]:
@@ -170,7 +171,6 @@ def search_items(gh: Any, since: str) -> list[Any]:
         for kind in ("is:issue", "is:pull-request"):
             results = retry_github_call(
                 lambda: list(gh.search_issues(f"{kind} {query}", sort="updated", order="desc")),
-                retries=3,
                 description=f"search {kind} {query}",
             )
             for issue in results:
@@ -212,9 +212,9 @@ def filed_points(gh: Any, agent_repo: str) -> tuple[tuple[FiledPoint, ...], Lear
     kept while it is open and from :data:`~scripts.learning.models.LEARNING_BRANCH`
     here, which is what a new commit may go on.
     """
-    repo = retry_github_call(lambda: gh.get_repo(agent_repo), retries=2, description=f"get {agent_repo}")
+    repo = retry_github_call(lambda: gh.get_repo(agent_repo), description=f"get {agent_repo}")
     issues = retry_github_call(
-        lambda: list(repo.get_issues(state="all", creator=f"{APP_LOGIN}[bot]")), retries=3, description="list issues",
+        lambda: list(repo.get_issues(state="all", creator=APP_BOT_LOGIN)), description="list issues",
     )
     workflows = {slug(workflow): workflow for workflow in WORKFLOWS}
     points: list[FiledPoint] = []
@@ -230,12 +230,12 @@ def filed_points(gh: Any, agent_repo: str) -> tuple[tuple[FiledPoint, ...], Lear
             continue
         comments = retry_github_call(
             lambda: [str(comment.body or "") for comment in issue.get_comments()],
-            retries=3, description=f"list comments on #{issue.number}",
+            description=f"list comments on #{issue.number}",
         )
         head = ""
         if is_learning_pull and issue.state == "open":
             found = retry_github_call(
-                lambda: repo.get_pull(issue.number), retries=3, description=f"get pull request #{issue.number}",
+                lambda: repo.get_pull(issue.number), description=f"get pull request #{issue.number}",
             )
             if found.head.repo is not None and found.head.repo.full_name == agent_repo \
                     and found.head.ref == LEARNING_BRANCH:
@@ -306,9 +306,7 @@ def committers(gh: Any) -> Callable[[str, str], bool]:
 
     def is_committer(repo_full_name: str, login: str) -> bool:
         if repo_full_name not in checks:
-            repo = retry_github_call(
-                lambda: gh.get_repo(repo_full_name), retries=2, description=f"get {repo_full_name}",
-            )
+            repo = retry_github_call(lambda: gh.get_repo(repo_full_name), description=f"get {repo_full_name}")
             checks[repo_full_name] = committer_check(repo)
         return checks[repo_full_name](login)
 
@@ -492,17 +490,11 @@ def _hidden(body: str) -> bool:
     return "<!--" in body
 
 
-# The line a description's details open with when the fix was opened as a draft (``agent_fix.comment.verdict``).
-# "Not proven" alone is also what the checks showed of a fix that was accepted: a draft's says which test is missing.
-_UNFINISHED_RE = re.compile(
-    r"^\*\*(Not approved by the bot's reviewer):\*\* |^\*\*(Not proven):\*\* no test here fails every run\b",
-    re.MULTILINE,
-)
 
 
 def _unfinished(body: str) -> str:
     """What ``body``, a pull request's description, says its fix did not get past; "" for one opened for review."""
-    said = _UNFINISHED_RE.search(body)
+    said = UNFINISHED_RE.search(body)
     return (said.group(1) or said.group(2)) if said else ""
 
 

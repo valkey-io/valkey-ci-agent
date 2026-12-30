@@ -19,6 +19,7 @@ from scripts.backport.sweep_models import (
     BranchSweepResult,
 )
 from scripts.common.identity import SIGN_BEFORE_MERGE
+from scripts.common.text_utils import without_redis_sources
 
 AI_DETAIL_MARKERS = (
     DETAIL_RESOLVED_BY_AI,
@@ -369,4 +370,4 @@ def _unesc(value: str) -> str:
 
 
 def _esc(value: object) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    return without_redis_sources(str(value)).replace("|", "\\|").replace("\n", " ")

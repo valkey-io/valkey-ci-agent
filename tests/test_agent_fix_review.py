@@ -567,6 +567,7 @@ def _report(plan: FixPlan, result: FixResult):
 
 
 _NO_CHANGE = "No change was made for this comment. The bot's comment on this pull request says why."
+_NOTHING_CHANGED = "Nothing on the pull request was changed, its title and description included."
 _REPLIES = (ThreadReply("T1", True, "Asserts the pid is not empty"), ThreadReply("T2", False, "Yes: it never waits."))
 
 
@@ -615,9 +616,26 @@ def test_an_agent_that_changed_nothing_answers_for_itself(monkeypatch) -> None:
 
     _summary, replies, status = _report(plan, result)
 
-    assert replies[2] == "Yes: it never waits."
+    assert replies[2] == f"Yes: it never waits. {_NOTHING_CHANGED}"
     assert replies[1] == replies[3] == _NO_CHANGE
     assert status == "No change was made for 3 review comments. No comment needs a change."
+
+
+def test_a_reply_that_says_the_description_was_changed_is_followed_by_what_was(monkeypatch) -> None:
+    """No review reads a revision that changes no file, and its replies are written before anything is done:
+    "I updated the description" was posted on a pull request that nothing had touched."""
+    plan = _planned(monkeypatch)
+    claimed = (ThreadReply("T2", True, "I updated the description to say so.", depends_on_pr_edit=False),)
+    candidate = FixCandidate(action=CandidateAction.REFUSE, replies=claimed, agent_refused=True)
+    result = FixResult(kind=ResultKind.REFUSED, summary="No file has to change.", task=plan.task, candidate=candidate)
+
+    assert _report(plan, result)[1][2] == f"I updated the description to say so. {_NOTHING_CHANGED}"
+    # An edit that was asked for and not made is said the same way, whatever the reply says it relies on.
+    kept = "Kept the pull request's description to preserve possible human edits."
+    assert _report(plan, replace(result, described=kept))[1][2] == f"I updated the description to say so. {kept}"
+    # A reply that said it relied on the edit was told so already, and is not told twice.
+    relies = replace(candidate, replies=(replace(claimed[0], depends_on_pr_edit=True),)).with_pr_edit_result(kept)
+    assert _report(plan, replace(result, described=kept, candidate=relies))[1][2].count(kept) == 1
 
 
 def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_instead(monkeypatch) -> None:
@@ -635,7 +653,9 @@ def test_a_pull_request_the_agent_gave_up_is_reported_with_what_should_happen_in
     summary = review_mod.report_result(client, plan, result)
 
     replies = {call.args[0]: call.args[1] for call in pr.create_review_comment_reply.call_args_list}
-    assert replies == {1: "You are right: `unstable` already prevents the tie.", 2: _NO_CHANGE, 3: _NO_CHANGE}
+    assert replies == {
+        1: f"You are right: `unstable` already prevents the tie. {_NOTHING_CHANGED}", 2: _NO_CHANGE, 3: _NO_CHANGE,
+    }
     assert status.edit.call_args.args[0] == (
         "No change was made for 3 review comments: the bot now recommends closing this pull request without merging "
         "it. `unstable` already bumps the epoch on a tie since #4092, so this test change is redundant.\n\n"
@@ -834,7 +854,7 @@ def test_the_answer_to_what_was_added_to_the_command_is_on_the_pull_request(monk
                         candidate=FixCandidate(action=CandidateAction.REFUSE, replies=replies, agent_refused=True))
     assert review_mod.report_body(task, refused) == (
         "No change was made for 1 review comment. No comment needs a change.\n\n"
-        "On what was added to the command: Kept to one line."
+        f"On what was added to the command: Kept to one line. {_NOTHING_CHANGED}"
     )
     not_pushed = FixResult(kind=ResultKind.REFUSED, summary="the PR head moved", task=task)
     assert review_mod.report_body(task, not_pushed).endswith("On what was added to the command: No change was made for it.")
@@ -894,3 +914,95 @@ def test_a_run_whose_reply_failed_posts_its_report_then_counts_against_the_cap(m
     # Every reply made, the run passes.
     pr.create_review_comment_reply.side_effect = None
     assert review_mod.report_result(client, plan, result)["action"] == "pushed"
+
+
+def test_a_thread_asked_in_again_during_the_run_waits_for_the_next_one(monkeypatch, caplog) -> None:
+    """The run read the threads hours ago. A reply now would be the bot's answer to what a maintainer added since,
+    and nothing would ever read that."""
+    plan = _planned(monkeypatch)
+    candidate = FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES)
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, candidate=candidate, commit_sha=_SHA)
+    later = "2026-11-18T09:00:00Z"
+    now = (
+        # Anyone's comment after the request asks for nothing.
+        _thread("T1", _comment(1, "alice", "Check the pid first."), _comment(11, "bob", "+1", at=later)),
+        _thread("T2", _comment(2, "alice", "Is ten seconds enough?"), _comment(12, "alice", "And on Alpine?", at=later)),
+        # Resolved meanwhile, it still gets its answer.
+        _thread("T3", _comment(3, "alice", "Say why."), resolved=True),
+    )
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: now)
+    monkeypatch.setattr(review_mod, "GitHubGraphQLClient", MagicMock())
+    monkeypatch.setenv("TARGET_TOKEN", "token")
+    pr = MagicMock(number=5440)
+    client, _issue, status = _client(pr)
+    # The token that publishes cannot read the team: whom the bot answers is who the run was told it answers.
+    client.get_organization.side_effect = AssertionError("the team is not read when the threads are answered")
+
+    with caplog.at_level("INFO"):
+        review_mod.report_result(client, plan, result)
+
+    assert [call.args[0] for call in pr.create_review_comment_reply.call_args_list] == [1, 3]
+    assert "1 review thread(s) on PR #5440 were asked in again during the run" in caplog.text
+    # The pull request is told that one waits, and not that each has its answer.
+    report = status.edit.call_args.args[0]
+    assert report.startswith(
+        f"Pushed {_SHA} to this branch for 3 review comments.\n\n"
+        "1 thread got a new comment while this ran and has no answer yet. The next revision takes it up.\n\n"
+    )
+    # The threads cannot be read again: none is held back.
+    monkeypatch.setattr(
+        review_mod.release_review, "list_review_threads", MagicMock(side_effect=RuntimeError("GitHub answered 502")),
+    )
+    pr.create_review_comment_reply.reset_mock()
+    review_mod.report_result(client, plan, result)
+    assert [call.args[0] for call in pr.create_review_comment_reply.call_args_list] == [1, 2, 3]
+    assert "Each thread has its answer." in status.edit.call_args.args[0]
+
+
+def test_only_a_later_comment_from_someone_the_run_answered_holds_a_thread_back(monkeypatch) -> None:
+    """Whom the bot answers is who the run was told it answers: a stranger who was in a thread is none of them."""
+    asked, later = "2026-11-18T07:00:00Z", "2026-11-18T09:00:00Z"
+    threads = (
+        _thread("T1", _comment(1, "alice", "Check the pid first."), _comment(11, "bob", "Same here.")),
+        _thread("T2", _comment(2, "alice", "Is ten seconds enough?")),
+        _thread("T3", _comment(3, "alice", "Say why."), _comment(13, "alice", "In the test's comment.", at=asked)),
+    )
+    labelled, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), threads=threads, asked=None)
+    plan, _issue = _plan(monkeypatch, _pr(), threads)
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, commit_sha=_SHA,
+                       candidate=FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES))
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: (
+        _thread("T1", *threads[0].comments, _comment(21, "bob", "Any news?", at=later)),
+        _thread("T2", *threads[1].comments, _comment(22, "alice", "And on Alpine?", at=later)),
+        # The request was deleted, which leaves an earlier comment as the last: nothing was added.
+        _thread("T3", threads[2].comments[0]),
+    ))
+    monkeypatch.setattr(review_mod, "GitHubGraphQLClient", MagicMock())
+    monkeypatch.setenv("TARGET_TOKEN", "token")
+
+    assert review_mod.asked_again(plan.task, result) == {"T2"}
+    # The report says how many wait, and for a labelled issue's change that a committer has to ask.
+    two = review_mod.report_body(plan.task, result, again=frozenset({"T1", "T2"}))
+    assert "\n\n2 threads got new comments while this ran and have no answer yet. The next revision takes them up.\n\n" in two
+    one = review_mod.report_body(labelled, replace(result, task=labelled), again=frozenset({"T2"}))
+    assert "has no answer yet. A revision asked for with `@valkeyrie-ops address` takes it up." in one
+
+
+def test_every_thread_is_read_again_however_many_the_pull_request_has(monkeypatch) -> None:
+    """The threads that wait are capped for a run's plan. Capped here too, the one asked in again could be cut."""
+    plan = _planned(monkeypatch)
+    result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, commit_sha=_SHA,
+                       candidate=FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES))
+    others = tuple(
+        _thread(f"S{n:02}", _comment(100 + n, "alice", "Fix.", at="2026-11-01T00:00:00Z"))
+        for n in range(MAX_REVIEW_THREADS + 1)
+    )
+    again = _thread("T2", _comment(2, "alice", "Is ten seconds enough?"), _comment(12, "alice", "And on Alpine?",
+                                                                                 at="2026-11-18T09:00:00Z"))
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: (*others, again))
+    monkeypatch.setattr(review_mod, "GitHubGraphQLClient", MagicMock())
+    monkeypatch.setenv("TARGET_TOKEN", "token")
+
+    assert review_mod.asked_again(plan.task, result) == {"T2"}
+    # A failed attempt answers no thread, and reads none again.
+    assert review_mod.asked_again(plan.task, replace(result, kind=ResultKind.FAILED)) == frozenset()

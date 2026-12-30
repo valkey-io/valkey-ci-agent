@@ -485,16 +485,19 @@ def _resolve_notes_range(
     )
 
 
-def _alignment_for_noted_prs(regen: Any, noted: set[int]) -> Any:
-    """Keep only the wording-alignment results for PRs this cut still notes.
+def _reports_for_noted_prs(regen: Any, noted: set[int]) -> Any:
+    """Keep only what is reported of a note for PRs this cut still notes.
 
-    Alignment runs on every generated bullet; grouping, the already-credited
-    drop and the --security-fix drop remove some afterwards. A carry or decline
-    for a removed bullet would otherwise be reported in the PR body, and a
-    contradiction on it would hold the cut.
+    Alignment and the flags on a note are worked out for every generated
+    bullet; grouping, the already-credited drop and the --security-fix drop
+    remove some afterwards. A carry, a decline, a flag or a second bullet for
+    a removed bullet would otherwise be reported in the PR body, and a
+    contradiction or a flag on it would hold the cut.
     """
     return replace(
         regen,
+        duplicate_prs=tuple(pr for pr in regen.duplicate_prs if pr in noted),
+        uncertain=tuple(n for n in regen.uncertain if n.pr_number in noted),
         aligned=tuple(n for n in regen.aligned if n.pr_number in noted),
         declined_alignments=tuple(
             d for d in regen.declined_alignments if d.pr_number in noted
@@ -913,7 +916,7 @@ def cut(
                 "(kept only under Security Fixes): %s",
                 len(security_noted_prs), security_noted_prs,
             )
-        regen = _alignment_for_noted_prs(regen, _grouped_pr_numbers(grouped))
+        regen = _reports_for_noted_prs(regen, _grouped_pr_numbers(grouped))
 
         # 3. Render bullets -> dated section on dest; bump the profile's version file.
         new_dest_notes, new_version = promote_and_bump(

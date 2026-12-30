@@ -43,6 +43,40 @@ def test_a_failed_c_unit_test_is_read_from_the_log_by_name_and_file():
     assert parse_result_line("[  FAILED  ] Crc64Test.TestCrc64") is None
 
 
+def _trace(*frames: str) -> str:
+    """A run that ended on an exception, with the stack trace the test suite prints after it."""
+    return "\n".join((
+        "2026-12-24T09:24:37.50Z [exception]: Executing test client: I/O error reading reply.",
+        "2026-12-24T09:24:37.50Z I/O error reading reply",
+        "2026-12-24T09:24:37.50Z     while executing",
+        '2026-12-24T09:24:37.50Z "R 3 DEBUG LOADAOF"',
+        '2026-12-24T09:24:37.50Z     ("uplevel" body line 38)',
+        *(f"2026-12-24T09:24:37.50Z {frame}" for frame in frames),
+        '2026-12-24T09:24:37.50Z     (file "tests/unit/cluster/cluster-migrateslots.tcl" line 2724)',
+        "2026-12-24T09:24:37.50Z     invoked from within",
+        '2026-12-24T09:24:37.50Z "source $path"',
+        '2026-12-24T09:24:37.50Z     (file "tests/test_helper.tcl" line 201)',
+        "Killing still running Valkey server 44692",
+    ))
+
+
+def test_a_test_an_exception_ended_is_read_from_its_stack_trace():
+    """An exception ends the run with no ``[err]`` line, so the job was read as naming no test: nothing was
+    searched for an open fix of it, and no command ran it."""
+    file = "tests/unit/cluster/cluster-migrateslots.tcl"
+    quoted = _trace('"test "BGREWRITEAOF during slot import preserves keys" {', "        # Disable RDB preamble...")
+    assert failed_tests_in_log(quoted) == [("BGREWRITEAOF during slot import preserves keys", file)]
+    assert failed_tests_in_log(_trace('"test {PSYNC2 #3899 regression: setup} {')) == [("PSYNC2 #3899 regression: setup", file)]
+
+    # The innermost test frame is the one the error was raised in.
+    nested = _trace('"test "inner" {', '    (procedure "run_case" line 4)', '"test "outer" {')
+    assert failed_tests_in_log(nested) == [("inner", file)]
+    # Raised while a cluster or a server was set up, outside any test; or in a test whose name the file builds.
+    assert failed_tests_in_log(_trace('"cluster_setup 3 3 6 continuous_slot_allocation default_replica_allocation"')) == []
+    assert failed_tests_in_log(_trace('"test "Migrate slots in $mode mode" {')) == []
+    assert failed_tests_in_log(_trace('"test "Field [expr {$i + 1}] expires" {')) == []
+
+
 def test_failed_tests_are_read_from_a_job_log_once_each():
     log = (
         "2026-10-15T01:33:46.2219673Z [err]: INCREX BYFLOAT overflow [curr_val, 0] in tests/unit/type/incr.tcl\n"

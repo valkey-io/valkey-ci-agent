@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.agent_fix import verification as verification_mod
 from scripts.agent_fix.models import FailedTest
 from scripts.agent_fix.verification import (
     LOOPS,
@@ -305,6 +306,188 @@ def test_a_file_with_run_solo_loops_one_client_at_a_time(checkout):
     assert "run_solo" in " ".join(plan.notes)
 
 
+_LARGE = FailedTest("ZINTERCARD with a 4GiB set member", TEST.file)
+_BESIDE_IT = FailedTest("INCR of a missing key", TEST.file)
+
+
+def _large_memory_checkout(checkout, monkeypatch, gib):
+    """A file whose second block is tagged large-memory, as Valkey writes one, on a machine with ``gib`` GiB."""
+    (Path(checkout) / "tests" / "unit" / "type").mkdir(parents=True)
+    (Path(checkout) / TEST.file).write_text(
+        'start_server {tags {"incr"}} {\n'
+        f'    test "{_BESIDE_IT.name}" {{\n        assert_equal 1 [r incr k]\n    }}\n'
+        '}\n\n'
+        'run_solo {incr-large-memory} {\n'
+        'start_server [list overrides [list save ""] tags {"large-memory"}] {\n'
+        f'    test {{{_LARGE.name}}} {{\n        r config set proto-max-bulk-len 10000000000 ;#10gb\n    }}\n'
+        '}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: gib)
+
+
+def test_a_test_tagged_large_memory_is_run_with_the_option_that_runs_it(checkout, monkeypatch):
+    """runtest skips a block tagged large-memory without --large-memory: the command passed without running the
+    test, which was sent back as a name the command could not select, and a bug that shows only over 4 GiB was
+    refused for it."""
+    _large_memory_checkout(checkout, monkeypatch, 15.6)
+
+    plan = plan_for(checkout, (_LARGE,), scheduled=False)
+
+    # One copy at a time, as Valkey's own job for these tests runs them: several would not fit.
+    assert plan.test.endswith(f"--loops {LOOPS} --timeout 600 --large-memory --clients 1")
+    assert "tagged large-memory, so it runs with --large-memory" in " ".join(plan.notes)
+    # Whichever command reaches the test runs it: its own block, and its file.
+    assert "--large-memory" in plan.fallback.test and "--large-memory" in plan.fallback.fallback.test
+    assert not verification_mod.lacks_memory(checkout, (_LARGE,))
+    # A job that passes the option is run as it is.
+    job = JobCommands(build="make", runtest="./runtest --clients 1 --large-memory --tags large-memory")
+    assert plan_for(checkout, (_LARGE,), scheduled=True, job=job).test.count("--large-memory") == 1
+    # A test beside the tagged block, and the file run whole, run as the job runs them: without it.
+    for other in (_BESIDE_IT, FailedTest("", TEST.file)):
+        assert "--large-memory" not in plan_for(checkout, (other,), scheduled=False).test
+
+
+def test_a_large_memory_test_is_not_run_where_the_memory_for_it_is_not_there(checkout, monkeypatch):
+    """The kernel ending the run for want of memory would be read as the test failing."""
+    _large_memory_checkout(checkout, monkeypatch, 7.0)
+
+    assert plan_for(checkout, (_LARGE,), scheduled=False) is None
+    assert verification_mod.lacks_memory(checkout, (_BESIDE_IT, _LARGE)) == (
+        "`ZINTERCARD with a 4GiB set member` runs only with `--large-memory`, and this machine has 7 GiB of memory, "
+        "less than the 15 GiB such a test is sized for, so no command here can run it."
+    )
+    # A little under is under, and is not rounded up to what it is said to be less than.
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: 14.9)
+    assert "this machine has 14 GiB of memory, less than the 15 GiB" in verification_mod.lacks_memory(checkout, (_LARGE,))
+    # What needs no such memory is planned as ever, and so is the test in a job that itself passes the option.
+    assert plan_for(checkout, (_BESIDE_IT,), scheduled=False) is not None and not verification_mod.lacks_memory(checkout, (_BESIDE_IT,))
+    job = JobCommands(build="make", runtest="./runtest --clients 1 --large-memory --tags large-memory")
+    assert plan_for(checkout, (_LARGE,), scheduled=True, job=job) is not None
+
+
+# Tests tagged in their own arguments, in a block that is not tagged, beside tests that are not.
+_TAGGED_THEMSELVES = r'''run_solo {bitops-large-memory} {
+start_server {tags {"bitops"}} {
+    test "BIT pos larger than UINT_MAX" {
+        set bytes [expr (1 << 29) + 1]
+        r setbit mykey [expr (1 << 32)] 1
+        if {$::accurate} {
+            for {set i 0} {$i < 64} {incr i} {
+                r setrange mykey [expr $i * (1 << 23)] "\xFF"
+            }
+        }
+        r del mykey
+    } {1} {large-memory}
+
+    test "SETBIT values larger than UINT32_MAX and lzf_compress/lzf_decompress correctly" {
+        r setbit mykey [expr (1 << 35)] 1
+        r debug reload ;# lzf_compress/lzf_decompress when RDB saving/loading.
+        r del mykey
+    } {1} {large-memory needs:debug}
+
+    test {Test LPUSH and LPOP on plain nodes over 4GB} {
+        r lpush lst 9
+        assert_equal [r rpop lst] "9"
+   } {} {large-memory}
+
+    test {EVAL - JSON string encoding a string larger than 2GB} {
+        run_script {
+            local s = string.rep("a", 1024 * 1024 * 1024)
+            return #cjson.encode(s..s..s)
+        } 0
+    } {3221225474} {large-memory} ;# length includes two double quotes at both ends
+
+    test {Module stream XADD big fields doesn't create empty key} {
+        r write "*4\r\n\$10\r\nstream.add\r\n\$8\r\nmystream\r\n\$5\r\nfield\r\n"
+        catch {
+            write_big_bulk 1073741824 ;#1gb
+        } err
+        assert {$err eq "ERR StreamAdd failed"}
+    } {OK} {large-memory}
+
+    test {FUNCTION - function stats reloaded correctly from rdb} {
+        r debug reload
+        r function stats
+    } {running_script {} engines {LUA {libraries_count 2 functions_count 3}}} {large-memory needs:debug}
+
+    test {SETBIT against non-existing key} {
+        r setbit mykey 1 1
+    } {0} ;# after the tests tagged {large-memory}
+
+    test {GETBIT against string-encoded key} {
+        r getbit mykey 0
+    } {0} {needs:debug}
+
+    test {BITCOUNT returns 0 against non existing key} {
+        assert {[r bitcount no-key] == 0}
+    }
+}
+} ;#run_solo
+'''
+
+
+@pytest.mark.parametrize(("name", "large"), [
+    ("BIT pos larger than UINT_MAX", True),
+    ("SETBIT values larger than UINT32_MAX and lzf_compress/lzf_decompress correctly", True),
+    ("Test LPUSH and LPOP on plain nodes over 4GB", True),
+    ("EVAL - JSON string encoding a string larger than 2GB", True),
+    ("Module stream XADD big fields doesn't create empty key", True),
+    ("FUNCTION - function stats reloaded correctly from rdb", True),
+    # The result a test expects is not its tags, nor is a comment after it, and its tags may be others.
+    ("SETBIT against non-existing key", False),
+    ("GETBIT against string-encoded key", False),
+    ("BITCOUNT returns 0 against non existing key", False),
+])
+def test_a_test_tagged_large_memory_in_its_own_arguments_is_run_with_the_option_too(checkout, monkeypatch, name, large):
+    """A test's own tags follow its body and the result it expects. One tagged there, in a block that is not, was
+    skipped by the command that was to run it, and its author was told not to rename, skip or tag out the test."""
+    (Path(checkout) / "tests" / "unit" / "type").mkdir(parents=True)
+    (Path(checkout) / TEST.file).write_text(_TAGGED_THEMSELVES, encoding="utf-8")
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: 15.6)
+
+    plan = plan_for(checkout, (FailedTest(name, TEST.file),), scheduled=False)
+
+    assert ("--large-memory" in plan.test) is large
+
+
+def test_a_c_unit_test_that_skips_itself_without_large_memory_is_run_with_the_argument(checkout, monkeypatch):
+    """Without it such a test skips itself, which reads as a pass. One that only takes its size from it ran in the
+    job that failed, at the size it is run at again."""
+    _gtest_checkout(checkout)
+    (Path(checkout) / UNIT_TEST.file).write_text(
+        "TEST(Crc64Test, Small) {\n    size_t count = large_memory ? 7000 : 400;\n    EXPECT_EQ(1, 1);\n}\n\n"
+        'TEST(Crc64Test, TestCrc64) {\n    if (!large_memory) GTEST_SKIP() << "Skipping large memory test";\n}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: 15.6)
+
+    assert plan_for(checkout, (UNIT_TEST,), scheduled=False).test.endswith("--gtest_filter=Crc64Test.TestCrc64 -- --large-memory)")
+    assert "--large-memory" not in plan_for(checkout, (FailedTest("Crc64Test.Small", UNIT_TEST.file),), scheduled=False).test
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: 7.0)
+    assert plan_for(checkout, (UNIT_TEST,), scheduled=False) is None
+
+
+def test_a_large_memory_c_unit_test_is_repeated_one_at_a_time(checkout, monkeypatch):
+    """gtest-parallel starts the repeats side by side, in the memory one of them is sized for."""
+    _gtest_checkout(checkout)
+    (Path(checkout) / UNIT_TEST.file).write_text(
+        "TEST(Crc64Test, Small) {\n    EXPECT_EQ(1, 1);\n}\n\n"
+        'TEST(Crc64Test, TestCrc64) {\n    if (!large_memory) GTEST_SKIP() << "Skipping large memory test";\n}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verification_mod, "_memory_gib", lambda: 15.6)
+    one_at_a_time = f"./valkey-unit-gtests --workers 1 --timeout_per_test 300 --repeat={LOOPS} "
+    small = FailedTest("Crc64Test.Small", UNIT_TEST.file)
+
+    assert one_at_a_time in plan_for(checkout, (UNIT_TEST,), scheduled=False).test
+    # Where the job passes the option itself, too: its tests are as large.
+    job = JobCommands(build="make", runtest="./runtest", unittest="make test-unit large_memory=1")
+    assert one_at_a_time in plan_for(checkout, (small,), scheduled=True, job=job).test
+    assert "--workers" not in plan_for(checkout, (small,), scheduled=False).test
+
+
 def test_valgrind_verification_stays_short_even_after_a_deterministic_failure():
     valgrind = VerifyPlan(build="make valgrind", test=f"./runtest --loops {LOOPS}", valgrind=True, tests=(TEST,))
 
@@ -524,7 +707,11 @@ def test_a_report_quotes_the_isolated_run_without_the_script_that_writes_its_fil
     quoted = isolated.quoted(40)
     assert "\n" not in quoted and "info complete" not in quoted
     assert quoted.startswith('make -j"$(getconf _NPROCESSORS_ONLN)" && ./runtest ')
-    assert "--single integration/replication.agent-fix-isolated" in quoted and "--loops 40" in quoted
+    # By the test file's own name: the copy that runs is the bot's own, and no reader of a report has it.
+    assert "--single integration/replication --" in quoted and "--loops 40" in quoted
+    assert "agent-fix" not in quoted and "agent-fix" not in " ".join(isolated.notes)
+    assert isolated.notes[-1].startswith("With --only, tests/integration/replication.tcl failed before reaching the test")
+    assert "--single integration/replication.agent-fix-isolated" in isolated.command(40)
     # A plan that needs no script is quoted as it runs.
     assert plan.quoted(40) == plan.command(40)
 

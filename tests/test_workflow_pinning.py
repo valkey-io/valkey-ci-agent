@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -191,7 +193,6 @@ def test_push_capable_app_tokens_can_update_workflows():
     """Push tokens need workflows:write for commits touching .github/workflows."""
     required_steps = {
         ".github/workflows/backport.yml": "Generate GitHub App token",
-        ".github/workflows/backport-poll.yml": "Generate publication token",
         ".github/workflows/backport-sweep.yml": "Generate publication token",
         ".github/workflows/manual-revert-commit.yml": "Generate GitHub App token",
     }
@@ -219,7 +220,6 @@ def test_push_capable_app_tokens_can_update_workflows():
 def test_backport_workflows_refresh_credentials_after_validation():
     for filename, job_name in (
         ("backport-sweep.yml", "sweep"),
-        ("backport-poll.yml", "poll"),
     ):
         text = (Path(".github/workflows") / filename).read_text(encoding="utf-8")
         assert (
@@ -244,20 +244,11 @@ def test_backport_workflows_refresh_credentials_after_validation():
             int(job["timeout-minutes"]) * 60
         )
 
-    poll = (Path(".github/workflows") / "backport-poll.yml").read_text()
-    assert 'cron: "0 * * * *"' in poll
-    assert "'1800'" in poll and "'3300'" in poll
-    assert "poll_started=${SECONDS}" in poll
-    assert 'sleep "${wait}"' in poll
-    assert "if action=$(poll_once); then" in poll
-    assert 'echo "had_error=${poll_had_error}"' in poll
-    assert "steps.poll.outputs.had_error == 'true'" in poll
 
 
 def test_backport_workflows_remove_container_owned_prepared_worktrees():
     for filename, job_name in (
         ("backport-sweep.yml", "sweep"),
-        ("backport-poll.yml", "poll"),
     ):
         workflow = yaml.load(
             (Path(".github/workflows") / filename).read_text(encoding="utf-8"),
@@ -274,7 +265,6 @@ def test_backport_workflows_remove_container_owned_prepared_worktrees():
 def test_backport_branch_mutations_share_one_concurrency_group():
     groups = []
     for filename, job_name in (
-        ("backport-poll.yml", "poll"),
         ("backport-sweep.yml", "sweep"),
         ("backport-ci-followup.yml", "follow-up"),
     ):
@@ -288,7 +278,6 @@ def test_backport_branch_mutations_share_one_concurrency_group():
         assert concurrency["queue"] == "max"
 
     assert groups == [
-        "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
         "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
         "backport-branch-mutation-${{ matrix.repo }}-${{ matrix.branch }}",
     ]
@@ -582,7 +571,7 @@ _FIX_JOBS = ("fix-in-job", "fix-in-container", "fix-local")
 
 
 def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
-    from scripts.agent_fix.engine import AWS_SESSION_S
+    from scripts.agent_fix.engine import PREPARE_BUDGET_S
 
     jobs = _fix_jobs()
     in_job, in_container, local = (jobs[job_id] for job_id in _FIX_JOBS)
@@ -607,7 +596,8 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         assert setup["run"].endswith('scripts/agent_fix/job.sh" setup')
     assert "AGENT_FIX_IN_JOB" not in str(local)
     assert local["runs-on"] == "ubuntu-24.04"
-    assert local["timeout-minutes"] * 60 == AWS_SESSION_S
+    # The job outlasts the engine's whole budget for a fix, and the setup and the clone that come before it.
+    assert local["timeout-minutes"] * 60 >= PREPARE_BUDGET_S + 20 * 60
     for job_id in _FIX_JOBS:
         assert jobs[job_id]["permissions"] == {"contents": "read", "id-token": "write"}, job_id
         steps = jobs[job_id]["steps"]
@@ -615,6 +605,55 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         upload = next(step for step in steps if step.get("name") == "Agent fix: upload the result")
         assert download["with"]["name"] == "${{ inputs.plan }}", job_id
         assert upload["with"]["name"] == "${{ inputs.result }}", job_id
+
+
+def test_the_publisher_reaches_the_model_that_judges_a_report_and_ends_before_its_tokens_do():
+    from scripts.agent_fix.promote import _JUDGE_SECONDS
+
+    path = Path(".github/workflows/agent-fix-promote.yml")
+    job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["promote"]
+    steps = {step["name"]: step for step in job["steps"]}
+
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert job["env"]["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert steps["Set up agent dependencies"]["with"] == {"install-claude": "true"}
+    assert steps["Configure AWS credentials"]["with"]["role-to-assume"] == "${{ secrets.AWS_ROLE_ARN }}"
+    # The open pull requests a report is compared with are read, and nothing of theirs is written.
+    token = steps["Generate organisation token"]["with"]
+    assert {name: level for name, level in token.items() if name.startswith("permission-")} == {
+        "permission-issues": "write", "permission-pull-requests": "read", "permission-metadata": "read",
+    }
+    # Longer than one session, and shorter than the hour the App's token and the role last: a run that outlived
+    # them would stop wherever it was.
+    assert _JUDGE_SECONDS < job["timeout-minutes"] * 60 < 3600
+    publish = steps["Publish"]
+    # The session asks for the model the bot's other sessions are told to ask for.
+    assert publish["env"]["CI_AGENT_CLAUDE_MODEL"] == "${{ vars.CI_AGENT_CLAUDE_MODEL }}"
+    # A run that fails for a report it could not judge still shows what it did, and which report waits.
+    script = publish["run"]
+    assert '> promoted.json || status=$?' in script and script.rstrip().endswith('exit "${status}"')
+    assert script.index("cat promoted.json") < script.index("GITHUB_STEP_SUMMARY") < script.index('exit "${status}"')
+    # What a session wrote about a report that is not public is uploaded nowhere.
+    assert not any("upload-artifact@" in step.get("uses", "") for step in job["steps"])
+
+
+def test_the_eligibility_run_may_write_to_the_backport_projects_and_to_nothing_else():
+    path = Path(".github/workflows/backport-eligibility.yml")
+    job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["eligibility"]
+    steps = {step["name"]: step for step in job["steps"]}
+
+    # A pull request is put on a project, and nothing is written on the pull request itself.
+    token = steps["Generate GitHub App token"]["with"]
+    assert {name: level for name, level in token.items() if name.startswith("permission-")} == {
+        "permission-contents": "read", "permission-pull-requests": "read", "permission-metadata": "read",
+        "permission-organization-projects": "write",
+    }
+    # It ends while its token and the model's role still last, and in time to upload what a run cut short had written.
+    assert steps["Evaluate merged PRs"]["timeout-minutes"] < job["timeout-minutes"] < 60
+    # A run started by hand queues nothing unless it is told to.
+    assert job["env"]["DRY_RUN"] == (
+        "${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && 'true' || 'false') || 'false' }}"
+    )
 
 
 def test_the_bots_runner_takes_over_a_fix_job_that_stopped_before_the_fix_started():
@@ -653,7 +692,8 @@ def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():
         assert job["permissions"] == {"contents": "read", "id-token": "write"}
         assert job["secrets"] == {"AWS_ROLE_ARN": "${{ secrets.AWS_ROLE_ARN }}"}
         assert job["with"] == {
-            "plan": f"{artifacts[0]}-${{{{ inputs.key }}}}", "result": f"{artifacts[1]}-${{{{ inputs.key }}}}",
+            "plan": f"{artifacts[0]}-${{{{ inputs.key }}}}",
+            "result": f"{artifacts[1]}-${{{{ inputs.key }}}}-${{{{ needs.{plan_job}.outputs.attempt }}}}",
             **{name: f"${{{{ needs.{plan_job}.outputs.{name} }}}}" for name in outputs},
         }
         assert set(jobs[plan_job]["outputs"]) >= set(outputs)
@@ -666,13 +706,32 @@ def test_a_sweeps_fix_for_a_test_unstable_has_is_made_in_unstables_own_job():
     # A sweep's outcome is the one plan-upstream passed on or unstable's job made, never the release branch's.
     download = next(step for step in jobs["publish"]["steps"] if step.get("name") == "Download the fix")
     assert download["with"]["name"] == (
-        "${{ needs.plan.outputs.upstream == 'true' && format('agent-fix-upstream-result-{0}', inputs.key)"
-        " || format('agent-fix-result-{0}', inputs.key) }}"
+        "${{ needs.plan.outputs.upstream == 'true'"
+        " && format('agent-fix-upstream-result-{0}-{1}', inputs.key, needs.plan.outputs.attempt)"
+        " || format('agent-fix-result-{0}-{1}', inputs.key, needs.plan.outputs.attempt) }}"
     )
 
 
+def test_a_result_is_named_by_the_attempt_its_plan_was_made_in():
+    """A run started again makes a new plan. When its fix job then uploads nothing, publish must find no result:
+    under one name for every attempt, it found the earlier attempt's, made from another plan."""
+    jobs = _run_jobs()
+    attempt = "${{ needs.plan.outputs.attempt }}"
+    # The plan job's own attempt, which a later attempt that does not run it again still reads.
+    assert jobs["plan"]["outputs"]["attempt"] == "${{ github.run_attempt }}"
+    assert jobs["plan-upstream"]["outputs"]["attempt"] == attempt
+    results = [
+        str(step["with"]["name"])
+        for job in jobs.values() for step in job.get("steps", ())
+        if "-result-" in str(step.get("with", {}).get("name", ""))
+    ]
+    # plan-upstream reads the fix's and writes its own; publish reads one of the two.
+    assert len(results) == 3 and all("needs.plan.outputs.attempt" in name for name in results)
+    assert "github.run_attempt" not in _RUN.read_text().replace(jobs["plan"]["outputs"]["attempt"], "")
+
+
 def test_every_fix_job_uses_the_same_isolated_lifecycle():
-    from scripts.agent_fix.engine import AWS_SESSION_S
+    from scripts.agent_fix.engine import PREPARE_BUDGET_S
 
     jobs = _fix_jobs()
     for job_id in _FIX_JOBS:
@@ -702,8 +761,15 @@ def test_every_fix_job_uses_the_same_isolated_lifecycle():
             if "actions/upload-artifact@" in step.get("uses", "")
         )
         assert upload["with"]["if-no-files-found"] == "error"
+        # Whatever the fix came to: a result is made for it, the account and its checkout go, the result is kept.
+        for name in ("ensure the fix has a result", "clean up the isolated checkout", "upload the result"):
+            assert next(step for step in steps if step.get("name") == f"Agent fix: {name}")["if"] == "always()", name
+        # The job holds no GitHub token, and no checkout leaves one in the tree a session works in.
+        checkouts = [step for step in steps if "actions/checkout@" in step.get("uses", "")]
+        assert checkouts and all(step["with"]["persist-credentials"] is False for step in checkouts), job_id
         aws = next(step for step in steps if "configure-aws-credentials@" in step.get("uses", ""))
-        assert aws["with"]["role-duration-seconds"] == AWS_SESSION_S
+        # The model's session outlasts the engine's whole budget for a fix, and the steps before the engine starts.
+        assert aws["with"]["role-duration-seconds"] >= PREPARE_BUDGET_S + 20 * 60
 
     container_setup = next(
         step for step in jobs["fix-in-container"]["steps"]
@@ -733,6 +799,38 @@ def test_the_fix_uses_a_temp_checkout_without_acl_grants():
     assert 'mktemp -d "${temp_root}/valkey-agent-fix.XXXXXX"' in script
     assert "/private/tmp" in script
     assert 'cp -R "${GITHUB_WORKSPACE}/." "${repo}/"' in script
+
+
+def test_a_job_is_told_of_a_missing_sandbox_by_the_check_a_session_is_refused_a_shell_by(monkeypatch, tmp_path):
+    """A session with no process namespace for its commands gets no shell: the job goes on and says what is lost."""
+    from scripts.ai import claude_code
+
+    action = yaml.safe_load(Path(".github/actions/setup-agent/action.yml").read_text(encoding="utf-8"))
+    step = next(
+        step for step in action["runs"]["steps"]
+        if step["name"] == "Install what keeps a session's shell from its credentials"
+    )
+    asked = []
+    monkeypatch.setattr(claude_code.sys, "platform", "linux")
+    monkeypatch.setattr(claude_code.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    monkeypatch.setattr(claude_code, "as_user", lambda _user, _env, argv, **_kwargs: asked.append(argv) or (
+        SimpleNamespace(argv=["true"], env={})
+    ))
+    claude_code._commands_cannot_see_the_session.cache_clear()
+    try:
+        assert claude_code._commands_cannot_see_the_session("someone")
+    finally:
+        claude_code._commands_cannot_see_the_session.cache_clear()
+    assert shlex.join(asked[0]) in step["run"]
+    # Where the check fails, or the package cannot be had, the step passes with a warning.
+    for name, exits in (("bwrap", 1), ("sudo", 1)):
+        (tmp_path / name).write_text(f"#!/bin/sh\nexit {exits}\n")
+        (tmp_path / name).chmod(0o755)
+    ran = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]], capture_output=True, text=True,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=60,
+    )
+    assert ran.returncode == 0 and "::warning::" in ran.stdout and "gets no shell" in ran.stdout
 
 
 def test_the_original_actions_checkout_is_never_handed_to_the_agent():
@@ -844,10 +942,13 @@ def test_a_container_fix_mode_installs_the_agents_tools_from_the_distribution():
     assert "sys.version_info < (3, 11)" in packages
     assert "install python3.11" in packages
     assert "retry dnf" in packages
-    for job_id, job in _run_jobs().items():
+    set_up = 0
+    for job_id, job in _fix_jobs().items():
         for step in job.get("steps") or []:
             if step.get("name") == "Agent fix: set up the agent":
+                set_up += 1
                 assert (step["with"].get("system-packages") == "true") == bool(job.get("container")), job_id
+    assert set_up == len(_FIX_JOBS)
 
 
 def test_the_jobs_that_make_a_change_install_the_formatter_valkeys_ci_checks_with():
@@ -860,10 +961,10 @@ def test_the_jobs_that_make_a_change_install_the_formatter_valkeys_ci_checks_wit
     assert install["run"] == "python -m pip install clang-format==18.1.8" and install["continue-on-error"] is True
     job_text = _JOB.read_text(encoding="utf-8")
     assert "clang-format==" not in job_text and "clang-format==" not in _RUN.read_text(encoding="utf-8")
-    # A labelled issue's change is made in a job on the runner or on the bot's own, never in a container.
+    # Every fix job: a fix to a failed job may change the server too, and is made in that job's container.
     for job_id, job in yaml.safe_load(job_text)["jobs"].items():
         [setup] = [step for step in job["steps"] if step.get("name") == "Agent fix: set up the agent"]
-        assert (setup["with"].get("install-clang-format") == "true") == (not job.get("container")), job_id
+        assert setup["with"].get("install-clang-format") == "true", job_id
 
 
 def test_enterprise_linux_container_setup_retries_and_upgrades_python(tmp_path):

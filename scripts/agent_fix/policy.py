@@ -7,11 +7,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 from scripts.agent_fix.models import CandidateAction, FixPolicy, FixTask, TargetKind
-from scripts.common.identity import APP_LOGIN
+from scripts.common.identity import APP_BOT_LOGIN
 
 # The organisation whose issues the bot fixes: a request that names any other
 # repository is refused, whoever started the run.
 ORG = "valkey-io"
+# The one repository the App tokens of agent-fix.yml and agent-fix-review.yml cover.
+SCOPE = "valkey-io/valkey"
 # The team whose active members may command the bot: a ``fix`` or ``address``
 # comment, a review comment the bot answers, a release-notes review.
 AUTH_TEAM = "contributors"
@@ -102,7 +104,7 @@ def target_capabilities(kind: TargetKind) -> TargetCapabilities:
 
 def is_bot_author(author: str) -> bool:
     """Whether ``author`` is the App, whose namespaced PR branches the agent may update."""
-    return author == f"{APP_LOGIN}[bot]"
+    return author == APP_BOT_LOGIN
 
 
 def is_writable_branch(branch: str) -> bool:

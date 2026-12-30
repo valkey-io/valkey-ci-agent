@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -11,6 +13,7 @@ from github.GithubException import GithubException
 
 from scripts.agent_fix import promote
 from scripts.agent_fix.issue_state import AGENT_LABEL, PROMOTED_MARKER
+from scripts.agent_fix.models import OpenFix
 from scripts.common.text_utils import undefused
 
 _BOT = "valkeyrie-ops[bot]"
@@ -51,6 +54,7 @@ def _report(
     )
     report.get_comments = lambda: list(report.comments)
     report.get_events = lambda: list(report.events)
+    report.add_to_labels = lambda name: report.labels.append(SimpleNamespace(name=name))
 
     def create_comment(text):
         comment = _comment(text, at=_NOW)
@@ -78,12 +82,17 @@ def _repos(*reports):
 
         return SimpleNamespace(full_name=f"valkey-io/{name}", create_issue=create_issue)
 
+    def get_issues_comments(since):
+        # As GitHub lists them, each naming its report.
+        for report in reports:
+            for comment in report.comments:
+                comment.issue_url = f"https://api.github.com/repos/{_PRIVATE}/issues/{report.number}"
+        return [comment for report in reports for comment in report.comments if comment.updated_at >= since]
+
     source = SimpleNamespace(
         full_name=_PRIVATE, get_issues=get_issues,
         get_issue=lambda number: next(report for report in reports if report.number == number),
-        get_issues_comments=lambda since: [
-            comment for report in reports for comment in report.comments if comment.updated_at >= since
-        ],
+        get_issues_comments=get_issues_comments,
     )
     # The organisation's repositories, as the bot's token opens them.
     repos = {f"valkey-io/{name}": target(name) for name in ("valkey", "valkey-json")}
@@ -95,6 +104,15 @@ def _repos(*reports):
         return repos[full_name]
 
     return source, SimpleNamespace(get_repo=get_repo, repos=repos), created, asked
+
+
+_public_already = promote.public_already
+
+
+@pytest.fixture(autouse=True)
+def _no_fault_is_public_already(monkeypatch):
+    """Whether a report's fault is public already is a session's to judge: not one, unless a test says which."""
+    monkeypatch.setattr(promote, "public_already", lambda *_args, **_kwargs: (0, False))
 
 
 def _run(source, client, *, dry_run=False):
@@ -227,11 +245,13 @@ def test_a_report_labelled_a_vulnerability_is_passed_over_without_a_word():
     (("impact:security",), []),
     (("repo:valkey",), [promote.Decision(1, "skipped", "it is no longer labelled a bug")]),
 ])
-def test_a_report_relabelled_after_the_listing_is_judged_by_its_labels_now(labels, decisions):
+def test_a_report_relabelled_after_the_listing_is_judged_by_its_labels_now(monkeypatch, labels, decisions):
     listed, relabelled = _report(1), _report(1)
     relabelled.labels = [SimpleNamespace(name=name) for name in labels]
     source, client, created, _asked = _repos(listed)
     source.get_issue = lambda _number: relabelled
+    # Nor is its text shown to a session.
+    monkeypatch.setattr(promote, "public_already", lambda *_args: pytest.fail("shown to a session"))
 
     assert _run(source, client) == decisions
     assert created == [] and listed.comments == []
@@ -382,7 +402,7 @@ def test_no_more_are_published_in_a_run_than_a_days_worth_oldest_first():
 def test_a_days_worth_is_what_the_repository_variable_says(monkeypatch):
     """One variable sets it, so that changing it takes no commit: unset or empty, it is five."""
     given = []
-    monkeypatch.setattr(promote, "Github", lambda **_kwargs: SimpleNamespace(get_repo=lambda _name: None))
+    monkeypatch.setattr(promote, "write_once_client", lambda _token: SimpleNamespace(get_repo=lambda _name: None))
     monkeypatch.setattr(promote, "promote", lambda *_args, **kwargs: given.append(kwargs["max_per_day"]) or [])
     monkeypatch.setenv("PROMOTE_TOKEN", "x")
     arguments = ["--source", _PRIVATE, "--labelled", "valkey-io/valkey"]
@@ -427,6 +447,538 @@ def test_the_days_worth_is_counted_over_the_last_day_whoever_started_the_runs():
     today = [published(number, 1) for number in range(1, 1 + promote.MAX_PER_DAY)]
     source, client, created, asked = _repos(*today, _report(99))
     assert _run(source, client) == [] and created == [] and asked == {}
+
+
+def test_a_report_whose_fault_an_open_pull_request_already_fixes_is_held_for_a_person(monkeypatch):
+    """A fault that had been public for a month, with a pull request open for it, was filed again from its private
+    report, and the fix bot opened one more pull request for it."""
+    judged = []
+    monkeypatch.setattr(
+        promote, "public_already",
+        lambda _client, target, title, body, _listed: judged.append((target.full_name, title, body)) or (12, False),
+    )
+    report = _report(1, body="The hash is lost.\n\nReporter: Jane Roe")
+    source, client, created, _asked = _repos(report)
+    held = [promote.Decision(1, "skipped", "an open pull request already fixes the fault")]
+
+    # A dry run says so and writes nothing.
+    assert _run(source, client, dry_run=True) == held and report.comments == []
+    assert _run(source, client) == held and created == []
+    # The session is shown the report as it would be published, and not who reported it.
+    repo, title, body = judged[-1]
+    assert (repo, title) == ("valkey-io/valkey", promote.public_title(report.title, _PRIVATE))
+    assert body == promote.public_text(report.body, _PRIVATE) and "Jane" not in body
+    # The report says which, by the repository's name and in the bot's words alone: the address of a public pull
+    # request in a comment would settle the report for good.
+    (note,) = report.comments
+    assert "open pull request valkey-io/valkey#12 there looks like a fix for the same fault." in note.body
+    assert "github.com" not in note.body and "status:pr-open" in [label.name for label in report.labels]
+    # Its label holds it from then on, and it is told once.
+    assert _run(source, client) == [promote.Decision(1, "skipped", "a fix is already open")]
+    assert len(report.comments) == 1
+    # A person who finds it is another fault takes the label off: it is published without being judged again.
+    report.labels = [label for label in report.labels if label.name != "status:pr-open"]
+    judged.clear()
+    assert [decision.action for decision in _run(source, client)] == ["published"] and judged == []
+
+
+def test_a_report_whose_fault_an_open_issue_already_reports_is_held_as_a_duplicate(monkeypatch):
+    """A fault that is public as an issue nobody has opened a pull request for would be filed a second time."""
+    judged = []
+    monkeypatch.setattr(promote, "public_already", lambda *_args: judged.append(1) or (7, True))
+    report = _report(1)
+    source, client, created, _asked = _repos(report)
+    held = [promote.Decision(1, "skipped", "an open issue already reports the fault")]
+
+    # A dry run says so and writes nothing.
+    assert _run(source, client, dry_run=True) == held and report.comments == []
+    assert _run(source, client) == held and created == []
+    # The report says which, as it does of a pull request: whoever triages it finds the issue it repeats.
+    (note,) = report.comments
+    assert "open issue valkey-io/valkey#7 there looks like the same fault." in note.body
+    assert "The report is labelled `duplicate` for that" in note.body and "github.com" not in note.body
+    assert [label.name for label in report.labels].count("duplicate") == 1
+    assert "status:pr-open" not in [label.name for label in report.labels]
+    # Its label holds it from then on, and it is told once.
+    assert _run(source, client) == [promote.Decision(1, "skipped", "it is a duplicate")]
+    assert len(report.comments) == 1
+    # A person who finds it is another fault takes the label off: it is published without being judged again.
+    report.labels = [label for label in report.labels if label.name != "duplicate"]
+    judged.clear()
+    assert [decision.action for decision in _run(source, client)] == ["published"] and judged == []
+
+
+def test_a_report_that_could_not_be_judged_waits_for_the_next_run(monkeypatch):
+    """Published without an answer, a fault that is public already would be filed again whenever the model, its
+    role or GitHub's listing was out of reach, and nothing would say so."""
+    answers = [None, (0, False)]
+    monkeypatch.setattr(promote, "public_already", lambda *_args: answers.pop(0))
+    report = _report(1)
+    source, client, created, _asked = _repos(report)
+
+    assert _run(source, client) == [promote.Decision(1, "not judged")]
+    assert created == [] and report.comments == []
+    assert not {"status:pr-open", "duplicate"} & {label.name for label in report.labels}
+    assert [decision.action for decision in _run(source, client)] == ["published"]
+
+
+@pytest.mark.parametrize(("decisions", "status"), [
+    ([promote.Decision(1, "published", "valkey-io/valkey#5001"), promote.Decision(2, "not judged")], 1),
+    ([promote.Decision(1, "published", "valkey-io/valkey#5001"), promote.Decision(2, "skipped", "it is a duplicate")], 0),
+])
+def test_the_run_fails_when_a_report_could_not_be_judged(monkeypatch, capsys, decisions, status):
+    """Such a report has nothing on it that says why it waits: a run that passed would leave it waiting unseen."""
+    monkeypatch.setattr(promote, "write_once_client", lambda _token: SimpleNamespace(get_repo=lambda _name: None))
+    monkeypatch.setattr(promote, "promote", lambda *_args, **_kwargs: decisions)
+    monkeypatch.setenv("PROMOTE_TOKEN", "x")
+
+    assert promote.main(["--source", _PRIVATE, "--labelled", "valkey-io/valkey"]) == status
+    # What was published is still said.
+    assert json.loads(capsys.readouterr().out)[0] == {"report": 1, "action": "published", "detail": "valkey-io/valkey#5001"}
+
+
+@pytest.mark.parametrize(("same", "held"), [((12, False), "status:pr-open"), ((7, True), "duplicate")])
+def test_a_held_report_has_its_label_before_its_note(monkeypatch, same, held):
+    """The note alone would have the next run publish the report: it reads as one a person released."""
+    monkeypatch.setattr(promote, "public_already", lambda *_args: same)
+    report = _report(1)
+
+    def refused(_text):
+        raise GithubException(422, {"message": "Validation Failed"}, None)
+
+    report.create_comment = refused
+    source, client, created, _asked = _repos(report)
+
+    with pytest.raises(GithubException):
+        _run(source, client)
+
+    assert held in [label.name for label in report.labels] and created == []
+
+
+def _relabelled(*names):
+    return lambda report: setattr(report, "labels", [SimpleNamespace(name=name) for name in names])
+
+
+@pytest.mark.parametrize(("change", "decisions"), [
+    # Passed over without a word, as one labelled so before the run.
+    (_relabelled("impact:bug", "repo:valkey", "impact:security"), []),
+    (_relabelled("impact:bug", "repo:valkey", "duplicate"), [promote.Decision(1, "skipped", "it is a duplicate")]),
+    # What would be published is not what was judged, or not where.
+    (lambda report: setattr(report, "body", "Another fault."),
+     [promote.Decision(1, "skipped", "it changed while it was judged")]),
+    (_relabelled("impact:bug", "repo:valkey-json"), [promote.Decision(1, "skipped", "it changed while it was judged")]),
+])
+def test_a_report_changed_while_it_was_judged_is_not_published(monkeypatch, change, decisions):
+    """A session takes minutes, and the report was read before it: a vulnerability label put on meanwhile was not
+    seen, and the report went public."""
+    report = _report(1)
+    source, client, created, _asked = _repos(report)
+
+    def judge(*_args):
+        change(report)
+        return 0, False
+
+    monkeypatch.setattr(promote, "public_already", judge)
+
+    assert _run(source, client) == decisions
+    assert created == [] and report.comments == []
+
+
+def _verdict(text):
+    return json.dumps({"type": "result", "result": text}), "", 0
+
+
+def _public_repo(pulls, issues=(), *, unreadable=()):
+    """A repository as ``public_already`` reads it: an open pull request by its number, its open issues two to a page.
+
+    ``unreadable`` are the pull requests, by their numbers, and the pages of issues, by the cursor each is asked
+    for with, that GitHub does not give; ``pages`` are the cursors it was asked for.
+    """
+    pages = []
+
+    def graphql_query(query, variables):
+        if query == promote._ISSUES_QUERY:
+            pages.append(variables["after"])
+            if variables["after"] in unreadable:
+                raise GithubException(403, {"message": "Resource not accessible: the private text"}, None)
+            start = int(variables["after"] or 0)
+            return {}, {"data": {"repository": {"issues": {
+                "nodes": list(issues[start:start + 2]),
+                "pageInfo": {"hasNextPage": start + 2 < len(issues), "endCursor": str(start + 2)},
+            }}}}
+        if variables["number"] in unreadable:
+            raise GithubException(502, {"message": "Bad Gateway"}, None)
+        return {}, {"data": {"repository": {"pullRequest": pulls[variables["number"]]}}}
+
+    return SimpleNamespace(
+        full_name="valkey-io/valkey", default_branch="unstable", pages=pages,
+        requester=SimpleNamespace(graphql_query=graphql_query),
+    )
+
+
+def _judged(monkeypatch, answer, *, unreadable=(), issues=()):
+    """What ``public_already`` says of a report that names code two open pull requests change, and what it asked."""
+    found = (
+        OpenFix(number=12, title="", where="`scanCallback` in `src/expire.c`"),
+        OpenFix(number=13, title="", where="`keyDelete` in `src/db.c`"),
+    )
+    asked = {}
+    monkeypatch.setattr(
+        promote, "changes_named_in", lambda _client, name, branch, text: asked.update(looked=(name, branch)) or iter(found),
+    )
+    pulls = {
+        12: {"title": "Keep the hash", "body": "Fixes #5.", "closingIssuesReferences": {"nodes": [
+            {"number": 5, "title": "[BUG] BGSAVE drops hashes", "body": "A hash is lost.",
+             "repository": {"nameWithOwner": "valkey-io/valkey"}}, None,
+        ]}},
+        13: {"title": "Rename a helper", "body": None, "closingIssuesReferences": None},
+    }
+    target = _public_repo(pulls, issues, unreadable=unreadable)
+
+    def session(prompt, **options):
+        asked.update(prompt=prompt, **options)
+        return _verdict(answer)
+
+    return _public_already(None, target, "The title", "scanCallback loses it.", {}, run_fn=session), asked
+
+
+@pytest.mark.parametrize(("answer", "same"), [
+    ('{"same_fault": 12}', (12, False)),
+    ('{"same_fault": 0}', (0, False)),
+    # Its answer counts only as 0 or one of the pull requests it was shown, and only when it is one answer.
+    ('{"same_fault": 99}', None),
+    ('{"same_fault": "12"}', None),
+    ('{"same_fault": true}', None),
+    ('{"same_fault": false}', None),
+    ('{"same_fault": 12} {"same_fault": 0}', None),
+    ("It is the same as 12.", None),
+])
+def test_whether_a_pull_request_fixes_the_same_fault_is_a_sessions_to_judge(monkeypatch, answer, same):
+    """Code finds the pull requests that change code the report names, which nearly every report has. Which of
+    them is a fix for the same fault it cannot tell."""
+    said, asked = _judged(monkeypatch, answer)
+
+    assert said == same
+    assert asked["looked"] == ("valkey-io/valkey", "unstable")
+    # The session is given the report and what each pull request and the issue it closes say, and nothing to act with.
+    for shown in ("The title\n\nscanCallback loses it.", "### Pull request #12: Keep the hash",
+                  "It changes `scanCallback` in `src/expire.c`.", "### Pull request #13: Rename a helper",
+                  "#### Issue #5, which it closes: [BUG] BGSAVE drops hashes\n\nA hash is lost."):
+        assert shown in asked["prompt"]
+    assert asked["disallowed_tools"] == "Read,Grep,Glob,Bash,Write,Edit" and asked["timeout"] == 300
+    # The run's log is public, and the report is not: what the session writes stays out of it.
+    assert asked["quiet"] is True
+
+
+def test_a_report_is_not_judged_without_a_pull_request_that_could_not_be_read(monkeypatch):
+    """The one that could not be read may be the one that fixes the fault: judged without it, the report went out."""
+    said, asked = _judged(monkeypatch, '{"same_fault": 0}', unreadable={13})
+
+    assert said is None and "prompt" not in asked
+
+
+def _open_pulls(numbers):
+    """Open pull requests that change code a report names, as they are found and as GitHub gives each."""
+    found = [OpenFix(number=number, title="", where="`f` in `a.c`") for number in numbers]
+    return found, {
+        fix.number: {"title": f"Change {fix.number}", "body": "", "closingIssuesReferences": None} for fix in found
+    }
+
+
+def test_a_report_is_compared_with_the_twenty_pull_requests_updated_last(monkeypatch):
+    found, pulls = _open_pulls(range(1, 26))
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(found))
+    # An issue that names what the report names has a place of its own beside them.
+    target = _public_repo(pulls, [{"number": 31, "title": "A crash", "body": "In scanCallback."}])
+    asked = {}
+
+    def session(prompt, **_options):
+        asked["prompt"] = prompt
+        return _verdict('{"same_fault": 21}')
+
+    # The twenty-first was not shown, so it is not an answer.
+    assert _public_already(None, target, "t", "scanCallback loses it.", {}, run_fn=session) is None
+    assert "### Pull request #20: Change 20" in asked["prompt"] and "Change 21" not in asked["prompt"]
+    assert "### Issue #31: A crash" in asked["prompt"]
+
+
+def test_a_report_is_compared_with_the_twenty_open_issues_likeliest_to_report_its_fault(monkeypatch):
+    """After the pull requests, whatever their number: a busy file has twenty of those at any time."""
+    found, pulls = _open_pulls(range(1, 21))
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(found))
+    issues = [{"number": number, "title": f"Issue {number}", "body": "In scanCallback."} for number in range(31, 52)]
+    issues += [{"number": 60, "title": "Both", "body": "In scanCallback, src/expire.c."}]
+    asked = {}
+
+    def session(prompt, **_options):
+        asked["prompt"] = prompt
+        return _verdict('{"same_fault": 31}')
+
+    # The oldest of those that share least was not shown, so it is not an answer.
+    report = "scanCallback loses it (src/expire.c)."
+    assert _public_already(None, _public_repo(pulls, issues), "t", report, {}, run_fn=session) is None
+    # The one that names the most of what the report names first, then the newest.
+    shown = [
+        asked["prompt"].index(heading)
+        for heading in ("### Pull request #20:", "### Issue #60: Both", "### Issue #51: Issue 51", "### Issue #33: Issue 33")
+    ]
+    assert shown == sorted(shown) and asked["prompt"].count("### Issue #") == 20
+    assert "### Issue #32:" not in asked["prompt"] and "### Issue #31:" not in asked["prompt"]
+
+
+def test_an_issue_that_shares_a_rare_name_comes_before_one_that_shares_common_ones(monkeypatch):
+    """What every other open issue names says little: a pasted server report has the same fields in all of them."""
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    common = "used_memory, maxmemory_policy and io_threads_active, on Valkey's processCommand."
+    issues = [{"number": number, "title": "Slow", "body": common} for number in range(41, 66)]
+    issues.insert(3, {"number": 40, "title": "Lost", "body": "dbReclaimExpiredFields drops it."})
+    asked = {}
+
+    def session(prompt, **_options):
+        asked["prompt"] = prompt
+        return _verdict('{"same_fault": 40}')
+
+    report = f"dbReclaimExpiredFields loses a hash.\n\n{common}"
+    # The issue with the one name no other has comes first, before the twenty-five that share four names.
+    assert _public_already(None, _public_repo({}, issues), "t", report, {}, run_fn=session) == (40, True)
+    assert asked["prompt"].index("### Issue #40: Lost") < asked["prompt"].index("### Issue #65: Slow")
+    assert asked["prompt"].count("### Issue #") == 20
+
+
+@pytest.mark.parametrize(("report", "issue"), [
+    # A name is the same name however it is cased, and whatever it is written in where the issue has it.
+    ("HEXPIRE drops the field.", "hexpire drops the field"),
+    ("freeClient reads it.", "Crash in FREECLIENT"),
+    ("It ignores `maxmemory`.", "maxmemory is not honoured"),
+])
+def test_an_issue_has_a_name_of_the_reports_however_it_writes_it(monkeypatch, report, issue):
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    target = _public_repo({}, [{"number": 7, "title": "[BUG] A crash", "body": issue}])
+    prompts = []
+
+    def session(prompt, **_options):
+        prompts.append(prompt)
+        return _verdict('{"same_fault": 0}')
+
+    assert _public_already(None, target, "The title", report, {}, run_fn=session) == (0, False)
+    assert len(prompts) == 1 and "### Issue #7: [BUG] A crash" in prompts[0]
+
+
+def test_what_no_reader_sees_of_a_report_or_an_issue_names_nothing(monkeypatch):
+    """The bot ends what it publishes with a marker, and so do other bots: it is in every one of their issues."""
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    marked = "It is slow.\n\n<!-- valkey-ci-agent:promoted-report -->"
+    target = _public_repo({}, [{"number": 7, "title": "[BUG] Another", "body": marked}])
+
+    said = _public_already(
+        None, target, "The title", promote.public_text("It loses a hash.", _PRIVATE), {},
+        run_fn=lambda *_a, **_k: pytest.fail("judged"),
+    )
+
+    assert said == (0, False)
+
+
+def test_a_report_no_open_pull_request_touches_is_not_judged(monkeypatch):
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    target = _public_repo({})
+
+    assert _public_already(None, target, "t", "b", {}, run_fn=lambda *_a, **_k: pytest.fail("judged")) == (0, False)
+
+
+@pytest.mark.parametrize(("issue", "shown"), [
+    ("Crash in dbReclaimExpiredFields", True),
+    ("`repl_backlog_size` is read after it is freed", True),
+    ("Setting repl-backlog-size to 0 breaks it", True),
+    ("HEXPIRE drops the field", True),
+    # A file is the same file wherever its tree was checked out, and with or without the directory it is in.
+    ("#1 0x55d in main /home/runner/work/valkey/src/expire.c:120", True),
+    ("It is in expire.c.", True),
+    # The report's words: what many issues about other faults say too.
+    ("The replica loses the hash after a restart", False),
+    ("Hash, Replica, Under.", False),
+])
+def test_an_open_issue_is_found_by_what_it_names_and_not_by_its_words(monkeypatch, issue, shown):
+    """The report is not public: its words are not sent to GitHub's search, and the issues are compared here."""
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    target = _public_repo({}, [{"number": 7, "title": "[BUG] A crash", "body": issue}])
+    report = (
+        "The replica loses the hash under HEXPIRE with repl-backlog-size at 0.\n\n"
+        "dbReclaimExpiredFields reads repl_backlog_size (src/expire.c:98)."
+    )
+    prompts = []
+
+    def session(prompt, **_options):
+        prompts.append(prompt)
+        return _verdict('{"same_fault": 0}')
+
+    assert _public_already(None, target, "The title", report, {}, run_fn=session) == (0, False)
+    assert [f"### Issue #7: [BUG] A crash\n\n{issue}" in prompt for prompt in prompts] == [True] * shown
+
+
+@pytest.mark.parametrize(("text", "names"), [
+    # A code span may open with more than one backtick: the prose behind it is not what stands in backticks.
+    ("``SET a b`` with prose around `maxmemory`", {"maxmemory"}),
+    ("`failover` of ``timeout``", {"failover", "timeout"}),
+    ("```\nserverCron()\n```", {"servercron"}),
+    # What no reader sees is no name of the report's. A comment that does not end is shown.
+    ("`appendonly` <!-- a_hidden_name --> `save` and `<!--` or `dbfilename`", {"appendonly", "save", "dbfilename"}),
+])
+def test_a_report_names_what_stands_in_backticks_and_no_word_beside_it(text, names):
+    assert promote._words(text, names=True) == names
+
+
+@pytest.mark.parametrize("piece", ["<!--", "`", "` ``", "--><!-", "a_b/"])
+def test_an_issue_of_any_text_is_read_in_one_pass(piece):
+    """An open issue's text is anyone's, and every open issue is read for every report."""
+    started = time.monotonic()
+    promote._words(piece * (100_000 // len(piece)), names=True)
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize(("answer", "same"), [
+    ('{"same_fault": 7}', (7, True)),
+    # A pull request is one whatever else was shown, and so is no answer.
+    ('{"same_fault": 12}', (12, False)),
+    ('{"same_fault": 0}', (0, False)),
+    # An open issue that was not shown is not an answer.
+    ('{"same_fault": 8}', None),
+])
+def test_whether_an_open_issue_reports_the_same_fault_is_a_sessions_to_judge(monkeypatch, answer, same):
+    """A fault that is public as an issue, with no pull request open for it, has nothing else to be found by."""
+    said, asked = _judged(monkeypatch, answer, issues=[
+        {"number": 7, "title": "[BUG] Fields outlive their expiry", "body": "`scanCallback` skips the field."},
+        {"number": 8, "title": "[BUG] It loses it", "body": None},
+    ])
+
+    assert said == same
+    # After the pull requests, each issue that names code the report names, with what it says.
+    assert "### Issue #7: [BUG] Fields outlive their expiry\n\n`scanCallback` skips the field." in asked["prompt"]
+    assert asked["prompt"].index("### Pull request #13") < asked["prompt"].index("### Issue #7")
+    assert "Issue #8" not in asked["prompt"]
+
+
+def test_an_issue_shown_with_the_pull_request_that_closes_it_is_not_shown_again(monkeypatch):
+    said, asked = _judged(monkeypatch, '{"same_fault": 5}', issues=[
+        {"number": 5, "title": "[BUG] BGSAVE drops hashes", "body": "A hash is lost in scanCallback."},
+    ])
+
+    # Named as the answer, it is the pull request that closes it: the fault has a fix open.
+    assert said == (12, False)
+    assert asked["prompt"].count("Issue #5") == 1 and "#### Issue #5, which it closes" in asked["prompt"]
+
+
+def test_an_issue_another_repositorys_pull_request_reference_shares_a_number_with_is_still_shown(monkeypatch):
+    """A pull request may close an issue of another repository, whose number is that repository's own."""
+    found, pulls = _open_pulls([12])
+    pulls[12]["closingIssuesReferences"] = {"nodes": [
+        {"number": 5, "title": "Elsewhere", "body": "", "repository": {"nameWithOwner": "valkey-io/valkey-json"}},
+    ]}
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(found))
+    target = _public_repo(pulls, [{"number": 5, "title": "[BUG] Lost", "body": "In scanCallback."}])
+    asked = {}
+
+    def session(prompt, **_options):
+        asked["prompt"] = prompt
+        return _verdict('{"same_fault": 5}')
+
+    assert _public_already(None, target, "t", "scanCallback loses it.", {}, run_fn=session) == (5, True)
+    assert "### Issue #5: [BUG] Lost" in asked["prompt"]
+    # Nor is the other repository's issue shown: its text may be one the public cannot read.
+    assert "Elsewhere" not in asked["prompt"]
+
+
+@pytest.mark.parametrize("page", [None, "2"])
+def test_a_report_is_not_judged_when_the_open_issues_cannot_be_listed(monkeypatch, caplog, page):
+    """The issue that reports the fault may be one that was not read: judged without it, the report went out."""
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    issues = [{"number": number, "title": "A crash", "body": "In scanCallback."} for number in (7, 8, 9)]
+    target, listed = _public_repo({}, issues, unreadable={page}), {}
+
+    said = _public_already(
+        None, target, "The title", "scanCallback loses it.", listed, run_fn=lambda *_a, **_k: pytest.fail("judged"),
+    )
+
+    # Nothing is kept of a listing that failed: the run's next report is not compared with a part of them.
+    assert said is None and listed == {}
+    # The run's log is public: it says that this failed, and not what with or a word of the report.
+    assert "the private text" not in caplog.text and "scanCallback" not in caplog.text
+
+
+def test_a_repositorys_open_issues_are_listed_once_in_a_run(monkeypatch):
+    """Listing them takes a request for every hundred, and every report for the repository is compared with them."""
+    first, second = _report(1, body="`scanCallback` loses it."), _report(2, body="`scanCallback` reads what was freed.")
+    source, client, created, _asked = _repos(first, second)
+    issues = [{"number": number, "title": "A crash", "body": "In scanCallback."} for number in (7, 8, 9)]
+    public, target = _public_repo({}, issues), client.repos["valkey-io/valkey"]
+    target.default_branch, target.requester = public.default_branch, public.requester
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    prompts, answers = [], ['{"same_fault": 7}', '{"same_fault": 0}']
+
+    def session(prompt, **_options):
+        prompts.append(prompt)
+        return _verdict(answers.pop(0))
+
+    monkeypatch.setattr(promote, "public_already", lambda *args: _public_already(*args, run_fn=session))
+
+    # The first is held for the issue the session named, and the second is published.
+    assert [decision.action for decision in _run(source, client)] == ["skipped", "published"]
+    assert "duplicate" in [label.name for label in first.labels] and len(created) == 1
+    # Each was compared with all of them, and each page of them was asked for once.
+    assert len(prompts) == 2 and all("### Issue #9: A crash" in prompt for prompt in prompts)
+    assert public.pages == [None, "2"]
+
+
+def test_a_later_report_of_a_run_is_compared_with_the_issue_the_run_has_just_published(monkeypatch):
+    """Two reports of one fault made in private: the second must not go out beside the first."""
+    first, second = _report(1, body="`scanCallback` loses it."), _report(2, body="`scanCallback` drops it.")
+    source, client, created, _asked = _repos(first, second)
+    public, target = _public_repo({}, []), client.repos["valkey-io/valkey"]
+    target.default_branch, target.requester = public.default_branch, public.requester
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter(()))
+    prompts = []
+
+    def session(prompt, **_options):
+        prompts.append(prompt)
+        return _verdict('{"same_fault": 5001}')
+
+    monkeypatch.setattr(promote, "public_already", lambda *args: _public_already(*args, run_fn=session))
+
+    # Nothing public names what the first names, so nothing is asked of it. The second is shown the first.
+    assert [decision.action for decision in _run(source, client)] == ["published", "skipped"]
+    assert len(prompts) == 1 and "### Issue #5001: [BUG] " in prompts[0] and "`scanCallback` loses it." in prompts[0]
+    assert "duplicate" in [label.name for label in second.labels] and len(created) == 1
+    assert public.pages == [None]
+
+
+def test_a_report_is_not_judged_when_the_pull_requests_or_the_session_cannot_be_reached(monkeypatch, caplog):
+    target = _public_repo({12: {"title": "t", "body": "b", "closingIssuesReferences": {"nodes": []}}})
+
+    def unlisted(*_args):
+        raise GithubException(403, {"message": "Resource not accessible: the private text"}, None)
+
+    monkeypatch.setattr(promote, "changes_named_in", unlisted)
+    assert _public_already(None, target, "t", "b", {}, run_fn=lambda *_a, **_k: pytest.fail("judged")) is None
+
+    def timed_out(*_args, **_kwargs):
+        raise TimeoutError("the private text")
+
+    monkeypatch.setattr(promote, "changes_named_in", lambda *_args: iter((OpenFix(number=12, title="", where="`f`"),)))
+    assert _public_already(None, target, "t", "b", {}, run_fn=timed_out) is None
+    # The run's log is public: it says that this failed and not what with.
+    assert "the private text" not in caplog.text
+
+
+def test_a_report_claimed_twice_counts_once_towards_the_day():
+    """A claim GitHub took and answered with an error is made again: one report, two comments of the bot's."""
+    twice = _report(1, comments=[
+        _comment(promote._CLAIM.format(target="valkey-io/valkey"), at=_ago(hours=1)),
+        _comment("Published.\n<!-- valkey-ci-agent:promoted issue=1 -->", at=_ago(hours=1)),
+    ])
+    source, _client, _created, _asked = _repos(twice, _report(2, comments=[
+        _comment("Published.\n<!-- valkey-ci-agent:promoted issue=2 -->", at=_ago(hours=1)),
+    ]))
+
+    assert promote.published_since(source, _BOT, _ago(hours=20)) == 2
 
 
 def test_a_dry_run_says_what_it_would_publish_and_writes_nothing():
@@ -595,18 +1147,15 @@ def test_a_report_whose_title_is_a_line_the_text_would_lose_stays_private(title)
 
 def test_the_issue_is_created_with_one_request_whatever_github_answers(monkeypatch):
     """PyGithub's default retry repeats a POST on a 5xx: the bot's client must not, or one report opens two issues."""
-    from urllib3.util.retry import Retry
-
-    built = {}
-    monkeypatch.setattr(promote, "Github", lambda **kwargs: built.update(kwargs) or SimpleNamespace(get_repo=lambda _name: None))
-    monkeypatch.setattr(promote, "promote", lambda *_args, **_kwargs: [])
+    built = []
+    client = SimpleNamespace(get_repo=lambda _name: None)
+    monkeypatch.setattr(promote, "write_once_client", lambda token: built.append(token) or client)
+    monkeypatch.setattr(promote, "promote", lambda _source, given, **_kwargs: built.append(given) or [])
     monkeypatch.setenv("PROMOTE_TOKEN", "x")
 
     promote.main(["--source", _PRIVATE, "--labelled", "valkey-io/valkey"])
 
-    retry = built["retry"]
-    assert not retry.is_retry("POST", 502) and retry.is_retry("GET", 502)
-    assert retry.allowed_methods == Retry.DEFAULT_ALLOWED_METHODS
+    assert built == ["x", client]
 
 
 def test_a_report_waits_seven_days_after_it_was_last_judged_a_bug():
@@ -743,6 +1292,24 @@ def test_code_reads_as_the_report_wrote_it(code):
     text = promote.public_text(f"Repro:\n\n{code}\n", _PRIVATE)
 
     assert undefused(text).startswith(f"Repro:\n\n{code}\n\n---")
+
+
+def test_a_report_is_published_without_its_pointers_to_redis_sources():
+    """A report names the change a fault came in with by its Redis pull request; the commit is in Valkey's history."""
+    body = (
+        "Reprocessing dates from 0123abc (redis/redis#123), in every release.\n\n"
+        '- 0123abc (redis/redis#123, "reprocess command when client is unblocked on keys").\n'
+    )
+
+    text = undefused(promote.public_text(body, _PRIVATE))
+
+    assert text.startswith(
+        "Reprocessing dates from 0123abc, in every release.\n\n"
+        '- 0123abc ((reference removed), "reprocess command when client is unblocked on keys").'
+    )
+    assert undefused(promote.public_title("[audit] as before redis/redis#123", _PRIVATE)) == (
+        "[audit] as before (reference removed)"
+    )
 
 
 def test_a_link_keeps_its_text_and_links_nothing():

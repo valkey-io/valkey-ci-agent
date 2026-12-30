@@ -113,11 +113,7 @@ def ensure_tracker(gh: Any, tracker: Tracker, *, agent_repo: str) -> Any:
                 raise
     else:
         if issue.state != "open":
-            retry_github_call(
-                lambda: issue.edit(state="open"),
-                retries=2,
-                description=f"reopen release tracker #{issue.number}",
-            )
+            retry_github_call(lambda: issue.edit(state="open"), description=f"reopen release tracker #{issue.number}")
         # A rerun may have a newer preparation run. Keep the stable dashboard
         # URL while refreshing only bot-owned metadata and instructions.
         retry_github_call(
@@ -125,7 +121,6 @@ def ensure_tracker(gh: Any, tracker: Tracker, *, agent_repo: str) -> Any:
                 title=f"Release {tracker.tag}",
                 body=_issue_body(tracker, agent_repo),
             ),
-            retries=2,
             description=f"refresh release tracker #{issue.number}",
         )
 
@@ -168,9 +163,7 @@ def _refresh_issue_body(issue: Any, tracker: Tracker, agent_repo: str) -> None:
     if getattr(issue, "title", "") == title and (issue.body or "") == body:
         return
     retry_github_call(
-        lambda: issue.edit(title=title, body=body),
-        retries=2,
-        description=f"refresh release tracker #{issue.number} presentation",
+        lambda: issue.edit(title=title, body=body), description=f"refresh release tracker #{issue.number} presentation",
     )
 
 
@@ -218,9 +211,7 @@ def sync_trackers(
     agent = _repo(agent_gh, agent_repo)
     automation = _repo(automation_gh, automation_repo)
     publish_workflow = retry_github_call(
-        lambda: agent.get_workflow("release-publish.yml"),
-        retries=2,
-        description="get release publication workflow",
+        lambda: agent.get_workflow("release-publish.yml"), description="get release publication workflow",
     )
     label = _ensure_label(repo)
     results: list[str] = []
@@ -294,7 +285,6 @@ def _sync_one(
     branch_head = _branch_head(repo, tracker.branch)
     prepare_run = retry_github_call(
         lambda: agent.get_workflow_run(tracker.prepare_run_id),
-        retries=2,
         description=f"get preparation run {tracker.prepare_run_id}",
     )
     candidate_sha = ""
@@ -348,9 +338,7 @@ def _sync_one(
         # onboarding), and cancelling it would interrupt that.
         if dispatch and release is None:
             cancelled = retry_github_call(
-                lambda: any_publish_run.cancel(),
-                retries=2,
-                description=f"cancel stale publication run {any_publish_run.id}",
+                lambda: any_publish_run.cancel(), description=f"cancel stale publication run {any_publish_run.id}",
             )
             if cancelled is False:
                 raise RuntimeError(f"GitHub refused cancellation of stale publication run {any_publish_run.id}")
@@ -929,7 +917,6 @@ def _find_prep_pr(repo: Any, tracker: Tracker) -> Any | None:
                 base=tracker.branch,
             )
         ),
-        retries=2,
         description=f"find preparation PR for {tracker.tag}",
     )
     if pulls:
@@ -946,7 +933,6 @@ def _find_prep_pr(repo: Any, tracker: Tracker) -> Any | None:
             direction="desc",
             base=tracker.branch,
         ),
-        retries=2,
         description=f"find closed preparation PR fallback for {tracker.tag}",
     )
     return next(
@@ -966,7 +952,7 @@ def _find_release(
     expected_sha: str = "",
     expected_prerelease: bool | None = None,
 ) -> Any | None:
-    releases = retry_github_call(lambda: repo.get_releases(), retries=2, description="list releases")
+    releases = retry_github_call(lambda: repo.get_releases(), description="list releases")
     release = next((release for release in itertools.islice(releases, 100) if release.tag_name == tag), None)
     if release is not None and getattr(release, "draft", False):
         raise RuntimeError(f"release {tag} exists only as a draft; it is not published provenance")
@@ -1002,7 +988,6 @@ def _find_run(workflow: Any, title: str, head_sha: str = "") -> Any | None:
         return None
     runs = retry_github_call(
         lambda: workflow.get_runs(head_sha=head_sha) if head_sha else workflow.get_runs(),
-        retries=2,
         description=f"list {workflow.name} runs",
     )
     fallback = None
@@ -1017,29 +1002,17 @@ def _find_run(workflow: Any, title: str, head_sha: str = "") -> Any | None:
 
 
 def _find_production_run(repo: Any, tag: str) -> Any | None:
-    workflow = retry_github_call(
-        lambda: repo.get_workflow("build-release.yml"),
-        retries=2,
-        description="get production workflow",
-    )
+    workflow = retry_github_call(lambda: repo.get_workflow("build-release.yml"), description="get production workflow")
     return _find_run(workflow, f"Build Release {tag} (prod)")
 
 
 def _branch_head(repo: Any, branch: str) -> str:
-    return retry_github_call(
-        lambda: repo.get_branch(branch).commit.sha,
-        retries=2,
-        description=f"read {branch} head",
-    )
+    return retry_github_call(lambda: repo.get_branch(branch).commit.sha, description=f"read {branch} head")
 
 
 def _ensure_label(repo: Any) -> Any:
     try:
-        return retry_github_call(
-            lambda: repo.get_label(TRACKING_LABEL),
-            retries=2,
-            description=f"get {TRACKING_LABEL} label",
-        )
+        return retry_github_call(lambda: repo.get_label(TRACKING_LABEL), description=f"get {TRACKING_LABEL} label")
     except GithubException as exc:
         if exc.status != 404:
             raise
@@ -1049,7 +1022,6 @@ def _ensure_label(repo: Any) -> Any:
             "1d76db",
             "Tracks an in-progress Valkey release",
         ),
-        retries=2,
         description=f"create {TRACKING_LABEL} label",
     )
 
@@ -1057,9 +1029,7 @@ def _ensure_label(repo: Any) -> Any:
 def _find_status_comment(issue: Any) -> Any | None:
     """Find the bot-owned controller status comment, if the dashboard has one."""
     comments = retry_github_call(
-        lambda: list(issue.get_comments()),
-        retries=2,
-        description=f"list tracker #{getattr(issue, 'number', '?')} comments",
+        lambda: list(issue.get_comments()), description=f"list tracker #{getattr(issue, 'number', '?')} comments",
     )
     bot_login = getattr(getattr(issue, "user", None), "login", "")
     return next(
@@ -1099,11 +1069,7 @@ def _rebind_status_marker(comment: Any, tracker: Tracker) -> None:
         updated = body.replace(_STATUS_MARKER, f"{_STATUS_MARKER}\n{marker}", 1)
     if updated == body:
         return
-    retry_github_call(
-        lambda: comment.edit(updated),
-        retries=2,
-        description="rebind tracker status marker",
-    )
+    retry_github_call(lambda: comment.edit(updated), description="rebind tracker status marker")
 
 
 def _upsert_status(issue: Any, body: str, *, tracker: Tracker | None = None) -> None:
@@ -1111,21 +1077,13 @@ def _upsert_status(issue: Any, body: str, *, tracker: Tracker | None = None) -> 
     rendered = f"{_STATUS_MARKER}\n{marker}{body.rstrip()}\n"
     existing = _find_status_comment(issue)
     if existing is None:
-        retry_github_call(
-            lambda: issue.create_comment(rendered),
-            retries=2,
-            description=f"create tracker #{issue.number} status",
-        )
+        retry_github_call(lambda: issue.create_comment(rendered), description=f"create tracker #{issue.number} status")
     else:
         if _REFRESHED_RE.sub("Status last changed <timestamp> UTC", existing.body or "") == _REFRESHED_RE.sub(
             "Status last changed <timestamp> UTC", rendered
         ):
             return
-        retry_github_call(
-            lambda: existing.edit(rendered),
-            retries=2,
-            description=f"update tracker #{issue.number} status",
-        )
+        retry_github_call(lambda: existing.edit(rendered), description=f"update tracker #{issue.number} status")
 
 
 def _tracker_from_issue(issue: Any, *, allow_body_fallback: bool = False) -> Tracker | None:
@@ -1139,9 +1097,7 @@ def _tracker_from_issue(issue: Any, *, allow_body_fallback: bool = False) -> Tra
     """
     bot_login = getattr(getattr(issue, "user", None), "login", "")
     comments = retry_github_call(
-        lambda: list(issue.get_comments()),
-        retries=2,
-        description=f"read tracker #{getattr(issue, 'number', '?')} metadata",
+        lambda: list(issue.get_comments()), description=f"read tracker #{getattr(issue, 'number', '?')} metadata",
     )
     for comment in comments:
         if (
@@ -1156,7 +1112,7 @@ def _tracker_from_issue(issue: Any, *, allow_body_fallback: bool = False) -> Tra
 
 
 def _repo(gh: Any, name: str) -> Any:
-    return retry_github_call(lambda: gh.get_repo(name), retries=2, description=f"get {name}")
+    return retry_github_call(lambda: gh.get_repo(name), description=f"get {name}")
 
 
 def _is_bot_owned(issue: Any) -> bool:

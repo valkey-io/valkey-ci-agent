@@ -13,8 +13,8 @@ name: Agent Fix Labelled
 #
 # With `replay`, a commit, the change is made on that commit for any issue,
 # open or closed, and nothing is written to Valkey: the result is this run's
-# agent-fix-result artifact. Replaying a closed issue on the commit before its
-# fix shows what the bot would have done.
+# artifact whose name starts with agent-fix-result. Replaying a closed issue on
+# the commit before its fix shows what the bot would have done.
 run-name: "Agent fix issue #${{ inputs.issue }}${{ inputs.label_event && format(' (label {0})', inputs.label_event) || '' }}${{ inputs.replay && ' (replay)' || '' }}"
 
 on:
