@@ -6,7 +6,7 @@ name: Agent Fix Promote
 # carries `impact:bug` there, and never when it carries `impact:security`.
 # Each run publishes the oldest ones that are not public yet, up to five a
 # day unless the AGENT_FIX_MAX_PER_DAY repository variable says otherwise,
-# and records on each report where it went. One published in
+# records on each report where it went, and closes it. One published in
 # valkey-io/valkey is labelled `needs-agent-fix`, so that the labelled-issue
 # flow picks it up.
 #
@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "List what would be published without publishing"
+        description: "List what would be published and closed, without doing either"
         required: false
         type: boolean
         default: true
@@ -86,7 +86,7 @@ jobs:
           # Every valkey-io repository the App is installed on, and to write
           # issues alone: a report's label says which repository it goes to. Read
           # the reports and their comments, open the public issue with its
-          # label, and comment on the report with where it went.
+          # label, comment on the report with where it went, and close it.
           owner: valkey-io
           permission-issues: write
           # The open pull requests a report's fault may already have a fix in, and what they change.
