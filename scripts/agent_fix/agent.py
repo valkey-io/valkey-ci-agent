@@ -1102,10 +1102,9 @@ def _session_result(
         if unavailable:
             raise ModelUnavailable(f"the fix agent's session ended on a model API error ({unavailable})")
         error = AgentTimeout if result.stderr.startswith("timeout") else RuntimeError
-        raise error(
-            f"The fix agent failed with exit code {result.returncode}: "
-            f"{(result.stderr.strip() or _result_errors(result.stdout))[:300]}"
-        )
+        # What its result lists as errors can quote the session: a ``quiet`` one is kept out of the log, and of this.
+        said = result.stderr.strip() or ("" if quiet else _result_errors(result.stdout))
+        raise error(f"The fix agent failed with exit code {result.returncode}: {said[:300]}")
     payload = extract_json_object(result.stdout, required_key="action", strict=True)
     if payload is None:
         raise ValueError("The fix agent returned no unambiguous result")
@@ -1213,7 +1212,7 @@ def write_failing_test(
             payload = _session_result(profile, prompt, repo_dir, log_dir, timeout, quiet=quiet, session=session)
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
-    candidate = _candidate_from_payload(payload)
+    candidate = _candidate_from_payload(payload, quiet=quiet)
     ends = _given(payload.get("ends"), 500)
     if candidate.action is CandidateAction.PATCH and ends and not _given(payload.get("decided"), 500):
         # By the session's own account its test would fix in place what no committer decided: the test is not run.
@@ -1331,11 +1330,12 @@ def _action_prompt(allows_port: bool) -> tuple[str, str, str]:
     )
 
 
-def _candidate_from_payload(payload: dict[str, Any]) -> FixCandidate:
+def _candidate_from_payload(payload: dict[str, Any], *, quiet: bool = False) -> FixCandidate:
     try:
         action = CandidateAction(_text(payload.get("action"), 32).lower())
-    except ValueError as exc:
-        raise ValueError(f"unknown agent-fix action: {payload.get('action')!r}") from exc
+    except ValueError:
+        # In the session's own words, which are not repeated for a ``quiet`` one.
+        raise ValueError("unknown agent-fix action" + ("" if quiet else f": {payload.get('action')!r}")) from None
 
     # A change's summary is a whole paragraph, its pull request's first: the limit is a bound, as the root cause's is.
     summary = _text(payload.get("summary"), 2_000)
