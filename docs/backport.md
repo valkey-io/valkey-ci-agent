@@ -355,7 +355,9 @@ Claude is highly confident, and only when the branches it names do not skip
 one. Release branches are cut one after another, so a defect an older branch
 has is on the newer ones too: an answer for 8.0 and 9.0 that leaves out 8.1 is
 not acted on. A branch whose board already holds the PR, or that has the
-change, is not counted as left out. PRs that change only docs are never
+change, is not counted as left out. Claude also reads what committers wrote
+on the PR: one that a committer says should not be backported, or not as it
+is, is left to the maintainers. PRs that change only docs are never
 queued. PRs that change only tests or CI are judged too, since a release
 branch may need a test or CI fix to keep its own CI working, but they are
 never queued either. All of these appear in the job summary with the branches

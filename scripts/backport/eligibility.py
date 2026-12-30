@@ -77,6 +77,7 @@ if __package__ in {None, ""}:
 
 from github import Auth, Github
 
+from scripts.agent_fix.labelled import committer_check
 from scripts.ai.runtime import run_prompt
 from scripts.backport.eligibility_evidence import (
     BranchEvidence,
@@ -138,6 +139,7 @@ _MAX_TRACED_FILES = 250
 # long tail of a file's history and say little about where a bug arrived.
 _MAX_ORIGINS = 40
 _MAX_ISSUE_CHARS = 2000
+_MAX_COMMENT_CHARS = 1500
 _CONFIDENCE = ("high", "medium", "low")
 
 # Everything eligibility decides on, for one pull request.
@@ -179,6 +181,8 @@ fragment PrFields on PullRequest {
     }
   }
   labels(first: 20) { nodes { name } }
+  comments(last: 30) { nodes { createdAt author { __typename login } body } }
+  reviews(last: 30) { nodes { createdAt author { __typename login } body } }
   closingIssuesReferences(first: 5) { nodes { number title body labels(first: 20) { nodes { name } } } }
 }
 """
@@ -210,6 +214,12 @@ candidate branch's code:
 - `identifiers_present` / `identifiers_missing`: functions the PR edits and
   configs, commands, test names, or code identifiers the PR or its
   `linked_issues` name, searched for in the branch's code.
+
+`committer_comments` is what committers of {repo} wrote on the PR. Where one of
+them says that it should not be backported, or not as it is, not yet, or only
+if something else happens, that is their decision: answer at most "medium" and
+say so in the `reason`. They count for nothing else: a committer who asks for
+the backport does not show that a branch has the defect.
 
 A branch qualifies only when the code that has the defect is on it. When the
 fix targets code a recent commit introduced, only branches carrying that
@@ -290,6 +300,8 @@ class MergedSourcePR:
     linked_issues: tuple[str, ...] = ()
     # Labels on the PR and on the issues it closes.
     labels: tuple[str, ...] = ()
+    # Who wrote each comment and review on the PR, bots aside, and what, oldest first, bounded.
+    comments: tuple[tuple[str, str], ...] = ()
 
     @property
     def number(self) -> int:
@@ -513,6 +525,10 @@ def _pr_from_node(node: Any, project_owner: str) -> MergedSourcePR | None:
         for label in ((holder.get("labels") or {}).get("nodes") or [])
         if isinstance(label, dict) and isinstance(label.get("name"), str)
     ))
+    written = [
+        entry for page in (node.get("comments"), node.get("reviews")) for entry in (page or {}).get("nodes") or []
+        if entry and (entry.get("body") or "").strip() and (entry.get("author") or {}).get("__typename") == "User"
+    ]
     return MergedSourcePR(
         pr=MergedPR(
             number=node["number"],
@@ -531,6 +547,10 @@ def _pr_from_node(node: Any, project_owner: str) -> MergedSourcePR | None:
         and not bool((commits_page.get("pageInfo") or {}).get("hasNextPage")),
         linked_issues=issues,
         labels=labels,
+        comments=tuple(
+            (entry["author"]["login"], entry["body"].strip()[:_MAX_COMMENT_CHARS])
+            for entry in sorted(written, key=lambda entry: entry["createdAt"])
+        ),
     )
 
 
@@ -899,6 +919,8 @@ def _judge_once(
                 entry["linked_issues"] = list(candidate.source.linked_issues)
             if candidate.source.labels:
                 entry["labels"] = list(candidate.source.labels)
+            if candidate.source.comments:
+                entry["committer_comments"] = [f"{login}: {text}" for login, text in candidate.source.comments]
             if candidate.evidence is not None:
                 entry["branch_evidence"] = {
                     e.branch: e.as_payload() for e in candidate.evidence if e.branch in offered
@@ -1148,6 +1170,7 @@ def run(
     gql = GitHubGraphQLClient(token)
     repo = retry_github_call(lambda: gh.get_repo(repo_entry.repo), description="repository lookup")
     base_branch = repo.default_branch
+    is_committer = committer_check(repo)
     branches = sorted((b.branch for b in repo_entry.branches), key=_branch_sort_key, reverse=True)
     projects = {b.branch: b.project_number for b in repo_entry.branches}
 
@@ -1245,6 +1268,8 @@ def run(
                 }
                 continue
             try:
+                # Whether GitHub names someone a member depends on who asks: a committer is one who can push.
+                source = replace(source, comments=tuple(said for said in source.comments if is_committer(said[0])))
                 assessed = assess(
                     repo_dir, source, remaining_branches, base=early, history=history, git_env=git_env,
                 )

@@ -588,7 +588,7 @@ def wired(monkeypatch, upstream, tmp_path):
     after = datetime(2001, 1, 1, tzinfo=timezone.utc)
     monkeypatch.setattr(eligibility, "ga_dates", lambda _, branches: {b: after for b in branches})
     return SimpleNamespace(entry=_repo_entry(tmp_path), github=github, queued=github.queued, cloned=cloned,
-                           nodes=nodes)
+                           nodes=nodes, repo=repo)
 
 
 def _model(verdicts: list[dict[str, Any]], prompts: list[str] | None = None):
@@ -1680,6 +1680,46 @@ def test_reads_labels_of_the_pr_and_its_linked_issues():
     )
     pr = eligibility._pr_from_node(node, "org")
     assert pr is not None and pr.labels == ("bug", "performance")
+
+
+def test_the_model_reads_what_committers_wrote_on_the_pr(wired):
+    """One was suggested for two branches a day before its maintainer wrote that it could not go there as it was."""
+    def said(at: str, who: str, text: str, kind: str = "User") -> dict[str, Any]:
+        return {"createdAt": f"2026-01-0{at}T00:00:00Z", "body": text, "author": {"__typename": kind, "login": who}}
+
+    looked_up: list[str] = []
+    wired.repo.get_collaborator_permission = lambda login: looked_up.append(login) or (
+        "read" if login == "a-contributor" else "write"
+    )
+
+    wired.nodes[0].update(
+        comments={"nodes": [
+            said("4", "a-committer", "I don't think we can take it as is.\n"),
+            said("3", "a-contributor", "Do not backport this."),
+            said("2", "a-bot", "Coverage went up.", kind="Bot"),
+            {**said("2", "gone", "An account that is gone."), "author": None},
+        ]},
+        reviews={"nodes": [said("1", "another", "x" * 5_000), said("5", "a-committer", "  ")]},
+    )
+    asked: list[str] = []
+    answer = _model([
+        {"pr": 101, "backport": True, "confidence": "medium", "branches": ["9.1"], "reason": "A maintainer has doubts."},
+    ])
+
+    result = eligibility.run(
+        repo_entry=wired.entry, date="2026-10-12", token="t",
+        run_fn=lambda prompt, **options: asked.append(prompt) or answer(prompt, **options),
+    )
+
+    [prompt] = asked
+    payload = json.loads(prompt.split("## Pull requests (JSON)\n")[1].split("\n\n## Output")[0])
+    assert payload[0]["committer_comments"] == [
+        "another: " + "x" * eligibility._MAX_COMMENT_CHARS, "a-committer: I don't think we can take it as is.",
+    ]
+    # Each is asked about once, by what they can do here: what GitHub calls them depends on who asks.
+    assert sorted(looked_up) == ["a-committer", "a-contributor", "another"]
+    # Left to the maintainers, and listed with the reason.
+    assert result["prs"]["101"]["action"] == "not-queued" and wired.queued == []
 
 
 @pytest.mark.parametrize(("labels", "body"), [
