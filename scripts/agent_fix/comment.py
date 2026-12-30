@@ -366,8 +366,8 @@ def opening(candidate: FixCandidate) -> list[str]:
 
 
 # What the bot's checks showed of a fix, by the line of them that says it (``engine._without_fix``,
-# ``engine._verify_product_change``, ``change._fails_without``): the test failed without the fix and
-# passes with it; it passed either way, which shows nothing; or the two could not be compared.
+# ``engine._NOT_LOOPED``, ``engine._verify_product_change``, ``change._fails_without``): the test failed
+# without the fix and passes with it; it passed either way, which shows nothing; or the two could not be compared.
 _VERDICTS = (
     ("Verified", re.compile(
         r"^Without the fix, .*\bfailed \d+ of \d+ loops?\b.*; with it, 0 of \d+\.$"
@@ -385,6 +385,7 @@ _VERDICTS = (
     ("Not compared", re.compile(
         r"^Without the fix, .*\bso nothing was compared\.$|^No time was left to run the same loops without the fix\.$"
         r"|^The tree no longer holds the fix as it was made\b"
+        r"|^No time was left after the review to build it again and loop its test\.$"
     )),
 )
 

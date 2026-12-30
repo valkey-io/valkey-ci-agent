@@ -484,9 +484,9 @@ paragraphs, what is wrong and what the change does, then says
 `Fixes #<issue>`. Under "AI generated details" come the failed job and one
 line of what the checks showed: **Verified** when the test failed without the
 fix and passes with it, **Not proven** when it passed either way, **Not
-compared** when the run without the fix gave nothing to compare, and **Not
-run** when nothing here could run the check. The root cause and the checks
-are folded below that line.
+compared** when the run without the fix gave nothing to compare or there was
+no time for one, and **Not run** when nothing here could run the check. The
+root cause and the checks are folded below that line.
 The issue isn't tried again until the test fails again. If the test fails
 again while a fix is being prepared, the fix is still published, and it covers
 that newer failure too. A patch the bot could not run here is never pushed: it

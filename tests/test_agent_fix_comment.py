@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 
 from scripts.agent_fix import comment as comment_mod
+from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix.comment import render_ci_sweep_fix, render_result
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -624,3 +625,15 @@ def test_a_push_to_the_bots_own_pull_request_says_why() -> None:
 
     assert rebased.startswith("This pull request conflicted with `unstable`, so the change was made again on")
     assert refused.startswith("No change was pushed.")
+
+
+def test_a_fix_there_was_no_time_to_loop_says_that_nothing_was_compared() -> None:
+    """It was opened for review with no line at all on whether it was shown to work."""
+    checks = f"With the fix, `make && ./runtest --loops 1` passed 1 loop(s).\n{engine_mod._NOT_LOOPED}"
+    line = f"**Not compared:** {engine_mod._NOT_LOOPED}"
+
+    assert comment_mod.verdict(_candidate(verification=f"{checks}\nReview: fine")) == [line, ""]
+    # As the bot finds it in a description later. And a test that failed without the fix before the review still shows it.
+    assert comment_mod.VERDICT_RE.search(f"{line}\n")
+    proof = "The failing test, `t`, fails without the change to `src/a.c` (3 of 3 runs) and passes with it."
+    assert comment_mod.verdict(_candidate(verification=f"{checks}\n{proof}"))[0] == f"**Verified:** {proof}"
