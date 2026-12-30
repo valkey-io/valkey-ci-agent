@@ -123,7 +123,8 @@ hard it should think. Each task gets the narrowest set of tools that works:
 | `learning_fix_review` | Read and search that copy, as a separate account | Reviewing that change before it is proposed |
 
 Some tasks need no tools at all. When Claude decides which PRs belong in the
-release notes, writes them, or judges whether a PR should be backported,
+release notes, writes them, judges whether a PR should be backported, or
+judges whether a private report's fault is public already,
 everything it needs is put straight into the prompt, and `run_prompt` starts
 the session instead of `run_agent`. When Claude has to hand back a structured
 answer, `scripts/common/ai_output.py` pulls it out of Claude Code's output.
@@ -137,7 +138,8 @@ also keeps its event stream beside the record: what Claude read, ran and
 concluded. One that could run commands in the job's own account, or read any
 file, keeps only the record, since its stream could hold a credential. Each
 workflow uploads the evidence as an artifact and keeps it 90 days, the most
-GitHub allows.
+GitHub allows. The one that publishes private bug reports uploads none: its
+session reads a report that is not public.
 
 ## Shared code
 

@@ -661,8 +661,8 @@ The bot pushes a change under `.github/` only to a backport branch it owns,
 where a release branch often needs an upstream CI fix; only that push gets a
 token with `workflows: write`. Anywhere else it refuses, and its tokens
 couldn't push one anyway. The PR's own CI and a maintainer's review always
-have the final say. The bot's comment lists everything it checked, including the history
-search and the verification.
+have the final say. The bot's comment lists everything it checked, including
+the verification.
 
 Each Claude session's full event stream is saved in the fix run's
 `agent-fix-result` artifact, next to the outcome (whose `cost_usd` is what

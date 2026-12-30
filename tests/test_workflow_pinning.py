@@ -594,8 +594,8 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
         assert setup["run"].endswith('scripts/agent_fix/job.sh" setup')
     assert "AGENT_FIX_IN_JOB" not in str(local)
     assert local["runs-on"] == "ubuntu-24.04"
-    # The job outlasts the engine's whole budget for a fix.
-    assert local["timeout-minutes"] * 60 > PREPARE_BUDGET_S
+    # The job outlasts the engine's whole budget for a fix, and the setup and the clone that come before it.
+    assert local["timeout-minutes"] * 60 >= PREPARE_BUDGET_S + 20 * 60
     for job_id in _FIX_JOBS:
         assert jobs[job_id]["permissions"] == {"contents": "read", "id-token": "write"}, job_id
         steps = jobs[job_id]["steps"]
@@ -624,6 +624,15 @@ def test_the_publisher_reaches_the_model_that_judges_a_report_and_ends_before_it
     # Longer than one session, and shorter than the hour the App's token and the role last: a run that outlived
     # them would stop wherever it was.
     assert _JUDGE_SECONDS < job["timeout-minutes"] * 60 < 3600
+    publish = steps["Publish"]
+    # The session asks for the model the bot's other sessions are told to ask for.
+    assert publish["env"]["CI_AGENT_CLAUDE_MODEL"] == "${{ vars.CI_AGENT_CLAUDE_MODEL }}"
+    # A run that fails for a report it could not judge still shows what it did, and which report waits.
+    script = publish["run"]
+    assert '> promoted.json || status=$?' in script and script.rstrip().endswith('exit "${status}"')
+    assert script.index("cat promoted.json") < script.index("GITHUB_STEP_SUMMARY") < script.index('exit "${status}"')
+    # What a session wrote about a report that is not public is uploaded nowhere.
+    assert not any("upload-artifact@" in step.get("uses", "") for step in job["steps"])
 
 
 def test_the_eligibility_run_may_write_to_the_backport_projects_and_to_nothing_else():
@@ -750,9 +759,15 @@ def test_every_fix_job_uses_the_same_isolated_lifecycle():
             if "actions/upload-artifact@" in step.get("uses", "")
         )
         assert upload["with"]["if-no-files-found"] == "error"
+        # Whatever the fix came to: a result is made for it, the account and its checkout go, the result is kept.
+        for name in ("ensure the fix has a result", "clean up the isolated checkout", "upload the result"):
+            assert next(step for step in steps if step.get("name") == f"Agent fix: {name}")["if"] == "always()", name
+        # The job holds no GitHub token, and no checkout leaves one in the tree a session works in.
+        checkouts = [step for step in steps if "actions/checkout@" in step.get("uses", "")]
+        assert checkouts and all(step["with"]["persist-credentials"] is False for step in checkouts), job_id
         aws = next(step for step in steps if "configure-aws-credentials@" in step.get("uses", ""))
-        # The model's session outlasts the engine's whole budget for a fix.
-        assert aws["with"]["role-duration-seconds"] > PREPARE_BUDGET_S
+        # The model's session outlasts the engine's whole budget for a fix, and the steps before the engine starts.
+        assert aws["with"]["role-duration-seconds"] >= PREPARE_BUDGET_S + 20 * 60
 
     container_setup = next(
         step for step in jobs["fix-in-container"]["steps"]
@@ -893,10 +908,13 @@ def test_a_container_fix_mode_installs_the_agents_tools_from_the_distribution():
     assert "sys.version_info < (3, 11)" in packages
     assert "install python3.11" in packages
     assert "retry dnf" in packages
-    for job_id, job in _run_jobs().items():
+    set_up = 0
+    for job_id, job in _fix_jobs().items():
         for step in job.get("steps") or []:
             if step.get("name") == "Agent fix: set up the agent":
+                set_up += 1
                 assert (step["with"].get("system-packages") == "true") == bool(job.get("container")), job_id
+    assert set_up == len(_FIX_JOBS)
 
 
 def test_the_jobs_that_make_a_change_install_the_formatter_valkeys_ci_checks_with():
