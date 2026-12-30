@@ -32,8 +32,9 @@ can't be read means nothing gets filed. A CVE fix that can't be proven isn't
 rebuilt. A release PR with open questions opens as a draft.
 
 **Ask for as little as possible.** Each job gets a GitHub token that lasts an
-hour and covers only the repositories and permissions that job needs. Jobs
-that run Claude don't get a GitHub token at all.
+hour and covers only the repositories and permissions that job needs. The
+jobs that make a fix, where Claude changes code and can run it, don't get a
+GitHub token at all.
 
 ## How the code is laid out
 
@@ -139,7 +140,8 @@ concluded. One that could run commands in the job's own account, or read any
 file, keeps only the record, since its stream could hold a credential. Each
 workflow uploads the evidence as an artifact and keeps it 90 days, the most
 GitHub allows. The one that publishes private bug reports uploads none: its
-session reads a report that is not public.
+session reads a report that is not public. Nor does the job that publishes a
+fix, whose session only compares it with open pull requests.
 
 ## Shared code
 

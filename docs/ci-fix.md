@@ -463,15 +463,19 @@ names them, saying which Claude was shown.
 A failing test's name does not always say which fix is which: two tests that
 fail on one check of a helper they share each get a fix to that check. So
 before the bot opens a pull request for a fix, it reads the open pull
-requests into the same branch, whoever wrote them, and opens none when one
-of them already rewrites a line this fix rewrites: the two are one change or
-they conflict. A line is known by its text and the lines around it, so two
-changes made on different commits are still seen to share one, and a line
-whose text is in the file many times is seldom taken for another copy of
-itself. A person's pull request that cannot merge as it is, a draft or one
-with conflicts, is not waited for; the bot's own always counts. The bot
-names the earliest one that matches, where it reports the fix, and a sweep
-then leaves that failure to it for as long as the sweep is open.
+requests into the same branch, whoever wrote them, for one that rewrites a
+line this fix rewrites. A line is known by its text and the lines around it,
+so two changes made on different commits are still seen to share one. A line
+may be rewritten for something else too, a feature or another defect, so
+Claude, with no tools, reads the fix beside each such pull request and says
+whether one of them fixes the same fault. If one does, the bot opens none: it
+names that one where it reports the fix, and a sweep leaves the failure to it
+for as long as the sweep is open. If none
+does, the fix is opened, and its description names them, since whichever
+merges second may have to be rebased. Without an answer from Claude the
+earliest one counts as the fix. A person's pull request that cannot merge as
+it is, a draft or one with conflicts, is not waited for; the bot's own always
+counts.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short

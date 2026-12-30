@@ -403,6 +403,8 @@ class FixTask:
     # code the issue names and, once its change is made, the ones that change
     # the same code.
     open_fixes: tuple[OpenFix, ...] = ()
+    # Set when the fix is published: open pull requests that rewrite lines it rewrites, for something else.
+    beside: tuple[int, ...] = ()
     # For a failed job: its record in CI up to the failed run, when it could be looked up.
     ci_history: Optional[CiHistory] = None
     # Set for a labelled issue, which has no failed job: ``failure`` then

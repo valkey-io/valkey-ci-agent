@@ -333,7 +333,8 @@ the same file where git names none. The bot looks for them, among everyone's,
 right before it pushes. A file in common is not enough, and test files are not
 compared. They are named by number and place, never by a title somebody else
 wrote. One kind stops the change: an open pull request that rewrites the same
-lines may be the fix of what the issue reports, so the bot's is not opened
+lines and that Claude reads as a fix of the same fault ([how it is
+found](ci-fix.md)). The bot's is not opened
 beside it, as a CI fix is not. The issue is told which one, and the label
 comes off. A committer who wants the bot's change as well puts the label on
 again, and for that labelling it is opened with the open ones named. Beside
@@ -354,8 +355,8 @@ that attempt was sent back with, and the last 40 lines of its output, are folded
 it; every word of them is in the artifact of the run the comment links, whose
 name starts with `agent-fix-result`.
 
-Every labelled issue gets its pull request, unless an open one rewrites the
-same lines: a committer's label is what asks for one, and one labelling is
+Every labelled issue gets its pull request, unless an open one fixes the same
+fault in the same lines: a committer's label is what asks for one, and one labelling is
 answered once, with at most `MAX_FAILED_ATTEMPTS` runs. There is no cap on
 how many are open at once and no pause after closed ones. If the bot's changes are not wanted, turn the
 label off with `AGENT_FIX_DISPATCH` while that is looked into.

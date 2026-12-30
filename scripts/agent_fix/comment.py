@@ -42,7 +42,7 @@ def render_result(result: FixResult) -> str:
         if result.open_upstream and result.kind is ResultKind.OPENED:
             return f"Opened #{result.pr_number} into `{upstream}` with a fix for {job}. Backport it to `{base}` once it merges."
         if result.open_upstream and result.same_lines:
-            # Not said to fix it: the fix made here rewrites the same lines, and no reviewer has compared them.
+            # Not said to fix it: the fix made here rewrites the same lines, and nothing ran the two.
             return (
                 f"#{result.pr_number}, open into `{upstream}`, already rewrites lines of "
                 f"`{result.same_lines}` that a fix for {job} rewrites, so no second one was opened."

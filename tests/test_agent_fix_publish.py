@@ -640,8 +640,8 @@ def test_a_draft_for_lines_an_open_pull_request_rewrites_is_not_opened(monkeypat
     gh, _repo = _gh()
     monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
     asked = {}
-    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda _gh, _task, branch, patch, *, head: (
-        asked.update(branch=branch, patch=patch, head=head) or (6037, "tests/unit/a.tcl")
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda _gh, _task, branch, candidate, *, head: (
+        asked.update(branch=branch, patch=candidate.patch, head=head) or (6037, "tests/unit/a.tcl", ())
     ))
     pushed = MagicMock()
     monkeypatch.setattr(publish_mod, "push_candidate", pushed)
@@ -652,6 +652,21 @@ def test_a_draft_for_lines_an_open_pull_request_rewrites_is_not_opened(monkeypat
     assert result.kind is ResultKind.REFUSED and not pushed.called
     assert result.summary.startswith("#6037, open into `unstable`, already rewrites lines of")
     assert asked == {"branch": "unstable", "patch": candidate.patch, "head": task.target.branch}
+
+
+def test_a_draft_names_the_open_pull_requests_that_rewrite_its_lines_for_something_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = _task(TargetKind.DRAFT_PR, issue=9)
+    gh, repo = _gh()
+    monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
+    monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: _NEW)
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (0, "", (71,)))
+    repo.create_pull.return_value = _draft_pr()
+
+    assert publish_candidate(gh, task, _candidate(), git_env={}).kind is ResultKind.OPENED
+    body = repo.create_pull.call_args.kwargs["body"]
+    assert "**Open pull requests that rewrite some of the same lines:** #71, by the bot's reading for something else." in body
 
 
 def test_permanent_push_refusal_is_a_refused_result(
@@ -1453,7 +1468,7 @@ def test_a_labelled_issues_change_is_not_opened_beside_a_pull_request_that_rewri
     monkeypatch.setattr(publish_mod, "find_existing_pr", lambda *_a, **_k: None)
     monkeypatch.setattr(publish_mod, "push_candidate", lambda *_a, **_k: _NEW)
     monkeypatch.setattr(publish_mod.upstream, "find_overlapping_changes", lambda *_a, **_k: ())
-    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (6119, "src/expire.c"))
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (6119, "src/expire.c", ()))
     repo.create_pull.return_value = _draft_pr()
 
     # Whoever put the label on, a committer or the bot on a report it published.
@@ -1466,7 +1481,7 @@ def test_a_labelled_issues_change_is_not_opened_beside_a_pull_request_that_rewri
     assert refused.same_lines == "src/expire.c"
     repo.create_pull.assert_not_called()
     # Beside one that only changes the same function, it is opened like any other.
-    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (0, ""))
+    monkeypatch.setattr(publish_mod.upstream, "open_pull_rewriting", lambda *_a, **_k: (0, "", ()))
     assert publish_candidate(gh, _request_task(), _candidate(), git_env={}).kind is ResultKind.OPENED
 
 

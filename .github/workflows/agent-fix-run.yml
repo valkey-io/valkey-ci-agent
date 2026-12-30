@@ -290,6 +290,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      # For the model's role alone.
+      id-token: write
     steps:
       - name: Check out agent repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -384,6 +386,26 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
           permission-metadata: read
+
+      # An open pull request that rewrites the lines the fix rewrites is read
+      # beside it by a session with no tools (scripts/agent_fix/upstream.py
+      # same_fault). When one of these two steps fails, the fix is published
+      # all the same, and such a pull request counts as the fix already.
+      - name: Install Claude Code
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: ./.github/actions/setup-agent
+        with:
+          install-claude: "true"
+
+      - name: Configure AWS credentials
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: agent-fix-publish-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
 
       - name: Publish the fix and report it
         id: publish

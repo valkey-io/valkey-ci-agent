@@ -494,7 +494,14 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
                             ("publish", "python -m scripts.agent_fix.run publish")):
         steps = jobs[job_id]["steps"]
         tokens = [step for step in steps if "actions/create-github-app-token@" in step.get("uses", "")]
-        assert not any("configure-aws-credentials@" in step.get("uses", "") for step in steps), job_id
+        # The one session beside a token that writes has no tools (``upstream.same_fault``), and the fix is
+        # published, or answered with, whether or not it can be had.
+        model = [step for step in steps if "configure-aws-credentials@" in step.get("uses", "")
+                 or (step.get("with") or {}).get("install-claude")]
+        assert [step["name"] for step in model] == (
+            ["Install Claude Code", "Configure AWS credentials"] if job_id == "publish" else []
+        ), job_id
+        assert all(step["continue-on-error"] is True for step in model)
         assert "\n".join(step.get("run", "") for step in steps).count(command) == 1, job_id
         assert jobs[job_id]["runs-on"] == "ubuntu-24.04", job_id
         if job_id == "plan-upstream":
@@ -561,6 +568,8 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             assert publish_step["env"]["PUSH_TOKEN"] == "${{ steps.push-token.outputs.token }}"
         assert jobs[job_id]["permissions"] == {
             **({"actions": "read"} if job_id == "plan" else {}), "contents": "read",
+            # The model's role alone.
+            **({"id-token": "write"} if job_id == "publish" else {}),
         }, job_id
     assert _RUN.read_text(encoding="utf-8").count("actions/create-github-app-token@") == 5
     assert "create-github-app-token@" not in _JOB.read_text(encoding="utf-8")
@@ -608,7 +617,7 @@ def test_the_fix_runs_in_the_failed_job_or_on_the_bots_runner():
 
 
 def test_the_publisher_reaches_the_model_that_judges_a_report_and_ends_before_its_tokens_do():
-    from scripts.agent_fix.promote import _JUDGE_SECONDS
+    from scripts.agent_fix.upstream import _JUDGE_SECONDS
 
     path = Path(".github/workflows/agent-fix-promote.yml")
     job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["promote"]

@@ -775,12 +775,13 @@ def _publish_draft(
         # reports: no second one for the same lines. A label did not ask for one beside it. A committer who
         # is told of the open one and labels the issue again did.
         base = upstream.fix_base(task)
-        number, path = upstream.open_pull_rewriting(gh, task, base, candidate.patch, head=task.target.branch)
+        number, path, others = upstream.open_pull_rewriting(gh, task, base, candidate, head=task.target.branch)
         if number:
             same = upstream.SAME_LINES.format(number=number, branch=base, path=path)
             if task.request is None:
                 return _refused(task, candidate, same)
             return replace(_refused(task, None, f"{same} {ASK_AGAIN}"), same_lines=path)
+        task = replace(task, beside=others)
 
     def check_issue() -> str:
         return _validate_issue_target(gh, task)
@@ -1116,6 +1117,7 @@ def _assisted(candidate: FixCandidate | None) -> list[str]:
 
 def _change_body(
     request: IssueRequest, candidate: FixCandidate | None, overlapping: tuple[OpenFix, ...] = (), *, left: str = "",
+    beside: tuple[int, ...] = (),
 ) -> str:
     """A labelled issue's PR: a summary fit for the squash commit, then what a reviewer can check it against.
 
@@ -1137,6 +1139,7 @@ def _change_body(
                 f"**Open pull requests that change the same code:** {named}. This change was checked without them.",
                 "",
             ]
+        lines += upstream.beside(tuple(number for number in beside if number not in {fix.number for fix in overlapping}))
         lines += verdict(candidate)
         lines += folded(candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=True))
     # The bot's own label stands on an issue it published from a private report (``labelled._published_by_bot``).
@@ -1186,7 +1189,7 @@ def _left_lines(left: str) -> list[str]:
 
 def _draft_body(task: FixTask, candidate: FixCandidate | None, *, left: str = "") -> str:
     if task.request is not None:
-        return _change_body(task.request, candidate, task.open_fixes, left=left)
+        return _change_body(task.request, candidate, task.open_fixes, left=left, beside=task.beside)
     failure = task.failure
     # A patch's own two paragraphs first (agent._OPENING). An upstream commit has its own message.
     opens = opening(candidate) if candidate is not None and candidate.action is CandidateAction.PATCH else []
@@ -1201,6 +1204,7 @@ def _draft_body(task: FixTask, candidate: FixCandidate | None, *, left: str = ""
     lines += [f"{description} [See the run]({failure.run_url}).", ""]
     if candidate is not None:
         lines += verdict(candidate)
+        lines += upstream.beside(task.beside)
     lines += _left_lines(left)
     if candidate is not None and task.open_fixes:
         # By number: a pull request's title is anyone's text.
