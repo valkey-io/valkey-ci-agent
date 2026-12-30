@@ -487,6 +487,9 @@ def _runners(task: FixTask, test_func: TestFunc | None, *, reported: bool = Fals
 
     def stopping_at_crash(repo_dir: str, command: str, timeout: int) -> TestRun:
         result = run(repo_dir, command, timeout)
+        if reported and result.crashed and result.timed_out:
+            # Stopped before it had said which function crashed: the attempt is made again, with nothing said of it.
+            result = TestRun(False, result.output, timed_out=True)
         # ``crash_named`` reads the output's excerpt (``engine._excerpt``): a trace past its end names no function,
         # and the attempt ends, which is the safe side.
         if result.crashed and not request.crash_report and not (reported and crash_named(result.output, text)):

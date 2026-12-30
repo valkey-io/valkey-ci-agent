@@ -160,8 +160,8 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         isolated=True,
     ),
     # It edits and runs nothing: for a pull request the bot does not own, and
-    # for a labelled issue's work, where a server it ran could crash in a way
-    # the issue does not report (agent._may_find_a_crash).
+    # for a labelled issue's work, whose text is anyone's
+    # (agent._writing_profile).
     "agent_fix_suggest": AgentProfile(
         name="agent_fix_suggest",
         allowed_tools="Read,Edit,MultiEdit,Write,Grep",

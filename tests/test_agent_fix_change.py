@@ -2697,3 +2697,17 @@ def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(
     else:
         assert change_mod._shows_failure(plan, reviewers_run())
     assert runs == []
+
+
+def test_a_reported_crash_whose_run_the_clock_stopped_is_run_again_and_not_given_up(tmp_path):
+    """What it had printed names no function, so whether it is the crash the issue reports cannot be told. Nothing of it
+    is handed on either. Where the issue reports none, the attempt ends as at any crash."""
+    stopped = TestRun(False, "timed out after 60s", "[exception]: Executing test client", timed_out=True, crashed=True)
+    task = _issue_task("a" * 40)
+    task = replace(task, request=replace(task.request, body="The server crashes in streamTrim()."))
+
+    _run, reported = change_mod._runners(task, lambda *_args: stopped, reported=True)
+    assert reported(str(tmp_path), "case", 60) == TestRun(False, "timed out after 60s", timed_out=True)
+    _run, stopping_at_crash = change_mod._runners(task, lambda *_args: stopped)
+    with pytest.raises(change_mod.UnexpectedCrash):
+        stopping_at_crash(str(tmp_path), "case", 60)

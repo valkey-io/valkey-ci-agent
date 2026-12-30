@@ -259,8 +259,9 @@ answer. Whatever the run wrote to the tree is taken out again. Claude's
 process has ended before the command runs, so a check runs with no process
 beside it that holds the model's credentials, and the conversation is kept
 where the account the tests run as cannot reach it. A labelled issue's change
-and a revision for a review are written the same way. A revision's check runs
-the tests its pull request has with the patch on, as its round does.
+is written the same way, but without the shell, and so is a revision for a
+review of one. A revision's check runs the tests its pull request has with the
+patch on, as its round does.
 
 The rounds of a fix share one conversation. A session
 whose answer is sent back, by one of the bot's rules or by the review, is

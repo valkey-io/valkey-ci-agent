@@ -70,7 +70,7 @@ _RESULT_NOISE_RE = re.compile(r"^\[\d+/\d+\] | \(\d+ ms\)$")
 # runtest can report it as ``[TIMEOUT]``; past the cap, the notes say a
 # ``[TIMEOUT]`` may be verification's own.
 _RUNTEST_TIMEOUT_S = 600
-_MAX_RUNTEST_TIMEOUT_S = 2400
+MAX_RUNTEST_TIMEOUT_S = 2400
 # The memory a test Valkey tags ``large-memory`` is run with: its CI runs them on GitHub's 16 GB runners, which
 # report a little less, and they are sized to fit there. Such a test is skipped without ``--large-memory``.
 LARGE_MEMORY_GIB = 15
@@ -354,11 +354,11 @@ def plan_for(
         return None
     # runtest keeps the last --timeout.
     job_timeout = _job_timeout(base)
-    options = ["--timeout", str(min(job_timeout or _RUNTEST_TIMEOUT_S, _MAX_RUNTEST_TIMEOUT_S))]
-    if job_timeout > _MAX_RUNTEST_TIMEOUT_S:
+    options = ["--timeout", str(min(job_timeout or _RUNTEST_TIMEOUT_S, MAX_RUNTEST_TIMEOUT_S))]
+    if job_timeout > MAX_RUNTEST_TIMEOUT_S:
         notes.append(
-            f"The job's --timeout {job_timeout} was lowered to {_MAX_RUNTEST_TIMEOUT_S}s for verification: "
-            f"a test that times out at {_MAX_RUNTEST_TIMEOUT_S}s may be slow here, not hung."
+            f"The job's --timeout {job_timeout} was lowered to {MAX_RUNTEST_TIMEOUT_S}s for verification: "
+            f"a test that times out at {MAX_RUNTEST_TIMEOUT_S}s may be slow here, not hung."
         )
     large = "--large-memory" not in base.split() and any(_large_memory(repo_dir, test) for test in tests)
     if large:

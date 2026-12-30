@@ -1204,31 +1204,24 @@ def test_a_candidate_nobody_read_whose_loops_fail_goes_back_too(tmp_path, monkey
     assert agent.feedback[1].startswith("With your change, the failing test still fails within 40 loop(s)")
 
 
-@pytest.mark.parametrize("hangs", ["the build", "the test"])
-def test_a_run_that_hangs_after_an_approval_is_not_taken_for_want_of_time(tmp_path, monkeypatch, hangs):
-    """The test had passed in seconds before the review. After it, one run waited for all the hours that were left,
-    and the fix was accepted with "No time was left"."""
-    ran = []
+@pytest.mark.parametrize("hangs", ["the build", "the test", "the loops"])
+def test_a_run_that_hangs_after_an_approval_goes_back_with_time_left_to_answer_it(tmp_path, monkeypatch, hangs):
+    """The test had passed in seconds before the review. After it, one run waited for all the hours that were left, and
+    the fix was accepted with "No time was left", or its author told with no time for an answer."""
+    hung = []
 
-    def run(repo_dir, command, _timeout):  # noqa: ARG001
-        ran.append(command)
-        # The second of each: the one after the first review.
-        if ("loops=1" in command if hangs == "the test" else "loops=" not in command) and ran.count(command) == 2:
-            return TestRun(False, "timed out after 9000s", timed_out=True)
-        return TestRun(True, "", "[ok]: value is right (1 ms)\n" * 40)
+    def once_after_the_first_review(command, reviews):
+        kind = "the loops" if "--loops 40" in command else "the test" if "--loops 1 " in command else "the build"
+        if reviews and kind == hangs and not hung:
+            hung.append(command)
+            return True
+        return False
 
-    agent = _value_agent("right", "right")
-    candidate = _prepare(tmp_path, monkeypatch, agent, test=run, log=_LOG_WITH_FAILURE)
-    assert candidate.action is CandidateAction.PATCH and engine_mod._NOT_LOOPED not in candidate.verification
-    assert agent.feedback[1].startswith("With your change, `") and "did not finish in the time left" in agent.feedback[1]
-    assert "A run that waits for ever is the test failing." in agent.feedback[1]
+    candidate, reviews = _rounds_of_a_fix(tmp_path, monkeypatch, [(True, "fine")] * 2, hangs=once_after_the_first_review)
 
-    (tmp_path / "upstream").mkdir()
-    monkeypatch.setattr(engine_mod, "_fix_loop", partial(engine_mod._fix_loop, min_loops=engine_mod.UPSTREAM_MIN_LOOPS))
-    ran.clear()
-    # One for the default branch is made again, as for any other want of its loops.
-    with pytest.raises(RuntimeError, match="did not finish in the time left"):
-        _prepare(tmp_path / "upstream", monkeypatch, _value_agent("right"), test=run, log=_LOG_WITH_FAILURE)
+    assert candidate.action is CandidateAction.PATCH and candidate.draft_why == "" and len(reviews) == 2
+    assert candidate.patch == reviews[1] != reviews[0]
+    assert "passed 40 loop(s)" in candidate.verification and engine_mod._NOT_LOOPED not in candidate.verification
 
 
 def test_a_fix_its_review_approved_is_not_lost_to_an_earlier_draft(tmp_path, monkeypatch):
@@ -1246,6 +1239,10 @@ def test_a_fix_its_review_approved_is_not_lost_to_an_earlier_draft(tmp_path, mon
     monkeypatch.setattr(engine_mod, "_fix_loop", partial(engine_mod._fix_loop, min_loops=engine_mod.UPSTREAM_MIN_LOOPS))
     with pytest.raises(RuntimeError, match="did not finish in the time left"):
         _rounds_of_a_fix(tmp_path / "upstream", monkeypatch, verdicts, build_s=280.0)
+    # Nor when what follows its review hangs until no time is left for another round.
+    monkeypatch.setattr(engine_mod, "PREPARE_BUDGET_S", 3600)
+    with pytest.raises(RuntimeError, match="Ran out of time after .* it waits for something that does not come"):
+        _rounds_of_a_fix(tmp_path / "hung", monkeypatch, verdicts, hangs=lambda _command, reviews: len(reviews) == 2)
 
 
 def test_a_review_leaves_the_loops_their_time_and_is_never_cut_short_for_them():
@@ -1809,6 +1806,14 @@ def test_a_timed_out_command_leaves_no_process_behind(tmp_path):
 
     time.sleep(3.5)
     assert not marker.exists()
+
+
+def test_a_command_stopped_after_the_server_crashed_is_a_crash(tmp_path):
+    """The run that follows ends an attempt at a crash nobody reported, with nothing said of it: stopped by the clock, it
+    was a test that fails, and its output went on to the log."""
+    result = engine_mod.run_test_command(str(tmp_path), "echo '=== VALKEY BUG REPORT START: Cut & paste'; sleep 30", 2)
+    assert result.timed_out and result.crashed
+    assert not engine_mod.run_test_command(str(tmp_path), "echo started; sleep 30", 2).crashed
 
 
 def test_a_timed_out_command_reports_what_it_had_printed(tmp_path):
@@ -3037,12 +3042,12 @@ def test_a_conversation_is_asked_once_about_the_copies_its_patch_leaves(tmp_path
     assert all("still stand, next to the same line, at `tests/unit/t.tcl:12`" in checks for checks in reviews)
 
 
-def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof="", build_s=60.0):
+def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof="", build_s=60.0, hangs=lambda _command, _reviews: False):
     """A fix for test A that passes its test every round, reviewed as ``verdicts`` say in turn: the candidate and the reviews made.
 
     On a clock that a session moves by five minutes, a build by ``build_s``, a loop of the test by 20s and a
     review by ten minutes, or by all it was given when it runs out of time. A run that needs more than it is given
-    is stopped when that is up, and leaves a file of its own in the tree.
+    is stopped when that is up, and leaves a file of its own in the tree. One that ``hangs`` never ends.
     """
     tmp_path.mkdir(exist_ok=True)
     source, head_sha = _blocks_repo(tmp_path, A="bad")
@@ -3057,6 +3062,8 @@ def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof="", build_s=60.0)
     def run(repo_dir, command, timeout):
         loops = re.search(r"--loops (\d+)", command)
         took = 20.0 * int(loops.group(1)) if loops else build_s
+        if hangs(command, reviews):
+            took = float("inf")
         now[0] += min(took, timeout)
         if took > timeout:
             (Path(repo_dir) / "half-built.txt").touch()
@@ -4154,6 +4161,46 @@ def test_an_added_test_that_there_is_no_time_to_run_again_costs_an_approved_fix_
     # Before the review it has not passed yet, and nothing is known of it.
     with pytest.raises(RuntimeError, match="only New one --loops 1` did not finish in the time left"):
         passes(once=True)
+
+
+@pytest.mark.parametrize("command", ["make", "make && only --fastfail --loops 1"])
+@pytest.mark.parametrize("left_min", [7, 30, 50])
+def test_a_hang_that_ends_at_the_deadline_is_no_want_of_time(tmp_path, monkeypatch, command, left_min):
+    """The build and a run had taken two minutes before the review: with more than three times that, whatever is left
+    after it, one that does not end hangs."""
+    repo, candidate, run, _seen, now = _fix_on_a_clock(tmp_path, monkeypatch)
+
+    def hangs(repo_dir, ran, timeout):
+        if ran == command:
+            now[0] += timeout
+            return TestRun(False, f"timed out after {timeout}s", timed_out=True)
+        return run(repo_dir, ran, timeout)
+
+    with pytest.raises(engine_mod._Hung, match="it waits for something that does not come"):
+        engine_mod._verify(candidate, repo, _LOOPED, hangs, now[0] + left_min * 60, [], took=120.0)
+    # With less than that, nothing is known of it.
+    with pytest.raises(engine_mod._OutOfTime) as short:
+        engine_mod._verify(candidate, repo, _LOOPED, hangs, now[0] + 300, [], took=120.0)
+    assert not isinstance(short.value, engine_mod._Hung)
+
+
+def test_an_added_test_that_hangs_after_the_review_goes_back(tmp_path, monkeypatch):
+    """It took all the hours that were left, and the report said that no time was left to loop it."""
+    repo, candidate, run, _seen, now = _fix_on_a_clock(tmp_path, monkeypatch)
+
+    def hangs(repo_dir, command, timeout):
+        if command == "make && only New one --loops 1":
+            now[0] += timeout
+            return TestRun(False, f"timed out after {timeout}s", timed_out=True)
+        return run(repo_dir, command, timeout)
+
+    deadline, checks = now[0] + 4 * 3600, []
+    feedback = engine_mod._passes(
+        _task("a" * 40), candidate, repo, _LOOPED, hangs, deadline, checks, job=None, min_loops=1, unfixed=None,
+        reviewed=True, took=150.0,
+    )
+    assert feedback.startswith("Your patch adds `New one` in `tests/unit/a.tcl`, which does not pass. With your change, `make")
+    assert "it waits for something that does not come" in feedback and deadline - now[0] > 2 * 3600
 
 
 def test_the_loops_of_a_fix_leave_what_follows_its_time_unless_the_fix_requires_them(tmp_path, monkeypatch):

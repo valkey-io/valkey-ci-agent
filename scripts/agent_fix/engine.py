@@ -102,6 +102,7 @@ from scripts.agent_fix.prior_fixes import (
 from scripts.agent_fix.push import PushFailed, PushRefused, check_port, cherry_pick_refusal
 from scripts.agent_fix.verification import (
     ISOLATED_COPY_PATTERN,
+    MAX_RUNTEST_TIMEOUT_S,
     JobCommands,
     TestRun,
     VerifyPlan,
@@ -1441,26 +1442,22 @@ def _fix_loop(
                         # place of the one run, before what the other checks found.
                         once, after = checks[ran:held], checks[held:]
                         loops_needed = min_loops if approved and not lacking else 1
-                        left = deadline - time.monotonic()
                         del checks[ran:]
                         try:
                             failed = _passes(
                                 task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
                                 # A draft is held to no number of loops: one the review turned down has none.
-                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True,
+                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True, took=took,
                             )
                         except _OutOfTime as stopped:
                             if loops_needed > 1:
-                                # The attempt failed. A draft that a review turned down is no answer in place of a
-                                # fix that one approved.
+                                # A draft that a review turned down is no answer in place of a fix that one approved.
                                 best = None
+                            if isinstance(stopped, _Hung):
+                                failed = f"With your change, {stopped}"
+                            elif loops_needed > 1:
                                 raise
-                            if _hung(left, took):
-                                failed = (
-                                    f"With your change, {stopped} Before the review, the build and a run of the tests "
-                                    f"took {took:.0f}s together. A run that waits for ever is the test failing."
-                                )
-                            # Else its review left no time to build it and loop its test: it stands on the run it has.
+                            # Its review left no time to build it and loop its test: it stands on the run it has.
                             checks[ran:] = [*once, *([] if failed else [_NOT_LOOPED])]
                             _put_back(repo_dir, checked_tree)
                         checks.extend(after)
@@ -1560,6 +1557,7 @@ def _passes(
     unfixed: dict[str, TestRun] | None,
     once: bool = False,
     reviewed: bool = False,
+    took: float = 0.0,
 ) -> str:
     """The failing test and each test the candidate adds passing with it; feedback for the agent when not.
 
@@ -1569,7 +1567,8 @@ def _passes(
 
     With ``reviewed``, the review is over and this is all that follows it,
     each part on time that no later one needs. The build again and the
-    failing test's first run take what they take. Its loops are the ones
+    failing test's first run take what they take, up to several times the
+    ``took`` seconds they needed before it. Its loops are the ones
     that fit before the time kept for the tests the candidate adds, or the
     ``min_loops`` the fix requires where those need more. The loops without
     the candidate, which are evidence and send nothing back, have what the
@@ -1584,10 +1583,10 @@ def _passes(
         kept = min(2 * _ADDED_LOOPS_S, max(0.0, deadline - time.monotonic()) / 2)
     failed = _verify(
         candidate, repo_dir, plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed, once=once,
-        kept=kept,
+        kept=kept, took=took,
     )
     return failed or _verify_added_tests(
-        task, candidate, repo_dir, run_test, deadline, checks, job, plan.tests, once=once, reviewed=reviewed,
+        task, candidate, repo_dir, run_test, deadline, checks, job, plan.tests, once=once, reviewed=reviewed, took=took,
     )
 
 
@@ -2356,6 +2355,7 @@ def _verify_added_tests(
     planned: tuple[FailedTest, ...] = (),
     once: bool = False,
     reviewed: bool = False,
+    took: float = 0.0,
 ) -> str:
     """Run each test the patch adds, and loop it in the little time set aside for that; "" when they pass, else
     feedback for the agent. With ``once``, each is run once and not looped.
@@ -2369,7 +2369,8 @@ def _verify_added_tests(
     ``reviewed``), so that they cannot cost a fix its round: with none of it
     left a test is run once, as before. With ``reviewed``, each has passed
     once before the review, and one there is no time to run again is named in
-    the report. A test of ``planned``, the round's own plan, was looped with
+    the report; one that hangs (``took``, as in :func:`_verify_with_plan`) goes
+    back. A test of ``planned``, the round's own plan, was looped with
     it already.
     """
     # A looped run that stalls is cut off one more ``_ADDED_LOOPS_S`` after the loops were to end
@@ -2386,8 +2387,10 @@ def _verify_added_tests(
             continue
         try:
             failed = _verify_with_plan(
-                plan, repo_dir, run_test, deadline, checks, loop_until=None if once else loop_until, once=once,
+                plan, repo_dir, run_test, deadline, checks, loop_until=None if once else loop_until, once=once, took=took,
             )
+        except _Hung as hung:
+            failed = f"With your change, {hung}"
         except _OutOfTime:
             if not reviewed:
                 raise
@@ -2665,6 +2668,7 @@ def _verify(
     unfixed: dict[str, TestRun] | None = None,
     once: bool = False,
     kept: float = 0.0,
+    took: float = 0.0,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
@@ -2674,13 +2678,14 @@ def _verify(
     (a stand-in for the job, a run_solo file) go with what ran. With
     ``unfixed``, the loops the candidate passed are also run without it
     (:func:`_without_fix`). With ``once``, the test is run once and no more.
-    ``kept`` is the time of what follows the loops (:func:`_verify_with_plan`).
+    ``kept`` is the time of what follows the loops, and ``took`` what the
+    build and one run took before (:func:`_verify_with_plan`).
     """
     checks.extend(plan.notes)
     _from_source(repo_dir, candidate.patch)
     return _verify_with_plan(
         plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
-        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept,
+        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept, took=took,
     )
 
 
@@ -2716,6 +2721,7 @@ def _verify_with_plan(
     loop_until: float | None = None,
     once: bool = False,
     kept: float = 0.0,
+    took: float = 0.0,
 ) -> str:
     """The patched code building and its test passing, the way the CI job runs it; feedback when not.
 
@@ -2740,8 +2746,13 @@ def _verify_with_plan(
     hangs then, and the patch goes back. Where its output counts none,
     the first run is the one it passed. Only a fix that requires more loops
     than those is out of time.
+
+    A run that hangs is stopped where it has shown it, when that is before
+    ``deadline``, so that the author may have a round left to answer it:
+    loops after several times what they should take, and with ``took``, what
+    the build and one run took before, each of those two (:class:`_Hung`).
     """
-    built = _run(run_test, repo_dir, plan.build, deadline)
+    built = _run(run_test, repo_dir, plan.build, deadline, took=took)
     if not built.passed:
         return f"With your change, `{plan.build}` does not pass.\n\nIts output:\n{built.output}"
     if plan.build_only:
@@ -2751,7 +2762,7 @@ def _verify_with_plan(
     # The first plan whose run showed the test itself failing, with that run.
     own: tuple[VerifyPlan, TestRun] | None = None
     while True:
-        first = _run(run_test, repo_dir, current.command(1), deadline, current)
+        first = _run(run_test, repo_dir, current.command(1), deadline, current, took)
         if first.passed and current.ran(first):
             break
         if own is None and current.failed(first):
@@ -2771,7 +2782,7 @@ def _verify_with_plan(
         # A test that needs what the tests before it set up fails alone and passes in its file, and so does a
         # flaky one whose fix does not hold: one pass does not tell them apart, so the file is run again.
         for _ in range(EVIDENCE_RUNS - 1):
-            again = _run(run_test, repo_dir, current.command(1), deadline)
+            again = _run(run_test, repo_dir, current.command(1), deadline, took=took)
             # By the test's own result: another test of the file failing is not this one failing.
             if current.failed(again) or not current.ran(again):
                 return _not_passing(current, current.quoted(1), 1, again)
@@ -2796,7 +2807,7 @@ def _verify_with_plan(
         until = ends if min_loops == 1 else deadline
         if loop_until is not None:
             until = min(deadline, loop_until + _ADDED_LOOPS_S)
-        given = _timeout(until)
+        given = min(_timeout(until), _shows_a_hang(loops * first.seconds))
         looped = run_test(repo_dir, current.command(loops), given)
         if loop_until is not None and not looped.passed and not current.failed(looped):
             checks.append(unfinished)
@@ -2805,10 +2816,11 @@ def _verify_with_plan(
         if not stopped and not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
         seen = _loops_seen(current, looped, loops)
-        if stopped and seen is not None and _hung(given, (seen + 1) * first.seconds):
+        # The loops it finished and one more, or all of them where its output counts none.
+        if stopped and given > _TIMES_TOO_LONG * (loops if seen is None else seen + 1) * first.seconds:
             return (
                 f"With your change, `{current.quoted(loops)}` passed once in {first.seconds:.0f}s, and then finished "
-                f"{seen} of its {loops} loop(s) in {given // 60} minutes. A loop that waits for ever, or many times "
+                f"{'not all' if seen is None else seen} of its {loops} loop(s) in {given // 60} minutes. A loop that waits for ever, or many times "
                 f"longer than the first, is the test failing.\n\nIts output:\n{looped.report or looped.output}"
             )
         # The first run is one passed loop, where the output of the stopped one counts none.
@@ -2914,23 +2926,40 @@ def _without_fix(
 
 
 def _run(
-    run_test: TestFunc, repo_dir: str, command: str, deadline: float, plan: VerifyPlan | None = None,
+    run_test: TestFunc, repo_dir: str, command: str, deadline: float, plan: VerifyPlan | None = None, took: float = 0.0,
 ) -> TestRun:
-    """One run of ``command``, which has to end in time, unless ``plan``'s test failed before it was stopped."""
-    result = run_test(repo_dir, command, _timeout(deadline))
+    """One run of ``command``, which has to end in time, unless ``plan``'s test failed before it was stopped.
+
+    With ``took``, the seconds it needed before, it hangs when it is stopped
+    after several times those (:class:`_Hung`), by ``deadline`` or before.
+    """
+    given = _timeout(deadline)
+    if took:
+        given = min(given, _shows_a_hang(took))
+    result = run_test(repo_dir, command, given)
     if result.timed_out and not (plan is not None and plan.failed(result)):
+        if took and given > _TIMES_TOO_LONG * took:
+            raise _Hung(
+                f"`{command}` had not ended after {given // 60} minutes. Before the review, the build and one run of the "
+                f"tests took {took:.0f}s together: it waits for something that does not come."
+            )
         # Nothing is known about the change, and nothing the agent can do
         # about it: the attempt failed, and is retried.
         raise _OutOfTime(f"`{command}` did not finish in the time left ({result.output}).")
     return result
 
 
-def _hung(given: float, expected: float) -> bool:
-    """Whether a run stopped after ``given`` seconds waits for ever: it had several times what it was ``expected`` to take.
+# How much slower a run may be than the one it is measured by, on a busier machine say, before it hangs.
+_TIMES_TOO_LONG = 3
 
-    A loop on a busier machine is slower than the one it is measured by.
+
+def _shows_a_hang(expected: float) -> int:
+    """The seconds after which a run that was ``expected`` to take so many hangs.
+
+    Not before runtest's own watchdog has had its time: it says which test
+    hangs, where a run stopped from outside says nothing.
     """
-    return given > 3 * expected
+    return int(_TIMES_TOO_LONG * expected) + MAX_RUNTEST_TIMEOUT_S + 5 * 60
 
 
 def _loops_that_fit(plan: VerifyPlan, seconds: float, deadline: float) -> int:
@@ -3519,7 +3548,10 @@ def run_test_command(
         logger.info("Test command timed out after %ds: %s", timeout, command)
         # What it had printed by then: a looped run shows the loops it finished.
         printed = strip_ansi(((stopped.output or b"") + (stopped.stderr or b"")).decode("utf-8", errors="replace"))
-        return TestRun(passed=False, output=f"timed out after {timeout}s", report=failure_report(printed), timed_out=True)
+        return TestRun(
+            passed=False, output=f"timed out after {timeout}s", report=failure_report(printed), timed_out=True,
+            crashed=shows_crash(printed),
+        )
     seconds = time.monotonic() - started
     output = strip_ansi((result.stdout + result.stderr).decode("utf-8", errors="replace"))
     logger.info("Test command exited %d after %.0fs%s", result.returncode, seconds, "" if quiet else f": {command}")
@@ -3605,3 +3637,7 @@ class _Reworded(_Rejected):
 
 class _OutOfTime(RuntimeError):
     """The time left could not hold the runs a candidate needs: nothing is known of it, and the attempt failed."""
+
+
+class _Hung(_OutOfTime):
+    """A run was stopped long after it should have ended: it is the fix failing, and not a want of time."""
