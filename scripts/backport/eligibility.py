@@ -1448,8 +1448,8 @@ def _publish(
         if dry_run:
             continue
         try:
-            taken = _queue(gql, candidate.source, verdict.branches, repo_entry=repo_entry, base_branch=base_branch,
-                           triaged=triaged, on=on[number])
+            queued, taken = _queue(gql, candidate.source, verdict.branches, repo_entry=repo_entry,
+                                   base_branch=base_branch, triaged=triaged, on=on[number])
         except Exception as exc:
             logger.exception("Could not queue #%d", number)
             why = str(exc) + (f"; queued for {', '.join(_newest_first(on[number]))}" if on[number] else "")
@@ -1458,6 +1458,7 @@ def _publish(
             result.update(action="error", detail=why)
             errors.append(f"#{number}: {why}")
         else:
+            result["branches"] = queued
             if taken:
                 results[number] = {"action": "triaged", "triaged_on": taken}
         save()
@@ -1472,8 +1473,8 @@ def _queue(
     base_branch: str,
     triaged: Callable[[MergedSourcePR, set[str]], list[str]],
     on: set[str],
-) -> list[str]:
-    """Put *source* on the backport project of each of *branches*, or return where maintainers took it.
+) -> tuple[list[str], list[str]]:
+    """Put *source* on the backport project of each of *branches*: the ones it was queued for, or where maintainers took it.
 
     Every project is read before the first is written to, so that one that
     cannot take the PR leaves none holding it. The PR's own projects are read
@@ -1483,7 +1484,9 @@ def _queue(
     (*triaged*): a GA branch is their decision of where the PR goes. Any
     other project they put the PR on is left as they left it.
 
-    Each branch it is queued for is added to *on*. When a project fails, the PR
+    Each branch it is queued for is added to *on*, and each where an item of
+    the agent's was settled since: another run queued it, or a maintainer
+    answered one an earlier run had only begun. When a project fails, the PR
     stays on those before it: nothing is taken off again, and the next run,
     which judges the PR again, goes on with the rest.
     """
@@ -1495,7 +1498,7 @@ def _queue(
         )
         for branch in branches
     }
-    wrote = False
+    queued: list[str] = []
     held: set[str] = set()
     for branch in branches:
         try:
@@ -1506,20 +1509,20 @@ def _queue(
             if problems or now[0].project_numbers is None:
                 raise RuntimeError("; ".join(problems) or "project items unreadable")
             held = {b for b, number in projects.items() if number in now[0].project_numbers}
-            if not wrote and (taken := triaged(now[0], held)):
+            if not queued and (taken := triaged(now[0], held)):
                 logger.info("#%d: maintainers took it to %s while it was judged; queueing nothing",
                             source.number, ", ".join(taken))
-                return taken
-            if projects[branch] in now[0].queued_project_numbers:
-                # Another run has queued it, or a maintainer has answered an item that an earlier run only began.
-                on.add(branch)
-            elif branch not in held:
-                wrote = True
+                return [], taken
+            settled = {b for b, number in projects.items() if number in now[0].queued_project_numbers}
+            on |= settled
+            held |= settled
+            if branch not in held:
                 queue_on_board(gql, boards[branch], add_to_board(gql, boards[branch], source.node_id))
+                queued.append(branch)
                 on.add(branch)
         except Exception as exc:
             raise RuntimeError(f"failed for {branch}: {exc}") from exc
-    return [] if wrote or on & set(branches) else [branch for branch in branches if branch in held]
+    return queued, [] if queued else [branch for branch in branches if branch in held]
 
 
 def _newest_first(branches: Iterable[str]) -> list[str]:

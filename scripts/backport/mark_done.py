@@ -587,8 +587,8 @@ query($owner: String!, $number: Int!) {{
         "field_id": field_id,
         "option_id": option_id,
         "status": status,
-        "sets_status_on_add": any(
-            rule.get("name") in _RULES_ON_ADD and rule.get("enabled")
+        "rules_on_add": sum(
+            rule.get("name") in _RULES_ON_ADD and bool(rule.get("enabled"))
             for rule in (project.get("workflows") or {}).get("nodes") or []
             if isinstance(rule, dict)
         ),
@@ -619,12 +619,12 @@ mutation($projectId: ID!, $contentId: ID!) {
 def queue_on_board(gql: GitHubGraphQLClient, board: dict[str, Any], item_id: str) -> None:
     """Give the item :func:`add_to_board` returned its status: waiting to be backported.
 
-    Where the board's own rules set a new item's status, this waits for the
-    first of them to have run, and then sets the status again for as long as
-    the other may still write over it.
+    Where the board's own rules set a new item's status, this waits for one
+    of them to have run. Where it has two, this then sets the status again
+    for as long as the other may still write over it.
     """
     try:
-        if board["sets_status_on_add"]:
+        if board["rules_on_add"]:
             deadline = time.monotonic() + _FIRST_RULE_SECONDS
             while not _item_status(gql, item_id, board["status_field"]) and time.monotonic() < deadline:
                 time.sleep(2)
@@ -639,7 +639,7 @@ def queue_on_board(gql: GitHubGraphQLClient, board: dict[str, Any], item_id: str
             )
 
         queue()
-        if board["sets_status_on_add"]:
+        if board["rules_on_add"] > 1:
             for _ in range(RULES_SECONDS // 3):
                 time.sleep(3)
                 if _normalize(_item_status(gql, item_id, board["status_field"])) != _normalize(board["status"]):

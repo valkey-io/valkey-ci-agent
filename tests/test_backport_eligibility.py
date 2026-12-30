@@ -1044,8 +1044,11 @@ def _queue(github: _GitHub, tmp_path: Path, triaged: Any = lambda *_: [], on: se
     source = eligibility._pr_from_node(github.nodes[0], "org")
     assert source is not None
     on = set() if on is None else on
-    return eligibility._queue(github, source, [b for b in ("9.1", "9.0") if b not in on], repo_entry=_repo_entry(tmp_path),
-                              base_branch="unstable", triaged=triaged, on=on)
+    _queued, taken = eligibility._queue(
+        github, source, [b for b in ("9.1", "9.0") if b not in on], repo_entry=_repo_entry(tmp_path),
+        base_branch="unstable", triaged=triaged, on=on,
+    )
+    return taken
 
 
 def _merged(*projects: int) -> dict[str, Any]:
@@ -1171,8 +1174,10 @@ def test_an_item_a_maintainer_answers_while_the_pr_is_judged_is_left_as_they_lef
         return model(prompt, **kwargs)
 
     second = _next_run(wired, tmp_path, first, run_fn=answered)
-    assert second["prs"]["101"]["action"] == "queued" and wired.queued == [(101, 10)]
-    assert wired.nodes[0]["projectItems"]["nodes"][0] == item
+    assert second["prs"]["101"] == {
+        "action": "queued", "branches": ["9.0"], "reason": "Fixes f.", "queued_on": ["9.1"],
+    }
+    assert wired.queued == [(101, 10)] and wired.nodes[0]["projectItems"]["nodes"][0] == item
 
 
 def test_what_a_run_queued_is_remembered_through_one_that_could_not_decide(wired, monkeypatch, tmp_path):
@@ -1276,7 +1281,7 @@ def test_run_cut_short_in_a_batch_leaves_the_prs_it_queued_to_the_next_run(wired
     both = _model([v for pr in (101, 103) for v in _for_both(pr) if v["pr"] == pr])
     queue = eligibility._queue
 
-    def stopped(gql: Any, source: MergedSourcePR, *args: Any, **kwargs: Any) -> list[str]:
+    def stopped(gql: Any, source: MergedSourcePR, *args: Any, **kwargs: Any) -> tuple[list[str], list[str]]:
         if source.number == 103:
             raise KeyboardInterrupt
         return queue(gql, source, *args, **kwargs)

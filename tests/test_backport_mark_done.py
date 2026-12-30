@@ -573,7 +573,7 @@ def test_queue_backport_sets_its_status_after_the_boards_own_rule_has_set_one(mo
 
     queue_backport(gql)
 
-    assert gql.calls == ["add", "read", "read", "read", "set", *["read"] * 4] and slept == [2, 2, 3, 3, 3, 3]
+    assert gql.calls == ["add", "read", "read", "read", "set"] and slept == [2, 2]
     assert gql.status == "To Be Backported"
 
 
@@ -585,23 +585,28 @@ def test_queue_backport_reads_the_status_by_the_boards_own_name_for_its_field(mo
 
     queue_backport(gql)
 
-    assert gql.calls == ["add", "read", "set", *["read"] * 4] and gql.status == "To Be Backported"
+    assert gql.calls == ["add", "read", "set"] and gql.status == "To Be Backported"
 
 
-@pytest.mark.parametrize("rules", [
-    ("Item added to project", "Pull request merged"),
-    # The one rule of a board that gives a merged pull request a status: it was not waited for at all.
-    ("Pull request merged",),
-])
-def test_queue_backport_sets_its_status_again_where_a_second_rule_replaces_it(monkeypatch, rules) -> None:
+def test_queue_backport_sets_its_status_again_where_a_second_rule_replaces_it(monkeypatch) -> None:
     """GitHub ran one rule two seconds after another on a board that has both, and its "Done" stood over the status the
     sweep looks for: the pull request was never picked, and nothing said so."""
-    gql = _Board(rules=rules, rule_runs_after=1, second_runs_after=3)
+    gql = _Board(rules=("Item added to project", "Pull request merged"), rule_runs_after=1, second_runs_after=3)
     monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
 
     queue_backport(gql)
 
     assert gql.calls == ["add", "read", "set", "read", "read", "set", "read", "read"] and gql.status == "To Be Backported"
+
+
+def test_queue_backport_waits_for_the_rule_for_merged_pull_requests_alone(monkeypatch) -> None:
+    """A board with that rule only was not waited for at all. Once it has run, no other can."""
+    gql = _Board(rules=("Pull request merged",), second_runs_after=2)
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "read", "read", "set"] and gql.status == "To Be Backported"
 
 
 def test_queue_backport_stops_waiting_for_a_rule_that_does_not_run(monkeypatch) -> None:
@@ -613,7 +618,7 @@ def test_queue_backport_stops_waiting_for_a_rule_that_does_not_run(monkeypatch) 
     queue_backport(gql)
 
     # The clock reads 0, 25, 50 and 75 seconds: three looks within the minute, and then its own status.
-    assert gql.calls == ["add", "read", "read", "read", "set", *["read"] * 4] and gql.status == "To Be Backported"
+    assert gql.calls == ["add", "read", "read", "read", "set"] and gql.status == "To Be Backported"
 
 
 def test_queue_backport_says_that_the_status_could_not_be_set(monkeypatch) -> None:
@@ -630,7 +635,7 @@ def test_backport_board_reads_a_users_project() -> None:
     board = backport_board(_Board(), project_owner="someone", project_number=3, project_owner_type="user")
 
     assert (board["id"], board["field_id"], board["option_id"]) == ("project-1", "status-field", "queue-option")
-    assert board["sets_status_on_add"] is False
+    assert board["rules_on_add"] == 0
 
 
 @pytest.mark.parametrize(("gql", "why"), [
