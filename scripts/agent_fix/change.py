@@ -977,8 +977,10 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
     the task only hosts the change.
     """
 
-    def author(task: FixTask, repo_dir: str, job_log: str, **options: object) -> FixCandidate:
-        candidate = agent_func(task, repo_dir, job_log, **options)
+    def author(
+        task: FixTask, repo_dir: str, job_log: str, *, session: WritingSession, **options: object,
+    ) -> FixCandidate:
+        candidate = agent_func(task, repo_dir, job_log, session=session, **options)
         if candidate.action is CandidateAction.PATCH:
             _tidy(repo_dir, run_test)
             checked = tree_patch(repo_dir)
@@ -987,25 +989,22 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
                 # The author is not left to count (one tallied by hand, and lost two rounds to the
                 # cap): code tells it the number once, in the same round, before change_rejection costs it the round.
                 logger.info("Agent-fix correction: %s", too_large.splitlines()[0])
-                trimmed: FixCandidate | None = None
+                trim = partial(agent_func, task, repo_dir, job_log, **{
+                    # Not what a run it asked for showed: its session is taken up with the count.
+                    **{name: value for name, value in options.items() if name != "checked"},
+                    "feedback": "\n\n".join(part for part in (too_large, _earlier_diagnosis(candidate), _KEPT_TREE) if part),
+                })
                 try:
-                    trimmed = agent_func(task, repo_dir, job_log, **{
-                        # Not what a run it asked for showed: its session is taken up with the count.
-                        **{name: value for name, value in options.items() if name != "checked"},
-                        "feedback": "\n\n".join(part for part in (too_large, _earlier_diagnosis(candidate), _KEPT_TREE) if part),
-                        "timeout": _trim_timeout(options.get("timeout"), deadline),
-                    })
+                    # Its answer is for the change as it trimmed it, also where it asks for a run first: the one
+                    # before tells the pull request's readers of what the trim may have taken out.
+                    candidate = _written_with_checks(
+                        trim, session, _trim_timeout(options.get("timeout"), deadline), lambda _until: _TRIM_NOT_RUN,
+                    )
                 except AgentTimeout:
+                    # The trim ran out: the change goes back as it was, and the rule costs the round as before.
                     logger.info("Agent-fix correction: the session ran out; the change goes back as it is")
-                if trimmed is not None and trimmed.action is CandidateAction.CHECK:
-                    # The trim has time of its own, and none of the round's for a run to be made in.
-                    logger.info("Agent-fix correction: the session asked for a run; the change goes back as it is")
-                    trimmed = None
-                if trimmed is None:
-                    # No answer: the change goes back as it was, and the rule costs the round as before.
                     _reset_to(repo_dir, checked)
                 else:
-                    candidate = trimmed
                     if candidate.action is CandidateAction.PATCH:
                         _tidy(repo_dir, run_test)
         return candidate if candidate.failing_check else replace(candidate, failing_check=f"issue #{_request(task).number}")
@@ -1015,6 +1014,12 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
 
 # What trimming a change to the cap may take: a session that starts from a change made, not from the issue.
 _TRIM_S = 30 * 60
+# What a session that asks for a run of its trimmed change is told: the trim has time of its own, and none of the
+# round's for a run to be made in.
+_TRIM_NOT_RUN = (
+    "Code makes no run of a change sent back for its size before your answer. Give your final answer, for the change "
+    "as it is now, and code verifies it then."
+)
 
 
 def _trim_timeout(timeout: object, deadline: float) -> int:

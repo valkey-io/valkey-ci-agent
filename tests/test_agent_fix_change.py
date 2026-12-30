@@ -17,7 +17,7 @@ from scripts.agent_fix import agent as agent_mod
 from scripts.agent_fix import change as change_mod
 from scripts.agent_fix import engine as engine_mod
 from scripts.agent_fix import verification as verification_mod
-from scripts.agent_fix.agent import AgentTimeout
+from scripts.agent_fix.agent import AgentTimeout, WritingSession
 from scripts.agent_fix.ci_job import JobCommands
 from scripts.agent_fix.models import (
     CandidateAction,
@@ -174,11 +174,12 @@ def test_the_count_of_a_change_over_the_cap_is_not_taken_for_what_a_run_showed(t
         return FixCandidate(action=CandidateAction.PATCH, changed_paths=("value.txt",))
 
     author = change_mod._tidied(agent, lambda *_run: TestRun(True, ""), time.monotonic() + 3600)
-    author(_issue_task(head_sha), str(source), "", session="the session", checked="It passed.", feedback="", timeout=600)
+    session = WritingSession("", "")
+    author(_issue_task(head_sha), str(source), "", session=session, checked="It passed.", feedback="", timeout=600)
 
     asked, corrected = told
     assert asked["checked"] == "It passed."
-    assert "checked" not in corrected and corrected["session"] == "the session"
+    assert "checked" not in corrected and corrected["session"] is session
     assert corrected["feedback"].startswith("The change adds and removes 400 lines.")
 
 
@@ -1646,30 +1647,38 @@ def test_a_correction_session_that_runs_out_costs_the_round_not_the_run(tmp_path
     assert seen == [f"{large}\n", f"{large}\n"]
 
 
-def test_a_correction_that_asks_for_a_run_costs_the_round_not_the_run(tmp_path, monkeypatch, caplog):
-    """The trim has time of its own, and none of the round's. A run it asked for was given a deadline that had
-    passed, the round ended as a session that used all its time, and the issue was told that no fix was found."""
+def test_a_correction_that_asks_for_a_run_is_kept_and_answered_for_as_the_session_trimmed_it(tmp_path, monkeypatch, caplog):
+    """The trim has time of its own, and none of the round's for a run. A session that trimmed its change and
+    asked for one had the trim taken out of the tree. Kept beside what the session first answered, the change
+    was published with a title and a summary of what the trim had taken out."""
     caplog.set_level("INFO")
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])
     calls = []
 
     def author(task, repo_dir, job_log, *, session=None, checked="", feedback="", **_kwargs):  # noqa: ARG001
         value = Path(repo_dir) / "value.txt"
-        calls.append({"checked": checked, "tree": value.read_text(encoding="utf-8")})
+        calls.append({"checked": checked, "feedback": feedback, "tree": value.read_text(encoding="utf-8")})
         session.id = session.id or "s-1"
-        trims = feedback.startswith("The change adds and removes") and len(calls) == 2
-        value.write_text("half trimmed\n" if trims else f"{large}\n" if len(calls) == 1 else "right\n", encoding="utf-8")
-        return FixCandidate(action=CandidateAction.CHECK if trims else CandidateAction.PATCH, changed_paths=("value.txt",))
+        if len(calls) < 3:
+            value.write_text(f"{large}\n" if len(calls) == 1 else "right\n", encoding="utf-8")
+        return [
+            FixCandidate(CandidateAction.PATCH, "Says right, and adds the lines.", title="Say right and add the lines",
+                         changed_paths=("value.txt",)),
+            FixCandidate(CandidateAction.CHECK),
+            FixCandidate(CandidateAction.PATCH, "Says right.", title="Say right", changed_paths=("value.txt",)),
+        ][len(calls) - 1]
 
     candidate, _head = _prepare_change(
         tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=author,
     )
 
-    assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch
-    assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
-    # No run was made for the trim, and the next round starts from the change as it was before it.
-    assert [call["checked"] for call in calls] == ["", "", ""]
-    assert calls[2]["tree"] == f"{large}\n"
+    assert candidate.action is CandidateAction.PATCH and "+right\n" in candidate.patch and "line 0;" not in candidate.patch
+    assert (candidate.title, candidate.summary) == ("Say right", "Says right.")
+    # No run was made for the trim, and the session was told so, on the tree as it had trimmed it.
+    assert calls[1]["feedback"].startswith("The change adds and removes 302 lines of product source")
+    assert [call["checked"] for call in calls] == ["", "", change_mod._TRIM_NOT_RUN]
+    assert calls[2]["tree"] == "right\n"
+    assert f"accepted, as round 1 of {engine_mod.MAX_ROUNDS}" in caplog.text
 
 
 def test_the_correction_is_bounded_by_the_time_left(monkeypatch):
