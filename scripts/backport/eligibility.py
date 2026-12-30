@@ -88,6 +88,7 @@ from scripts.backport.eligibility_evidence import (
     subject_identifiers,
 )
 from scripts.backport.mark_done import (
+    RULES_SECONDS,
     add_to_board,
     backport_board,
     branch_pr_index,
@@ -444,11 +445,12 @@ def _item_state(item: Mapping[str, Any]) -> str:
     """Whose an item of a project is: "theirs", or the agent's, with its queueing "begun" or "settled".
 
     The agent's is only begun while it has no status, or the one that the
-    project's own rule gave it and nobody has changed: the run that added it
+    project's own rules gave it and nobody has changed: the run that added it
     did not get further. With any other status it is settled, whether that is
     the agent's or a maintainer's answer to it, and so it is once somebody
     has archived it. GitHub names who first set a status and not who changed
-    it, but says when.
+    it, but says when: the rules, of which a second may write over the
+    first's, are done within ``RULES_SECONDS``.
     """
     maker = item.get("creator") or {}
     if (maker.get("__typename"), maker.get("login")) != ("Bot", APP_LOGIN):
@@ -458,7 +460,8 @@ def _item_state(item: Mapping[str, Any]) -> str:
         if value and str((value.get("field") or {}).get("name")).casefold() == STATUS_FIELD.casefold()
     ), None)
     untouched = status is None or (
-        (status.get("creator") or {}).get("__typename") == "Bot" and status["createdAt"] == status["updatedAt"]
+        (status.get("creator") or {}).get("__typename") == "Bot"
+        and _parse_git_timestamp(status["updatedAt"]) - _parse_git_timestamp(status["createdAt"]) <= timedelta(seconds=RULES_SECONDS)
         and str(status["name"]).casefold() != TO_BACKPORT_STATUS.casefold()
     )
     return "begun" if untouched and not item.get("isArchived") else "settled"

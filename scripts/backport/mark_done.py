@@ -46,10 +46,12 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_DONE_STATUS = "Done"
 
-# The board's own rule for a new item. It sets the item's status a moment after the item is added, and so over
-# a status set before it has run.
-_ADDED_RULE = "Item added to project"
-_ADDED_RULE_SECONDS = 60
+# The board's own rules that give a status to a merged pull request that is added, each a moment after the item
+# is there, and so over a status set before it has run. Both run where both are on, mostly within a second, and
+# the second up to three seconds after the first.
+_RULES_ON_ADD = frozenset({"Item added to project", "Pull request merged"})
+_FIRST_RULE_SECONDS = 60
+RULES_SECONDS = 12
 
 # Depth of the shallow verification clone. A release branch accumulates backports
 # steadily, so a few thousand commits comfortably covers any PR still sitting in
@@ -584,8 +586,9 @@ query($owner: String!, $number: Int!) {{
         "status_field": next(str(node["name"]) for node in fields if node.get("id") == field_id),
         "field_id": field_id,
         "option_id": option_id,
+        "status": status,
         "sets_status_on_add": any(
-            rule.get("name") == _ADDED_RULE and rule.get("enabled")
+            rule.get("name") in _RULES_ON_ADD and rule.get("enabled")
             for rule in (project.get("workflows") or {}).get("nodes") or []
             if isinstance(rule, dict)
         ),
@@ -616,22 +619,31 @@ mutation($projectId: ID!, $contentId: ID!) {
 def queue_on_board(gql: GitHubGraphQLClient, board: dict[str, Any], item_id: str) -> None:
     """Give the item :func:`add_to_board` returned its status: waiting to be backported.
 
-    Where the board's own rule sets a new item's status, this waits for the
-    rule to have run, since the rule would otherwise write over the status
-    set here.
+    Where the board's own rules set a new item's status, this waits for the
+    first of them to have run, and then sets the status again for as long as
+    the other may still write over it.
     """
     try:
         if board["sets_status_on_add"]:
-            deadline = time.monotonic() + _ADDED_RULE_SECONDS
+            deadline = time.monotonic() + _FIRST_RULE_SECONDS
             while not _item_status(gql, item_id, board["status_field"]) and time.monotonic() < deadline:
                 time.sleep(2)
-        _set_project_item_status(
-            gql,
-            project_id=board["id"],
-            item_id=item_id,
-            field_id=board["field_id"],
-            option_id=board["option_id"],
-        )
+
+        def queue() -> None:
+            _set_project_item_status(
+                gql,
+                project_id=board["id"],
+                item_id=item_id,
+                field_id=board["field_id"],
+                option_id=board["option_id"],
+            )
+
+        queue()
+        if board["sets_status_on_add"]:
+            for _ in range(RULES_SECONDS // 3):
+                time.sleep(3)
+                if _normalize(_item_status(gql, item_id, board["status_field"])) != _normalize(board["status"]):
+                    queue()
     except Exception as exc:
         raise RuntimeError(f"its status could not be set: {exc}") from exc
 

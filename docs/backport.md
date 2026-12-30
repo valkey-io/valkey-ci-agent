@@ -362,10 +362,11 @@ never queued either. All of these appear in the job summary with the branches
 Claude picked, for a maintainer to queue by hand.
 
 Every board a PR is to go on is read before the first is written to, so a
-board that cannot take it leaves it on none. Where a board has GitHub's
-"Item added to project" workflow switched on, the agent waits for it to set
-the new item's status before setting its own, which the workflow would
-otherwise replace. If the agent can't reach a decision about a PR, or can't
+board that cannot take it leaves it on none. GitHub's "Item added to project"
+and "Pull request merged" workflows, where a board has them switched on, each
+set the status of a merged PR a moment after it is added. The agent waits for
+the first before it sets its own, and for some seconds more sets it again if
+the other has replaced it. If the agent can't reach a decision about a PR, or can't
 queue it, it marks the run as failed, and the next day's run judges that PR
 again. A PR that is on some of its boards when one fails stays on them, and
 the next run goes on with the rest, whatever a maintainer has done with those

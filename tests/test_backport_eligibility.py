@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from scripts.backport import eligibility
+from scripts.backport import eligibility, mark_done
 from scripts.backport.eligibility import (
     Candidate,
     LineOrigin,
@@ -454,7 +454,7 @@ _AGENT, _MAINTAINER, _RULE = (("Bot", "valkeyrie-ops"), ("User", "maintainer"), 
 
 
 def _item(project: int, by: tuple[str, str] = _MAINTAINER, status: str = "", *, first_by: tuple[str, str] = _RULE,
-          changed: bool = False, archived: bool = False) -> dict[str, Any]:
+          changed: bool | str = False, archived: bool = False) -> dict[str, Any]:
     """An item of *project*, as GitHub gives it: who made it, and its status, which *first_by* set at first."""
     item: dict[str, Any] = {
         "project": {"number": project, "owner": {"login": "org"}},
@@ -466,7 +466,7 @@ def _item(project: int, by: tuple[str, str] = _MAINTAINER, status: str = "", *, 
     if status:
         item["fieldValues"]["nodes"].append({
             "name": status, "createdAt": "2000-01-01T00:00:00Z", "field": {"name": "Status"},
-            "updatedAt": "2000-01-01T00:09:00Z" if changed else "2000-01-01T00:00:00Z",
+            "updatedAt": changed if isinstance(changed, str) else f"2000-01-01T00:{'09' if changed else '00'}:00Z",
             "creator": {"__typename": first_by[0]},
         })
     return item
@@ -513,10 +513,12 @@ class _GitHub:
             at = next(at for at, item in enumerate(items) if item["project"]["number"] == project)
             maker = tuple(items[at]["creator"].values())
             if "fieldValueByName" in query:
-                # The project's own rule has run by now.
-                items[at] = _item(project, maker, "Todo")
+                status = next((v["name"] for v in items[at]["fieldValues"]["nodes"] if v and v["field"]["name"] == "Status"), "")
+                if not status:
+                    # The project's own rule has run by now.
+                    items[at], status = _item(project, maker, "Todo"), "Todo"
                 self._reach("wait", project)
-                return {"node": {"fieldValueByName": {"name": "Todo"}}}
+                return {"node": {"fieldValueByName": {"name": status}}}
             assert (variables["fieldId"], variables["optionId"]) == ("status", "to-be-backported")
             self._reach("status", project)
             items[at] = _item(project, maker, "To be backported", changed=True)
@@ -543,6 +545,12 @@ class _GitHub:
             f"p{node['number']}": {**node, "baseRefName": "unstable"}
             for node in self.nodes if node["number"] in named
         }}
+
+
+@pytest.fixture(autouse=True)
+def _no_waiting(monkeypatch):
+    """The stand-in's project rules have run by the time they are asked for."""
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
 
 
 @pytest.fixture
@@ -1002,6 +1010,8 @@ def test_run_queues_on_no_project_when_one_cannot_take_the_pr(wired, monkeypatch
     # The run that added it ended before it set the status: before the project's own rule had set one, or after.
     (_item(11, _AGENT), "begun"),
     (_item(11, _AGENT, "Todo"), "begun"),
+    # A second rule of the project's wrote over the first's, seconds later.
+    (_item(11, _AGENT, "Done", changed="2000-01-01T00:00:03Z"), "begun"),
     (_item(11, _AGENT, "To be backported", changed=True), "settled"),
     (_item(11, _AGENT, "To Be Backported", first_by=_AGENT), "settled"),
     # A project whose own rule gives a new item that status.
@@ -1073,7 +1083,7 @@ def test_a_project_that_took_the_pr_while_another_was_written_to_is_left_alone(t
     class ByHand(_GitHub):
         def execute(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
             answer = super().execute(query, variables)
-            if "fieldValueByName" in query:
+            if "fieldValueByName" in query and 10 not in self.holding(101):
                 self.nodes[0]["projectItems"]["nodes"].append(_item(10))
             return answer
 

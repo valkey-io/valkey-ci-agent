@@ -503,7 +503,9 @@ def test_main_surfaces_sustained_poll_failure(monkeypatch, capsys) -> None:
 class _Board:
     """One project behind the GraphQL API: its settings, and the status of the item added to it."""
 
-    def __init__(self, *, rules: tuple[str, ...] = (), rule_runs_after: int | None = None, **project) -> None:
+    def __init__(
+        self, *, rules: tuple[str, ...] = (), rule_runs_after: int | None = None, second_runs_after: int | None = None, **project,
+    ) -> None:
         self.project = {
             "id": "project-1",
             "closed": False,
@@ -514,12 +516,15 @@ class _Board:
             # Every board has each of GitHub's rules, switched on or off.
             "workflows": {"nodes": [
                 {"name": "Item added to project", "enabled": "Item added to project" in rules},
+                {"name": "Pull request merged", "enabled": "Pull request merged" in rules},
                 {"name": "Item closed", "enabled": True},
             ]},
             **project,
         }
         # The board's own rule sets "Todo" once the item's status was read this many times, over what was set.
         self.rule_runs_after = rule_runs_after
+        # The other rule sets "Done" in the same way.
+        self.second_runs_after = second_runs_after
         self.status = ""
         self.calls: list[str] = []
 
@@ -539,6 +544,8 @@ class _Board:
             self.calls.append("read")
             if self.calls.count("read") == self.rule_runs_after:
                 self.status = "Todo"
+            if self.calls.count("read") == self.second_runs_after:
+                self.status = "Done"
             return {"node": {"fieldValueByName": {"name": self.status} if self.status else None}}
         owner = "user" if "user(login" in query else "organization"
         return {owner: {"projectV2": self.project}}
@@ -566,18 +573,35 @@ def test_queue_backport_sets_its_status_after_the_boards_own_rule_has_set_one(mo
 
     queue_backport(gql)
 
-    assert gql.calls == ["add", "read", "read", "read", "set"] and len(slept) == 2
+    assert gql.calls == ["add", "read", "read", "read", "set", *["read"] * 4] and slept == [2, 2, 3, 3, 3, 3]
     assert gql.status == "To Be Backported"
 
 
-def test_queue_backport_reads_the_status_by_the_boards_own_name_for_its_field() -> None:
+def test_queue_backport_reads_the_status_by_the_boards_own_name_for_its_field(monkeypatch) -> None:
     """A field is found whatever its case, and an item's value is asked for by name."""
     gql = _Board(rules=("Item added to project",), rule_runs_after=1)
     gql.project["fields"]["nodes"][0]["name"] = "status"
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
 
     queue_backport(gql)
 
-    assert gql.calls == ["add", "read", "set"] and gql.status == "To Be Backported"
+    assert gql.calls == ["add", "read", "set", *["read"] * 4] and gql.status == "To Be Backported"
+
+
+@pytest.mark.parametrize("rules", [
+    ("Item added to project", "Pull request merged"),
+    # The one rule of a board that gives a merged pull request a status: it was not waited for at all.
+    ("Pull request merged",),
+])
+def test_queue_backport_sets_its_status_again_where_a_second_rule_replaces_it(monkeypatch, rules) -> None:
+    """GitHub ran one rule two seconds after another on a board that has both, and its "Done" stood over the status the
+    sweep looks for: the pull request was never picked, and nothing said so."""
+    gql = _Board(rules=rules, rule_runs_after=1, second_runs_after=3)
+    monkeypatch.setattr(mark_done.time, "sleep", lambda _: None)
+
+    queue_backport(gql)
+
+    assert gql.calls == ["add", "read", "set", "read", "read", "set", "read", "read"] and gql.status == "To Be Backported"
 
 
 def test_queue_backport_stops_waiting_for_a_rule_that_does_not_run(monkeypatch) -> None:
@@ -589,7 +613,7 @@ def test_queue_backport_stops_waiting_for_a_rule_that_does_not_run(monkeypatch) 
     queue_backport(gql)
 
     # The clock reads 0, 25, 50 and 75 seconds: three looks within the minute, and then its own status.
-    assert gql.calls == ["add", "read", "read", "read", "set"] and gql.status == "To Be Backported"
+    assert gql.calls == ["add", "read", "read", "read", "set", *["read"] * 4] and gql.status == "To Be Backported"
 
 
 def test_queue_backport_says_that_the_status_could_not_be_set(monkeypatch) -> None:
