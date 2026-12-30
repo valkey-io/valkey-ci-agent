@@ -564,11 +564,10 @@ tells you whether it does what you think. A check takes as long as the command
 takes.""",
 )
 
-# The same for the session that writes a labelled issue's test, which has no change to run: its test is run.
+# The same for the session that writes a labelled issue's test, which has no change to run: its test is run. A
+# labelled issue's sessions have no shell (``_writing_profile``).
 _CAN_CHECK_TEST = (
-    f"""You have a shell in this checkout, to build and run what you need to.
-{_HISTORY}
-Code also runs your test for you, on the unchanged code.""",
+    "",
     """You cannot run anything yourself, but code runs your test for you, on the
 unchanged code.""",
     """Answer with only `{"action": "check"}`: code runs the test as
@@ -1119,16 +1118,14 @@ def _session_result(
 
 
 def _may_find_a_crash(request: IssueRequest | None) -> bool:
-    """Whether a session that works on ``request`` gets no shell, and one that writes a test is kept out of the log.
+    """Whether a session that works on ``request`` is kept out of the log.
 
     A server that crashes where the issue says nothing of a crash may be a
     vulnerability, and the attempt then ends with nothing logged about it
-    (``change.UnexpectedCrash``). Only code's own runs of the server end
-    there: a session that ran it in a shell of its own would meet the crash
-    first, and what a session writes is published. One that wrote the test
-    may still have found the crash in the code, and said how: its messages
-    are not logged as it runs, and the session kept with the evidence goes
-    with the attempt. An issue whose text says the server crashes has
+    (``change.UnexpectedCrash``). The session that wrote the test may have
+    found the crash in the code, and said how: its messages are not logged
+    as it runs, and the session kept with the evidence goes with the
+    attempt. An issue whose text says the server crashes has
     disclosed it, but its sessions are held the same until the evidence runs
     decide whether the crash is the reported one.
     """
@@ -1136,8 +1133,14 @@ def _may_find_a_crash(request: IssueRequest | None) -> bool:
 
 
 def _writing_profile(task: FixTask) -> AgentProfileName:
-    """The profile of a session that writes for ``task``: its target's, or one with no shell where it may find a crash."""
-    return "agent_fix_suggest" if _may_find_a_crash(task.request) else target_capabilities(task.target.kind).agent_profile
+    """The profile of a session that writes for ``task``: its target's, or one with no shell for a labelled issue.
+
+    An issue's text is anyone's, and a command would have the network, which
+    the tests code runs for the issue do not. It could also meet a crash the
+    issue says nothing of before code does (:func:`_may_find_a_crash`), and
+    what a session writes is published.
+    """
+    return "agent_fix_suggest" if task.request is not None else target_capabilities(task.target.kind).agent_profile
 
 
 def _issue_prompt(request: IssueRequest | None, directory: Path) -> str:

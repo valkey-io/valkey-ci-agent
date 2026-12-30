@@ -656,7 +656,7 @@ a process namespace of its own, as in a job's container, where there is no
 separate account to run it as, or where the credentials are in a file that
 account can read, Claude gets no shell and works from the code and the bot's
 checks alone. A patch suggested on a contributor PR is written with no shell
-either, and so is the work on a labelled issue that does not report a crash
+either, and so is the work on a labelled issue
 ([Keeping the bot contained](labelled-issues.md#keeping-the-bot-contained)).
 Where Claude can ask for a check, its briefing says which it has.
 

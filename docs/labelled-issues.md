@@ -453,17 +453,17 @@ Anyone can write an issue, including text meant to steer the model. The
 design assumes that will sometimes work, and limits what the model can reach
 and what its output can do. Everything in
 [Keeping the bot contained](ci-fix.md#keeping-the-bot-contained) applies: the
-job that runs Claude holds no GitHub token, Claude cannot commit or push, what
-its shell runs has no credentials, and every build and test runs as a
-separate account without credentials. On top of that:
+job that runs Claude holds no GitHub token, Claude cannot commit or push, and
+every build and test runs as a separate account without credentials. On top of
+that:
 
 - Tests written from an issue run without network access. They reach the
   servers they start on the loopback interface, and nothing else.
-- Claude has no shell while it works on an issue, unless the issue is a crash
-  report or its test was seen to crash the server as the issue says. A server
-  that crashes where the issue says nothing of it may be a vulnerability. The
-  bot's own runs stop there and say nothing of it in public; a session that
-  ran the server itself could meet the crash first and write about it.
+- Claude has no shell while it works on an issue. Anyone can write one, and a
+  shell's commands would have the network. A server that crashes where the
+  issue says nothing of it may also be a vulnerability: the bot's own runs stop
+  there and say nothing of it in public, and a session that ran the server
+  itself could meet the crash first and write about it.
 - Text Claude wrote cannot act on GitHub when it is published. A mention, a
   link, an HTML tag and a closing keyword such as "fixes #12" read the same
   but are broken by an invisible character, so GitHub notifies nobody,

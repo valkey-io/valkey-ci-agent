@@ -314,11 +314,7 @@ def test_a_session_is_told_of_a_shell_only_where_it_has_one(tmp_path, monkeypatc
     assert 'Answer with only `{"action": "check"}`: code runs it\nonce on the working tree' in seen["prompt"]
 
 
-@pytest.mark.parametrize("start", [
-    lambda repo, session: agent_mod.run_fix_agent(_task(), repo, "the log", session=session),
-    lambda repo, session: agent_mod.write_failing_test(_issue_task(crash_report=True), repo, session=session),
-])
-def test_a_session_with_a_shell_is_told_what_git_can_read_in_its_clone(tmp_path, monkeypatch, start) -> None:
+def test_a_session_with_a_shell_is_told_what_git_can_read_in_its_clone(tmp_path, monkeypatch) -> None:
     """The clone has every commit and no old contents, and the session's account cannot add any to it: told to read
     the history with git, a session ran commands that could only fail."""
     origin, clone = tmp_path / "origin", tmp_path / "clone"
@@ -335,7 +331,7 @@ def test_a_session_with_a_shell_is_told_what_git_can_read_in_its_clone(tmp_path,
     seen = _capture(monkeypatch, {"action": "refuse", "summary": "Not this."})
 
     with agent_mod.writing_session(str(clone)) as session:
-        start(str(clone), session)
+        agent_mod.run_fix_agent(_task(), str(clone), "the log", session=session)
 
     said = " ".join(seen["prompt"].split())
     assert "`git log`, with `--grep` or `-- <path>` too, gives the commits' messages" in said
@@ -1168,15 +1164,9 @@ def test_the_session_that_writes_the_test_is_offered_a_run_of_it_and_is_taken_up
     assert first["quiet"] and second["quiet"]
 
 
-@pytest.mark.parametrize("cut_off, told", [
-    (True, "You have a shell in this checkout, to build and run what you need to"),
-    # As in a job's container, where a session's shell is taken away.
-    (False, "You cannot run anything yourself, but code runs your test for you, on the\nunchanged code. Answer"),
-])
-def test_the_session_that_writes_the_test_is_told_of_a_shell_only_where_it_has_one(
-    tmp_path, monkeypatch, cut_off, told,
-) -> None:
-    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: cut_off)
+def test_the_session_that_writes_the_test_is_told_that_code_runs_it(tmp_path, monkeypatch) -> None:
+    """Also where a session could be given a shell: a labelled issue's has none."""
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
     seen = {}
     monkeypatch.setattr(
         agent_mod, "run_agent", lambda profile, prompt, **kw: seen.update(prompt=prompt) or _result(_WROTE_A_TEST),
@@ -1185,7 +1175,8 @@ def test_the_session_that_writes_the_test_is_told_of_a_shell_only_where_it_has_o
     with agent_mod.writing_session(str(tmp_path)) as session:
         agent_mod.write_failing_test(_issue_task(crash_report=True), str(tmp_path), session=session)
 
-    assert told in seen["prompt"] and ("You have a shell" in seen["prompt"]) is cut_off
+    assert "You cannot run anything yourself, but code runs your test for you, on the\nunchanged code. Answer" in seen["prompt"]
+    assert "You have a shell" not in seen["prompt"]
 
 
 def test_the_change_is_shown_the_open_pull_requests_that_change_the_same_code(tmp_path, monkeypatch) -> None:
@@ -1517,6 +1508,7 @@ def _find_counterexample(task, repo_dir, _job_log="", *, session, checked=""):
     agent_mod.find_counterexample(task, FixCandidate(action=CandidateAction.PATCH), repo_dir)
 
 
+# A crash report has disclosed its crash, and its text is anyone's all the same.
 @pytest.mark.parametrize("crash_report", [False, True])
 @pytest.mark.parametrize("start, task, offers_a_run", [
     (agent_mod.write_failing_test, _issue_task, True),
@@ -1524,11 +1516,12 @@ def _find_counterexample(task, repo_dir, _job_log="", *, session, checked=""):
     (agent_mod.write_revision, lambda **request: replace(_revision_task(), request=_issue_task(**request).request), True),
     (_find_counterexample, _issue_task, False),
 ])
-def test_a_labelled_issues_session_has_a_shell_only_where_the_issue_reports_a_crash(
+def test_a_labelled_issues_session_has_no_shell(
     tmp_path, monkeypatch, start, task, offers_a_run, crash_report,
 ) -> None:
-    """Code's runs end at a crash the issue does not report, and nothing is said of it. A session with a shell ran
-    the server first, met the crash and could write of it where everyone reads."""
+    """A shell's commands have the network, which the tests code runs for an issue do not. And code's runs end at a
+    crash the issue does not report, with nothing said of it: a session with a shell ran the server first, met the
+    crash and could write of it where everyone reads."""
     runs = []
 
     def fake_run_agent(profile, prompt, **_kwargs):
@@ -1546,10 +1539,10 @@ def test_a_labelled_issues_session_has_a_shell_only_where_the_issue_reports_a_cr
         start(task(crash_report=crash_report), str(tmp_path), "the log", session=session, checked="It passed.")
 
     # What the runtime gives each run of it, the conversation taken up again too, and what its briefing says it has.
-    assert [agent_runtime.has_shell(profile) for profile, _prompt in runs] == [crash_report] * 2
+    assert [agent_runtime.has_shell(profile) for profile, _prompt in runs] == [False] * 2
     briefing = runs[0][1]
-    assert ("You have a shell in this checkout" in briefing) is (offers_a_run and crash_report)
-    assert ("You cannot run anything yourself, but code runs" in briefing) is (offers_a_run and not crash_report)
+    assert "You have a shell in this checkout" not in briefing
+    assert ("You cannot run anything yourself, but code runs" in briefing) is offers_a_run
 
 
 def test_a_labelled_issues_pull_request_is_revised_from_its_threads_not_from_the_issue(tmp_path, monkeypatch) -> None:
