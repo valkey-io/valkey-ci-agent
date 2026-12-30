@@ -15,12 +15,14 @@ assertion there does not explain a Valgrind report or a timeout in the same
 job.
 
 One cause is one job-level failure, however many jobs and steps it fails:
-failures are the same when they print the same cause. A failed job that
-printed no cause at all (a unit test, a build break, a crash, a package
-mirror) is not filed: nothing identifies what failed, and grouping such jobs
-by step or job would merge unrelated causes or file an issue per job. Those
-jobs are reported to the caller (``unexplained``) instead. One in a setup step
-(installing packages, checking out, uploading results) is not reported at all.
+failures are the same when they print the same cause. The exception is a job
+whose runner shut down, whose cause is the job and step it shut down in.
+A failed job that printed no cause at all (a unit test, a build break, a
+crash, a package mirror) is not filed: nothing identifies what failed, and
+grouping such jobs by step or job would merge unrelated causes or file an
+issue per job. Those jobs are reported to the caller (``unexplained``)
+instead. One in a setup step (installing packages, checking out, uploading
+results) is not reported at all, even when its runner shut down.
 """
 
 from __future__ import annotations
@@ -76,13 +78,17 @@ _REPORT_LINES = 400
 # The reply-schema validator prints a stable error followed by the request and
 # response that disagreed with commands.def. It is not a runtest result, but it
 # is precise enough to file and fix instead of leaving the failed job
-# unexplained.
+# unexplained. The pool's parent re-raises it as a RuntimeError, which may be
+# the only copy in the log when the worker's output is lost.
 _REPLY_SCHEMA_ERROR_RE = re.compile(
-    r"^JSON schema validation error on \S+: (?P<error>.+)$"
+    r"^(?:RuntimeError: )?JSON schema validation error on (?P<path>\S+): (?P<error>.+)$"
 )
 _REPLY_SCHEMA_ARGV_RE = re.compile(r"^argv: (?P<argv>\[.*\])$")
 _REPLY_SCHEMA_RESPONSE_RE = re.compile(r"^Response: (?P<response>.+)$")
 _REPLY_SCHEMA_LINES = 20
+# Nothing else in the log says why a job killed with its runner failed, so its
+# cause is named by job and step.
+_RUNNER_SHUTDOWN_RE = re.compile(r"^##\[error\]The runner has received a shutdown signal\b")
 # The leak check runtest runs at each server's shutdown is reported as a test
 # named by that server's pid ("Check for memory leaks (pid 4321)"). Like a
 # valgrind report it is not a test's own failure, and runtest's artifact
@@ -252,6 +258,8 @@ def _failure_summary(
         return None, True
     plain = [strip_log_prefix(raw) for raw in log.splitlines()]
     lines: list[_LogFinding] = []
+    named_reply_schema_paths: set[str] = set()
+    bare_reply_schema_paths: dict[int, str] = {}  # index in lines -> path
     for index, line in enumerate(plain):
         if match := _SUMMARY_RE.match(line):
             data = match.group("data").strip()
@@ -274,14 +282,26 @@ def _failure_summary(
         elif (unit_test := gtest_failure(line)) is not None:
             lines.append(_LogFinding("err", _gtest_cause(unit_test, plain[:index])))
         elif match := _REPLY_SCHEMA_ERROR_RE.match(line):
-            lines.append(_LogFinding(
-                "err",
-                _reply_schema_cause(
-                    match.group("error"),
-                    plain[index + 1:index + 1 + _REPLY_SCHEMA_LINES],
-                ),
-            ))
-    return lines, False
+            error = match.group("error")
+            cause = _reply_schema_cause(error, plain[index + 1:index + 1 + _REPLY_SCHEMA_LINES])
+            if cause == _reply_schema_cause(error, []):
+                bare_reply_schema_paths[len(lines)] = match.group("path")
+            else:
+                named_reply_schema_paths.add(match.group("path"))
+            lines.append(_LogFinding("err", cause))
+        elif _RUNNER_SHUTDOWN_RE.match(line):
+            name, step = str(getattr(job, "name", "") or ""), _failed_step(job)
+            if _SETUP_STEP_RE.search(step):
+                continue
+            lines.append(_LogFinding("err", f"Runner shut down during step {step} of {name}" if step
+                                     else f"Runner shut down during {name}"))
+    # Drop a re-raised error when the worker's report of it, which names the
+    # command, is also in the log. The validator stops at a file's first error,
+    # so the file tells which report is of the same one.
+    return [
+        finding for index, finding in enumerate(lines)
+        if bare_reply_schema_paths.get(index) not in named_reply_schema_paths
+    ], False
 
 
 def _gtest_cause(test: str, before: list[str]) -> str:
@@ -347,6 +367,8 @@ def _reply_schema_cause(error: str, following: list[str]) -> str:
     argv: list[object] = []
     response = ""
     for line in following:
+        if _REPLY_SCHEMA_ERROR_RE.match(line):
+            break
         if match := _REPLY_SCHEMA_ARGV_RE.match(line):
             try:
                 value = ast.literal_eval(match.group("argv"))

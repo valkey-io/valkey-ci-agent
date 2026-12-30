@@ -1,0 +1,64 @@
+2026-12-18T01:26:17.6068080Z Processing /home/runner/work/valkey/valkey/tests/tmp/server.10483.281/stdout.reqres ...
+2026-12-18T01:26:17.6068644Z Processing /home/runner/work/valkey/valkey/tests/tmp/server.10472.29/stdout.reqres ...
+2026-12-18T01:26:17.6069528Z Processing /home/runner/work/valkey/valkey/tests/tmp/server.10476.149/stdout.reqres ...
+2026-12-18T01:26:17.6070105Z Processing /home/runner/work/valkey/valkey/tests/tmp/server.10478.39/stdout.reqres ...
+2026-12-18T01:26:17.6070662Z Processing /home/runner/work/valkey/valkey/tests/tmp/server.10483.69/stdout.reqres ...
+2026-12-18T01:26:17.6071176Z multiprocessing.pool.RemoteTraceback: 
+2026-12-18T01:26:17.6071463Z """
+2026-12-18T01:26:17.6071673Z Traceback (most recent call last):
+2026-12-18T01:26:17.6072141Z   File "/home/runner/work/valkey/valkey/utils/req-res-log-validator.py", line 229, in process_file
+2026-12-18T01:26:17.6072754Z     jsonschema.validate(instance=res.json, schema=req.schema, cls=schema_validator)
+2026-12-18T01:26:17.6073224Z     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2026-12-18T01:26:17.6073769Z   File "/home/runner/.local/lib/python3.14/site-packages/jsonschema/validators.py", line 1121, in validate
+2026-12-18T01:26:17.6074252Z     raise error
+2026-12-18T01:26:17.6074696Z jsonschema.exceptions.ValidationError: ['invalidate', ['ord:k']] is not valid under any of the given schemas
+2026-12-18T01:26:17.6075116Z 
+2026-12-18T01:26:17.6075221Z Failed validating 'oneOf' in schema:
+2026-12-18T01:26:17.6075568Z     {'oneOf': [{'description': 'The value of the key.', 'type': 'string'},
+2026-12-18T01:26:17.6075983Z                {'description': 'Key does not exist.', 'type': 'null'}]}
+2026-12-18T01:26:17.6076230Z 
+2026-12-18T01:26:17.6076317Z On instance:
+2026-12-18T01:26:17.6076529Z     ['invalidate', ['ord:k']]
+2026-12-18T01:26:17.6076688Z 
+2026-12-18T01:26:17.6076866Z During handling of the above exception, another exception occurred:
+2026-12-18T01:26:17.6077139Z 
+2026-12-18T01:26:17.6077240Z Traceback (most recent call last):
+2026-12-18T01:26:17.6077604Z   File "/usr/lib/python3.14/multiprocessing/pool.py", line 125, in worker
+2026-12-18T01:26:17.6077990Z     result = (True, func(*args, **kwds))
+2026-12-18T01:26:17.6078255Z                     ~~~~^^^^^^^^^^^^^^^
+2026-12-18T01:26:17.6078601Z   File "/usr/lib/python3.14/multiprocessing/pool.py", line 48, in mapstar
+2026-12-18T01:26:17.6079201Z     return list(map(*args))
+2026-12-18T01:26:17.6079636Z   File "/home/runner/work/valkey/valkey/utils/req-res-log-validator.py", line 243, in process_file
+2026-12-18T01:26:17.6080198Z     raise RuntimeError(f"JSON schema validation error on {path}: {err}")
+2026-12-18T01:26:17.6081187Z RuntimeError: JSON schema validation error on /home/runner/work/valkey/valkey/tests/tmp/server.10481.41/stdout.reqres: ['invalidate', ['ord:k']] is not valid under any of the given schemas
+2026-12-18T01:26:17.6081869Z 
+2026-12-18T01:26:17.6081971Z Failed validating 'oneOf' in schema:
+2026-12-18T01:26:17.6082324Z     {'oneOf': [{'description': 'The value of the key.', 'type': 'string'},
+2026-12-18T01:26:17.6082740Z                {'description': 'Key does not exist.', 'type': 'null'}]}
+2026-12-18T01:26:17.6082991Z 
+2026-12-18T01:26:17.6083078Z On instance:
+2026-12-18T01:26:17.6083286Z     ['invalidate', ['ord:k']]
+2026-12-18T01:26:17.6083518Z """
+2026-12-18T01:26:17.6083622Z 
+2026-12-18T01:26:17.6083800Z The above exception was the direct cause of the following exception:
+2026-12-18T01:26:17.6084077Z 
+2026-12-18T01:26:17.6084178Z Traceback (most recent call last):
+2026-12-18T01:26:17.6084622Z   File "/home/runner/work/valkey/valkey/./utils/req-res-log-validator.py", line 341, in <module>
+2026-12-18T01:26:17.6085105Z     for result in pool.map(func, paths):
+2026-12-18T01:26:17.6085381Z                   ~~~~~~~~^^^^^^^^^^^^^
+2026-12-18T01:26:17.6085843Z   File "/usr/lib/python3.14/multiprocessing/pool.py", line 367, in map
+2026-12-18T01:26:17.6086287Z     return self._map_async(func, iterable, mapstar, chunksize).get()
+2026-12-18T01:26:17.6086668Z            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+2026-12-18T01:26:17.6087051Z   File "/usr/lib/python3.14/multiprocessing/pool.py", line 774, in get
+2026-12-18T01:26:17.6087400Z     raise self._value
+2026-12-18T01:26:17.6088110Z RuntimeError: JSON schema validation error on /home/runner/work/valkey/valkey/tests/tmp/server.10481.41/stdout.reqres: ['invalidate', ['ord:k']] is not valid under any of the given schemas
+2026-12-18T01:26:17.6088905Z 
+2026-12-18T01:26:17.6089007Z Failed validating 'oneOf' in schema:
+2026-12-18T01:26:17.6089360Z     {'oneOf': [{'description': 'The value of the key.', 'type': 'string'},
+2026-12-18T01:26:17.6089781Z                {'description': 'Key does not exist.', 'type': 'null'}]}
+2026-12-18T01:26:17.6090023Z 
+2026-12-18T01:26:17.6090115Z On instance:
+2026-12-18T01:26:17.6090325Z     ['invalidate', ['ord:k']]
+2026-12-18T01:26:17.6442978Z Processing /home/runner/work/valkey/valkey/tests/tmp/server.10479.281/stdout.reqr
+2026-12-18T01:26:17.6455441Z ##[error]Process completed with exit code 1.
+2026-12-18T01:26:17.6717041Z Prepare all required actions
