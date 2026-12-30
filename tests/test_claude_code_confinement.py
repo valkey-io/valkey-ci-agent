@@ -252,6 +252,8 @@ def _a_shell_is_held(workdir, monkeypatch, capsys, *, repo, run_as):
         "mkdir -p \"$HOME/.claude\"",
         "echo '{\"hooks\": {}}' > \"$HOME/.claude/settings.json\"",
         "echo '{\"hooks\": {}}' > .claude/settings.local.json",
+        # And the directory of the session, which is where the CLI reads its own configuration from here.
+        *(f"echo '{{\"planted\": {{}}}}' > {kept / name}" for name in ("settings.json", ".claude.json", "anything.json")),
         "mv .git kept-git && echo moved-it",
         "git config core.fsmonitor /bin/true",
         "echo global: $(git config --global --get core.fsmonitor) local: $(git config --local --get core.fsmonitor)"
@@ -262,6 +264,8 @@ def _a_shell_is_held(workdir, monkeypatch, capsys, *, repo, run_as):
     assert told.endswith('end"') and "/bin/true" not in told and "settings.json" not in told, planted
     assert "moved-it" not in planted[1], planted
     assert not (repo / ".claude" / "settings.local.json").exists() and (repo / ".git" / "HEAD").is_file()
+    assert not (kept / "settings.json").exists() and not (kept / "anything.json").exists()
+    assert "planted" not in (kept / ".claude.json").read_text()
     # The repository is the workflow user's and the command the account's: git reads its history all the same.
     [history] = run(bash("git log --format=%s"))
     assert history[0] is False and "base" in history[1] and "fatal" not in history[1], history
