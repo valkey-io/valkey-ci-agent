@@ -83,7 +83,7 @@ securing releases, including the tag ruleset.
 | Backport Sweep | every day at 09:00 | [Backports](backport.md) |
 | Backport CI Follow-up | every hour at :20 | [Backports](backport.md#when-a-backport-prs-own-ci-fails) |
 | Backport Mark Done Poll | every hour at :30 | [Backports](backport.md#how-a-fix-gets-backported) |
-| Backport Eligibility | every day at 00:30 | [Backports](backport.md#suggesting-backports) |
+| Backport Eligibility | every day at 00:30 | [Backports](backport.md#queueing-backports) |
 | Agent Fix Comment Poll | every hour; also starts Agent Fix Review for the bot's fix PRs with unanswered review comments | [Fixing CI failures](ci-fix.md#asking-for-a-fix) |
 | Agent Fix CI Issue Dispatch | every hour at :23, once switched on | [Fixing CI failures](ci-fix.md#fixing-detector-issues) |
 | Agent Fix Labelled Dispatch | every hour at :41, once switched on | [Making the change an issue asks for](labelled-issues.md) |

@@ -39,7 +39,7 @@ that run Claude don't get a GitHub token at all.
 
 ```text
 scripts/
-  backport/              Backports, suggestions, CI follow-up, onboarding release lines
+  backport/              Backports, finding them, CI follow-up, onboarding release lines
   agent_fix/                The CI fix bot, and changes for labelled issues
   test_failure_detector/ Daily CI failures to issues
   fuzzer/                Fuzzer run triage

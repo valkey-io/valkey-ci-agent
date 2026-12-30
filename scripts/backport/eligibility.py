@@ -1,11 +1,12 @@
-"""Flag PRs merged to the development branch that look eligible for backport.
+"""Queue PRs merged to the development branch that are eligible for backport.
 
 Runs once a day over the PRs merged on the last week of UTC dates, so days
 a failed or skipped run missed are picked up by a later one. Each PR is
 judged once: a run reads the results earlier runs left behind and copies a
 settled verdict for the same merge commit and the same registered release
 branches instead of asking the model again, so a borderline PR does not get
-several tries at "high". A PR is eligible for a registered release branch
+several tries at "high". A PR an earlier run queued is settled whatever the
+branches are by then. A PR is eligible for a registered release branch
 when both hold:
 
 * the code it changes exists on that branch: a commit that introduced a line
@@ -23,24 +24,34 @@ sees which branches carry each introducing commit, and per branch whether
 the modified files, the patch, and the named identifiers are there, so a fix
 to a recent feature that merely touches an old signature is not offered to
 old branches. Precision matters more than recall: lower-confidence
-suggestions go to the job summary only. A PR changing only docs is never
-suggested. One changing only tests, test harness, or CI (docs aside) is judged,
+verdicts go to the job summary only. A PR changing only docs is never
+queued. One changing only tests, test harness, or CI (docs aside) is judged,
 since a release branch can need it to keep its own CI working, but its
-verdict is at most "medium", so it is reported and never commented on.
+verdict is at most "medium", so it is reported and never queued.
 
-Two more checks keep suggestions to what maintainers would act on. A PR
+Three more checks keep what is queued to what maintainers would queue. A PR
 maintainers already took to a branch that was GA when the PR merged (queued
 in its backport project, on its sweep, or landed) is "triaged": they decided
-where it goes, so it is settled before the model and never commented on.
+where it goes, so it is settled before the model and nothing is queued.
 Pre-GA branch activity does not settle the PR for other branches, but every
-registered release branch is still considered for a suggestion. And each
-suggested branch must carry the code that produces the failure there, as the
-model cites it; a branch whose cited failure site is missing is dropped.
+registered release branch is still considered. Each branch the model names
+must carry the code that produces the failure there, as the model cites it;
+a branch whose cited failure site is missing is dropped. And the branches
+left may not skip one: a release branch is cut from the development branch
+after the ones before it, so a defect an older branch has is on the newer
+ones too, and a verdict that names a branch and not a newer one that lacks
+the change contradicts itself. It is at most "medium".
 Branches the PR already landed on, or whose backport project already holds
-the PR, are never candidates. Each eligible PR gets one marker comment naming
-its branches. Nothing is added to a project: that remains a maintainer
-decision. A PR whose change history cannot trace is reported for manual
-review rather than passing for "not eligible"; a GitHub, git, or model failure
+the PR, are never candidates.
+
+An eligible PR is added to the backport project of each of its branches as
+"To be backported", where the sweep picks it up. Nothing is written on the
+PR. When one of those projects fails, the PR stays on the others, and the
+next run goes on with the rest: what the agent put on a project says nothing
+of the other branches, and is not written to again (:func:`_item_state`). A
+PR a maintainer took to a GA branch while it was being judged is theirs: it
+is "triaged" and nothing is queued. A PR whose change history cannot trace is reported for manual review
+rather than passing for "not eligible"; a GitHub, git, or model failure
 leaves the PR undecided and fails the run.
 """
 
@@ -54,6 +65,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -75,16 +87,23 @@ from scripts.backport.eligibility_evidence import (
     site_present,
     subject_identifiers,
 )
-from scripts.backport.mark_done import branch_pr_index, present_in_index
+from scripts.backport.mark_done import (
+    add_to_board,
+    backport_board,
+    branch_pr_index,
+    present_in_index,
+    queue_on_board,
+)
 from scripts.backport.registry import RepoEntry, load_registry
 from scripts.backport.source_plan import SourceChangeError, prepare_source_change
 from scripts.backport.sweep_git import BRANCH_PREFIX as SWEEP_BRANCH_PREFIX
 from scripts.backport.sweep_git import clone_target_branch
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
-from scripts.backport.utils import pr_numbers_from_commit_messages
+from scripts.backport.utils import STATUS_FIELD, TO_BACKPORT_STATUS, pr_numbers_from_commit_messages
 from scripts.common.ai_output import extract_json_object
 from scripts.common.git_auth import GitAuth
 from scripts.common.github_client import retry_github_call
+from scripts.common.identity import APP_LOGIN
 from scripts.common.job_summary import emit_job_summary
 from scripts.common.logging_utils import configure_logging, log_outcome
 from scripts.common.proc import git_output, is_ancestor
@@ -97,15 +116,17 @@ from scripts.release_notes.publish import escape_cell
 
 logger = logging.getLogger(__name__)
 
-COMMENT_MARKER = "<!-- valkey-ci-agent:backport-eligibility -->"
 # Bumped whenever a change would judge a PR differently: earlier results are
-# then ignored and every PR in the window is judged again.
-RESULT_VERSION = 3
-# Outcomes a later run reuses for the same merge commit. "would-comment" is
-# settled only for another dry run: a live run judges it again and comments.
-# "undecided", "error", and "already-commented" are never reused.
+# then ignored and every PR in the window is judged again. A PR queued before
+# the bump is not queued again on a project that still holds it, but goes back
+# on one a maintainer has taken it off since, if it is judged the same.
+RESULT_VERSION = 4
+# Outcomes a later run reuses for the same merge commit and release branches.
+# "queued" is reused whatever the release branches are by then. "would-queue"
+# is settled only for another dry run: a live run judges it again and queues
+# it. "undecided" and "error" are never reused.
 _SETTLED = frozenset({
-    "commented", "not-commented", "not-eligible", "not-on-base", "triaged", "needs-review",
+    "queued", "not-queued", "not-eligible", "not-on-base", "triaged", "needs-review",
 })
 _BATCH_SIZE = 20
 # Blame cap for eligibility. A large mechanical PR (a spelling sweep) is
@@ -115,13 +136,13 @@ _MAX_TRACED_FILES = 250
 # Newest introducing commits shown to the model per PR; older ones are the
 # long tail of a file's history and say little about where a bug arrived.
 _MAX_ORIGINS = 40
-_MAX_REASON_CHARS = 400
 _MAX_ISSUE_CHARS = 2000
 _CONFIDENCE = ("high", "medium", "low")
 
 # Everything eligibility decides on, for one pull request.
 _PR_FIELDS = """
 fragment PrFields on PullRequest {
+  id
   number
   title
   body
@@ -141,9 +162,21 @@ fragment PrFields on PullRequest {
         number
         owner { ... on Organization { login } ... on User { login } }
       }
+      creator { __typename login }
+      isArchived
+      fieldValues(first: 50) {
+        nodes {
+          ... on ProjectV2ItemFieldSingleSelectValue {
+            name
+            createdAt
+            updatedAt
+            creator { __typename }
+            field { ... on ProjectV2FieldCommon { name } }
+          }
+        }
+      }
     }
   }
-  comments(last: 100) { nodes { body viewerDidAuthor } }
   labels(first: 20) { nodes { name } }
   closingIssuesReferences(first: 5) { nodes { number title body labels(first: 20) { nodes { name } } } }
 }
@@ -160,10 +193,11 @@ query($q: String!, $cursor: String) {
 
 _PROMPT_TEMPLATE = """\
 You are triaging pull requests merged to the development branch of {repo}.
-For each PR, decide whether maintainers should backport it to the registered
-release branches, and to which of them. A maintainer reads every suggestion
-you make, so a wrong suggestion costs their time: suggest a branch only when
-you are confident the defect the PR fixes exists on that branch.
+For each PR, decide whether it should be backported to the registered release
+branches, and to which of them. A PR you answer for with "high" confidence is
+queued for backport to every branch you name, and maintainers first see it in
+the backport's pull request, so a wrong answer costs their time: name a branch
+only when you are confident the defect the PR fixes exists on that branch.
 
 Each PR lists `line_origins`: the commits that introduced the lines it
 modifies, deletes, or inserts next to, each with the `candidate_branches` that
@@ -241,10 +275,14 @@ class MergedSourcePR:
 
     pr: MergedPR
     merged_at: str
-    # None when GitHub hid a project item from the token: the PR may already
-    # be queued, so it must not be suggested.
+    # The projects a maintainer has the PR on. None when GitHub hid a project
+    # item from the token: the PR may already be queued, so it must not be
+    # queued again.
     project_numbers: frozenset[int] | None = frozenset()
-    already_commented: bool = False
+    # The projects the agent has queued the PR on (:func:`_item_state`).
+    queued_project_numbers: frozenset[int] = frozenset()
+    # What a project item is made of.
+    node_id: str = ""
     source_commit_shas: tuple[str, ...] = ()
     source_commits_complete: bool = True
     # "#<n> <title>\n<body>" for each issue the PR closes, bounded.
@@ -275,6 +313,9 @@ class Candidate:
     evidence: tuple[BranchEvidence, ...] | None = None
     # The PR changes only tests, test harness, CI, or docs.
     non_product: bool = False
+    # Release branches without the change, landed or queued, newest first:
+    # the branches a verdict is chosen from, and may not skip one of.
+    lacking: tuple[str, ...] = ()
 
     @property
     def branches(self) -> set[str]:
@@ -294,11 +335,12 @@ class Verdict:
     branches: tuple[str, ...]
     reason: str
     confidence: str = "low"
-    why: tuple[tuple[str, str], ...] = ()
     # (branch, file, symbol) the model cites as producing the failure there.
     sites: tuple[tuple[str, str, str], ...] = ()
     # Branches dropped because their cited failure site is not on them.
     dropped: tuple[str, ...] = ()
+    # Branches left out though newer than one named, and without the change.
+    skipped: tuple[str, ...] = ()
 
 
 def discover_merged_prs(
@@ -398,6 +440,30 @@ def parse_pr_numbers(value: str) -> list[int]:
     return numbers
 
 
+def _item_state(item: Mapping[str, Any]) -> str:
+    """Whose an item of a project is: "theirs", or the agent's, with its queueing "begun" or "settled".
+
+    The agent's is only begun while it has no status, or the one that the
+    project's own rule gave it and nobody has changed: the run that added it
+    did not get further. With any other status it is settled, whether that is
+    the agent's or a maintainer's answer to it, and so it is once somebody
+    has archived it. GitHub names who first set a status and not who changed
+    it, but says when.
+    """
+    maker = item.get("creator") or {}
+    if (maker.get("__typename"), maker.get("login")) != ("Bot", APP_LOGIN):
+        return "theirs"
+    status = next((
+        value for value in (item.get("fieldValues") or {}).get("nodes") or []
+        if value and str((value.get("field") or {}).get("name")).casefold() == STATUS_FIELD.casefold()
+    ), None)
+    untouched = status is None or (
+        (status.get("creator") or {}).get("__typename") == "Bot" and status["createdAt"] == status["updatedAt"]
+        and str(status["name"]).casefold() != TO_BACKPORT_STATUS.casefold()
+    )
+    return "begun" if untouched and not item.get("isArchived") else "settled"
+
+
 def _pr_from_node(node: Any, project_owner: str) -> MergedSourcePR | None:
     if not isinstance(node, dict) or not isinstance(node.get("number"), int):
         return None
@@ -407,20 +473,18 @@ def _pr_from_node(node: Any, project_owner: str) -> MergedSourcePR | None:
     project_page = node.get("projectItems") or {}
     items = project_page.get("nodes") or []
     projects: frozenset[int] | None = None
+    queued: frozenset[int] = frozenset()
     # An unlisted page may hold the backport project, so it reads as unknown.
     listed = not (project_page.get("pageInfo") or {}).get("hasNextPage")
     if listed and all(item and item.get("project") for item in items):
-        projects = frozenset(
-            item["project"]["number"]
-            for item in items
+        of_owner = [
+            item for item in items
             if ((item["project"].get("owner") or {}).get("login") or "").lower()
             == project_owner.lower()
-        )
-    commented = any(
-        (comment or {}).get("viewerDidAuthor") is True
-        and COMMENT_MARKER in ((comment or {}).get("body") or "")
-        for comment in (node.get("comments") or {}).get("nodes") or []
-    )
+        ]
+        # An item only begun is left out, as if it were not there: adding the PR again returns it.
+        projects = frozenset(item["project"]["number"] for item in of_owner if _item_state(item) == "theirs")
+        queued = frozenset(item["project"]["number"] for item in of_owner if _item_state(item) == "settled")
     raw_commits_page = node.get("commits")
     commits_page = raw_commits_page if isinstance(raw_commits_page, dict) else {}
     # A walrus here would bind in this function's scope and clobber ``sha``.
@@ -457,7 +521,8 @@ def _pr_from_node(node: Any, project_owner: str) -> MergedSourcePR | None:
         ),
         merged_at=node["mergedAt"],
         project_numbers=projects,
-        already_commented=commented,
+        queued_project_numbers=queued,
+        node_id=node.get("id") or "",
         source_commit_shas=source_commit_shas,
         source_commits_complete=isinstance(raw_commits_page, dict)
         and not bool((commits_page.get("pageInfo") or {}).get("hasNextPage")),
@@ -510,7 +575,7 @@ def ga_dates(repo_dir: str, branches: Sequence[str]) -> dict[str, datetime]:
 
     Pre-GA branches are absent. This distinction is only for deciding whether
     activity on a branch represents maintainer triage; pre-GA branches are
-    still eligible for backport suggestions. The first release need not be
+    still queued for. The first release need not be
     ``.0`` (valkey's 7.2 line starts at 7.2.4).
     """
     dates: dict[str, datetime] = {}
@@ -535,12 +600,13 @@ def triaged_branches(
     history: BranchHistory,
     ga: Mapping[str, datetime],
 ) -> list[str]:
-    """GA branches maintainers already took the PR to: queued, swept, or landed.
+    """GA branches the PR was already taken to: queued, swept, or landed.
 
     A maintainer who backported a PR to some release branches and not others
-    decided where it goes, so the rest are not suggested. A branch that was
-    not yet GA when the PR merged takes nearly every change and says nothing
-    about that decision, and one cut after the merge inherited it.
+    decided where it goes, so nothing is queued for the rest. *branches* are
+    not those the agent queued it for. A branch that was not yet GA when the
+    PR merged takes nearly every change and says nothing about that decision,
+    and one cut after the merge inherited it.
     """
     merged = _parse_git_timestamp(source.merged_at)
     return [
@@ -793,7 +859,7 @@ def judge(
     """Ask Claude, without tools, whether and where each candidate should go.
 
     A high-confidence verdict must also survive the confidence cap. PRs
-    missing from the result are undecided and must not be commented on.
+    missing from the result are undecided and must not be queued.
     """
     by_number = {c.source.number: c for c in candidates}
     return {
@@ -860,7 +926,8 @@ _TRADEOFF_RE = re.compile(r"\btrade[- ]?offs?\b", re.IGNORECASE)
 
 
 def _cap_confidence(candidate: Candidate, verdict: Verdict) -> Verdict:
-    """At most "medium" for test/CI-only, performance-labelled, or tradeoff PRs: never commented."""
+    """At most "medium" for test/CI-only, performance-labelled, or tradeoff PRs, and for
+    a verdict that skips a branch: never queued."""
     if verdict.confidence != "high":
         return verdict
     source = candidate.source
@@ -874,6 +941,13 @@ def _cap_confidence(candidate: Candidate, verdict: Verdict) -> Verdict:
         why = f"labelled {', '.join(performance)}" if performance else "described as a tradeoff"
         logger.info("#%d is %s; capping confidence at medium", source.number, why)
         return replace(verdict, confidence="medium")
+    lacking = list(candidate.lacking)
+    oldest = max((lacking.index(b) for b in verdict.branches if b in lacking), default=-1)
+    skipped = tuple(b for b in lacking[:oldest + 1] if b not in verdict.branches)
+    if skipped:
+        logger.info("#%d names %s and not the newer %s; capping confidence at medium",
+                    source.number, ", ".join(verdict.branches), ", ".join(skipped))
+        return replace(verdict, confidence="medium", skipped=skipped)
     return verdict
 
 
@@ -884,7 +958,10 @@ def _parse_verdicts(
 
     A positive verdict naming no offered branch is dropped (undecided) rather
     than widened to every candidate. A missing or unknown confidence reads as
-    "low", so it is never commented on.
+    "low", so it is never queued. The reason is the model's words over the
+    PR's text, and is shown on the run's page: a pointer to Redis's sources
+    is taken out of it. A branch's ``why`` is asked for so that each branch
+    is answered for by itself, and is not kept.
     """
     obj = extract_json_object(stdout, required_key="verdicts")
     if obj is None or not isinstance(obj.get("verdicts"), list):
@@ -898,21 +975,19 @@ def _parse_verdicts(
         if number not in candidate_branches or number in verdicts or not isinstance(backport, bool):
             continue
         offered = candidate_branches[number]
-        why: dict[str, str] = {}
+        named: list[str] = []
         sites: dict[str, tuple[str, str]] = {}
         raw_branches = raw.get("branches")
         for item in raw_branches if isinstance(raw_branches, list) else []:
-            branch, text = (item, "") if isinstance(item, str) else (
-                (item.get("branch"), item.get("why")) if isinstance(item, dict) else (None, None)
-            )
-            if isinstance(branch, str) and branch in offered and branch not in why:
-                why[branch] = text.strip() if isinstance(text, str) else ""
+            branch = item.get("branch") if isinstance(item, dict) else item
+            if isinstance(branch, str) and branch in offered and branch not in named:
+                named.append(branch)
                 site = item.get("failure_site") if isinstance(item, dict) else None
                 if isinstance(site, dict):
                     path, symbol = site.get("file"), site.get("symbol")
                     sites[branch] = (path.strip() if isinstance(path, str) else "",
                                      symbol.strip() if isinstance(symbol, str) else "")
-        chosen = tuple(sorted(why, key=_branch_sort_key, reverse=True))
+        chosen = tuple(sorted(named, key=_branch_sort_key, reverse=True))
         if backport and not chosen:
             logger.warning("Verdict for #%d names no candidate branch; leaving it undecided", number)
             continue
@@ -921,9 +996,8 @@ def _parse_verdicts(
         verdicts[number] = Verdict(
             backport,
             chosen if backport else (),
-            reason.strip() if isinstance(reason, str) else "",
+            without_redis_sources(reason).strip() if isinstance(reason, str) else "",
             confidence if confidence in _CONFIDENCE else "low",
-            tuple((b, why[b]) for b in chosen) if backport else (),
             tuple((b, *sites[b]) for b in chosen if b in sites) if backport else (),
         )
     return verdicts
@@ -934,8 +1008,8 @@ def verify_sites(repo_dir: str, verdict: Verdict) -> Verdict:
 
     A branch whose site is missing is dropped. A branch whose site cannot be
     checked (none given, or unreadable) is kept, but the verdict is then at
-    most "medium" and is not commented on. A positive verdict left with no
-    branch is reported, never commented.
+    most "medium" and is not queued. A positive verdict left with no
+    branch is reported, never queued.
     """
     if not verdict.backport:
         return verdict
@@ -959,58 +1033,7 @@ def verify_sites(repo_dir: str, verdict: Verdict) -> Verdict:
         confidence = "low"
     return replace(
         verdict, branches=tuple(kept), confidence=confidence, dropped=tuple(dropped),
-        why=tuple(item for item in verdict.why if item[0] in kept),
     )
-
-
-def render_comment(
-    repo_entry: RepoEntry,
-    branches: Sequence[str],
-    reason: str,
-    why: Mapping[str, str] | None = None,
-) -> str:
-    projects = {b.branch: b.project_number for b in repo_entry.branches}
-    owner_path = "users" if repo_entry.project_owner_type == "user" else "orgs"
-    names = [f"`{b}`" for b in branches]
-    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
-    links = ", ".join(
-        f"[{b}](https://github.com/{owner_path}/{repo_entry.project_owner}/projects/{projects[b]})"
-        for b in branches
-    )
-    lines = [
-        COMMENT_MARKER,
-        f"This PR looks eligible for backport to {listed}.",
-        "",
-    ]
-    reason = _inert_reason(reason)
-    if reason:
-        lines += [f"> {reason}", ""]
-    reasons = [(b, _inert_reason((why or {}).get(b, ""))) for b in branches]
-    if any(text for _, text in reasons):
-        lines += [f"- `{b}`: {text}" if text else f"- `{b}`" for b, text in reasons] + [""]
-    lines.append(
-        "A maintainer should confirm the defect exists on each branch. To queue "
-        f"the backport, add this PR with status `To be backported` to: {links}."
-    )
-    return "\n".join(lines)
-
-
-# Characters that open links, images, HTML, or code spans in GitHub Markdown.
-_MARKUP_RE = re.compile(r"([\[\]<>!`\\])")
-
-
-def _inert_reason(reason: str) -> str:
-    """Render model output over untrusted PR text as one line of plain prose.
-
-    Escaping link, image, HTML, and code-span syntax and breaking autolinks
-    and mentions leaves nothing the bot could be made to publish but text,
-    while keeping the wording (parentheses included) readable. A pointer to
-    Redis's sources is taken out first.
-    """
-    text = " ".join(without_redis_sources(reason).split()).lstrip("#>-+*= ")[:_MAX_REASON_CHARS].strip()
-    text = _MARKUP_RE.sub(r"\\\1", text)
-    text = text.replace("@", "@\u200b").replace("://", ":\u200b//")
-    return re.sub(r"(?i)\bwww\.", "www\u200b.", text)
 
 
 def _branch_sort_key(branch: str) -> tuple[int, ...]:
@@ -1033,12 +1056,16 @@ class PriorResult:
 
 
 def load_prior_results(paths: Iterable[Path], repo: str) -> dict[int, PriorResult]:
-    """Read earlier runs' result files; the newest outcome per PR wins.
+    """Read earlier runs' result files; the newest outcome per PR wins, and a live run's over a dry run's.
+
+    A dry run does not undo what a live run decided: read as the newest, the
+    "would-queue" of one made by hand would have the next live run judge and
+    queue a PR that an earlier live run had queued and a maintainer had since
+    taken off the project. For a PR no live run has judged, a dry run's
+    outcome counts like a live run's, "would-queue" aside.
 
     A file from another repository, an older ``RESULT_VERSION``, or one that
-    does not parse is skipped, so its PRs are judged again. "already-commented"
-    says nothing new and would hide the run that commented, so a maintainer
-    who deletes the comment would get it again; it is skipped too.
+    does not parse is skipped, so its PRs are judged again.
     """
     runs: list[dict[str, Any]] = []
     for path in paths:
@@ -1057,13 +1084,11 @@ def load_prior_results(paths: Iterable[Path], repo: str) -> dict[int, PriorResul
         ):
             runs.append(data)
     prior: dict[int, PriorResult] = {}
-    for data in sorted(runs, key=lambda d: d["judged_at"]):
+    for data in sorted(runs, key=lambda d: (not d.get("dry_run"), d["judged_at"])):
         released = tuple(data.get("released_branches") or ())
         for key, entry in data["prs"].items():
             sha = data["merge_shas"].get(key)
             if not (isinstance(entry, dict) and isinstance(sha, str) and str(key).isdigit()):
-                continue
-            if entry.get("action") == "already-commented":
                 continue
             prior[int(key)] = PriorResult(
                 merge_sha=sha,
@@ -1076,11 +1101,20 @@ def load_prior_results(paths: Iterable[Path], repo: str) -> dict[int, PriorResul
 
 
 def _reusable(prior: PriorResult | None, sha: str, released: Sequence[str], dry_run: bool) -> bool:
-    """Whether *prior* settles this PR without judging it again."""
-    if prior is None or prior.merge_sha != sha or tuple(prior.released) != tuple(released):
+    """Whether *prior* settles this PR without judging it again.
+
+    A PR an earlier run queued stays settled when the release branches
+    change: judged again, it would go back on a project a maintainer has
+    taken it off since.
+    """
+    if prior is None or prior.merge_sha != sha:
         return False
     action = prior.result.get("action")
-    return action in _SETTLED or (action == "would-comment" and dry_run)
+    if action == "queued":
+        return True
+    if tuple(prior.released) != tuple(released):
+        return False
+    return action in _SETTLED or (action == "would-queue" and dry_run)
 
 
 def run(
@@ -1093,18 +1127,22 @@ def run(
     run_fn: Callable[..., tuple[str, str, int]] = run_prompt,
     pr_numbers: Sequence[int] = (),
     prior: Mapping[int, PriorResult] | None = None,
+    output: str = "",
 ) -> dict[str, Any]:
     """Evaluate every PR merged on the *days* dates ending *date*, or just *pr_numbers*.
 
     Overlapping windows let a later run pick up a day an earlier run missed.
     *prior* (from :func:`load_prior_results`) settles a PR already judged at
-    the same merge commit, and the marker comment keeps a PR from being
-    commented on twice, named or not.
+    the same merge commit, and a PR a project holds is not queued there again,
+    named or not. The result so far is written to *output* after every PR that
+    is queued and every batch, so that a run cut short leaves what it did to
+    the next one.
     """
     judged_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     # PRs named by hand are judged afresh: that is why someone named them.
     prior = {} if pr_numbers else (prior or {})
     gh = Github(auth=Auth.Token(token))
+    gql = GitHubGraphQLClient(token)
     repo = retry_github_call(lambda: gh.get_repo(repo_entry.repo), description="repository lookup")
     base_branch = repo.default_branch
     branches = sorted((b.branch for b in repo_entry.branches), key=_branch_sort_key, reverse=True)
@@ -1113,23 +1151,23 @@ def run(
     errors: list[str] = []
     if pr_numbers:
         prs, errors = fetch_merged_prs(
-            GitHubGraphQLClient(token), repo=repo_entry.repo, base_branch=base_branch,
+            gql, repo=repo_entry.repo, base_branch=base_branch,
             numbers=pr_numbers, project_owner=repo_entry.project_owner,
         )
         logger.info("%d of %d named PR(s) merged into %s", len(prs), len(set(pr_numbers)), base_branch)
     else:
         prs = discover_merged_prs(
-            GitHubGraphQLClient(token), repo=repo_entry.repo, base_branch=base_branch,
+            gql, repo=repo_entry.repo, base_branch=base_branch,
             date=date, project_owner=repo_entry.project_owner, days=days,
         )
         logger.info("%d PR(s) merged into %s from %s to %s",
                     len(prs), base_branch, _first_date(date, days), date)
-    results: dict[int, dict[str, Any]] = {
-        source.number: {"action": "already-commented"}
-        for source in prs if source.already_commented
-    }
-    pending = [source for source in prs if not source.already_commented]
+    results: dict[int, dict[str, Any]] = {}
+    pending = prs
     merge_shas = {source.number: source.pr.merge_commit_sha for source in prs}
+    # By PR, the branches the agent has queued it for: those whose project says so, and those an earlier run says
+    # it did, where a maintainer may have taken it off since. It is not queued for one of them again.
+    on: dict[int, set[str]] = defaultdict(set)
 
     candidates: list[Candidate] = []
     with tempfile.TemporaryDirectory(prefix="backport-eligibility-") as tmp, ExitStack() as stack:
@@ -1143,6 +1181,12 @@ def run(
         history = BranchHistory(repo_dir)
         ga = ga_dates(repo_dir, branches) if pending else {}
         release_branches = list(branches)
+
+        def triaged(source: MergedSourcePR, queued: set[str]) -> list[str]:
+            # A sweep may have picked up what the agent put on a project: that decides nothing either.
+            others = [b for b in branches if b not in on[source.number]]
+            return triaged_branches(source, others, queued=queued, history=history, ga=ga)
+
         to_judge = []
         for source in pending:
             earlier = prior.get(source.number)
@@ -1155,6 +1199,10 @@ def run(
             logger.info("%d PR(s) already judged by an earlier run; judging %d",
                         len(pending) - len(to_judge), len(to_judge))
         for source in to_judge:
+            on[source.number] = {b for b in release_branches if projects[b] in source.queued_project_numbers}
+            earlier = prior.get(source.number)
+            if earlier is not None and earlier.merge_sha == source.pr.merge_commit_sha:
+                on[source.number] |= {b for b in earlier.result.get("queued_on", ()) if b in release_branches}
             if source.project_numbers is None:
                 results[source.number] = {"action": "undecided"}
                 errors.append(f"#{source.number}: project items unreadable")
@@ -1170,9 +1218,9 @@ def run(
                 results[source.number] = early
                 continue
             queued = {b for b, number in projects.items() if number in source.project_numbers}
-            remaining_branches = [b for b in release_branches if b not in queued]
+            remaining_branches = [b for b in release_branches if b not in queued | on[source.number]]
             try:
-                taken = triaged_branches(source, branches, queued=queued, history=history, ga=ga)
+                taken = triaged(source, queued)
             except Exception as exc:
                 logger.exception("Could not read where #%d was backported", source.number)
                 results[source.number] = {"action": "undecided", "detail": "tracing failed"}
@@ -1181,6 +1229,11 @@ def run(
             if taken:
                 # Maintainers already decided where this PR goes.
                 results[source.number] = {"action": "triaged", "triaged_on": taken}
+                continue
+            if not remaining_branches and on[source.number]:
+                results[source.number] = {
+                    "action": "queued", "branches": _newest_first(on[source.number]), "reason": "an earlier run put it there",
+                }
                 continue
             if not remaining_branches:
                 results[source.number] = {
@@ -1194,7 +1247,7 @@ def run(
                 )
             except Exception as exc:
                 # Contain any other git failure to this PR so the rest of the
-                # window is still judged and commented on.
+                # window is still judged and queued.
                 logger.exception("Could not trace #%d", source.number)
                 results[source.number] = {"action": "undecided", "detail": "tracing failed"}
                 errors.append(f"#{source.number}: tracing failed: {exc}")
@@ -1204,27 +1257,41 @@ def run(
                 continue
             candidates.append(assessed)
 
-        # Comment after each batch, so a later batch timing out or the job
-        # hitting its limit does not discard verdicts already reached.
+        def reported(number: int) -> dict[str, Any]:
+            entry = results[number]
+            before = on[number] - set(entry["branches"] if entry["action"] == "queued" else ())
+            return entry | ({"queued_on": _newest_first(before)} if before else {})
+
+        def record() -> dict[str, Any]:
+            return {
+                "version": RESULT_VERSION,
+                "repo": repo_entry.repo,
+                "judged_at": judged_at,
+                "since": _first_date(date, days),
+                "date": date,
+                "requested_prs": sorted(set(pr_numbers)),
+                "dry_run": dry_run,
+                "released_branches": release_branches,
+                "prs": {str(number): reported(number) for number in sorted(results)},
+                "merge_shas": {str(number): merge_shas[number] for number in sorted(results)},
+                "errors": errors,
+            }
+
+        def save() -> None:
+            if output:
+                _write_result(output, record())
+
+        # Queue after each batch, and write down what was decided, so a later
+        # batch timing out or the job hitting its limit does not discard
+        # verdicts already reached.
         for start in range(0, len(candidates), _BATCH_SIZE):
             batch = candidates[start:start + _BATCH_SIZE]
             verdicts = judge(batch, repo=repo_entry.repo, repo_dir=repo_dir, run_fn=run_fn)
-            _publish(batch, verdicts, repo=repo, repo_entry=repo_entry,
-                     dry_run=dry_run, results=results, errors=errors)
+            _publish(batch, verdicts, gql=gql, repo_entry=repo_entry, base_branch=base_branch, triaged=triaged,
+                     dry_run=dry_run, results=results, errors=errors, on=on, save=save)
+            save()
 
-    return {
-        "version": RESULT_VERSION,
-        "repo": repo_entry.repo,
-        "judged_at": judged_at,
-        "since": _first_date(date, days),
-        "date": date,
-        "requested_prs": sorted(set(pr_numbers)),
-        "dry_run": dry_run,
-        "released_branches": release_branches,
-        "prs": {str(number): results[number] for number in sorted(results)},
-        "merge_shas": {str(number): merge_shas[number] for number in sorted(results)},
-        "errors": errors,
-    }
+    return record()
 
 
 def precheck(
@@ -1296,8 +1363,13 @@ def assess(
         return {"action": "not-eligible", "detail": "only adds new files"}
     # Bound the prompt without dropping the only history evidence for an
     # older release branch.
+    landed = history.containing(sha)
+    lacking = tuple(
+        b for b in branches
+        if b not in landed and source.number not in history.present(b, {source.number: source.merged_at})
+    )
     candidate = Candidate(source, _select_origins(origins, _MAX_ORIGINS),
-                          non_product=is_non_product_change(paths))
+                          non_product=is_non_product_change(paths), lacking=lacking)
     traced = sorted(candidate.branches, key=_branch_sort_key, reverse=True)
     if not traced:
         return {"action": "not-eligible", "detail": "no release branch still needs the change"}
@@ -1339,11 +1411,15 @@ def _publish(
     batch: Sequence[Candidate],
     verdicts: Mapping[int, Verdict],
     *,
-    repo: Any,
+    gql: GitHubGraphQLClient,
     repo_entry: RepoEntry,
+    base_branch: str,
+    triaged: Callable[[MergedSourcePR, set[str]], list[str]],
     dry_run: bool,
     results: dict[int, dict[str, Any]],
     errors: list[str],
+    on: Mapping[int, set[str]],
+    save: Callable[[], None],
 ) -> None:
     for candidate in batch:
         number = candidate.source.number
@@ -1355,28 +1431,103 @@ def _publish(
         if not verdict.backport:
             results[number] = {"action": "not-eligible", "detail": verdict.reason}
             continue
-        if verdict.confidence != "high" or not verdict.branches:
-            # Listed in the job summary for a maintainer, never commented.
-            results[number] = {"action": "not-commented", "confidence": verdict.confidence,
-                               "branches": list(verdict.branches), "reason": verdict.reason}
-            if verdict.dropped:
-                results[number]["failure_site_missing_on"] = list(verdict.dropped)
-            continue
-        result = {"action": "would-comment" if dry_run else "commented",
+        result = {"action": "would-queue" if dry_run else "queued",
                   "branches": list(verdict.branches), "reason": verdict.reason}
         if verdict.dropped:
             result["failure_site_missing_on"] = list(verdict.dropped)
         results[number] = result
+        if verdict.confidence != "high" or not verdict.branches:
+            # Listed in the job summary for a maintainer, never queued.
+            result.update(action="not-queued", confidence=verdict.confidence)
+            if verdict.skipped:
+                result["skipped"] = list(verdict.skipped)
+            continue
         if dry_run:
             continue
-        body = render_comment(repo_entry, verdict.branches, verdict.reason, dict(verdict.why))
         try:
-            issue = retry_github_call(lambda: repo.get_issue(number), description=f"issue #{number}")
-            retry_github_call(lambda: issue.create_comment(body), description=f"comment on #{number}")
+            taken = _queue(gql, candidate.source, verdict.branches, repo_entry=repo_entry, base_branch=base_branch,
+                           triaged=triaged, on=on[number])
         except Exception as exc:
-            logger.exception("Could not comment on #%d", number)
-            result["action"] = "error"
-            errors.append(f"#{number}: {exc}")
+            logger.exception("Could not queue #%d", number)
+            why = str(exc) + (f"; queued for {', '.join(_newest_first(on[number]))}" if on[number] else "")
+            # The run's page shows one of the two: what failed, and not why to backport the PR.
+            del result["reason"]
+            result.update(action="error", detail=why)
+            errors.append(f"#{number}: {why}")
+        else:
+            if taken:
+                results[number] = {"action": "triaged", "triaged_on": taken}
+        save()
+
+
+def _queue(
+    gql: GitHubGraphQLClient,
+    source: MergedSourcePR,
+    branches: Sequence[str],
+    *,
+    repo_entry: RepoEntry,
+    base_branch: str,
+    triaged: Callable[[MergedSourcePR, set[str]], list[str]],
+    on: set[str],
+) -> list[str]:
+    """Put *source* on the backport project of each of *branches*, or return where maintainers took it.
+
+    Every project is read before the first is written to, so that one that
+    cannot take the PR leaves none holding it. The PR's own projects are read
+    again before each is written to: judging takes a while, so does waiting
+    for a project's own rule, and a maintainer may have put the PR on one
+    since. Before the first, what that says is asked as it was before judging
+    (*triaged*): a GA branch is their decision of where the PR goes. Any
+    other project they put the PR on is left as they left it.
+
+    Each branch it is queued for is added to *on*. When a project fails, the PR
+    stays on those before it: nothing is taken off again, and the next run,
+    which judges the PR again, goes on with the rest.
+    """
+    projects = {b.branch: b.project_number for b in repo_entry.branches}
+    boards = {
+        branch: backport_board(
+            gql, project_owner=repo_entry.project_owner, project_number=projects[branch],
+            project_owner_type=repo_entry.project_owner_type,
+        )
+        for branch in branches
+    }
+    wrote = False
+    held: set[str] = set()
+    for branch in branches:
+        try:
+            now, problems = fetch_merged_prs(
+                gql, repo=repo_entry.repo, base_branch=base_branch,
+                numbers=[source.number], project_owner=repo_entry.project_owner,
+            )
+            if problems or now[0].project_numbers is None:
+                raise RuntimeError("; ".join(problems) or "project items unreadable")
+            held = {b for b, number in projects.items() if number in now[0].project_numbers}
+            if not wrote and (taken := triaged(now[0], held)):
+                logger.info("#%d: maintainers took it to %s while it was judged; queueing nothing",
+                            source.number, ", ".join(taken))
+                return taken
+            if projects[branch] in now[0].queued_project_numbers:
+                # Another run has queued it, or a maintainer has answered an item that an earlier run only began.
+                on.add(branch)
+            elif branch not in held:
+                wrote = True
+                queue_on_board(gql, boards[branch], add_to_board(gql, boards[branch], source.node_id))
+                on.add(branch)
+        except Exception as exc:
+            raise RuntimeError(f"failed for {branch}: {exc}") from exc
+    return [] if wrote or on & set(branches) else [branch for branch in branches if branch in held]
+
+
+def _newest_first(branches: Iterable[str]) -> list[str]:
+    return sorted(branches, key=_branch_sort_key, reverse=True)
+
+
+def _write_result(output: str, result: Mapping[str, Any]) -> None:
+    """Write *result* to *output*, whole or not at all: a run may be stopped, or the file uploaded, at any time."""
+    part = Path(f"{output}.part")
+    part.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    os.replace(part, output)
 
 
 def _summary(result: dict[str, Any]) -> str:
@@ -1390,9 +1541,13 @@ def _summary(result: dict[str, Any]) -> str:
     for number, entry in result["prs"].items():
         detail = str(entry.get("reason") or entry.get("detail") or "")
         if entry.get("triaged_on"):
-            detail = f"maintainers took it to {', '.join(entry['triaged_on'])}"
+            detail = f"already taken to {', '.join(entry['triaged_on'])}"
         if entry.get("failure_site_missing_on"):
             detail = f"{detail} (failure site missing on {', '.join(entry['failure_site_missing_on'])})"
+        if entry.get("skipped"):
+            detail = f"{detail} (skips {', '.join(entry['skipped'])})"
+        if entry.get("queued_on") and entry["action"] != "error":  # An error says so itself.
+            detail = f"{detail} (an earlier run put it on the project of {', '.join(entry['queued_on'])})"
         if entry.get("judged_on"):
             detail = f"{detail} (judged {entry['judged_on']})".strip()
         detail = escape_cell(detail)
@@ -1410,7 +1565,7 @@ def _annotation_text(text: str) -> str:
 
 
 def workflow_annotations(result: Mapping[str, Any]) -> list[str]:
-    """Workflow-command lines that put each comment and each problem on the run page.
+    """Workflow-command lines that put each queued PR and each problem on the run page.
 
     PRs settled by an earlier run are left out: that run already showed them.
     """
@@ -1421,10 +1576,14 @@ def workflow_annotations(result: Mapping[str, Any]) -> list[str]:
         action = entry["action"]
         branches = ", ".join(entry.get("branches", []))
         reason = str(entry.get("reason") or entry.get("detail") or "")
-        if action in {"commented", "would-comment"}:
-            lines.append(f"::notice title=Backport suggested for #{number}::"
+        if entry.get("triaged_on"):
+            reason = f"already taken to {', '.join(entry['triaged_on'])}"
+        if entry.get("queued_on") and action != "error":
+            reason = f"{reason} (an earlier run put it on the project of {', '.join(entry['queued_on'])})"
+        if action in {"queued", "would-queue"}:
+            lines.append(f"::notice title=Backport of #{number}::"
                          + _annotation_text(f"{action} for {branches}: {reason}"))
-        elif action in {"needs-review", "undecided", "error"}:
+        elif action in {"needs-review", "undecided", "error"} or entry.get("queued_on"):
             lines.append(f"::warning title=Backport eligibility #{number}::"
                          + _annotation_text(f"{action}: {reason}"))
     return lines
@@ -1448,7 +1607,7 @@ def main() -> None:
     parser.add_argument("--prs", default="",
                         help="Evaluate these merged PRs (e.g. 4849,4880) instead of a date window")
     parser.add_argument("--target-token", default=os.environ.get("TARGET_TOKEN", ""))
-    parser.add_argument("--dry-run", action="store_true", help="Report verdicts without commenting")
+    parser.add_argument("--dry-run", action="store_true", help="Report verdicts without queueing")
     parser.add_argument("--prior-results", default="",
                         help="Directory of earlier runs' result files; PRs they settled are not judged again")
     parser.add_argument("--output", default="", help="Also write the result JSON to this file")
@@ -1476,17 +1635,16 @@ def main() -> None:
         prior = load_prior_results(files, args.repo)
         logger.info("Read %d earlier verdict(s) from %d result file(s)", len(prior), len(files))
     result = run(repo_entry=repo_entry, date=date, token=args.target_token,
-                 days=args.days, dry_run=args.dry_run, pr_numbers=pr_numbers, prior=prior)
-    text = json.dumps(result, indent=2)
+                 days=args.days, dry_run=args.dry_run, pr_numbers=pr_numbers, prior=prior, output=args.output)
     if args.output:
-        Path(args.output).write_text(text + "\n", encoding="utf-8")
-    print(text)
+        _write_result(args.output, result)
+    print(json.dumps(result, indent=2))
     for line in workflow_annotations(result):
         print(line)
     emit_job_summary(_summary(result))
 
     scope = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else f"merges through {date}"
-    eligible = [n for n, e in result["prs"].items() if e["action"] in {"commented", "would-comment"}]
+    eligible = [n for n, e in result["prs"].items() if e["action"] in {"queued", "would-queue"}]
     review = [f"#{n}: {e['detail']}" for n, e in result["prs"].items() if e["action"] == "needs-review"]
     if review:
         log_outcome(logger, logging.WARNING, "Backport eligibility for %s: %d PR(s) need manual review: %s",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import time
 from types import SimpleNamespace
@@ -292,7 +293,9 @@ def test_a_line_of_any_length_is_read_in_one_pass(published, shape):
 
 
 @pytest.mark.parametrize("published", [
-    lambda text: backport_eligibility._inert_reason(text),
+    lambda text: backport_eligibility._parse_verdicts(
+        json.dumps({"verdicts": [{"pr": 1, "backport": False, "reason": text}]}), {1: {"9.1"}},
+    )[1].reason,
     lambda text: diff_comments._safe_text(text),
     lambda text: diff_comments._summary_block([SimpleNamespace(llm_summary=text)]),
     lambda text: sweep_reporting._esc(text),

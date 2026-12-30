@@ -4,8 +4,8 @@ Valkey maintains several release lines at once, and most bug fixes that land
 on `unstable` need to reach some of them too. Doing that by hand means
 cherry-picking, fixing conflicts, rebuilding and retesting, once per branch
 for every fix. The backport workflows do that work, and leave maintainers with
-the parts that need judgement: deciding what should be backported, and
-reviewing the result.
+the parts that need judgement: deciding what should be backported where the
+agent is not sure, and reviewing the result.
 
 These workflows cover every repository listed in [`repos.yml`](registry.md):
 Valkey itself, its modules, and anything else that tracks backports on a
@@ -13,10 +13,11 @@ GitHub Project board per release branch.
 
 ## How a fix gets backported
 
-It starts with a maintainer. Each release branch has a GitHub Project board.
-When a merged PR should be backported, a maintainer adds it to that branch's
-board with the status "To be backported". That status is the only thing the
-agent acts on.
+It starts on a board. Each release branch has a GitHub Project board. When a
+merged PR should be backported, a maintainer adds it to that branch's board
+with the status "To be backported", and so does the agent for a fix it is
+confident a branch needs (see [Queueing backports](#queueing-backports)).
+That status is the only thing the sweep acts on.
 
 Every day at 09:00 UTC the sweep goes through each repository and release
 branch in `repos.yml`. For each branch it reads the board and cherry-picks the
@@ -86,7 +87,8 @@ Pull requests the bot opened before this keep the commits they have.
 
 The sweep runs once a day, so a branch sits idle from the moment its backport
 PR merges until the next morning's sweep. To open the next one sooner, start
-the Backport Sweep workflow by hand.
+the Backport Sweep workflow by hand with `dry_run=false`. It is a dry run
+unless you say so, and a dry run opens nothing.
 
 That open PR is the only state the system keeps. The sweep and the CI
 follow-up described below share one lock per branch, so they never work on
@@ -310,42 +312,71 @@ not run is posted as a patch in a comment, never pushed, and so is one that
 passed its tests and not its last round: nothing the bot's own checks did not
 pass goes onto the CI-sweep PR.
 
-## Suggesting backports
+## Queueing backports
 
-Deciding what to backport is still a maintainer's call, but it is easy to miss
-a fix. Every day at 00:30 UTC the agent looks at the PRs merged to `unstable`
-over the last seven days and comments on the ones that look like backport
-candidates. The seven-day window means days that fail, or that GitHub skips,
-are covered by a later run. Each PR is judged only once: a run reads the
-results earlier runs saved and reuses their decision when the PR's merge
-commit and the registered release branches are unchanged. A PR that already
-has a comment is skipped, and so is one whose comment a maintainer deleted.
+It is easy to miss a fix that should be backported. Every day at 00:30 UTC
+the agent looks at the PRs merged to `unstable` over the last seven days and
+adds the ones it is confident about to the board of each release branch they
+should go to, with the status "To be backported". The sweep then picks them
+up like any other, and its pull request is reviewed before it merges. Nothing
+is written on the PR itself. A maintainer who disagrees gives the item
+another status: it is their decision then, and the agent leaves it as it is.
+An item taken off the board instead stays off as long as the agent can
+read the result of the run that queued it. It can come back, while its PR is
+within the seven days, when that result can't be read any more or was left by
+an older version that judged PRs differently, and at any time when somebody
+names the PR in a run by hand that is told to queue.
 
-To make the suggestion, the agent first works out which release branches
+To stop the queueing altogether, disable the Backport Eligibility workflow in
+this repository's Actions tab: no variable turns it off. Its first run after
+it is enabled again covers the seven days before that run, and nothing older.
+
+The seven-day window means days that fail, or that GitHub skips, are covered
+by a later run. Each PR is judged only once: a run reads the results earlier
+runs saved and reuses their decision when the PR's merge commit and the
+registered release branches are unchanged. A PR it has queued is not judged
+again when a release branch is added either. A PR a maintainer already put on
+the board of a released branch is left to them: they decided where it goes.
+
+To find the branches, the agent first works out which release branches
 contain the code the PR changes. It runs `git blame` on the lines the PR
 modifies or deletes, and on the lines next to anything it only adds, to find
 the commits that wrote them. A release branch is a candidate only if it has
 those commits, either directly or because they were backported there. A fix
-to a feature that arrived after a release line was cut is never suggested for
-that line, and a PR that only adds new files is never suggested at all. Every
+to a feature that arrived after a release line was cut is never queued for
+that line, and a PR that only adds new files is never queued at all. Every
 registered release branch is considered, including a branch that currently
 has only release-candidate tags and has not reached GA.
 
 Claude then reads the diff and the list of candidate branches and decides
 whether the change is worth backporting, and to which of those branches. It
-can narrow the list but never add to it. The agent posts one comment per PR
-naming the branches and their boards, and only when Claude is highly
-confident. PRs that change only docs are never suggested. PRs that change
-only tests or CI are judged too, since a release branch may need a test or CI
-fix to keep its own CI working, but they are never commented on: they appear
-in the job summary with the branches Claude picked. If it
-can't reach a decision about a PR, it posts nothing for that PR and marks the
-run as failed, so the next day's run tries again.
+can narrow the list but never add to it. The agent queues a PR only when
+Claude is highly confident, and only when the branches it names do not skip
+one. Release branches are cut one after another, so a defect an older branch
+has is on the newer ones too: an answer for 8.0 and 9.0 that leaves out 8.1 is
+not acted on. A branch whose board already holds the PR, or that has the
+change, is not counted as left out. PRs that change only docs are never
+queued. PRs that change only tests or CI are judged too, since a release
+branch may need a test or CI fix to keep its own CI working, but they are
+never queued either. All of these appear in the job summary with the branches
+Claude picked, for a maintainer to queue by hand.
 
-Each comment it posts, and each PR that needs a maintainer to look by hand,
-also appears as an annotation on the workflow run. The run's job summary
-lists every PR with its outcome, including the lower-confidence suggestions
-that were not commented.
+Every board a PR is to go on is read before the first is written to, so a
+board that cannot take it leaves it on none. Where a board has GitHub's
+"Item added to project" workflow switched on, the agent waits for it to set
+the new item's status before setting its own, which the workflow would
+otherwise replace. If the agent can't reach a decision about a PR, or can't
+queue it, it marks the run as failed, and the next day's run judges that PR
+again. A PR that is on some of its boards when one fails stays on them, and
+the next run goes on with the rest, whatever a maintainer has done with those
+items since. It writes to an item the agent added only while that has no
+status, or the one the board's workflow gave it and nobody has changed. The
+agent never takes an item off a board, and never writes to one that a
+maintainer added.
+
+Each PR it queues, and each PR that needs a maintainer to look by hand, also
+appears as an annotation on the workflow run. The run's job summary lists
+every PR with its outcome.
 
 ## Running things by hand
 
@@ -406,10 +437,10 @@ gh workflow run backport-ci-followup.yml --repo valkey-io/valkey-ci-agent \
   --field repo=valkey-io/valkey --field project_number=14
 ```
 
-To look at backport suggestions for an earlier window, give the last day and
+To see what would be queued for an earlier window, give the last day and
 how many days to cover. A manual run is a dry run unless you set
-`dry_run=false`: the verdicts go to the job summary and no comments are
-posted. PRs named with `prs` are always judged afresh:
+`dry_run=false`: the verdicts go to the job summary and nothing is queued.
+PRs named with `prs` are always judged afresh:
 
 ```bash
 gh workflow run backport-eligibility.yml --repo valkey-io/valkey-ci-agent \
@@ -446,7 +477,7 @@ python -m scripts.backport.mark_done --registry repos.yml --repo valkey-io/valke
   --target-branch 9.0 --target-token "$GITHUB_TOKEN" --dry-run --verbose
 ```
 
-Ask for backport suggestions for one day. This calls Claude, so it needs
+See what would be queued for one day. This calls Claude, so it needs
 Bedrock credentials:
 
 ```bash
@@ -481,7 +512,7 @@ leans on upstream is read in `eligibility_evidence.py`.
 
 The other workflows each have their own entry point: `mark_done.py` for the
 boards, `ci_followup.py` for the CI
-follow-up, `eligibility.py` and `eligibility_evidence.py` for suggestions,
+follow-up, `eligibility.py` and `eligibility_evidence.py` for queueing,
 `main.py` for a single-PR backport, and `revert_commit.py` for reverts.
 `registry.py` loads and validates `repos.yml`, and `matrix.py` turns it into
 the workflow's job matrix. `onboarding.py` adds a new release line to the

@@ -23,7 +23,8 @@ CI, and waits for a maintainer. The bot never merges anything.
 maintainer adds it to that branch's project board. Every day the agent
 cherry-picks what is waiting there, resolves conflicts, builds and tests the
 result, and keeps one pull request per release branch open for review. It
-also comments on newly merged PRs that look like they should be backported.
+also adds a newly merged PR to those boards itself when it is confident the
+fix should be backported.
 See [Backports](docs/backport.md).
 
 **Fixing CI failures.** A maintainer can comment `@valkeyrie-ops fix` on a PR
@@ -120,7 +121,7 @@ covers the design in more depth.
 
 ```text
 scripts/
-  backport/               Backports, backport suggestions, CI follow-up
+  backport/               Backports, finding what to backport, CI follow-up
   agent_fix/                 The CI fix bot, and changes for labelled issues
   test_failure_detector/  Daily CI failures to issues
   fuzzer/                 Fuzzer run triage

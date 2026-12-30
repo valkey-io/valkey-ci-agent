@@ -1,13 +1,13 @@
 name: Backport Eligibility
 
 # Once a day, for each repository in the schedule matrix below, look at every
-# PR merged to the development branch on the last seven UTC days and comment
-# on the ones that look eligible for backport, naming the release branches.
-# The overlap re-covers days a failed or skipped run missed (GitHub drops
+# PR merged to the development branch on the last seven UTC days and add the
+# ones that are eligible for backport to the backport project of each release
+# branch they should go to, as "To be backported". Nothing is written on the
+# PR. The overlap re-covers days a failed or skipped run missed (GitHub drops
 # scheduled runs now and then). Each PR is judged
 # once: the result files of earlier runs settle the PRs they already decided,
-# and the marker comment keeps a PR from being commented on twice. It only
-# suggests: nothing is added to a project.
+# and a PR a project holds is not queued there again.
 
 on:
   schedule:
@@ -35,7 +35,7 @@ on:
         type: string
         default: "7"
       dry_run:
-        description: "Report verdicts without commenting (scheduled runs always comment)"
+        description: "Report verdicts without queueing (scheduled runs always queue)"
         required: false
         type: boolean
         default: true
@@ -50,7 +50,9 @@ jobs:
     name: "eligibility/${{ matrix.repo }}"
     if: github.repository == 'valkey-io/valkey-ci-agent'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Shorter than the hour the App's token and the AWS role last: a run that
+    # outlived them could neither queue nor judge from then on.
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +61,7 @@ jobs:
         repo: ${{ fromJSON(github.event_name == 'schedule' && '["valkey-io/valkey", "valkey-io/valkey-search"]' || format('["{0}"]', inputs.repo || 'valkey-io/valkey')) }}
     concurrency:
       # Runs for one repo are serialized so two runs over the same date cannot
-      # both comment; queue: max keeps every pending dispatch instead of only
+      # both judge a PR; queue: max keeps every pending dispatch instead of only
       # the latest.
       group: backport-eligibility-${{ matrix.repo }}
       cancel-in-progress: false
@@ -72,8 +74,8 @@ jobs:
       MERGE_DATE: ${{ inputs.date || '' }}
       MERGE_DAYS: ${{ inputs.days || '7' }}
       PR_NUMBERS: ${{ inputs.prs || '' }}
-      # Scheduled runs comment. A manual run follows its input, which
-      # defaults to a dry run so a backfill over old dates posts nothing.
+      # Scheduled runs queue. A manual run follows its input, which
+      # defaults to a dry run so a backfill over old dates queues nothing.
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && 'true' || 'false') || 'false' }}
     permissions:
       # actions: read lists this workflow's earlier runs and downloads their
@@ -110,9 +112,9 @@ jobs:
           owner: ${{ steps.target.outputs.owner }}
           repositories: ${{ steps.target.outputs.name }}
           permission-contents: read
-          # Commenting on a PR needs pull-requests:write; issues:write is not needed.
-          permission-pull-requests: write
-          permission-organization-projects: read
+          permission-pull-requests: read
+          # Adding a PR to a backport project and setting its status.
+          permission-organization-projects: write
           permission-metadata: read
 
       - name: Configure AWS credentials
@@ -124,7 +126,7 @@ jobs:
 
       - name: Download earlier results
         # Best effort: a result that cannot be read only means its PRs are
-        # judged again; the marker comment still prevents a second comment.
+        # judged again; one a project holds by then is not queued there again.
         # A run holds one result per repository, and the pattern also matches
         # the older unsuffixed name; results for other repositories are
         # ignored when loaded.
@@ -147,6 +149,9 @@ jobs:
 
       - name: Evaluate merged PRs
         shell: bash
+        # Shorter than the job, so that what a run cut short has written of
+        # its result is uploaded: the next run reads it and goes on.
+        timeout-minutes: 45
         env:
           TARGET_TOKEN: ${{ steps.generate-token.outputs.token }}
         run: |

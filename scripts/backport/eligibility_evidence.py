@@ -28,7 +28,7 @@ from typing import Callable, Collection, Iterable, Sequence
 from scripts.backport.utils import pr_numbers_from_commit_subjects
 from scripts.common.proc import PROCESS_BASICS, filter_env, git_output, run_git
 
-# Docs paths. A PR touching only these is never suggested for backport.
+# Docs paths. A PR touching only these is never queued for backport.
 DOC_PATTERNS = (
     "*.md",
     "docs/*",

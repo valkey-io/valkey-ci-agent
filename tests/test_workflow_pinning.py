@@ -626,6 +626,25 @@ def test_the_publisher_reaches_the_model_that_judges_a_report_and_ends_before_it
     assert _JUDGE_SECONDS < job["timeout-minutes"] * 60 < 3600
 
 
+def test_the_eligibility_run_may_write_to_the_backport_projects_and_to_nothing_else():
+    path = Path(".github/workflows/backport-eligibility.yml")
+    job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["eligibility"]
+    steps = {step["name"]: step for step in job["steps"]}
+
+    # A pull request is put on a project, and nothing is written on the pull request itself.
+    token = steps["Generate GitHub App token"]["with"]
+    assert {name: level for name, level in token.items() if name.startswith("permission-")} == {
+        "permission-contents": "read", "permission-pull-requests": "read", "permission-metadata": "read",
+        "permission-organization-projects": "write",
+    }
+    # It ends while its token and the model's role still last, and in time to upload what a run cut short had written.
+    assert steps["Evaluate merged PRs"]["timeout-minutes"] < job["timeout-minutes"] < 60
+    # A run started by hand queues nothing unless it is told to.
+    assert job["env"]["DRY_RUN"] == (
+        "${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && 'true' || 'false') || 'false' }}"
+    )
+
+
 def test_the_bots_runner_takes_over_a_fix_job_that_stopped_before_the_fix_started():
     jobs = _fix_jobs()
     in_job, in_container, local = (jobs[job_id] for job_id in _FIX_JOBS)
