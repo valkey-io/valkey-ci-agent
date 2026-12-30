@@ -1251,9 +1251,13 @@ def _fix_loop(
         # One conversation for the rounds of the fix, where its writer can be taken up again: a session
         # sent back for a comment's length read the log, the guide and the code again from the start.
         session = kept.enter_context(writing_session(repo_dir)) if check is not None else None
+        # Whether that conversation was asked about the copies its patch leaves (``_left_standing``).
+        asked = False
 
         def afresh() -> None:
             """The next session starts a conversation of its own: the tree no longer holds what this one wrote."""
+            nonlocal asked
+            asked = False
             if session is not None:
                 session.id = ""
 
@@ -1274,7 +1278,8 @@ def _fix_loop(
                     lambda feedback, timeout: agent_round(
                         task, repo_dir, original_head, job_log, context, feedback,
                         attempt=attempt, timeout=timeout, agent_func=agent_func, reject=reject, check=check,
-                        session=session,
+                        # Nor asked where the question would cost a round: the review then judges what is left.
+                        session=session, asked=asked or reworded >= MAX_REWORDINGS,
                     ),
                     repo_dir, feedback,
                     lambda: max(_LEAST_S, min(int(deadline - time.monotonic()) - reserve, _MAX_AGENT_ROUND_S)),
@@ -1305,6 +1310,7 @@ def _fix_loop(
             patched = patched or candidate.action is not CandidateAction.REFUSE
             if outcome.feedback:
                 feedback = outcome.feedback
+                asked = asked or _LEAVES_COPIES in feedback
                 # Without the line on what the tree holds, which is for the next session alone.
                 last = feedback.partition("\n\n")[0]
                 undiagnosed = False
@@ -1801,6 +1807,7 @@ def agent_round(
     reject: RejectFunc | None = None,
     check: CheckFunc | None = None,
     session: WritingSession | None = None,
+    asked: bool = False,
 ) -> RoundOutcome:
     """Run the agent once and apply what it chose to the working tree.
 
@@ -1808,8 +1815,9 @@ def agent_round(
     The caller undoes a port with :func:`restore` once it is done with it.
     With ``check`` and the fix's ``session``, the session is taken up where
     an earlier round left it, and may have its change run as it goes
-    (:func:`_written_with_checks`). The fix's first answer is the one asked
-    about the copies its patch leaves (:func:`_left_standing`).
+    (:func:`_written_with_checks`). A conversation is asked once about the
+    copies its patch leaves (:func:`_left_standing`): not again when it was
+    ``asked`` before this round, or is by ``feedback``.
     """
     if check is None or session is None:
         candidate = agent_func(task, repo_dir, job_log, feedback=feedback, timeout=timeout, context=context)
@@ -1826,7 +1834,7 @@ def agent_round(
         declared = set(candidate.changed_paths)
         candidate = _checked_candidate(
             task, repo_dir, original_head, candidate, upstream_first=context.upstream_first, reject=reject,
-            asked=attempt > 1,
+            asked=asked or _LEAVES_COPIES in feedback,
         )
     except _Rejected as exc:
         tree = _KEPT_TREE if worktree_changed_paths(repo_dir, strict=True) else _RESET_TREE
@@ -3050,8 +3058,8 @@ def _checked_candidate(
     ``reject`` is the caller's own rule for what the candidate may not be.
     A fix written here for the default branch also goes back, once, with the
     places that still hold what it replaces (:func:`_left_standing`): with
-    ``asked``, its author has answered a round before this one, and what the
-    patch leaves is said in its ``verification``, for the reviewer.
+    ``asked``, its author has been asked about them, and what the patch
+    leaves is said in its ``verification``, for the reviewer.
 
     The patch is what the working tree holds, not what the agent listed: a
     file it changed and did not list is published with the rest and pointed
@@ -3143,9 +3151,8 @@ def _checked_candidate(
         found = (_test_lint(patch), _linked(candidate, "summary", opens))
     sent_back = "\n\n".join(filter(None, (*found, _names_a_field(candidate))))
     # A fix for the default branch is to reach every test that has the fault, where a release branch takes as
-    # little as the failure allows. Its first answer is asked about the copies it leaves, with whatever else
-    # is sent back; what a later one leaves, its author has been asked or a review has read, and the next
-    # review judges it with the author's notes.
+    # little as the failure allows. Its author is asked once about the copies it leaves, with whatever else is
+    # sent back; what it leaves after that, the review judges with the author's notes.
     left = (
         _left_standing(repo_dir, patch)
         if not adapts and task.revision is None and task.request is None and task.policy is FixPolicy.GENERAL else []
@@ -3340,9 +3347,11 @@ def _removed_from_base(repo_dir: str) -> set[tuple[str, str]]:
 # body), and no limit on the places adds one for the two ``set`` lines that open a hundred tests.
 _SAYS_ENOUGH = 12
 _MAX_COPIES = 10
-_STILL_STANDS = (
-    "Your patch replaces lines that still stand, next to the same line as where you replaced them, in other "
-    "places:\n{places}\nA test copied from the one that failed makes the same assumption. Make the same fix "
+_LEAVES_COPIES = (
+    "Your patch replaces lines that still stand, next to the same line as where you replaced them, in other places:"
+)
+_STILL_STANDS = _LEAVES_COPIES + (
+    "\n{places}\nA test copied from the one that failed makes the same assumption. Make the same fix "
     "in each of these that has the fault, in this patch, and say in `validation` why each one you leave is "
     "different."
 )

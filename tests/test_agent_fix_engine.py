@@ -2993,6 +2993,50 @@ def test_what_a_fix_was_asked_about_and_left_reaches_its_reviewer_with_its_answe
     assert "still stand, next to the same line, at `tests/unit/t.tcl:12`" in candidate.verification
 
 
+@pytest.mark.parametrize(("answers", "verdicts", "asked"), [
+    # The conversation after a rejected diagnosis never saw what the first was asked.
+    ("AAAA", [(False, "The log shows another cause.", WRONG_DIAGNOSIS), (True, "fixes A")], [2, 4]),
+    # Nor was it asked when its first answer went back before code looked for the copies.
+    ("-AA", [(True, "fixes A")], [3]),
+    # Once in a conversation, whatever its later rounds are sent back for.
+    ("AAA", [(False, "the wait is too long"), (True, "fixes A")], [2]),
+    # The third of these questions would cost a round, and is the reviewer's instead.
+    ("AAAAA", [(False, "Not that.", WRONG_DIAGNOSIS), (False, "Nor that.", WRONG_DIAGNOSIS), (True, "fixes A")], [2, 4]),
+], ids=["new conversation", "nothing changed", "same conversation", "no rewording left"])
+def test_a_conversation_is_asked_once_about_the_copies_its_patch_leaves(tmp_path, monkeypatch, answers, verdicts, asked):
+    """Taken as asked from the second round on, whichever conversation that round was, a patch that left copies
+    went to a review, which had no word of its author's on them."""
+    source, _head = _two_test_repo(tmp_path)
+    (source / "tests" / "unit" / "t.tcl").write_text(_waits("A", state="bad") + _waits("B"), encoding="utf-8")
+    git(source, "commit", "-qam", "tests that wait the same way")
+    _install_clone(monkeypatch, source)
+    monkeypatch.setattr(engine_mod, "plan_for", _REAL_PLAN_FOR)
+    task = _task(git(source, "rev-parse", "HEAD"), kind=TargetKind.DRAFT_PR)
+    task = replace(task, failure=replace(task.failure, failed_tests=(FailedTest("A", "tests/unit/t.tcl"),)))
+    told, reviews, writes, verdict = [], [], iter(answers), iter(verdicts)
+
+    def agent(task, repo_dir, job_log, *, feedback="", **_kwargs):  # noqa: ARG001
+        told.append(feedback)
+        if next(writes) == "A":
+            (Path(repo_dir) / "tests" / "unit" / "t.tcl").write_text(
+                _waits("A", wait="wait_for_condition 500 100 {") + _waits("B"), encoding="utf-8",
+            )
+        return FixCandidate(
+            action=CandidateAction.PATCH, failing_check="A", root_cause="A is bad", reasoning="fix A",
+            changed_paths=("tests/unit/t.tcl",), server_behaviour=_SERVER_IS_RIGHT,
+        )
+
+    candidate = engine_mod.prepare_fix(
+        task, _LOG, agent_func=agent, test_func=_blocks_pass,
+        review_func=lambda candidate, *_a, **_k: reviews.append(candidate.verification) or next(verdict),
+    )
+
+    assert candidate.action is CandidateAction.PATCH and len(told) == len(answers) and len(reviews) == len(verdicts)
+    assert [at for at, feedback in enumerate(told, 1) if feedback.startswith("Your patch replaces lines that still stand")] == asked
+    # Whatever it was asked, its reviewer is told where the lines stand.
+    assert all("still stand, next to the same line, at `tests/unit/t.tcl:12`" in checks for checks in reviews)
+
+
 def _rounds_of_a_fix(tmp_path, monkeypatch, verdicts, *, proof="", build_s=60.0):
     """A fix for test A that passes its test every round, reviewed as ``verdicts`` say in turn: the candidate and the reviews made.
 
