@@ -1169,6 +1169,109 @@ def test_a_candidate_whose_loops_fail_after_its_approval_goes_back(tmp_path, mon
     assert len(reviews) == 2 and candidate.verification.count("Review: ") == 1
 
 
+def _runs_wider(alone, block, whole=True, tests=(FailedTest("value is right", "tests/unit/value.tcl"),)):
+    """A plan that runs its test alone, then in its block, then in its file, and a runner: each of the three gives its
+    results in turn, the last one again and again. None is a run that is stopped with no result, "" one that the
+    harness failed before the test ran, and "crash" one that the server's crash ended with no word of the test."""
+    plans = [
+        VerifyPlan(build="make", test=f"{name} --fastfail loops={LOOPS}", tests=tests) for name in ("alone", "block", "whole")
+    ]
+    plan = replace(plans[0], fallback=replace(plans[1], fallback=replace(plans[2], single_run=True)))
+    results = {"alone": alone, "block": block, "whole": whole}
+
+    def run(_repo, command, timeout):
+        name, _, loops = command.removeprefix("make").removeprefix(" && ").partition(" loops=")
+        name = name.removesuffix(" --fastfail")
+        if not name:
+            return TestRun(True, "")
+        run.names.append(name)
+        turns = results[name] if isinstance(results[name], list) else [results[name]]
+        passed = turns.pop(0) if len(turns) > 1 else turns[0]
+        if passed is None:
+            return TestRun(False, f"timed out after {timeout}s", timed_out=True)
+        if passed == "":
+            return TestRun(False, "couldn't open socket: connection refused")
+        if passed == "crash":
+            return TestRun(False, "crashed by signal: 11", crashed=True)
+        report = "\n".join(f"[ok]: {test.name} (1 ms)" if passed else f"[err]: {test.name} in {test.file}" for test in tests)
+        return TestRun(passed, report, "\n".join([report] * int(loops)), seconds=1.0)
+
+    run.names = []
+    return plan, run
+
+
+@pytest.mark.parametrize(("alone", "block", "ran"), [
+    ([True, False, True], True, ["alone"]), ([True, False, True], None, ["alone"]), ([True, "crash", True], True, ["alone"]),
+    (False, [True, False, True], ["alone", "block"]),
+])
+def test_an_approved_fix_whose_test_then_fails_goes_back_whatever_a_wider_run_shows(tmp_path, monkeypatch, alone, block, ran):
+    """The test passed alone, was approved, and then failed alone: the fix was returned as approved because the
+    test's block passed, or because there was no time for it. So was one that passed in its block, by its file."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    plan, run = _runs_wider(alone, block)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: plan)
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
+    agent = _value_agent("right", "right, and why")
+
+    candidate = engine_mod.prepare_fix(
+        _task(head_sha), _LOG_WITH_FAILURE, agent_func=agent,
+        review_func=lambda *_args, **_kwargs: (True, "fixes the cause"), test_func=run,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and "+right, and why" in candidate.patch
+    assert agent.feedback[1].startswith("With your change, ") and f"`make && {ran[-1]}" in agent.feedback[1]
+    assert sorted(set(run.names)) == ran
+
+
+@pytest.mark.parametrize("rounds", ["one", "two"])
+def test_an_approved_fix_is_kept_when_only_a_wider_run_can_say_that_its_test_passes(tmp_path, monkeypatch, rounds):
+    """The harness failed once after the review, or the test of a later round needs what comes before it in its file."""
+    source, head_sha = _source_repo(tmp_path)
+    _install_clone(monkeypatch, source)
+    plan, run = _runs_wider([True, ""] if rounds == "one" else [True, False], True)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: plan)
+    monkeypatch.setattr(engine_mod, "_verify_product_change", lambda *_args: "")
+    verdicts = iter([(True, "fixes the cause")] if rounds == "one" else [(False, "too short"), (True, "fixes the cause")])
+    agent = _value_agent("right", "right, and why")
+
+    candidate = engine_mod.prepare_fix(
+        _task(head_sha), _LOG_WITH_FAILURE, agent_func=agent, review_func=lambda *_args, **_kwargs: next(verdicts), test_func=run,
+    )
+
+    assert candidate.action is CandidateAction.PATCH and not candidate.draft_why
+    assert len(agent.feedback) == (1 if rounds == "one" else 2) and "block" in run.names
+
+
+def test_a_test_gets_no_wider_run_after_the_review_than_the_one_it_passed_by_before_it(tmp_path, monkeypatch):
+    repo, _candidate = _fixed_checkout(tmp_path, "tests/unit/a.tcl")
+    (Path(repo) / "tests" / "unit" / "a.tcl").write_text('right\ntest "New one" {\n    waits\n}\n', encoding="utf-8")
+    candidate = FixCandidate(action=CandidateAction.PATCH, patch=engine_mod.tree_patch(repo))
+    new = (FailedTest("New one", "tests/unit/a.tcl"),)
+
+    def ran(plan, run, **follows):
+        monkeypatch.setattr(engine_mod, "plan_for", lambda *_args, **_kwargs: plan)
+        run.names.clear()
+        failed = engine_mod._verify_added_tests(
+            _task("a" * 40), candidate, repo, run, time.monotonic() + 7200, [], None, **follows,
+        )
+        return failed, list(run.names)
+
+    # A test that cannot run alone and passed in its block has its block after the review, and not its whole file.
+    for alone, block, names in (([True, False], True, ["alone"]), (False, [True, False], ["alone", "block"])):
+        plan, run = _runs_wider(alone, block, tests=new)
+        passed: list[VerifyPlan] = []
+        assert ran(plan, run, once=True, passed=passed) == ("", names)
+        failed, again = ran(plan, run, reviewed=True, passed=passed)
+        assert failed.startswith("Your patch adds `New one` in `tests/unit/a.tcl`, which does not pass.") and again == names
+
+    # One that passed only in its file has its file again: what it cannot do alone is no news.
+    plan, run = _runs_wider(False, False, tests=new)
+    passed = []
+    assert ran(plan, run, once=True, passed=passed) == ("", ["alone", "block", "whole"])
+    assert ran(plan, run, reviewed=True, passed=passed)[0] == ""
+
+
 def _loops_failing_once(runs):
     """A runner whose test passes every single run, and fails the first looped run made of it."""
     def run(repo_dir, command, _timeout):  # noqa: ARG001

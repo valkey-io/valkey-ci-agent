@@ -302,7 +302,8 @@ below, and not at all for a fix it turned down. Most fixes that do not get
 through are turned down by the review, for what it reads in the patch and
 the log, and their loops had shown it nothing. So each test is first run
 once, the review reads the fix, and the loops follow. A fix that then fails
-a loop goes back to Claude like any other.
+a loop goes back to Claude like any other, and so does one whose test now
+fails the way it passed before the review: no wider run stands in for it.
 
 A test that fails once in hundreds of runs passes 40 loops with no fix at
 all, so the loops the fix passed are then run without it. The fix is taken

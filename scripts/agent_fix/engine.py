@@ -1399,9 +1399,11 @@ def _fix_loop(
                     failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
                 elif run_test is not None and round_plan is not None:
                     started = time.monotonic()
+                    # The plans this round's tests pass by before its review (``_verify_with_plan``).
+                    passed: list[VerifyPlan] = []
                     failed = _passes(
                         task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
-                        job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow,
+                        job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow, passed=passed,
                     )
                     took = time.monotonic() - started
                     held = len(checks)
@@ -1448,7 +1450,7 @@ def _fix_loop(
                             failed = _passes(
                                 task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
                                 # A draft is held to no number of loops: one the review turned down has none.
-                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True, took=took,
+                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True, took=took, passed=passed,
                             )
                         except _OutOfTime as stopped:
                             if loops_needed > 1:
@@ -1559,6 +1561,7 @@ def _passes(
     once: bool = False,
     reviewed: bool = False,
     took: float = 0.0,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """The failing test and each test the candidate adds passing with it; feedback for the agent when not.
 
@@ -1575,7 +1578,8 @@ def _passes(
     the candidate, which are evidence and send nothing back, have what the
     loops with it leave before that time. The added tests come last, each
     built, run once and looped: they passed once before the review, so
-    running out of time for them costs the candidate nothing.
+    running out of time for them costs the candidate nothing. ``passed``
+    holds the plans they passed by before it (:func:`_verify_with_plan`).
     """
     kept = 0.0
     if reviewed and set(added_tests(candidate.patch, limit=None)) - set(plan.tests):
@@ -1584,10 +1588,11 @@ def _passes(
         kept = min(2 * _ADDED_LOOPS_S, max(0.0, deadline - time.monotonic()) / 2)
     failed = _verify(
         candidate, repo_dir, plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed, once=once,
-        kept=kept, took=took,
+        kept=kept, took=took, passed=passed,
     )
     return failed or _verify_added_tests(
         task, candidate, repo_dir, run_test, deadline, checks, job, plan.tests, once=once, reviewed=reviewed, took=took,
+        passed=passed,
     )
 
 
@@ -2357,6 +2362,7 @@ def _verify_added_tests(
     once: bool = False,
     reviewed: bool = False,
     took: float = 0.0,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """Run each test the patch adds, and loop it in the little time set aside for that; "" when they pass, else
     feedback for the agent. With ``once``, each is run once and not looped.
@@ -2389,6 +2395,7 @@ def _verify_added_tests(
         try:
             failed = _verify_with_plan(
                 plan, repo_dir, run_test, deadline, checks, loop_until=None if once else loop_until, once=once, took=took,
+                passed=passed,
             )
         except _Hung as hung:
             failed = f"With your change, {hung}"
@@ -2670,6 +2677,7 @@ def _verify(
     once: bool = False,
     kept: float = 0.0,
     took: float = 0.0,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
@@ -2686,7 +2694,7 @@ def _verify(
     _from_source(repo_dir, candidate.patch)
     return _verify_with_plan(
         plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
-        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept, took=took,
+        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept, took=took, passed=passed,
     )
 
 
@@ -2748,6 +2756,10 @@ def _verify_with_plan(
     goes back. Where its output counts none, the first run is the one it
     passed. Only a fix that requires more loops than those is out of time.
 
+    A test that fails, or crashes the server, by a plan in ``passed``
+    already gets no fallback: it passed by it before the review, so it can
+    run by it, and a wider command does not pass it.
+
     A run that hangs is stopped where it has shown it, when that is before
     ``deadline``, so that the author may have a round left to answer it:
     loops after several times what they should take, and with ``took``, what
@@ -2759,7 +2771,8 @@ def _verify_with_plan(
     if plan.build_only:
         checks.append(f"With the fix, `{plan.build}` passes.")
         return ""
-    current = to_the_end(plan, repo_dir) if unfixed is not None else plan
+    # ``planned`` is ``current`` as it was planned, which is how ``passed`` has it.
+    current, planned = to_the_end(plan, repo_dir) if unfixed is not None else plan, plan
     # The first plan whose run showed the test itself failing, with that run.
     own: tuple[VerifyPlan, TestRun] | None = None
     while True:
@@ -2768,9 +2781,10 @@ def _verify_with_plan(
             break
         if own is None and current.failed(first):
             own = (current, first)
-        if current.fallback is None or first.timed_out:
+        passed_before = planned in (passed or ())
+        if current.fallback is None or first.timed_out or (passed_before and _shows_failure(current, first)):
             return _not_passing(current, current.quoted(1), 1, first)
-        current = current.fallback
+        current, planned = current.fallback, planned.fallback or planned
     if once:
         if own is not None and own[0] is not current:
             checks.append(
@@ -2778,6 +2792,8 @@ def _verify_with_plan(
                 "Check that it cannot run without the rest."
             )
         checks.append(f"With the fix, `{current.quoted(1)}` passed 1 loop(s).")
+        if passed is not None:
+            passed.append(current)
         return ""
     if own is not None and current.single_run:
         # A test that needs what the tests before it set up fails alone and passes in its file, and so does a
