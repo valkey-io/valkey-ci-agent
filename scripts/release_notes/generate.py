@@ -12,8 +12,8 @@ import logging
 import os
 import re
 import subprocess
-from dataclasses import dataclass, replace
-from typing import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Callable, Mapping, Sequence
 
 from scripts.ai.runtime import run_prompt
 from scripts.common.ai_output import extract_json_object
@@ -103,17 +103,18 @@ _MATERIAL_SCOPE_RULES: tuple[
 
 # Where a repository says what it calls things. valkey keeps one JSON file per
 # command ("cluster-migrateslots.json" for CLUSTER MIGRATESLOTS) whose arguments
-# carry each option as a "token", and creates each config by name in config.c.
-# A commit without these files has nothing to look a name up in.
+# carry each option as a "token" and each value by its "name", and creates each
+# config by name in config.c. A commit without these files has nothing to look a
+# name up in.
 _COMMAND_FILES_DIR = "src/commands"
 _CONFIG_FILE = "src/config.c"
-_ARGUMENT_TOKEN_RE = re.compile(r'"token"\s*:\s*"([^"]+)"')
+_ARGUMENT_WORD_RE = re.compile(r'"(token|name)"\s*:\s*"([^"]+)"')
 _CONFIG_NAME_RE = re.compile(
     r'\bcreate[A-Za-z]+Config\(\s*"([^"]+)"(?:\s*,\s*"([^"]+)")?'
 )
-# How a note gives a name: in backticks, or in capitals the way commands are
-# written (SET, GEORADIUS_RO, NO-EVICT). Two characters or more, so the "A" that
-# opens a sentence is not one.
+# How a note gives a name: in backticks, or in capitals the way commands and
+# their options are written (SET, GEORADIUS_RO, NO-EVICT). Two characters or
+# more, so the "A" that opens a sentence is not one.
 _BACKTICK_SPAN_RE = re.compile(r"`([^`]+)`")
 _CAPITAL_NAME_RE = re.compile(r"(?<![\w-])[A-Z][A-Z0-9_]+(?:-[A-Z0-9_]+)*(?![\w-])")
 
@@ -427,19 +428,33 @@ class SurfaceNames:
     """The command, option and config names the repository has at one commit.
 
     ``commands`` are command file names without the extension (``set``,
-    ``cluster-migrateslots``), ``options`` are argument tokens in capitals
-    (``IFEQ``), however a file spells them, and ``configs`` are config names and
-    their aliases. A set is
-    empty when the commit has no such file, or it could not be read.
+    ``cluster-migrateslots``), ``options`` are each command's argument tokens
+    in capitals (``IFEQ`` of ``set``), however a file spells them, ``values``
+    are the names of the arguments a command takes without a token, in capitals
+    too (``IP`` of ``cluster-meet``), and ``configs`` are config names and their
+    aliases. Each is empty when the commit has no such file, or it could not be
+    read.
     """
 
     commands: frozenset[str] = frozenset()
-    options: frozenset[str] = frozenset()
+    options: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    values: frozenset[str] = frozenset()
     configs: frozenset[str] = frozenset()
 
     def has_command(self, name: str) -> bool:
         """Whether *name* (``SET``, ``CLUSTER MIGRATESLOTS``) has a command file."""
-        return name.lower().replace(" ", "-") in self.commands
+        return _command_file(name) in self.commands
+
+    def has_option(self, word: str, command: str = "") -> bool:
+        """Whether *command* takes *word* as an argument, or any command when none is given."""
+        if command:
+            return word in self.options.get(_command_file(command), ())
+        return any(word in tokens for tokens in self.options.values())
+
+
+def _command_file(name: str) -> str:
+    """The file of command *name*, as ``commands`` names it (``cluster-migrateslots``)."""
+    return name.lower().replace(" ", "-")
 
 
 def _git_read(repo_dir: str, *args: str) -> str:
@@ -455,29 +470,43 @@ def read_surface_names(repo_dir: str, ref: str) -> SurfaceNames:
     """Read the names the repository has at *ref*, from the clone.
 
     Three local reads and nothing checked out: the command files' names, the
-    argument tokens in them, and the configs ``config.c`` creates. Never raises:
-    what cannot be read is left empty, like a repository that has no such file.
+    arguments in them, and the configs ``config.c`` creates. Never raises: what
+    cannot be read is left empty, like a repository that has no such file.
     """
     files = _git_read(
         repo_dir, "ls-tree", "-r", "--name-only", ref, "--", _COMMAND_FILES_DIR
     )
-    commands = frozenset(
-        os.path.basename(path)[: -len(".json")].lower()
+    # Each command by the path of its file.
+    commands = {
+        path: os.path.basename(path)[: -len(".json")].lower()
         for path in files.splitlines()
         if path.endswith(".json")
-    )
-    tokens = ""
+    }
+    options: dict[str, set[str]] = {}
+    arguments: dict[str, set[str]] = {}
     if commands:
-        # git grep exits 1 when no command file has a token, which reads as none.
-        tokens = _git_read(
-            repo_dir, "grep", "--no-color", "-h", "-F", "-e", '"token"', ref, "--",
-            _COMMAND_FILES_DIR,
+        # git grep exits 1 when no command file has an argument, which reads as none.
+        # With -z a line it finds is "<ref>:<path>", a NUL, and the file's line.
+        words = _git_read(
+            repo_dir, "grep", "--no-color", "-z", "-F", "-e", '"token"', "-e", '"name"',
+            ref, "--", _COMMAND_FILES_DIR,
         )
+        for found in words.splitlines():
+            path, _, argument = found.partition("\0")
+            command = commands.get(path.removeprefix(f"{ref}:"))
+            if command is None:
+                continue
+            for key, word in _ARGUMENT_WORD_RE.findall(argument):
+                # One line spells a token ``lib-name`` and a newer one ``LIB-NAME``.
+                (options if key == "token" else arguments).setdefault(command, set()).add(word.upper())
     config = _git_read(repo_dir, "show", f"{ref}:{_CONFIG_FILE}")
     return SurfaceNames(
-        commands=commands,
-        # One line spells a token ``lib-name`` and a newer one ``LIB-NAME``.
-        options=frozenset(token.upper() for token in _ARGUMENT_TOKEN_RE.findall(tokens)),
+        commands=frozenset(commands.values()),
+        options={command: frozenset(tokens) for command, tokens in options.items()},
+        # An option has a name too, mostly its token's: that one names no value.
+        values=frozenset(
+            name for command, names in arguments.items() for name in names - options.get(command, set())
+        ),
         configs=frozenset(
             name for names in _CONFIG_NAME_RE.findall(config) for name in names if name
         ),
@@ -495,7 +524,13 @@ def names_missing_from_line(
     capitals in a note, and only the first is in any branch's command files. An
     option or config must be in backticks because prose capitals are mostly
     acronyms and config names are mostly plain words, and a newer branch can
-    come to use either as an argument token or a config.
+    come to use either as an argument token or a config. An option in capitals
+    needs no backticks in a note that names its command: a word that *elsewhere*
+    gives a command the note names, and *line* gives none of them, is that
+    command's option and no acronym. It does need them when *line* calls a value
+    of some command that: beside CLIENT KILL, an IP is a newer branch's option or
+    just the address. The command is one the line has: of a command it lacks, the
+    command is the name that is missing.
 
     Each kind is looked up only when *line* has names of that kind, so a
     repository without the files, or a read that failed, flags nothing.
@@ -503,6 +538,10 @@ def names_missing_from_line(
     quoted = [span.span(1) for span in _BACKTICK_SPAN_RE.finditer(text)]
     missing: list[str] = []
     if line.commands:
+        # The line's commands the note names, and its capitals that name none:
+        # which of those is an option is told once every command is known.
+        named: list[str] = []
+        others: list[re.Match[str]] = []
         previous: re.Match[str] | None = None
         for match in _CAPITAL_NAME_RE.finditer(text):
             word = match.group(0)
@@ -512,19 +551,29 @@ def names_missing_from_line(
                 pair = f"{previous.group(0)} {word}"
             previous = match
             if pair and line.has_command(pair):
-                continue
-            if pair and elsewhere.has_command(pair):
+                named.append(pair)
+            elif pair and elsewhere.has_command(pair):
                 # Before the word alone, which may be a command of its own:
                 # a line can have INFO and no CONFIG INFO.
                 missing.append(pair)
-            elif line.has_command(word) or word in line.options:
-                continue
-            elif elsewhere.has_command(word):
+            elif line.has_command(word):
+                named.append(word)
+            elif elsewhere.has_command(word) and not line.has_option(word):
                 missing.append(word)
-            elif line.options and word in elsewhere.options and any(
-                start <= match.start() < end for start, end in quoted
-            ):
-                missing.append(word)
+            else:
+                others.append(match)
+        if line.options:
+            for match in others:
+                word = match.group(0)
+                in_backticks = any(start <= match.start() < end for start, end in quoted)
+                if (
+                    any(elsewhere.has_option(word, command) for command in named)
+                    and not any(line.has_option(word, command) for command in named)
+                    and (in_backticks or word not in line.values)
+                ) or (
+                    in_backticks and elsewhere.has_option(word) and not line.has_option(word)
+                ):
+                    missing.append(word)
     if line.configs:
         for start, end in quoted:
             for word in text[start:end].split():
@@ -541,10 +590,13 @@ def line_name_check(
     The line is read at *head_ref*, the commit the cut pinned. *other_refs* are
     the branches a wrong name is copied from: the development branch, which a
     backport's title and body describe, and the sibling release lines, whose
-    published wording is reused (see :func:`names_missing_from_line`).
+    published wording is reused (see :func:`names_missing_from_line`). One of
+    them that cannot be read is left out, with a warning: a name only it has is
+    then not told from any other word.
 
     Returns ``None`` when the repository has neither command files nor config
-    names at *head_ref*, so there is nothing to look a name up in.
+    names at *head_ref*, so there is nothing to look a name up in, and when none
+    of *other_refs* could be read, so there is nothing to tell a wrong name by.
     """
     line = read_surface_names(repo_dir, head_ref)
     if not (line.commands or line.configs):
@@ -555,24 +607,40 @@ def line_name_check(
         )
         return None
     commands: set[str] = set()
-    options: set[str] = set()
+    options: dict[str, frozenset[str]] = {}
     configs: set[str] = set()
     for ref in other_refs:
         if not ref:
             continue
         names = read_surface_names(repo_dir, ref)
+        if not (names.commands or names.configs):
+            logger.warning(
+                "Could not read command files or config names at %s; notes are "
+                "not compared with it",
+                ref,
+            )
+            continue
         commands |= names.commands
-        options |= names.options
+        for command, tokens in names.options.items():
+            options[command] = options.get(command, frozenset()) | tokens
         configs |= names.configs
+    if not (commands or configs):
+        logger.warning(
+            "No branch to compare %s with could be read; notes are not checked "
+            "for names the release line lacks",
+            head_ref[:12],
+        )
+        return None
     elsewhere = SurfaceNames(
         commands=frozenset(commands),
-        options=frozenset(options),
+        options=options,
         configs=frozenset(configs),
     )
     logger.info(
         "Checking notes against the %d command file(s), %d option(s) and %d "
         "config(s) at %s",
-        len(line.commands), len(line.options), len(line.configs), head_ref[:12],
+        len(line.commands), sum(map(len, line.options.values())), len(line.configs),
+        head_ref[:12],
     )
 
     def missing_names(text: str) -> tuple[str, ...]:
@@ -590,8 +658,11 @@ def apply_line_names_guardrail(
     The model writes from the source PR's title and body, which describe the
     development branch, so a backport's note can name what only a newer branch
     ships. *missing_names* looks the note's names up in the release line itself
-    (see :func:`line_name_check`); a flagged note names what was not found and
-    holds the release PR for review instead of publishing it.
+    (see :func:`line_name_check`); a flagged note names what was not found. The
+    note still renders. A cut started by hand holds the release PR as a draft
+    for it; one started with ``force_ready``, as Prepare Release starts every
+    cut, opens the PR ready, with the flag in the banner that leads its body
+    (see :func:`scripts.release_notes.release_cut._hold_banner`).
 
     Unlike the guardrails in :func:`_review_bullet`, the evidence here is the
     release line, not the PR, so the pipeline applies this to the wording the

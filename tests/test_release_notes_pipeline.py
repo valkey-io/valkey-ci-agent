@@ -788,7 +788,7 @@ class TestNamesTheLineLacks:
 
     def test_note_naming_what_the_line_lacks_is_flagged(self, monkeypatch, clone):
         # No other line published a note for #42, so the generated wording is the
-        # one this cut publishes. The note still renders; the flag holds the PR.
+        # one this cut publishes. The note still renders, with the flag on it.
         r = self._regen(monkeypatch, clone, {42: self._NAMING})
 
         assert r.grouped["Bug Fixes"] == [f"* {self._NAMING} by @a (#42)"]
@@ -846,6 +846,34 @@ class TestNamesTheLineLacks:
 
         assert [n.reason for n in r.uncertain] == [
             "names what this release line does not have: CLUSTER SYNCSLOTS"
+        ]
+
+    def test_name_only_a_newer_release_line_has_is_flagged(self, monkeypatch, tmp_path, clone):
+        # The development branch does not have the command: the newer release
+        # line, whose published wording is reused, is compared as well.
+        from scripts.common.proc import run_git
+
+        run_git(str(tmp_path / "remote"), "branch", "unstable", "8.0")
+        run_git(clone, "fetch", "-q", "origin")
+        run_git(clone, "remote", "set-head", "origin", "unstable")
+
+        r = self._regen(monkeypatch, clone, {42: self._NAMING})
+
+        assert [(n.pr_number, n.reason) for n in r.uncertain] == [(42, self._FLAG)]
+
+    def test_development_branch_that_cannot_be_told_is_said(self, monkeypatch, clone, caplog):
+        # The clone does not say which branch is the default one. The newer
+        # release line is still compared, and the log says what was left out.
+        from scripts.common.proc import run_git
+
+        run_git(clone, "remote", "set-head", "origin", "--delete")
+
+        with caplog.at_level("WARNING"):
+            r = self._regen(monkeypatch, clone, {42: self._NAMING})
+
+        assert [(n.pr_number, n.reason) for n in r.uncertain] == [(42, self._FLAG)]
+        assert "Could not tell the clone's development branch; notes are not compared with it" in [
+            record.getMessage() for record in caplog.records
         ]
 
     def test_name_only_an_older_line_has_is_not_flagged(self, monkeypatch, tmp_path, clone):

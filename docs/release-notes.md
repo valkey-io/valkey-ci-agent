@@ -171,20 +171,22 @@ wording, without holding the PR, when the other line's note names a command,
 option or config this line doesn't have. The PR lists everything that was and
 wasn't reused.
 
-**Checking names against the release line.** A backport can be written up
-with a command, subcommand, option or config that only a newer branch has.
-So code looks up the names each note gives in the release branch itself, at
-the commit it pinned: the command files and their argument tokens under
-`src/commands/`, and the config names in `src/config.c`. A name counts when
-the development branch or a newer release line has it, which is what tells
-`IFNE` from an acronym such as AOF. A name that only an older line has was
-removed since, so a note that deprecates or removes it is not held. Commands
-and subcommands are recognised in capitals, options and configs only in
+**Checking names against the release line.** A backport can be written up with
+a command, subcommand, option or config that only a newer branch has. So code
+looks up the names each note gives in the release branch itself, at the commit
+it pinned: the command files and their argument tokens under `src/commands/`,
+and the config names in `src/config.c`. A name counts when the development
+branch or a newer release line has it, which is what tells `IFNE` from an
+acronym such as AOF. A name that only an older line has was removed since, so
+a note that deprecates or removes it is not held. Commands and subcommands are
+recognised in capitals, and so is an option of a command the note names. A
+config, an option whose command the note does not name, and a word the release
+line also uses for a value (the `IP` of `CLUSTER MEET`) count only in
 backticks. If the release line doesn't have a name, the note is flagged with
-that name and the PR is held. The check reads words, not what a command
-takes: a word in backticks that a newer branch uses as an option of some
-other command is flagged too, and a person clears it. A repository without
-those files is not checked.
+that name and the PR is held. A word in backticks is not read together with
+its command: one that a newer branch uses as an option of some other command
+is flagged too, and a person clears it. A repository without those files is
+not checked.
 
 **Updating the files.** The agent adds a new dated section to the top of
 `00-RELEASENOTES`, refreshes the contributor list at the bottom, and bumps

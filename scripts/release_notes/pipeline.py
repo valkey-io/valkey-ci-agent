@@ -302,14 +302,23 @@ def _line_name_check(
     Not an older line: a name only it has was taken out since, and a note may
     say so.
 
-    Returns ``None`` when the repository keeps no command files or config names
-    (see :func:`scripts.release_notes.generate.line_name_check`), and on any
-    failure: a guardrail with nothing to read must not fail a release cut.
+    Returns ``None`` when there is nothing to check a note against: the
+    repository keeps no command files or config names, or none of those branches
+    could be read (see :func:`scripts.release_notes.generate.line_name_check`,
+    which leaves out a branch it cannot read and says so). And when building
+    the lookup raises: a guardrail with nothing to read must not fail a release
+    cut.
     """
     try:
         cut = prior_notes_mod.release_line_key(release_branch or "")
+        development = default_branch_ref(clone_dir)
+        if not development:
+            logger.warning(
+                "Could not tell the clone's development branch; notes are not "
+                "compared with it"
+            )
         other_refs = dict.fromkeys((
-            default_branch_ref(clone_dir),
+            development,
             *(
                 ref for ref, line in prior_notes_mod.release_line_refs(
                     clone_dir, exclude=release_branch

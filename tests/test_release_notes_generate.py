@@ -761,11 +761,11 @@ class TestFactualScopeGuardrail:
         assert not bullet.uncertain
 
 
-def _command_file(name: str, *tokens: str) -> str:
-    """A command file as valkey writes one: each option is an argument's token."""
+def _command_file(name: str, *tokens: str, values: tuple[str, ...] = ()) -> str:
+    """A command file as valkey writes one: each option is an argument's token, and a value has a name only."""
     arguments = [
         {"name": token.lower(), "type": "pure-token", "token": token} for token in tokens
-    ]
+    ] + [{"name": value, "type": "string"} for value in values]
     return json.dumps({name: {"arguments": arguments}}, indent=4) + "\n"
 
 
@@ -807,7 +807,14 @@ class TestLineNamesGuardrail:
         (commands / "get.json").write_text(_command_file("GET"))
         (commands / "cluster.json").write_text(_command_file("CLUSTER"))
         (commands / "cluster-slots.json").write_text(_command_file("SLOTS"))
+        (commands / "cluster-meet.json").write_text(_command_file("MEET", values=("ip", "port")))
+        (commands / "commandlog-get.json").write_text(
+            _command_file("GET", values=("count", "large-reply"))
+        )
         (commands / "client-list.json").write_text(_command_file("LIST", "ID"))
+        (commands / "geosearch.json").write_text(_command_file("GEOSEARCH", "BYRADIUS", "BYBOX"))
+        (commands / "copy.json").write_text(_command_file("COPY", "REPLACE"))
+        (commands / "move.json").write_text(_command_file("MOVE"))
         (tmp_path / "src" / "config.c").write_text(_config_c("appendonly"))
         run_git(repo, "add", "src")
         run_git(repo, "commit", "-q", "-m", "the release line")
@@ -819,7 +826,14 @@ class TestLineNamesGuardrail:
         (commands / "cluster-migrateslots.json").write_text(
             _command_file("MIGRATESLOTS", "SLOTSRANGE", "NODE")
         )
+        (commands / "commandlog-get.json").write_text(
+            _command_file("GET", "large-reply", values=("count",))
+        )
         (commands / "client-list.json").write_text(_command_file("LIST", "ID", "IP"))
+        (commands / "geosearch.json").write_text(
+            _command_file("GEOSEARCH", "BYRADIUS", "BYBOX", "BYPOLYGON")
+        )
+        (commands / "move.json").write_text(_command_file("MOVE", "REPLACE"))
         (tmp_path / "src" / "config.c").write_text(
             _config_c("appendonly", "cluster-slot-migration-log-max-len")
         )
@@ -834,8 +848,19 @@ class TestLineNamesGuardrail:
 
     def test_names_are_read_from_the_command_files_and_config(self, repo) -> None:
         names = generate_mod.read_surface_names(repo, "9.0")
-        assert names.commands == {"set", "get", "cluster", "cluster-slots", "client-list"}
-        assert names.options == {"NX", "XX", "IFEQ", "GET", "ID"}
+        assert names.commands == {
+            "set", "get", "cluster", "cluster-slots", "cluster-meet", "commandlog-get", "client-list",
+            "geosearch", "copy", "move",
+        }
+        # Each command's own: REPLACE is an option of COPY here, and not of MOVE.
+        assert names.options == {
+            "set": {"NX", "XX", "IFEQ", "GET"},
+            "client-list": {"ID"},
+            "geosearch": {"BYRADIUS", "BYBOX"},
+            "copy": {"REPLACE"},
+        }
+        # The name of an option that has a token is not among them.
+        assert names.values == {"IP", "PORT", "COUNT", "LARGE-REPLY"}
         # An alias is a config name too; the macro that defines the creator is not.
         assert names.configs == {
             "replica-serve-stale-data", "slave-serve-stale-data", "appendonly",
@@ -847,6 +872,35 @@ class TestLineNamesGuardrail:
             "Fix replicas and the AOF diverging from the primary when `SET` with "
             "`GET` uses an `IFEQ` or `IFNE` comparison value spelled `GET`"
         ) == ("IFNE",)
+
+    def test_option_in_plain_capitals_is_named_beside_its_command(self, repo) -> None:
+        # Notes write an option as the command takes it, in capitals and without
+        # backticks. Beside its command that is the option and not an acronym.
+        missing_names = self._lookup(repo)
+        assert missing_names(
+            "Fix replicas and the AOF diverging from the primary when SET with GET "
+            "uses an IFEQ or IFNE comparison value spelled GET"
+        ) == ("IFNE",)
+        assert missing_names(
+            "Fix a memory leak in GEOSEARCH BYPOLYGON when argument parsing fails, "
+            "such as on an invalid COUNT"
+        ) == ("BYPOLYGON",)
+        # Though another command of the line takes the word: MOVE does not.
+        assert missing_names("Fix MOVE with REPLACE keeping the TTL of the key it overwrites") == (
+            "REPLACE",
+        )
+
+    def test_capital_word_of_another_command_is_not_read_as_an_option(self, repo) -> None:
+        missing_names = self._lookup(repo)
+        for text in (
+            # The development branch gives IFNE to SET, which this note does not name.
+            "Fix GET returning a stale value after a failed IFNE comparison",
+            # No command is named at all.
+            "Fix a crash when an IFNE comparison value is empty",
+            # The line gives REPLACE to COPY, which the note names beside MOVE.
+            "Fix COPY with REPLACE leaving the old TTL, and MOVE between databases",
+        ):
+            assert missing_names(text) == (), text
 
     def test_subcommand_is_named_though_its_own_word_is_a_command(self, repo, tmp_path) -> None:
         # GET is a command of the line, and CLUSTER GET is not.
@@ -900,10 +954,36 @@ class TestLineNamesGuardrail:
 
     def test_prose_capitals_are_not_read_as_an_option(self, repo) -> None:
         # The development branch takes IP as a CLIENT LIST option here. In prose it
-        # is an acronym; only backticks make it the option.
+        # is an acronym, and an address the line's CLUSTER MEET takes: its command
+        # beside it does not make it the option, only backticks do.
         missing_names = self._lookup(repo)
         assert missing_names("Fix the announced IP of a replica being dropped") == ()
         assert missing_names("Fix `CLIENT LIST` ignoring the `IP` filter") == ("IP",)
+        assert missing_names("Fix a crash when a client has no `IP` to report") == ("IP",)
+        assert missing_names("Fix CLIENT LIST omitting clients that share an IP") == ()
+
+    def test_plain_capitals_the_line_gives_an_argument_by_name_are_not_flagged(self, repo) -> None:
+        # The line's COMMANDLOG GET takes LARGE-REPLY, though its command file has
+        # the word as an argument's name, and only the development branch's as a token.
+        assert self._lookup(repo)("Fix COMMANDLOG GET LARGE-REPLY returning nothing") == ()
+
+    def test_kind_of_name_the_line_has_none_of_is_not_looked_up(self, repo, tmp_path) -> None:
+        # A line whose command files give no option, or that has no config.c to
+        # read, says nothing of its options or configs: every one the development
+        # branch has would be flagged in its notes.
+        from scripts.common.proc import run_git
+
+        run_git(repo, "checkout", "-q", "-b", "8.1", "9.0")
+        for file in (tmp_path / "src" / "commands").glob("*.json"):
+            file.write_text(_command_file(file.stem.upper()))
+        run_git(repo, "rm", "-q", "src/config.c")
+        run_git(repo, "commit", "-q", "-am", "an older line")
+        missing_names = generate_mod.line_name_check(repo, "8.1", ["unstable"])
+
+        assert missing_names("Fix `SET` with an `IFNE` comparison value") == ()
+        assert missing_names("Fix `CONFIG SET` of `cluster-slot-migration-log-max-len`") == ()
+        # Its command files are still there to look a command up in.
+        assert missing_names("Fix CLUSTER MIGRATESLOTS dropping keys") == ("CLUSTER MIGRATESLOTS",)
 
     def test_repository_without_such_files_is_not_checked(self, tmp_path) -> None:
         from scripts.common.proc import run_git
@@ -919,6 +999,25 @@ class TestLineNamesGuardrail:
         assert generate_mod.line_name_check(repo, "main", ["main"]) is None
         # Nor does a clone that cannot be read fail the cut.
         assert generate_mod.line_name_check(str(tmp_path / "nope"), "main", []) is None
+
+    def test_branch_that_cannot_be_read_is_said_and_left_out(self, repo, caplog) -> None:
+        # A wrong name is told by a branch that has it. One that cannot be read
+        # tells nothing: the log says so, and the others are still compared.
+        with caplog.at_level("INFO"):
+            missing_names = generate_mod.line_name_check(repo, "9.0", ["gone", "unstable"])
+        assert missing_names("Fix `SET` with an `IFNE` comparison value") == ("IFNE",)
+        assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+            "Could not read command files or config names at gone; notes are not compared with it",
+        ]
+
+    def test_no_branch_to_compare_with_is_no_check(self, repo, caplog) -> None:
+        # With none of them read no name could be flagged, and that is not checking.
+        with caplog.at_level("INFO"):
+            assert generate_mod.line_name_check(repo, "9.0", ["gone"]) is None
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any(message.startswith("Checking notes") for message in messages)
+        assert messages[-1].startswith("No branch to compare 9.0 with could be read")
+        assert caplog.records[-1].levelname == "WARNING"
 
     def test_note_naming_what_the_line_lacks_is_flagged_with_the_name(self, repo) -> None:
         bullet = CategorizedBullet(
