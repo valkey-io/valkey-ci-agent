@@ -17,12 +17,12 @@ job.
 One cause is one job-level failure, however many jobs and steps it fails:
 failures are the same when they print the same cause. The exception is a job
 whose runner shut down, whose cause is the job and step it shut down in.
-A failed job that printed no cause at all (a unit
-test, a build break, a crash, a package mirror) is not filed: nothing
-identifies what failed, and grouping such jobs by step or job would merge
-unrelated causes or file an issue per job. Those
-jobs are reported to the caller (``unexplained``) instead. One in a setup step
-(installing packages, checking out, uploading results) is not reported at all.
+A failed job that printed no cause at all (a unit test, a build break, a
+crash, a package mirror) is not filed: nothing identifies what failed, and
+grouping such jobs by step or job would merge unrelated causes or file an
+issue per job. Those jobs are reported to the caller (``unexplained``)
+instead. One in a setup step (installing packages, checking out, uploading
+results) is not reported at all, even when its runner shut down.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ _REPORT_LINES = 400
 # unexplained. The pool's parent re-raises it as a RuntimeError, which may be
 # the only copy in the log when the worker's output is lost.
 _REPLY_SCHEMA_ERROR_RE = re.compile(
-    r"^(?:RuntimeError: )?JSON schema validation error on \S+: (?P<error>.+)$"
+    r"^(?:RuntimeError: )?JSON schema validation error on (?P<path>\S+): (?P<error>.+)$"
 )
 _REPLY_SCHEMA_ARGV_RE = re.compile(r"^argv: (?P<argv>\[.*\])$")
 _REPLY_SCHEMA_RESPONSE_RE = re.compile(r"^Response: (?P<response>.+)$")
@@ -258,8 +258,8 @@ def _failure_summary(
         return None, True
     plain = [strip_log_prefix(raw) for raw in log.splitlines()]
     lines: list[_LogFinding] = []
-    named_reply_schema_errors: set[str] = set()
-    bare_reply_schema_errors: dict[int, str] = {}  # index in lines -> error
+    named_reply_schema_paths: set[str] = set()
+    bare_reply_schema_paths: dict[int, str] = {}  # index in lines -> path
     for index, line in enumerate(plain):
         if match := _SUMMARY_RE.match(line):
             data = match.group("data").strip()
@@ -285,19 +285,22 @@ def _failure_summary(
             error = match.group("error")
             cause = _reply_schema_cause(error, plain[index + 1:index + 1 + _REPLY_SCHEMA_LINES])
             if cause == _reply_schema_cause(error, []):
-                bare_reply_schema_errors[len(lines)] = error
+                bare_reply_schema_paths[len(lines)] = match.group("path")
             else:
-                named_reply_schema_errors.add(error)
+                named_reply_schema_paths.add(match.group("path"))
             lines.append(_LogFinding("err", cause))
         elif _RUNNER_SHUTDOWN_RE.match(line):
             name, step = str(getattr(job, "name", "") or ""), _failed_step(job)
+            if _SETUP_STEP_RE.search(step):
+                continue
             lines.append(_LogFinding("err", f"Runner shut down during step {step} of {name}" if step
                                      else f"Runner shut down during {name}"))
     # Drop a re-raised error when the worker's report of it, which names the
-    # command, is also in the log.
+    # command, is also in the log. The validator stops at a file's first error,
+    # so the file tells which report is of the same one.
     return [
         finding for index, finding in enumerate(lines)
-        if bare_reply_schema_errors.get(index) not in named_reply_schema_errors
+        if bare_reply_schema_paths.get(index) not in named_reply_schema_paths
     ], False
 
 
@@ -364,6 +367,8 @@ def _reply_schema_cause(error: str, following: list[str]) -> str:
     argv: list[object] = []
     response = ""
     for line in following:
+        if _REPLY_SCHEMA_ERROR_RE.match(line):
+            break
         if match := _REPLY_SCHEMA_ARGV_RE.match(line):
             try:
                 value = ast.literal_eval(match.group("argv"))

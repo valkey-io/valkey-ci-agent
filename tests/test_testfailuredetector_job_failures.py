@@ -420,6 +420,23 @@ def test_reply_schema_mismatches_of_two_commands_stay_two_causes():
     ]
 
 
+def test_a_reraised_reply_schema_mismatch_is_not_named_by_another_files_report():
+    """Two workers failed with the same error, and only the one the pool did not re-raise got its report out."""
+    log = (
+        "RuntimeError: JSON schema validation error on /tmp/server.1.1/stdout.reqres: 'OK' was expected\n"
+        "JSON schema validation error on /tmp/server.2.1/stdout.reqres: 'OK' was expected\n"
+        "argv: ['set', 'k', 'v']\n"
+        "Response: null\n"
+    )
+
+    _tests, found = _find([_job(1, "reply-schemas-validator")], {1: log})
+
+    assert [f.summary for f in found] == [
+        ("[err]: Reply schema validation failed: 'OK' was expected",),
+        ("[err]: Reply schema validation failed for SET: 'OK' was expected (response: null)",),
+    ]
+
+
 def test_a_runner_shutdown_is_a_job_failure_of_its_job_and_step():
     """In Daily run 50189757748 the unit tests were killed with the runner, so no test failed."""
     log = (_FIXTURES / "sanitizer-large-memory-50189757748.txt").read_text()
@@ -533,6 +550,12 @@ def test_a_setup_step_failure_without_a_summary_is_not_reported(step):
     """A mirror or runner outage is not the repository's failure."""
     _tests, failures = _find([_job(1, "test-almalinux9-tls-module-no-tls", step=step)],
                              {1: "Error: Failed to download metadata for repo 'extras'\n"})
+    assert failures == []
+
+
+def test_a_runner_shutdown_in_a_setup_step_is_not_reported():
+    _tests, failures = _find([_job(1, "test-ubuntu-jemalloc", step="Install gtest")],
+                             {1: "##[error]The runner has received a shutdown signal.\n"})
     assert failures == []
 
 
