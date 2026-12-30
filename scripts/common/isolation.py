@@ -115,6 +115,9 @@ def handed_to(user: str, root: Path, readable: tuple[Path, ...] = (), kept: tupl
         # Take the checkout back first: then nothing in it belongs to
         # ``user``, and the sweep below cannot delete any of it.
         _as_root("chown", "-R", "-h", "-P", "--", runner, str(root), *map(str, kept))
+        for directory in kept:
+            # ``user`` owned it, and could have opened it to every account.
+            directory.chmod(0o700)
         _remove_files_of(user)
         # Any other repository inside the checkout (a dependency the job
         # checked out into it) was ``user``'s: its config can name a

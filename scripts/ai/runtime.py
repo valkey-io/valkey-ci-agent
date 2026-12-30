@@ -448,10 +448,12 @@ def _write_evidence(
 
     The stream is what the agent read and concluded, which is otherwise gone
     once the job's log is; the record holds only hashes of what it printed.
-    It is kept only for a session that could read no further than the tree
-    it was given, a confined one, or that had no tools: one that could run a
-    command in the job's own account, or read any file, could have printed
-    one of the job's credentials, and evidence goes to a public artifact.
+    It is kept only for a confined session, whose file tools read no further
+    than what it was given and whose commands, where it has a shell, run as
+    an account that holds none of the job's credentials
+    (claude_code.gets_shell), or for one that had no tools: one that could
+    run a command in the job's own account, or read any file, could have
+    printed a credential, and evidence goes to a public artifact.
     """
     configured_dir = evidence_dir or os.environ.get("CI_AGENT_EVIDENCE_DIR", "")
     if not configured_dir and os.environ.get("GITHUB_ACTIONS", "").lower() == "true":

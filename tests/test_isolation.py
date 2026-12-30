@@ -492,6 +492,8 @@ def test_a_kept_directory_is_the_accounts_for_the_command_and_the_runners_again_
         during = len(calls)
         # Closed to everyone but its owner, whoever made it and however.
         assert stat.S_IMODE((work / "session").stat().st_mode) == 0o700
+        (work / "session").chmod(0o777)  # what the account could do while it owned it
+    assert stat.S_IMODE((work / "session").stat().st_mode) == 0o700
     shutil.rmtree(work)
 
     handed = next(argv for argv in calls[:during] if argv[0] == "chown")
@@ -501,6 +503,25 @@ def test_a_kept_directory_is_the_accounts_for_the_command_and_the_runners_again_
     assert ("find", session, "-xdev") == next(argv for argv in after if argv[0] == "find" and session in argv)[:3]
     taken_back = next(at for at, argv in enumerate(after) if argv[0] == "chown" and session in argv)
     assert f"{os.getuid()}:{os.getgid()}" in after[taken_back] and taken_back < after.index(("sweep",))
+
+
+@needs_user
+def test_the_account_reaches_what_a_command_left_in_a_kept_directory_only_in_the_next_one_it_is_kept_for(checkout):
+    session = checkout.parent / "session"
+    session.mkdir()
+    conversation = session / "conversation"
+
+    def run(command, kept=()):
+        with isolation.handed_to(_USER, checkout, kept=kept) as home:
+            invocation = isolation.as_user(
+                _USER, {"PATH": os.environ["PATH"]}, ["sh", "-c", command], home=home, cwd=checkout,
+            )
+            return subprocess.run(invocation.argv, env=invocation.env, capture_output=True, text=True, check=False).stdout
+
+    run(f"echo said > {conversation}; chmod -R 0777 {session}", kept=(session,))
+    # A test of the checkout's, run between two of the session's.
+    assert run(f"cat {conversation}; echo more >> {conversation}; echo ran") == "ran\n"
+    assert run(f"cat {conversation}", kept=(session,)) == "said\n"
 
 
 def test_a_kept_directory_with_a_hard_link_is_not_handed_over(monkeypatch):

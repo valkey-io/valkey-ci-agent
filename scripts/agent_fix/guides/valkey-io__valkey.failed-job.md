@@ -37,8 +37,8 @@ that: fix the test to wait for the state it depends on, and say in
 a change of its own.
 
 When a C change is necessary, make the smallest one, the way earlier fixes to
-that code were made: the test's history and the existing fixes you are given
-show them. Make it where every caller that meets the fault is fixed, not only
+that code were made: look for them in the test's history and the merged
+changes you are given. Make it where every caller that meets the fault is fixed, not only
 in the path the failing test takes.
 
 A fix in the test or the harness alone leaves the server as it is, so it

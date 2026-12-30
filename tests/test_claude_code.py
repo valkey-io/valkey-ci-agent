@@ -277,7 +277,8 @@ def test_a_run_keeps_its_conversation_where_it_is_told_and_a_later_one_takes_it_
     assert "CLAUDE_CONFIG_DIR" not in captured["env"]
 
 
-def test_an_isolated_run_keeps_its_conversation_out_of_the_accounts_reach_between_runs(monkeypatch, tmp_path):
+def test_an_isolated_run_hands_its_conversation_over_as_what_is_kept_from_the_account_between_runs(monkeypatch, tmp_path):
+    """What ``handed_to`` does with it is its own tests' to show (tests/test_isolation.py)."""
     handed = {}
 
     @contextlib.contextmanager

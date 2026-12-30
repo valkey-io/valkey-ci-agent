@@ -231,8 +231,9 @@ def test_run_agent_warns_when_evidence_cannot_be_written(tmp_path, monkeypatch, 
 def test_evidence_names_its_run_and_keeps_a_stream_that_cannot_hold_a_credential(tmp_path, monkeypatch) -> None:
     """A session's evidence says which workflow run it was and which agent commit, so it can be found again.
 
-    Its event stream is kept only when the session could read no further
-    than its tree, or had no tools: evidence goes to a public artifact.
+    Its event stream is kept only when nothing the session could read held
+    the job's credentials, or it had no tools: evidence goes to a public
+    artifact.
     """
     stream = '{"type":"result","total_cost_usd":0.25}\n'
     calls: list[dict] = []
