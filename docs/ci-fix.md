@@ -673,8 +673,9 @@ couldn't push one anyway. The PR's own CI and a maintainer's review always
 have the final say. The bot's comment lists everything it checked, including
 the verification.
 
-Each Claude session's full event stream is saved in the fix run's
-`agent-fix-result` artifact, next to the outcome (whose `cost_usd` is what
+Each Claude session's full event stream is saved in an artifact of the fix
+run, whose name starts with `agent-fix-result` (`agent-fix-upstream-result`
+for the default branch's fix), next to the outcome (whose `cost_usd` is what
 the fix job's sessions cost, as Claude Code reported it; the run's page and
 the publish job's result record show it too), so what the agent read and
 concluded can be looked at after the job's log is gone.

@@ -341,8 +341,8 @@ any other, the pull request is opened all the same, and which of two changes
 to one function is right is a reviewer's to say. An open pull request that
 fixes the same fault in other lines is not found this way. Two runs that start
 together do not see each other until one has opened its pull request, which
-the other then names. The commit ends with `Assisted-by:
-valkeyrie-ops:<model-id>` and is not signed off: a committer signs it before
+the other then names. The commit ends with
+`Assisted-by: valkeyrie-ops:<model-id>` and is not signed off: a committer signs it before
 the pull request merges, with the commands its description ends with ([Who
 signs the bot's commits](backport.md#who-signs-the-bots-commits)). A change
 the bot could not run here is never pushed: it is posted on the issue as a
@@ -351,8 +351,8 @@ patch instead, with the root cause and what it checked.
 When there is no change, the comment says why in a line, and names what
 stopped the last attempt (a reviewer's rejection, a build that broke). What
 that attempt was sent back with, and the last 40 lines of its output, are folded below
-it; every word of them is in the run's `agent-fix-result` artifact, which
-the comment links.
+it; every word of them is in the artifact of the run the comment links, whose
+name starts with `agent-fix-result`.
 
 Every labelled issue gets its pull request, unless an open one rewrites the
 same lines: a committer's label is what asks for one, and one labelling is
@@ -477,7 +477,7 @@ separate account without credentials. On top of that:
   replaced by `(reference removed)` in comments, pull request titles and
   descriptions, commit messages and the issues published from private
   reports, whatever text the bot was handed. A change that leaves a file
-  with more lines holding one than it had is not published. That holds for
+  with more of them than it had is not published. That holds for
   CI fixes too, and for what the backport bot, the release notes and the
   fuzzer reports say in a model's words or copy from a title. It does not
   cover what is the target's own: a merged commit's message, the lines of a
