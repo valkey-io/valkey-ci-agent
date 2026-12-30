@@ -282,8 +282,9 @@ own top-level block, then its whole file once. Whichever passed is then run
 in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
 when one loop is slow. The test has to run and pass every loop. When the time
 for them is up first, the ones it finished count, and the report says how many
-they were, unless they had more than three times the time that those and one
-more should take: that is a loop that hangs, and the fix goes back to Claude.
+they were. The fix goes back to Claude instead when the server crashed in
+one, or when they had more than three times the time that those and one more
+should take: that is a loop that hangs.
 When the review leaves no time to loop a fix it approved, the report says that
 instead. A whole-file run is not looped.
 

@@ -31,7 +31,7 @@ from scripts.agent_fix.models import (
     Source,
     TargetKind,
 )
-from scripts.agent_fix.verification import TestRun, VerifyPlan
+from scripts.agent_fix.verification import TestRun, VerifyPlan, failure_report, shows_crash
 from tests.git_helpers import git
 
 
@@ -4246,6 +4246,43 @@ def test_loops_that_the_clock_ends_count_as_far_as_they_got(tmp_path, monkeypatc
     feedback = engine_mod._verify(candidate, repo, _LOOPED, failing, now[0] + 2520, [])
     assert feedback.startswith("With your change, the failing test still fails within 30 loop(s)")
     assert "[err]: t in tests/unit/a.tcl" in feedback
+
+
+# Loops of the test, then the server's log with its crash report, as runtest's --dump-logs prints it, and the
+# test's other servers being shut down when the clock stops the run: no line has said yet that the test failed.
+_CRASHED_IN_A_LOOP = "[ok]: {name} (12 ms)\n" * 6 + """
+===== Start of server log (pid 4242) =====
+
+4242:M 30 Dec 2026 09:14:02.871 # === VALKEY BUG REPORT START: Cut & paste starting from here ===
+4242:M 30 Dec 2026 09:14:02.871 # valkey 255.255.255 crashed by signal: 11, si_code: 1
+===== End of server log (pid 4242) =====
+
+Waiting for process 4243 to exit...
+"""
+
+
+@pytest.mark.parametrize("loops_of", ["the failing test", "a test the patch adds"])
+def test_a_server_that_crashed_in_the_loops_did_not_pass_them(tmp_path, monkeypatch, loops_of):
+    """The report said that the loops before the crash had passed, or that they show nothing of the test."""
+    repo, candidate, run, _seen, now = _fix_on_a_clock(tmp_path, monkeypatch, loop_s=79.0)
+    name = "New one" if loops_of == "a test the patch adds" else "t"
+
+    def crashes(repo_dir, command, timeout):
+        if ("New one" in command) != (name == "New one") or command == "make" or command.endswith("--loops 1"):
+            return run(repo_dir, command, timeout)
+        output = _CRASHED_IN_A_LOOP.format(name=name)
+        return TestRun(
+            False, f"timed out after {timeout}s", failure_report(output), timed_out=True, crashed=shows_crash(output),
+        )
+
+    checks: list[str] = []
+    feedback = engine_mod._passes(
+        _task("a" * 40), candidate, repo, _LOOPED, crashes, now[0] + 2520, checks, job=None, min_loops=1, unfixed=None,
+        reviewed=True,
+    )
+
+    assert not any("before its time was up" in line or "did not finish" in line for line in checks)
+    assert "With your change, the server crashed within " in feedback and f"[ok]: {name} (12 ms)" in feedback
 
 
 @pytest.mark.parametrize(("loop_s", "looped_s", "given_s", "passed"), [

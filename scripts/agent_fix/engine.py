@@ -2735,17 +2735,17 @@ def _verify_with_plan(
     loops are then run without ``patch``, the change in the tree. With
     ``passed``, the plan that passed is added to it. With ``loop_until``, for
     a test the patch adds, the loops are those that fit before it, and only
-    the test's own failure in them sends the patch back: a run of them that
-    the harness or the clock ended says nothing of the test. With ``once``,
-    that first run is all: for the session still writing the change, and
-    for a reviewer that reads a candidate before it is looped. The loops,
-    with ``patch`` and without it, end ``kept`` seconds before ``deadline``,
-    for what follows them, unless the fix requires more loops than fit
-    before that. A looped run that is stopped by then has passed the loops
-    it finished, unless it had several times what those and one more take: one
-    hangs then, and the patch goes back. Where its output counts none,
-    the first run is the one it passed. Only a fix that requires more loops
-    than those is out of time.
+    the test's own failure in them, or a crash of the server, sends the patch
+    back: a run of them that the harness or the clock ended says nothing of
+    the test. With ``once``, that first run is all: for the session still
+    writing the change, and for a reviewer that reads a candidate before it
+    is looped. The loops, with ``patch`` and without it, end ``kept`` seconds
+    before ``deadline``, for what follows them, unless the fix requires more
+    loops than fit before that. A looped run that is stopped by then has
+    passed the loops it finished, unless the server crashed in it, or it had
+    several times what those and one more take: one hangs then, and the patch
+    goes back. Where its output counts none, the first run is the one it
+    passed. Only a fix that requires more loops than those is out of time.
 
     A run that hangs is stopped where it has shown it, when that is before
     ``deadline``, so that the author may have a round left to answer it:
@@ -2809,10 +2809,10 @@ def _verify_with_plan(
             until = min(deadline, loop_until + _ADDED_LOOPS_S)
         given = min(_timeout(until), _shows_a_hang(loops * first.seconds))
         looped = run_test(repo_dir, current.command(loops), given)
-        if loop_until is not None and not looped.passed and not current.failed(looped):
+        if loop_until is not None and not looped.passed and not _shows_failure(current, looped):
             checks.append(unfinished)
             return ""
-        stopped = looped.timed_out and not current.failed(looped)
+        stopped = looped.timed_out and not _shows_failure(current, looped)
         if not stopped and not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
         seen = _loops_seen(current, looped, loops)
@@ -2981,6 +2981,12 @@ def _not_passing(plan: VerifyPlan, command: str, loops: int, result: TestRun) ->
         return (
             f"With your change, the failing test still fails within {loops} loop(s): `{command}`.\n\n"
             f"Its output:\n{result.report if result.timed_out else result.output}"
+        )
+    if result.timed_out:
+        # The clock stopped it after the server had crashed (``_shows_failure``), before a line said that a test failed.
+        return (
+            f"With your change, the server crashed within {loops} loop(s) of `{command}`, which was then stopped.\n\n"
+            f"Its output:\n{result.report}"
         )
     return (
         f"With your change, `{command}` could not run the tests (a server or test client "
