@@ -159,6 +159,8 @@ def test_agent_fix_profiles_match_their_publication_targets() -> None:
 def test_a_profile_has_a_shell_only_where_its_session_is_given_one(monkeypatch) -> None:
     """A prompt says what its session can run, and a profile that lists a shell does not always get it."""
     asked = []
+    for name in claude_code._CREDENTIAL_FILES:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "fix-user")
     monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: asked.append(run_as) or True)
 
@@ -168,6 +170,15 @@ def test_a_profile_has_a_shell_only_where_its_session_is_given_one(monkeypatch) 
     monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: False)
     assert not agent_runtime.has_shell("agent_fix_edit")
     assert agent_runtime.has_shell("conflict_resolve_edit_only")
+    # Nor where no account is set aside for it: its commands would run as whoever started the agent.
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "")
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    assert not agent_runtime.has_shell("agent_fix_edit")
+    # Nor where the model's credentials are in a file, which the account's commands could read.
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "fix-user")
+    assert agent_runtime.has_shell("agent_fix_edit")
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/token")
+    assert not agent_runtime.has_shell("agent_fix_edit")
 
 
 def test_a_caller_cannot_extend_an_agent_profiles_timeout(monkeypatch) -> None:

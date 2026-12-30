@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from scripts.agent_fix.models import (
 from scripts.ai import claude_code
 from scripts.ai import runtime as agent_runtime
 from scripts.ai.runtime import AGENT_PROFILES
+from tests.git_helpers import commit, git
 
 
 def _task(
@@ -55,9 +57,12 @@ def _task(
 
 @pytest.fixture(autouse=True)
 def _a_shell_where_the_profile_lists_one(monkeypatch):
-    """As on a runner, where a session's commands are kept from it: no test here starts a process to find that out."""
+    """As on a runner, where a session runs as an account of its own, its credentials are in its environment and
+    its commands are kept from it: no test here starts a process to find that out."""
     monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
-    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "")
+    monkeypatch.setattr(agent_runtime, "isolated_user", lambda: "agent-fix")
+    for name in claude_code._CREDENTIAL_FILES:
+        monkeypatch.delenv(name, raising=False)
 
 
 def _result(payload: dict[str, object], *, returncode: int = 0) -> SimpleNamespace:
@@ -263,6 +268,41 @@ def test_a_session_is_told_of_a_shell_only_where_it_has_one(tmp_path, monkeypatc
     assert ("You cannot run anything yourself, but code runs its command (above) for\nyou." in seen["prompt"]) is not has_one
     # Either way it may ask for code's run.
     assert 'Answer with only `{"action": "check"}`: code runs it\nonce on the working tree' in seen["prompt"]
+
+
+@pytest.mark.parametrize("start", [
+    lambda repo, session: agent_mod.run_fix_agent(_task(), repo, "the log", session=session),
+    lambda repo, session: agent_mod.write_failing_test(_issue_task(crash_report=True), repo, session=session),
+])
+def test_a_session_with_a_shell_is_told_what_git_can_read_in_its_clone(tmp_path, monkeypatch, start) -> None:
+    """The clone has every commit and no old contents, and the session's account cannot add any to it: told to read
+    the history with git, a session ran commands that could only fail."""
+    origin, clone = tmp_path / "origin", tmp_path / "clone"
+    origin.mkdir()
+    git(origin, "init", "-q")
+    for name, value in (("user.name", "t"), ("user.email", "t@example.com"), ("uploadpack.allowFilter", "true")):
+        git(origin, "config", name, value)
+    commit(origin, "wait.tcl", "".join(f"line {at}\n" for at in range(40)), "Add the test")
+    git(origin, "mv", "wait.tcl", "waits.tcl")
+    commit(origin, "waits.tcl", "".join(f"line {at}\n" for at in range(1, 41)), "Move the test and wait longer")
+    git(tmp_path, "clone", "-q", "--filter=blob:none", origin.as_uri(), str(clone))
+    # As for the account: what the clone lacks cannot be had.
+    origin.rename(tmp_path / "gone")
+    seen = _capture(monkeypatch, {"action": "refuse", "summary": "Not this."})
+
+    with agent_mod.writing_session(str(clone)) as session:
+        start(str(clone), session)
+
+    said = " ".join(seen["prompt"].split())
+    assert "`git log`, with `--grep` or `-- <path>` too, gives the commits' messages" in said
+    assert git(clone, "log", "--format=%s", "--grep=Move") == "Move the test and wait longer"
+    assert git(clone, "log", "--format=%s", "--", "wait.tcl").splitlines() == ["Move the test and wait longer", "Add the test"]
+    assert "with `--name-only --no-renames` the files each one changed" in said
+    assert git(clone, "log", "-1", "--format=", "--name-only", "--no-renames").splitlines() == ["wait.tcl", "waits.tcl"]
+    assert "so `git log -p`, `git show <commit>` and `git blame` fail" in said
+    for command in (("log", "-p"), ("show", "HEAD"), ("blame", "waits.tcl"), ("log", "--name-only")):
+        with pytest.raises(subprocess.CalledProcessError):
+            git(clone, *command)
 
 
 def test_suggestion_uses_confined_profile_and_backport_policy(tmp_path, monkeypatch) -> None:
@@ -854,7 +894,6 @@ def test_the_test_is_written_from_the_issue_as_untrusted_data(tmp_path, monkeypa
 
     candidate = agent_mod.write_failing_test(_issue_task(), str(tmp_path), context=FixContext(guide="the guide"))
 
-    assert seen["profile"] == "agent_fix_edit"
     # Nobody reported a crash: if the test finds one, the log must not already say how.
     assert seen["quiet"]
     assert seen["files"]["issue-7.md"] == (
@@ -1100,7 +1139,7 @@ def test_the_session_that_writes_the_test_is_told_of_a_shell_only_where_it_has_o
     )
 
     with agent_mod.writing_session(str(tmp_path)) as session:
-        agent_mod.write_failing_test(_issue_task(), str(tmp_path), session=session)
+        agent_mod.write_failing_test(_issue_task(crash_report=True), str(tmp_path), session=session)
 
     assert told in seen["prompt"] and ("You have a shell" in seen["prompt"]) is cut_off
 
@@ -1234,8 +1273,8 @@ def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch
     )
     # Its case may be a crash nobody reported, so what it writes is kept out of the log, as the test's author's is.
     assert seen["quiet"]
-    # It writes its case as a test, so it has the edit agent's tools.
-    assert seen["profile"] == "agent_fix_edit"
+    # It writes its case as a test, so it can edit.
+    assert AGENT_PROFILES[seen["profile"]].writes_allowed
     prompt = seen["prompt"]
     assert "Your job is to find a case\nthe change still gets wrong" in prompt
     assert "a test that only checks behaviour\nbefore one shows little" in prompt
@@ -1427,6 +1466,46 @@ def test_a_labelled_change_and_a_revision_are_taken_up_again_as_a_ci_fix_is(
     assert "A reviewer rejected the patch." in third["prompt"] and "About 10 minutes are left" in third["prompt"]
     # What the briefing pointed at is still there to be read.
     assert first["files"] == second["files"] == third["files"] != []
+
+
+def _find_counterexample(task, repo_dir, _job_log="", *, session, checked=""):
+    """The search for a counterexample, called as the sessions that write are: it is one run, and offers no check."""
+    agent_mod.find_counterexample(task, FixCandidate(action=CandidateAction.PATCH), repo_dir)
+
+
+@pytest.mark.parametrize("crash_report", [False, True])
+@pytest.mark.parametrize("start, task, offers_a_run", [
+    (agent_mod.write_failing_test, _issue_task, True),
+    (agent_mod.write_change, _issue_task, True),
+    (agent_mod.write_revision, lambda **request: replace(_revision_task(), request=_issue_task(**request).request), True),
+    (_find_counterexample, _issue_task, False),
+])
+def test_a_labelled_issues_session_has_a_shell_only_where_the_issue_reports_a_crash(
+    tmp_path, monkeypatch, start, task, offers_a_run, crash_report,
+) -> None:
+    """Code's runs end at a crash the issue does not report, and nothing is said of it. A session with a shell ran
+    the server first, met the crash and could write of it where everyone reads."""
+    runs = []
+
+    def fake_run_agent(profile, prompt, **_kwargs):
+        runs.append((profile, prompt))
+        return SimpleNamespace(
+            stdout='{"type":"system","subtype":"init","session_id":"s-1"}\n' + json.dumps(
+                {"action": "refuse", "summary": "Not this.", "verdict": "approve", "reasoning": "It holds after a restart."},
+            ), stderr="", returncode=0,
+        )
+
+    monkeypatch.setattr(agent_mod, "run_agent", fake_run_agent)
+
+    with agent_mod.writing_session(str(tmp_path)) as session:
+        start(task(crash_report=crash_report), str(tmp_path), "the log", session=session)
+        start(task(crash_report=crash_report), str(tmp_path), "the log", session=session, checked="It passed.")
+
+    # What the runtime gives each run of it, the conversation taken up again too, and what its briefing says it has.
+    assert [agent_runtime.has_shell(profile) for profile, _prompt in runs] == [crash_report] * 2
+    briefing = runs[0][1]
+    assert ("You have a shell in this checkout" in briefing) is (offers_a_run and crash_report)
+    assert ("You cannot run anything yourself, but code runs" in briefing) is (offers_a_run and not crash_report)
 
 
 def test_a_labelled_issues_pull_request_is_revised_from_its_threads_not_from_the_issue(tmp_path, monkeypatch) -> None:

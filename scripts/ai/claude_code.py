@@ -62,6 +62,9 @@ _PASSTHROUGH_ENV_VARS = {
     "AWS_ROLE_SESSION_NAME",
 }
 DEFAULT_CLAUDE_ENV_ALLOWLIST = tuple(sorted(_PASSTHROUGH_ENV_VARS))
+# The ones that name a file the credentials are in, or are had with: the CLI takes a variable out of what a
+# command it runs is given, and a file the CLI can read stays one the command can read.
+_CREDENTIAL_FILES = ("AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE")
 # How long a session's shell command may run when the session names no limit, and the longest it may ask for.
 _COMMAND_MINUTES = 10
 _LONGEST_COMMAND_MINUTES = 60
@@ -104,18 +107,20 @@ def run_claude_code(
     ``acceptEdits``, edit) only ``cwd`` and ``extra_dirs``, and a request for
     anything else - another directory, ``/proc``, a symlink out of the tree - is
     refused. Use it whenever the prompt or the files carry untrusted content.
-    A confined profile's Bash runs its commands without the session's
+    A confined profile's Bash runs its commands as ``run_as``, an account
+    that holds nothing of the caller's, and without the session's
     credentials, in their environment or in a process they can see
-    (:func:`_commands_cannot_see_the_session`); where that cannot be had, the
-    session gets no Bash. Without Bash it cannot use Glob, whose absolute
-    patterns are not boundary-checked.
+    (:func:`gets_shell`); where that cannot be had, the session gets no Bash.
+    With Bash its file tools edit ``cwd`` alone, by a rule that names it
+    (:func:`_permission_args`). Without Bash it cannot use Glob, whose
+    absolute patterns are not boundary-checked.
     """
     if timeout is None:
         timeout = _DEFAULT_TIMEOUT_SECONDS
     env = _build_claude_env(env_allowlist)
     env["CLAUDE_CODE_USE_BEDROCK"] = "1"
     if confined and _has_shell(allowed_tools):
-        if gets_shell(allowed_tools, confined, run_as):
+        if gets_shell(allowed_tools, confined, run_as, env_allowlist):
             # The CLI holds the model's credentials; what it runs does not get them.
             env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
             # A command left running outlives this run of the CLI, and the
@@ -126,7 +131,7 @@ def run_claude_code(
             env["BASH_DEFAULT_TIMEOUT_MS"] = str(_COMMAND_MINUTES * 60_000)
             env["BASH_MAX_TIMEOUT_MS"] = str(_LONGEST_COMMAND_MINUTES * 60_000)
         else:
-            logger.info("A command here could read the session's environment: this session gets no shell.")
+            logger.info("A command here would not be kept from what the session holds: this session gets no shell.")
             allowed_tools = ",".join(tool for tool in _tool_names(allowed_tools) if tool not in ("Bash", "Glob"))
             disallowed_tools = ",".join(sorted({*filter(None, (disallowed_tools or "").split(",")), "Bash", "Glob"}))
     # Resolve once here so the env-var override (CI_AGENT_CLAUDE_MODEL)
@@ -151,7 +156,7 @@ def run_claude_code(
         # Three layers, each doing distinct work: --tools is the set of tools
         # that exist, --disallowedTools (below) hard-denies specific ones, and
         # the permission mode decides what an existing tool may touch.
-        *_permission_args(allowed_tools, confined, extra_dirs),
+        *_permission_args(allowed_tools, confined, extra_dirs, cwd),
         # cwd is an untrusted checkout. --safe-mode disables all project
         # customizations (CLAUDE.md, hooks, plugins, skills) so a malicious
         # repo cannot execute code in our credentialed subprocess.
@@ -308,13 +313,14 @@ def _kill_process_group(process: Any, run_as: str = "") -> None:
         pass
 
 
-def _permission_args(allowed_tools: str, confined: bool, extra_dirs: tuple[str, ...]) -> list[str]:
+def _permission_args(allowed_tools: str, confined: bool, extra_dirs: tuple[str, ...], cwd: str | None) -> list[str]:
     """CLI permission flags for one run.
 
     Unconfined runs skip all permission checks (the approval prompt would
     otherwise block every write in headless --print mode); their checkouts are
     trusted code. Confined runs keep the working-directory boundary: reads, and
     edits under acceptEdits, are allowed only inside cwd and ``extra_dirs``.
+    A run with a shell edits only inside ``cwd``.
     """
     if not confined:
         return ["--dangerously-skip-permissions"]
@@ -328,10 +334,16 @@ def _permission_args(allowed_tools: str, confined: bool, extra_dirs: tuple[str, 
     # No settings files at all: a checkout's .claude/settings.json (or one a
     # test planted in ~/.claude) could add directories or allow rules that
     # lift the boundary. Model, region and credentials come from flags and env.
-    args = ["--permission-mode", "acceptEdits" if edits else "default", "--setting-sources", ""]
+    args = ["--permission-mode", "acceptEdits" if edits and not shell else "default", "--setting-sources", ""]
     if shell:
-        # Allowed outright: a prompt for a command has nobody to answer it.
-        args += ["--allowedTools", "Bash"]
+        # A command is allowed outright: a prompt for one has nobody to answer it. The tools that write are
+        # allowed inside the checkout, which is what acceptEdits gives a run without a shell: with the
+        # credentials taken out of what a command is given, the CLI holds the session to its default mode
+        # whatever mode it is asked for, and an edit that no rule allows is refused. Allowed outright, one
+        # would be accepted anywhere.
+        inside = f"(/{os.path.realpath(cwd or os.curdir)}/**)"
+        writes = [tool + inside for tool in _tool_names(allowed_tools) if tool in ("Edit", "MultiEdit", "Write")]
+        args += ["--allowedTools", ",".join(["Bash", *writes])]
     for directory in extra_dirs:
         args += ["--add-dir", directory]
     return args
@@ -375,12 +387,9 @@ def _commands_cannot_see_the_session(run_as: str) -> bool:
     if sys.platform != "linux" or shutil.which("bwrap") is None:
         return False
     argv = ["bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "true"]
-    env = filter_env(PROCESS_BASICS)
-    if run_as:
-        invocation = as_user(run_as, env, argv, home=tempfile.gettempdir())
-        argv, env = list(invocation.argv), invocation.env
+    invocation = as_user(run_as, filter_env(PROCESS_BASICS), argv, home=tempfile.gettempdir())
     try:
-        return subprocess.run(argv, env=env, capture_output=True, timeout=60).returncode == 0
+        return subprocess.run(invocation.argv, env=invocation.env, capture_output=True, timeout=60).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -389,9 +398,25 @@ def _has_shell(allowed_tools: str) -> bool:
     return "Bash" in _tool_names(allowed_tools)
 
 
-def gets_shell(allowed_tools: str, confined: bool, run_as: str) -> bool:
-    """Whether a session with these tools, run as ``run_as`` here, has a shell (see :func:`run_claude_code`)."""
-    return _has_shell(allowed_tools) and (not confined or _commands_cannot_see_the_session(run_as))
+def gets_shell(
+    allowed_tools: str, confined: bool, run_as: str, env_allowlist: tuple[str, ...] | None = None,
+) -> bool:
+    """Whether a session with these tools, run as ``run_as`` here, has a shell (see :func:`run_claude_code`).
+
+    A confined one has it only as ``run_as``: run as its caller, a command
+    would read every file and key of the caller's own, which no boundary of
+    the CLI's keeps from a shell. And only where the session's credentials
+    are in its environment alone (``env_allowlist`` is what it is given of
+    the caller's): one of ``_CREDENTIAL_FILES`` names a file that ``run_as``
+    reads, the session's commands as well as the CLI.
+    """
+    if not confined:
+        return _has_shell(allowed_tools)
+    return (
+        _has_shell(allowed_tools) and bool(run_as)
+        and not any(name in _build_claude_env(env_allowlist) for name in _CREDENTIAL_FILES)
+        and _commands_cannot_see_the_session(run_as)
+    )
 
 
 def _build_claude_env(env_allowlist: tuple[str, ...] | None = None) -> dict[str, str]:

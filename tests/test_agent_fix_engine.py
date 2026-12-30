@@ -1661,7 +1661,7 @@ def test_existing_fixes_and_the_test_guide_reach_the_agent_and_the_report(tmp_pa
 
 
 def test_the_failures_record_in_ci_reaches_the_agent_with_the_commits_between_its_runs(tmp_path, monkeypatch):
-    """The plan step has the runs and no checkout; the fix job has the checkout, and its agent cannot run git."""
+    """The plan step has the runs and no checkout; the fix job has the checkout, and its agent may have no shell."""
     from scripts.agent_fix.models import CiHistory, CiRun
 
     source, passed_on = _source_repo(tmp_path)
@@ -4564,7 +4564,7 @@ def test_the_pull_requests_diff_the_agent_is_given_has_a_cap_like_every_other_fi
 
     diff = seen["context"].revision_diff
     assert diff.startswith("diff --git") and len(diff) < 60 + 200
-    # Said without a command: the session that reads it has no git.
+    # Said without a command: the session that reads it may have no shell.
     assert "more characters; the files in the checkout hold the whole change]" in diff and "git diff" not in diff
     # Cut on a line, so that what is shown is whole lines of the diff.
     assert "[cut here:" in diff.split("\n\n", 1)[1]

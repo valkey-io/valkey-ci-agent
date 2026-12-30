@@ -535,15 +535,25 @@ ANSWER_FIELDS = frozenset(re.findall(r'^ *"(\w+_\w+)":', "\n".join((
 _TIME = """You have about {minutes} minutes for this session. Answer inside them: a
 session that runs out of time counts as having found no fix."""
 
+# What `git` can read in a session's checkout. The clone holds every commit, and of the files' contents only what
+# code has read: git fetches another when it is asked for it, and writes it into ``.git``, which the session's
+# account cannot. Telling a rename from a new file takes the contents too.
+_HISTORY = """`git` reads the history here, but not what its files held: `git log`, with
+`--grep` or `-- <path>` too, gives the commits' messages, and with
+`--name-only --no-renames` the files each one changed. A file's older contents
+are not in this clone and you cannot fetch them, so `git log -p`,
+`git show <commit>` and `git blame` fail."""
+
 # For a session that can have its change run (``WritingSession``): what it can run itself, where it has a shell
 # (``runtime.has_shell``) and where it has none, and then how it asks for code's run.
 _CAN_CHECK = (
-    """You have a shell in this checkout. Use it as you would at your own desk:
+    f"""You have a shell in this checkout. Use it as you would at your own desk:
 build, run the failing test as often as a failure that comes and goes needs,
-try out what you think happened before you build a fix on it, and read the
-history with `git`. A command runs to its end before the next one starts:
-none can be left running. Code also runs its command (above) for you,
-the way the job ran it.""",
+and try out what you think happened before you build a fix on it.
+{_HISTORY}
+The diffs there are to read are in the files you are given. A command runs to
+its end before the next one starts: none can be left running. Code also runs
+its command (above) for you, the way the job ran it.""",
     """You cannot run anything yourself, but code runs its command (above) for
 you.""",
     """Answer with only `{"action": "check"}`: code runs it
@@ -556,9 +566,9 @@ takes.""",
 
 # The same for the session that writes a labelled issue's test, which has no change to run: its test is run.
 _CAN_CHECK_TEST = (
-    """You have a shell in this checkout, to build and run what you need to and
-to read the history with `git`, and code runs your test for you, on the
-unchanged code.""",
+    f"""You have a shell in this checkout, to build and run what you need to.
+{_HISTORY}
+Code also runs your test for you, on the unchanged code.""",
     """You cannot run anything yourself, but code runs your test for you, on the
 unchanged code.""",
     """Answer with only `{"action": "check"}`: code runs the test as
@@ -899,7 +909,8 @@ def write_change(
     where it ended, as a CI fix's is (:func:`run_fix_agent`).
     """
     context = context or FixContext()
-    payload = _taken_up("agent_fix_edit", session, repo_dir, feedback, checked, timeout)
+    profile = _writing_profile(task)
+    payload = _taken_up(profile, session, repo_dir, feedback, checked, timeout)
     if payload is not None:
         return _change(payload)
     with _session_files(session, repo_dir, "agent-fix-issue-") as log_dir:
@@ -915,14 +926,14 @@ def write_change(
             target=target_capabilities(task.target.kind).publication_guidance,
             # Written here: nothing upstream has the change to port.
             context=_context_prompt(context, Path(log_dir), False),
-            as_it_goes=_as_it_goes("agent_fix_edit", session, timeout),
+            as_it_goes=_as_it_goes(profile, session, timeout),
             feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
             check=_check_value(session),
             opening=_OPENING,
             summary=_OPENING_FIELD,
             readers=_READERS,
         )
-        payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, session=session)
+        payload = _session_result(profile, prompt, repo_dir, log_dir, timeout, session=session)
         return _change(payload)
 
 
@@ -954,12 +965,12 @@ def write_revision(
     """
     if task.revision is None:
         raise ValueError("only a task with review comments is a revision")
-    profile = target_capabilities(task.target.kind).agent_profile
+    profile = _writing_profile(task)
     payload = _taken_up(profile, session, repo_dir, feedback, checked, timeout)
     if payload is None:
         with _session_files(session, repo_dir, "agent-fix-review-") as log_dir:
             prompt = _revision_prompt(
-                task, task.revision, context or FixContext(), Path(log_dir), feedback, session, timeout,
+                task, task.revision, context or FixContext(), Path(log_dir), feedback, session, timeout, profile,
             )
             payload = _session_result(profile, prompt, repo_dir, log_dir, timeout, session=session)
     # Giving the pull request up changes nothing, as a refusal does: it is one, with what should happen instead.
@@ -982,7 +993,7 @@ def write_revision(
 
 def _revision_prompt(
     task: FixTask, revision: Revision, context: FixContext, directory: Path, feedback: str,
-    session: WritingSession | None, timeout: int | None,
+    session: WritingSession | None, timeout: int | None, profile: AgentProfileName,
 ) -> str:
     description = directory / "pull-request.md"
     description.write_text(f"# {revision.title}\n\n{revision.body}\n", encoding="utf-8")
@@ -997,9 +1008,7 @@ def _revision_prompt(
         threads_path=threads_path,
         target=target_capabilities(task.target.kind).publication_guidance,
         context=_context_prompt(context, directory, allows_port=False),
-        test_guidance=_NOT_VERIFIED + _as_it_goes(
-            target_capabilities(task.target.kind).agent_profile, session, timeout,
-        ),
+        test_guidance=_NOT_VERIFIED + _as_it_goes(profile, session, timeout),
         feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
         summary=_RESULT_FIELD,
         readers=_READERS,
@@ -1110,18 +1119,25 @@ def _session_result(
 
 
 def _may_find_a_crash(request: IssueRequest | None) -> bool:
-    """Whether a session writing a test for ``request`` is kept out of the log.
+    """Whether a session that works on ``request`` gets no shell, and one that writes a test is kept out of the log.
 
     A server that crashes where the issue says nothing of a crash may be a
     vulnerability, and the attempt then ends with nothing logged about it
-    (``change.UnexpectedCrash``). The session that wrote the test may have
-    found the crash first, and said how: its messages are not logged as it
-    runs, and the session kept with the evidence goes with the attempt. An
-    issue whose text says the server crashes has disclosed it, but the
-    session is kept quiet all the same: it is the evidence runs that decide
-    whether the crash is the reported one.
+    (``change.UnexpectedCrash``). Only code's own runs of the server end
+    there: a session that ran it in a shell of its own would meet the crash
+    first, and what a session writes is published. One that wrote the test
+    may still have found the crash in the code, and said how: its messages
+    are not logged as it runs, and the session kept with the evidence goes
+    with the attempt. An issue whose text says the server crashes has
+    disclosed it, but its sessions are held the same until the evidence runs
+    decide whether the crash is the reported one.
     """
     return request is not None and not request.crash_report
+
+
+def _writing_profile(task: FixTask) -> AgentProfileName:
+    """The profile of a session that writes for ``task``: its target's, or one with no shell where it may find a crash."""
+    return "agent_fix_suggest" if _may_find_a_crash(task.request) else target_capabilities(task.target.kind).agent_profile
 
 
 def _issue_prompt(request: IssueRequest | None, directory: Path) -> str:
@@ -1172,8 +1188,8 @@ def write_failing_test(
     """
     request = task.request
     context = context or FixContext()
-    quiet = _may_find_a_crash(request)
-    payload = _taken_up("agent_fix_edit", session, repo_dir, feedback, checked, timeout, quiet=quiet)
+    profile, quiet = _writing_profile(task), _may_find_a_crash(request)
+    payload = _taken_up(profile, session, repo_dir, feedback, checked, timeout, quiet=quiet)
     if payload is None:
         with _session_files(session, repo_dir, "agent-fix-issue-") as log_dir:
             prompt = _EVIDENCE_PROMPT.format(
@@ -1185,13 +1201,13 @@ def write_failing_test(
                 crash=_CRASH_REPORT if request is not None and request.crash_report else "",
                 decision=_DECISION_APPROVED if request is not None and request.decision_approved else "",
                 context=_context_prompt(context, Path(log_dir), False),
-                as_it_goes=_as_it_goes("agent_fix_edit", session, timeout, _CAN_CHECK_TEST),
+                as_it_goes=_as_it_goes(profile, session, timeout, _CAN_CHECK_TEST),
                 feedback=_FEEDBACK.format(feedback=feedback.strip()) if feedback.strip() else "",
                 check=_check_value(session),
                 summary=_RESULT_FIELD,
                 readers=_READERS,
             )
-            payload = _session_result("agent_fix_edit", prompt, repo_dir, log_dir, timeout, quiet=quiet, session=session)
+            payload = _session_result(profile, prompt, repo_dir, log_dir, timeout, quiet=quiet, session=session)
     if _text(payload.get("action"), 32).lower() == "test":
         payload = {**payload, "action": CandidateAction.PATCH.value}
     candidate = _candidate_from_payload(payload)
@@ -1217,7 +1233,7 @@ def _log_dir(repo_dir: str, prefix: str) -> tempfile.TemporaryDirectory[str]:
 class WritingSession:
     """One session that writes a fix, over the runs of the CLI it takes.
 
-    Its shell's commands get none of the model's credentials
+    Where it has a shell, its commands get none of the model's credentials
     (``claude_code.run_claude_code``). For a run the way the job made it,
     it asks for its change to be built and its test run
     (``CandidateAction.CHECK``), ends, and is taken up again with what that
@@ -1924,7 +1940,7 @@ def find_counterexample(
             files="\n".join(files), patch=candidate.patch, for_maintainers=_FOR_MAINTAINERS,
         )
         result = run_agent(
-            "agent_fix_edit", prompt, cwd=repo_dir, timeout=timeout, extra_dirs=(log_dir,),
+            _writing_profile(task), prompt, cwd=repo_dir, timeout=timeout, extra_dirs=(log_dir,),
             quiet=_may_find_a_crash(task.request),
         )
     if result.returncode != 0:

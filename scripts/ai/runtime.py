@@ -132,8 +132,8 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         writes_allowed=False,
         output_schema="text",
     ),
-    # It builds, runs tests and reads history as a person fixing the job
-    # would: what its shell runs gets none of the model's credentials
+    # It builds and runs tests as a person fixing the job would: what its
+    # shell runs gets none of the model's credentials
     # (claude_code.run_claude_code).
     "agent_fix_edit": AgentProfile(
         name="agent_fix_edit",
@@ -159,6 +159,9 @@ AGENT_PROFILES: dict[AgentProfileName, AgentProfile] = {
         # left there must not reach this process's environment.
         isolated=True,
     ),
+    # It edits and runs nothing: for a pull request the bot does not own, and
+    # for a labelled issue's work, where a server it ran could crash in a way
+    # the issue does not report (agent._may_find_a_crash).
     "agent_fix_suggest": AgentProfile(
         name="agent_fix_suggest",
         allowed_tools="Read,Edit,MultiEdit,Write,Grep",
@@ -235,7 +238,9 @@ def has_shell(profile_name: AgentProfileName) -> bool:
     A profile that lists one may still get none (see claude_code.run_claude_code).
     """
     profile = get_agent_profile(profile_name)
-    return gets_shell(profile.allowed_tools, profile.confined, isolated_user() if profile.isolated else "")
+    return gets_shell(
+        profile.allowed_tools, profile.confined, isolated_user() if profile.isolated else "", profile.env_allowlist,
+    )
 
 
 def run_agent(

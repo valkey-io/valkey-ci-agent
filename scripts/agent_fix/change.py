@@ -984,7 +984,7 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
             checked = tree_patch(repo_dir)
             too_large = _too_large(checked)
             if too_large:
-                # The author has no shell to count with (one tallied by hand, and lost two rounds to the
+                # The author is not left to count (one tallied by hand, and lost two rounds to the
                 # cap): code tells it the number once, in the same round, before change_rejection costs it the round.
                 logger.info("Agent-fix correction: %s", too_large.splitlines()[0])
                 trimmed: FixCandidate | None = None

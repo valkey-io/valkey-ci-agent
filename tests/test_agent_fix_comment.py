@@ -352,7 +352,7 @@ def test_the_agents_notes_are_published_whole():
     lines = candidate_context(_candidate(validation=notes, verification=review), include_reasoning=True)
     assert "<details><summary>The agent's own notes</summary>" in lines
     assert prose(notes, 2_000) in lines
-    # A session runs nothing and its notes say so: beside checks the bot ran, the heading says which came first.
+    # A session's notes may say that it ran nothing: beside checks the bot ran, the heading says which came first.
     ran = "With the fix, `make && ./runtest --single unit/acl --loops 40` passed 40 loop(s).\n" + review
     lines = candidate_context(_candidate(validation="Nothing was run by me.", verification=ran), include_reasoning=True)
     assert "<details><summary>The agent's own notes, written before the bot ran the checks above</summary>" in lines

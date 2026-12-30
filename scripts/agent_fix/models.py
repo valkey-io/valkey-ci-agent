@@ -556,7 +556,7 @@ class FixContext:
     # (``prior_fixes``), as a list for the agent: nothing ranks them.
     prior_fixes_detail: str = ""
     # The failing test file's recent commits, with the diff of the one that
-    # added the test (the edit agent has no git).
+    # added the test (a session with no shell has no git).
     test_history: str = ""
     # The failed job's record in CI, and its failing tests' (``FixTask.ci_history``), with the commits between
     # the last run in which the failure did not show and the first in which it did.

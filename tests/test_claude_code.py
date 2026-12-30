@@ -396,7 +396,14 @@ def _captured_cmd(monkeypatch, seen=None, **kwargs):
             seen["env"] = kw.get("env")
         return _Proc()
 
+    @contextlib.contextmanager
+    def handed_to(user, root, readable=(), kept=()):
+        yield "/home"
+
     monkeypatch.setattr(claude_code.subprocess, "Popen", fake_popen)
+    # For a run as the isolated account: the command as it is, with no account to switch to.
+    monkeypatch.setattr(claude_code, "handed_to", handed_to)
+    monkeypatch.setattr(claude_code, "as_user", lambda user, env, cmd, *, home, cwd: SimpleNamespace(argv=tuple(cmd), env=env))
     claude_code.run_claude_code("p", cwd="/repo", **kwargs)
     return captured["cmd"]
 
@@ -421,13 +428,20 @@ def test_a_confined_edit_run_accepts_edits_only_inside(monkeypatch):
 
 def test_a_confined_profiles_shell_is_given_no_credentials(monkeypatch):
     monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    for name in claude_code._CREDENTIAL_FILES:
+        monkeypatch.delenv(name, raising=False)
     seen = {}
-    cmd = _captured_cmd(monkeypatch, seen, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", confined=True)
+    cmd = _captured_cmd(
+        monkeypatch, seen, allowed_tools="Read,Edit,MultiEdit,Write,Grep,Glob,Bash", confined=True, run_as="agent-fix",
+    )
     assert "--dangerously-skip-permissions" not in cmd
     assert cmd[cmd.index("--setting-sources") + 1] == ""
-    assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Grep,Glob,Bash"
-    # Only the shell is allowed outright: a file tool still stops at the checkout.
-    assert cmd[cmd.index("--allowedTools") + 1] == "Bash"
+    assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Write,Grep,Glob,Bash"
+    # Only the shell is allowed outright. Each tool that writes is allowed inside the checkout and nowhere else:
+    # the CLI holds a session whose commands get no credentials to its default mode, which accepts no edit of
+    # its own accord, and a tool allowed outright would write anywhere.
+    assert cmd[cmd.index("--permission-mode") + 1] == "default"
+    assert cmd[cmd.index("--allowedTools") + 1] == "Bash,Edit(//repo/**),MultiEdit(//repo/**),Write(//repo/**)"
     assert seen["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
     # No command is left running when the CLI ends: a session taken up again would answer the notice of its end.
     assert seen["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
@@ -439,10 +453,41 @@ def test_a_session_gets_no_shell_where_a_command_could_see_its_process(monkeypat
     monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: False)
     cmd = _captured_cmd(
         monkeypatch, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", disallowed_tools="", confined=True,
+        run_as="agent-fix",
     )
     assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Grep"
     assert cmd[cmd.index("--disallowedTools") + 1] == "Bash,Glob"
     assert "--allowedTools" not in cmd
+
+
+def test_a_confined_session_gets_no_shell_unless_it_runs_as_the_isolated_account(monkeypatch):
+    """Run as its caller, a command reads the caller's own files and keys, which no process namespace hides."""
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    seen = {}
+    cmd = _captured_cmd(
+        monkeypatch, seen, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", disallowed_tools="", confined=True,
+    )
+    assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Grep"
+    assert cmd[cmd.index("--disallowedTools") + 1] == "Bash,Glob"
+    assert "--allowedTools" not in cmd and "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" not in seen["env"]
+
+
+@pytest.mark.parametrize("name", ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE"])
+def test_a_session_whose_credentials_are_in_a_file_gets_no_shell(monkeypatch, name):
+    """The CLI takes a variable out of a command's environment, and cannot take a file out of the account's reach."""
+    monkeypatch.setattr(claude_code, "_commands_cannot_see_the_session", lambda run_as: True)
+    monkeypatch.setenv(name, "/var/run/secrets/credentials")
+    seen = {}
+    cmd = _captured_cmd(
+        monkeypatch, seen, allowed_tools="Read,Edit,MultiEdit,Grep,Glob,Bash", disallowed_tools="", confined=True,
+        run_as="agent-fix",
+    )
+    assert cmd[cmd.index("--tools") + 1] == "Read,Edit,MultiEdit,Grep"
+    assert cmd[cmd.index("--disallowedTools") + 1] == "Bash,Glob" and "--allowedTools" not in cmd
+    # The CLI itself still has what it signs its requests with.
+    assert seen["env"][name] == "/var/run/secrets/credentials"
+    # A profile that is not given the variable has nothing of the kind to be read.
+    assert claude_code.gets_shell("Read,Bash", True, "agent-fix", ("PATH", "AWS_ACCESS_KEY_ID"))
 
 
 def test_a_confined_profile_cannot_allow_glob(monkeypatch):

@@ -246,22 +246,21 @@ is published. The loop runs at most seven rounds within the fix's time
 budget. One Claude session gets at most two hours of it, and 75 minutes are
 kept back for verification and review.
 
-Claude has a shell in the checkout, where it builds, runs tests and reads the
-history with git (see [Keeping the bot contained](#keeping-the-bot-contained)).
-While it writes a fix that the bot has a
-command to check, it can also ask for a check: the bot runs
-that command once on the tree as Claude has left it, from source as the
-final verification will, then each test the change adds, and the same
-session carries on with the output, of a run that passed as of one that
-did not, and the time it has left. The session and its checks share the session's
-time, and one check gets at most half of what is left, so that a test that
-hangs still leaves time to answer. Whatever the run wrote to the tree is
-taken out again. Claude's process has ended before the command runs, so
-a check runs with no process beside it that holds the model's credentials,
-and the conversation is kept where the account the tests run as cannot
-reach it. A labelled issue's change and a revision for a review
-are written the same way. A revision's check runs the tests its pull request
-has with the patch on, as its round does.
+Claude has a shell in the checkout, where it builds and runs tests, and reads
+the commits' messages with git (see [Keeping the bot
+contained](#keeping-the-bot-contained)). While it writes a fix that the bot
+has a command to check, it can also ask for a check: the bot runs that command
+once on the tree as Claude has left it, from source as the final verification
+will, then each test the change adds, and the same session carries on with the
+output, of a run that passed as of one that did not, and the time it has left.
+The session and its checks share the session's time, and one check gets at
+most half of what is left, so that a test that hangs still leaves time to
+answer. Whatever the run wrote to the tree is taken out again. Claude's
+process has ended before the command runs, so a check runs with no process
+beside it that holds the model's credentials, and the conversation is kept
+where the account the tests run as cannot reach it. A labelled issue's change
+and a revision for a review are written the same way. A revision's check runs
+the tests its pull request has with the patch on, as its round does.
 
 The rounds of a fix share one conversation. A session
 whose answer is sent back, by one of the bot's rules or by the review, is
@@ -647,11 +646,14 @@ Code's own environment, so a command it runs is kept from them: Claude Code
 takes them out of the command's environment, and runs the command where it
 sees no process but its own, with bubblewrap, so it cannot read them from
 Claude Code's either. A command has the network, as the bot's own build and
-test commands do, and nothing to send over it. Where a command cannot be
-given a process namespace of its own, as in a job's container, Claude gets
-no shell and works from the code and the bot's checks alone. A patch
-suggested on a contributor PR is written with no shell either. Claude's
-briefing says which it has.
+test commands do, and nothing to send over it. Where a command cannot be given
+a process namespace of its own, as in a job's container, where there is no
+separate account to run it as, or where the credentials are in a file that
+account can read, Claude gets no shell and works from the code and the bot's
+checks alone. A patch suggested on a contributor PR is written with no shell
+either, and so is the work on a labelled issue that does not report a crash
+([Keeping the bot contained](labelled-issues.md#keeping-the-bot-contained)).
+Where Claude can ask for a check, its briefing says which it has.
 
 That account owns the code while it works, so the bot is careful when it takes
 the code back. It stops if `.git` was replaced, because a planted git

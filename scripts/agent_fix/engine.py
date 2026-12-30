@@ -1765,10 +1765,10 @@ _TIDY_TIMEOUT_S = 5 * 60
 def _tidy(repo_dir: str, run_test: TestFunc) -> None:
     """Format the lines the agent changed in C sources and regenerate the command table, as Valkey's CI checks both.
 
-    Code does it: the agent has no shell, and neither is a judgement. Only
-    the changed lines are formatted: the rest of a file already passes the
-    repository's check, and another release of the formatter would rewrite
-    lines the change has nothing to do with.
+    Code does it, whether or not the agent has a shell: neither is a
+    judgement. Only the changed lines are formatted: the rest of a file
+    already passes the repository's check, and another release of the
+    formatter would rewrite lines the change has nothing to do with.
     """
     paths = worktree_changed_paths(repo_dir, strict=True)
     sources = [

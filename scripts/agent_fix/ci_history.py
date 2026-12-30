@@ -3,8 +3,8 @@
 Whoever meets a failing test asks first since when it has failed, in which
 jobs it fails and in which it does not, and what was merged just before it
 started. The log of the one failed job answers none of that, and the agent
-can look nothing up: the fix job has no GitHub token and its sessions cannot
-run git. So the plan step reads the last runs of the failed job's workflow
+cannot look the runs up: the fix job has no GitHub token. So the plan step
+reads the last runs of the failed job's workflow
 (:func:`find_ci_history`), and the fix job adds from its checkout the commits
 between two of them (:func:`render_ci_history`).
 
@@ -222,8 +222,8 @@ def render_ci_history(repo_dir: str, history: CiHistory | None) -> str:
     the first after it in which it did (:func:`_turn`), for each test, where
     the record has each run's commit and the checkout has both.
     ``_RANGE_COMMITS`` of them at most, each with whether it changes ``src/``
-    or ``tests/``: the agent cannot run git, and the list says when there are
-    more.
+    or ``tests/``, and the list says when there are more: a session with no
+    shell cannot run git for them.
     """
     if history is None or not history.runs:
         return ""

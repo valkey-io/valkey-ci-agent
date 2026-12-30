@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -797,6 +799,38 @@ def test_the_fix_uses_a_temp_checkout_without_acl_grants():
     assert 'mktemp -d "${temp_root}/valkey-agent-fix.XXXXXX"' in script
     assert "/private/tmp" in script
     assert 'cp -R "${GITHUB_WORKSPACE}/." "${repo}/"' in script
+
+
+def test_a_job_is_told_of_a_missing_sandbox_by_the_check_a_session_is_refused_a_shell_by(monkeypatch, tmp_path):
+    """A session with no process namespace for its commands gets no shell: the job goes on and says what is lost."""
+    from scripts.ai import claude_code
+
+    action = yaml.safe_load(Path(".github/actions/setup-agent/action.yml").read_text(encoding="utf-8"))
+    step = next(
+        step for step in action["runs"]["steps"]
+        if step["name"] == "Install what keeps a session's shell from its credentials"
+    )
+    asked = []
+    monkeypatch.setattr(claude_code.sys, "platform", "linux")
+    monkeypatch.setattr(claude_code.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    monkeypatch.setattr(claude_code, "as_user", lambda _user, _env, argv, **_kwargs: asked.append(argv) or (
+        SimpleNamespace(argv=["true"], env={})
+    ))
+    claude_code._commands_cannot_see_the_session.cache_clear()
+    try:
+        assert claude_code._commands_cannot_see_the_session("someone")
+    finally:
+        claude_code._commands_cannot_see_the_session.cache_clear()
+    assert shlex.join(asked[0]) in step["run"]
+    # Where the check fails, or the package cannot be had, the step passes with a warning.
+    for name, exits in (("bwrap", 1), ("sudo", 1)):
+        (tmp_path / name).write_text(f"#!/bin/sh\nexit {exits}\n")
+        (tmp_path / name).chmod(0o755)
+    ran = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]], capture_output=True, text=True,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=60,
+    )
+    assert ran.returncode == 0 and "::warning::" in ran.stdout and "gets no shell" in ran.stdout
 
 
 def test_the_original_actions_checkout_is_never_handed_to_the_agent():

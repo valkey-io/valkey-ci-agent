@@ -462,8 +462,8 @@ def candidate_context(
     notes = prose(candidate.validation, 2_000)
     if notes:
         lines += [
-            # The session builds and runs nothing, and its notes say so: beside checks that passed, they
-            # read as if those had not run.
+            # The notes are written before code's checks run, and may say that their author ran nothing:
+            # beside checks that passed, they read as if those had not run.
             "<details><summary>The agent's own notes, written before the bot ran the checks above</summary>"
             if any(_RAN_RE.search(line) for line in candidate.verification.splitlines() if not line.startswith(_REVIEW))
             else

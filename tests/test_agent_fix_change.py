@@ -1588,7 +1588,7 @@ def test_three_hundred_lines_of_product_source_added_and_removed_is_the_most(tmp
 
 
 def test_a_change_over_the_cap_is_told_the_count_once_before_it_costs_the_round(tmp_path, monkeypatch, caplog):
-    """The author has no git to count with, and lost two of three rounds to the cap. Code counts,
+    """An author counted by hand, and lost two of three rounds to the cap. Code counts,
     in the same round; a second change still over it goes back as before, and that one costs the round."""
     caplog.set_level("INFO")
     large = "\n".join(["right", *(f"line {n};" for n in range(change_mod.MAX_PRODUCT_LINES))])

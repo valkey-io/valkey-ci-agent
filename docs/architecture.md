@@ -114,9 +114,9 @@ hard it should think. Each task gets the narrowest set of tools that works:
 | `validation_repair_edit_only` | Read, search and edit | Repairing a backport that failed its checks |
 | `test_adaptation_edit_only` | Read, search and edit | Porting a test an older branch can't run |
 | `fuzzer_analysis_readonly` | Read and search | Triaging fuzzer runs |
-| `agent_fix_edit` | Read, search, edit, create files and run commands, as a separate account; never commit or push | Fixing CI failures on the bot's own PRs; a labelled issue's test, its change, and the reviewer's counterexample test |
+| `agent_fix_edit` | Read, search, edit, create files and run commands, as a separate account; never commit or push | Fixing CI failures on the bot's own PRs; the same work as below for an issue that reports a crash |
 | `agent_fix_review` | Read and search, as a separate account | Reviewing a proposed CI fix |
-| `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs |
+| `agent_fix_suggest` | Read, search, edit and create files, but not run commands | Suggesting fixes on contributors' PRs; a labelled issue's test, its change, and the reviewer's counterexample test |
 | `release_notes_review_edit_only` | Read, search and edit | Applying review comments to release notes |
 | `learning_reflect_readonly` | Read and search the agent's own checkout | Finding what committers keep saying about the bot's work |
 | `learning_fix_edit` | Read, search, edit and create files in a copy of the agent's own checkout, but not run commands, as a separate account | Making the change a point of that review asks for |

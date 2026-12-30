@@ -341,12 +341,12 @@ any other, the pull request is opened all the same, and which of two changes
 to one function is right is a reviewer's to say. An open pull request that
 fixes the same fault in other lines is not found this way. Two runs that start
 together do not see each other until one has opened its pull request, which
-the other then names. The commit ends with `Assisted-by: valkeyrie-ops:<model-
-id>` and is not signed off: a committer signs it before the pull request
-merges, with the commands its description ends with ([Who signs the bot's
-commits](backport.md#who-signs-the-bots-commits)). A change the bot could not
-run here is never pushed: it is posted on the issue as a patch instead, with
-the root cause and what it checked.
+the other then names. The commit ends with `Assisted-by:
+valkeyrie-ops:<model-id>` and is not signed off: a committer signs it before
+the pull request merges, with the commands its description ends with ([Who
+signs the bot's commits](backport.md#who-signs-the-bots-commits)). A change
+the bot could not run here is never pushed: it is posted on the issue as a
+patch instead, with the root cause and what it checked.
 
 When there is no change, the comment says why in a line, and names what
 stopped the last attempt (a reviewer's rejection, a build that broke). What
@@ -459,6 +459,11 @@ separate account without credentials. On top of that:
 
 - Tests written from an issue run without network access. They reach the
   servers they start on the loopback interface, and nothing else.
+- Claude has no shell while it works on an issue, unless the issue is a crash
+  report or its test was seen to crash the server as the issue says. A server
+  that crashes where the issue says nothing of it may be a vulnerability. The
+  bot's own runs stop there and say nothing of it in public; a session that
+  ran the server itself could meet the crash first and write about it.
 - Text Claude wrote cannot act on GitHub when it is published. A mention, a
   link, an HTML tag and a closing keyword such as "fixes #12" read the same
   but are broken by an invisible character, so GitHub notifies nobody,
@@ -469,7 +474,7 @@ separate account without credentials. On top of that:
   token, a private key.
 - What the bot writes does not point to Redis's sources. A reference to one
   of its repositories (`redis/redis#123`) or a URL into them or its sites is
-  replaced by `[reference removed]` in comments, pull request titles and
+  replaced by `(reference removed)` in comments, pull request titles and
   descriptions, commit messages and the issues published from private
   reports, whatever text the bot was handed. A change that leaves a file
   with more lines holding one than it had is not published. That holds for
