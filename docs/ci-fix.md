@@ -98,27 +98,29 @@ On a release branch, the answer is often a fix that already landed on
 `unstable` and was never backported, and porting it is better than writing a
 new one. On `unstable`, a matching commit newer than the failure suggests the
 problem may already be fixed. Claude gets what the search finds as a plain
-list, newest first, with why each commit is on it and the diffs of the
-newest five whose message names the test or the issue. Code does not rank
-the list or say that any commit on it is the fix, and the bot's report says
-nothing of the search: which commit fixes a failure is Claude's to say, and
-the reviewer's to check.
+list, newest first, with why each commit is on it and the diffs of at most
+five that the branch lacks: first those whose message names the test or the
+issue, then those that name only the start of the test's name. Code does not
+rank the list or say that any commit on it is the fix, and the bot's report
+says nothing of the search: which commit fixes a failure is Claude's to say,
+and the reviewer's to check.
 
 **It looks up the failure's record in CI.** One job's log does not say since
-when a test has failed, or in which other jobs it fails, and that is the
-first thing a maintainer checks. The plan job reads the failed run and the
-runs of the same workflow before it, up to fourteen in all: when each ran,
-its commit, how the failed job ended in it, and which failed jobs' logs show
-the same test failing. It reads at most forty logs, the failed job's own in
-every run first, stops after three minutes with what it has, and names the
-failed jobs whose log it did not read. The fix job then lists, for each
-failing test, the commits between the last run in which it did not fail and
-the first in which it did, each with whether it changes `src/` or `tests/`.
-Claude and the reviewer get this as a record: code does not say what it
-means. A job that Valkey's weekly run calls for a release branch is followed
-among that branch's jobs only, with no commits, since the run's own commit is
-`unstable`'s. A failure whose record cannot be looked up is fixed without
-one.
+when a test has failed, or in which other jobs it fails, and that is the first
+thing a maintainer checks. The plan job reads the failed run and the runs of
+the same workflow before it, up to fourteen in all: when each ran, its commit,
+how the failed job ended in it, and which failed jobs' logs show the same test
+failing. It reads at most forty logs, the failed job's own in every run first,
+stops after three minutes with what it has, and names the failed jobs whose
+log it did not read. The fix job then lists, for each failing test, the
+commits between the last run in which it did not fail and the first in which
+it did, each with whether it changes `src/` or `tests/`. A run whose job
+failed counts as one the test did not fail in only when the job's log shows
+the test passing. Claude and the reviewer get this as a record: code does not
+say what it means. A job that Valkey's weekly run calls for a release branch
+is followed among that branch's jobs only, with no commits, since the run's
+own commit is `unstable`'s. A failure whose record cannot be looked up is
+fixed without one.
 
 **It works out how the fix will be checked.** The job's log is the evidence
 of what fails. The bot works out the command that will verify a fix (the
@@ -283,12 +285,12 @@ run is not looped.
 
 Valkey tags a test that needs more than 100MB `large-memory`, and runtest
 skips it unless it is given `--large-memory`; a C unit test skips itself
-unless `large_memory` is set. Where the job's own command does not pass
-the option, the bot passes it for such a test, and runs one copy at a time,
-as Valkey's job for these tests does. It does so on a machine with at least
-15 GiB of memory, which is what the 16 GB runners of that job report: on
-less, a run the kernel ends for want of memory would be read as the test
-failing, so the bot has no command for the test there.
+unless `large_memory` is set. Where the job's own command does not pass the
+option, the bot passes it for such a test, and runs one copy at a time:
+several would not fit in the memory one of them is sized for. It does so on a
+machine with at least 15 GiB of memory, which is what the 16 GB runners of
+that job report: on less, a run the kernel ends for want of memory would be
+read as the test failing, so the bot has no command for the test there.
 
 For a fix to a failed CI job the loops come after the review, described
 below, and not at all for a fix it turned down. Most fixes that do not get
