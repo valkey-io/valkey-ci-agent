@@ -10,12 +10,14 @@ import re
 
 from scripts.common.text_utils import defused
 from scripts.stale_pr.github_facts import COMMENT_MARKER
-from scripts.stale_pr.models import CandidatePolicy, Citation, PRFacts, Verdict
+from scripts.stale_pr.models import NO_LONGER_NEEDED_STATES, CandidatePolicy, Citation, PRFacts, Verdict
 
 # The label the job adds while it waits for the author.
 WAITING_LABEL = CandidatePolicy.waiting_label
 # The label for "a maintainer should decide". Not created in valkey-io/valkey yet.
 DECISION_LABEL = "stale-needs-decision"
+# Asked to decide on a PR that is still needed and waits on a major decision.
+CORE_TEAM = "valkey-io/core-team"
 DAYS_TO_REPLY = 30
 MAX_CITATIONS = 4
 
@@ -39,7 +41,7 @@ def render_comment(facts: PRFacts, verdict: Verdict) -> str:
     run's JSON result. Notes from validation stay there too.
     """
     if verdict.action == "needs-decision":
-        return _render_decision(verdict)
+        return _render_decision(facts, verdict)
     lines = [COMMENT_MARKER, f"Hi @{facts.author}, this pull request has been inactive for a long time."]
     found = _opening(verdict)
     if found:
@@ -53,7 +55,18 @@ def render_comment(facts: PRFacts, verdict: Verdict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _render_decision(verdict: Verdict) -> str:
+def waits_on_major_decision(facts: PRFacts, verdict: Verdict) -> bool:
+    """The PR is still needed and waits on a major decision, so the core team is asked to decide."""
+    label = CandidatePolicy.decision_pending_label.casefold()
+    return verdict.state not in NO_LONGER_NEEDED_STATES and any(name.casefold() == label for name in facts.labels)
+
+
+def _render_decision(facts: PRFacts, verdict: Verdict) -> str:
+    if waits_on_major_decision(facts, verdict):
+        lines = [COMMENT_MARKER, "This inactive pull request is still waiting on a major decision."]
+        lines += _body(verdict)
+        lines += ["", f"@{CORE_TEAM}, could you decide whether it should go ahead?"]
+        return "\n".join(lines) + "\n"
     lines = [COMMENT_MARKER, "This inactive pull request needs a maintainer to decide whether to keep it open."]
     lines += ["", _decision_reason(verdict)]
     lines += _body(verdict)

@@ -93,8 +93,8 @@ Rules:
   reviewer question is not a rejection.
 - "waiting-on-maintainers": the author's latest message is a question or an
   update that no maintainer answered. Use action "needs-decision".
-- A pending TSC decision (label major-decision-pending) does not stop you
-  asking the author; it is not a reason to keep the PR open.
+- Judge a PR labelled major-decision-pending like any other: whether the
+  main branch already does what it does. The job handles that label itself.
 - "code" refs point into main/ and "pr-code" refs into pr/, for describing
   the PR itself. Write them as repository paths without the main/ or pr/
   folder, for example "src/eval.c:733". Only cite what you actually read.

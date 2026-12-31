@@ -87,6 +87,19 @@ def test_triage_runs_every_step_and_cleans_up(upstream) -> None:
     assert _git(Path(upstream["clone"]), "worktree", "list").count("\n") == 0
 
 
+def test_triage_asks_the_core_team_about_a_needed_pr_waiting_on_a_major_decision(upstream) -> None:
+    bases = BaseBranches(upstream["clone"], upstream["url"])
+    try:
+        result = triage(None, 42, repo_dir=upstream["clone"], bases=bases, remote_url=upstream["url"],
+                        runner=_runner(ASK), fetcher=lambda repo, n: _facts(n, labels=("major-decision-pending",)))
+    finally:
+        bases.cleanup()
+    assert result.verdict.action == "needs-decision"
+    assert result.verdict.notes[-1] == "waiting on a major decision, so the core team decides"
+    assert result.would_do == "would ask @valkey-io/core-team to decide"
+    assert "@valkey-io/core-team" in result.comment
+
+
 def test_triage_without_ai_reports_evidence_only(upstream) -> None:
     bases = BaseBranches(upstream["clone"], upstream["url"])
     result = triage(None, 42, repo_dir=upstream["clone"], bases=bases, remote_url=upstream["url"],

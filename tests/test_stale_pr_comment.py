@@ -1,6 +1,7 @@
 """Tests for the comment the stale PR job would post."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from scripts.stale_pr.comment import render_comment
@@ -57,6 +58,14 @@ def test_needs_decision_note_gives_the_reason_and_citations_not_validation_notes
     assert "confidence 0.40" not in text
     assert "- pull request #4356" in text
     assert "will be closed" not in text
+
+
+def test_pr_waiting_on_a_major_decision_asks_the_core_team() -> None:
+    facts = replace(_facts(), labels=("Major-Decision-Pending",))
+    text = render_comment(facts, _verdict(action="needs-decision", state="still-relevant"))
+    assert "still waiting on a major decision" in text
+    assert text.rstrip().endswith("@valkey-io/core-team, could you decide whether it should go ahead?")
+    assert "@contributor" not in text and "will be closed" not in text
 
 
 def test_waiting_on_maintainers_reason() -> None:
