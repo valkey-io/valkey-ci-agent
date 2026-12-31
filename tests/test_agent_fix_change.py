@@ -1340,30 +1340,74 @@ def test_a_file_the_change_creates_is_in_the_published_patch(tmp_path, monkeypat
     assert "+++ b/notes.txt\n@@ -0,0 +1 @@\n+why" in candidate.patch
 
 
-def test_a_change_that_fails_under_the_sanitizer_goes_back(tmp_path, monkeypatch):
+def _planned_with_the_sanitizer(monkeypatch):
+    """Each plan's build is its job's, so that a command says whether it runs in the build with AddressSanitizer."""
     def plan_for(_repo, tests, *, job=None, **_kwargs):
         return VerifyPlan(build=job.build if job is not None else "true", test="true", tests=tests)
 
     monkeypatch.setattr(engine_mod, "plan_for", plan_for)
     monkeypatch.setattr(change_mod, "plan_for", plan_for)
+
+
+_OVERFLOW = TestRun(
+    False, "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x55d0 in setValue /src/value.c:3\n    #1 0x55d1 in call",
+    f"[err]: {_TEST_NAME} in {_TEST_FILE}", crashed=True,
+)
+
+
+def _overflows(where, trees):
+    """A runner: in the build with AddressSanitizer the issue's test stops the server ``where`` value.txt has a text of
+    these. ``trees`` get what each such run found there."""
     value = _value_test()
-    leak = TestRun(False, "ERROR: AddressSanitizer: heap-use-after-free", f"[err]: {_TEST_NAME} in {_TEST_FILE}", crashed=True)
 
     def test(repo_dir, command, timeout):
         if "SANITIZER=address" not in command:
             return value(repo_dir, command, timeout)
         if "&&" not in command:
             return TestRun(True, "built")
-        leaks = "leaks" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
-        return leak if leaks else value(repo_dir, "true && true", timeout)
+        text = (Path(repo_dir) / "value.txt").read_text(encoding="utf-8").strip()
+        trees.append(text)
+        return _OVERFLOW if text in where else value(repo_dir, "true && true", timeout)
 
+    return test
+
+
+@pytest.mark.parametrize("asked_by", ["the issue", "a review of the pull request"])
+def test_a_crash_in_the_sanitizer_build_ends_the_attempt(tmp_path, monkeypatch, caplog, asked_by):
+    """The unchanged code was first built with AddressSanitizer with the change in it: an overflow the server had all
+    along was logged, sent back as the change's and pointed to on the issue."""
+    _planned_with_the_sanitizer(monkeypatch)
+    trees = []
+    test = _overflows({"right", "right, loudly"}, trees)
+
+    with caplog.at_level("INFO"), pytest.raises(change_mod.UnexpectedCrash):
+        if asked_by == "the issue":
+            _prepare_change(
+                tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=_value_agent("right"),
+                test=test,
+            )
+        else:
+            change_mod.prepare_review(
+                _reviewed_pull_request(tmp_path, monkeypatch), agent_func=_value_agent("right, loudly"),
+                review_func=_approves, test_func=test,
+            )
+
+    assert len(trees) == 1 and "AddressSanitizer" not in caplog.text and "SANITIZER=address &&" not in caplog.text
+
+
+def test_a_crash_reports_change_that_crashes_in_the_sanitizer_build_goes_back(tmp_path, monkeypatch, caplog):
+    _planned_with_the_sanitizer(monkeypatch)
+    trees = []
     agent = _value_agent("right, and leaks", "right")
-    candidate, _head = _prepare_change(
-        tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent, test=test,
-    )
 
-    assert candidate.action is CandidateAction.PATCH
-    assert agent.feedback[1].startswith("In a build with AddressSanitizer: ") and "heap-use-after-free" in agent.feedback[1]
+    with caplog.at_level("INFO"):
+        candidate, _head = _prepare_change(
+            tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent,
+            test=_overflows({"right, and leaks"}, trees), crash_report=True,
+        )
+
+    assert trees == ["right, and leaks", "right"] and candidate.action is CandidateAction.PATCH
+    assert agent.feedback[1].startswith("In a build with AddressSanitizer: ") and "heap-buffer-overflow" in agent.feedback[1]
 
 
 def test_a_labelled_issues_commands_run_off_the_network_and_unlogged_unless_a_test_runs_them(monkeypatch):
@@ -2042,7 +2086,7 @@ def test_a_neighbour_that_fails_in_the_whole_file_is_said_to_fail(tmp_path):
 
     failed = change_mod._change_checks(
         FixCandidate(action=CandidateAction.PATCH), str(source), (), (_TEST_FILE,), [], run_test=lambda *_a: failing,
-        deadline=time.monotonic() + 60, job=None, sanitized=JobCommands("true", "true"),
+        stopping_at_crash=lambda *_a: failing, deadline=time.monotonic() + 60, job=None, sanitized=JobCommands("true", "true"),
     )
 
     assert failed.startswith("Every test file the change touches has to pass in full, and `true && true` does not.")
@@ -2668,7 +2712,9 @@ def test_a_trim_whose_session_asks_for_a_run_as_its_time_ends_costs_the_round_no
     assert f"accepted, as round 2 of {engine_mod.MAX_ROUNDS}" in caplog.text
 
 
-@pytest.mark.parametrize("stopped", ["shows its failure", "without the change", "for its output"])
+@pytest.mark.parametrize("stopped", [
+    "shows its failure", "without the change", "cannot be built without it", "cannot start without it", "for its output",
+])
 def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(tmp_path, monkeypatch, stopped):
     """Any run of it that was stopped counted as one that had shown nothing, a crash of the change's among them."""
     plan = VerifyPlan(build="make", test="case --loops 1", tests=(FailedTest("a case", "tests/unit/more.tcl"),))
@@ -2676,6 +2722,9 @@ def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(
     runs = {
         "shows its failure": [replace(out_of_time, report="[err]: a case in tests/unit/more.tcl")],
         "without the change": [change_mod.UnexpectedCrash(), out_of_time],
+        "cannot be built without it": [change_mod.UnexpectedCrash(), TestRun(False, "make: *** No rule to make target")],
+        # It starts the server with an option the change adds.
+        "cannot start without it": [change_mod.UnexpectedCrash(), TestRun(False, "", "[err]: Can't start src/valkey-server")],
         "for its output": [change_mod.UnexpectedCrash(), TestRun(True, "", "[ok]: a case (1 ms)"), out_of_time],
     }[stopped]
     for name in ("_reset_to", "_write_contents"):
@@ -2690,9 +2739,9 @@ def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(
     def reviewers_run():
         return change_mod._reviewers_run(plan, str(tmp_path), "", [], run, run, time.monotonic() + 600)
 
-    if stopped == "without the change":
-        # Whose crash it is was not seen: the attempt failed, and is made again.
-        with pytest.raises(RuntimeError, match="did not finish in the time left"):
+    if "without" in stopped:
+        # Whose crash it is was not seen: it may be the unchanged code's, and nothing is said of it.
+        with pytest.raises(change_mod.UnexpectedCrash):
             reviewers_run()
     else:
         assert change_mod._shows_failure(plan, reviewers_run())
@@ -2711,3 +2760,34 @@ def test_a_reported_crash_whose_run_the_clock_stopped_is_run_again_and_not_given
     _run, stopping_at_crash = change_mod._runners(task, lambda *_args: stopped)
     with pytest.raises(change_mod.UnexpectedCrash):
         stopping_at_crash(str(tmp_path), "case", 60)
+
+
+def test_a_crash_there_is_no_time_to_run_without_the_change_ends_the_attempt(tmp_path, monkeypatch, caplog):
+    """It counted as a run the clock had stopped: the draft an earlier round left was opened, with the command
+    logged and the sessions kept."""
+    _planned_with_the_sanitizer(monkeypatch)
+    now, agent = _on_a_clock(monkeypatch, ["right", "right one"])
+    symptom = _counterexample("reject", grounds="symptom_not_cause")
+    _reviewed_by(monkeypatch, symptom, _counterexample("counterexample", "crash"))
+    passes = _value_test()
+
+    def run(repo_dir, command, timeout):
+        text = (Path(repo_dir) / "value.txt").read_text(encoding="utf-8").strip()
+        by_the_reviewer = (Path(repo_dir) / "tests/unit/more.tcl").exists()
+        if "&&" not in command or "SANITIZER=address" not in command:
+            return passes(repo_dir, "true" if "&&" not in command else command, timeout)
+        if text == "before":
+            now[0] += timeout
+            return TestRun(False, f"timed out after {timeout}s", timed_out=True)
+        return _OVERFLOW if text == "right one" and by_the_reviewer else (
+            passes(repo_dir, command, timeout)
+        )
+
+    with caplog.at_level("INFO"), pytest.raises(change_mod.UnexpectedCrash) as ended:
+        _prepare_change(
+            tmp_path, monkeypatch, test_writer=_test_writer("assert_equal right [value]"), agent=agent, test=run,
+            review=None,
+        )
+
+    assert "review rejected the patch" in caplog.text and ended.value.__suppress_context__
+    assert "did not finish in the time left" not in caplog.text and "AddressSanitizer" not in caplog.text

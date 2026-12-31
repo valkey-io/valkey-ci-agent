@@ -285,7 +285,8 @@ crash log in the text does not make it one, or text hidden in an issue could
 switch this rule off. For any other issue, a server that crashes on code the
 bot has not changed may be a vulnerability: while the test is first run, in
 a run Claude asks for while the server's code is as it was, or when a
-reviewer's counterexample crashes with the change taken out as well.
+reviewer's counterexample crashes with the change taken out as well, or
+cannot be run without it.
 The attempt ends there. The sessions it kept are deleted, and the command and
 its output are not logged. The issue gets one comment in fixed words, that
 the attempt ended without a result and a maintainer should look, and loses
@@ -295,7 +296,10 @@ issue that is not a crash report, the log of that session and of the
 reviewer's shows which tools they used and nothing they wrote. A crash with
 the bot's own change in the tree is that change failing its check, and goes
 back to Claude like any other: a reviewer's test that crashes the server is
-run once more without the change to tell the two apart.
+run once more without the change to tell the two apart. The build with
+AddressSanitizer is the exception. The unchanged code was in no such build,
+and the issue's test fails on it by design, perhaps before it reaches a
+memory error the server had all along. So a crash there ends the attempt too.
 
 **A crash the issue itself reports is the issue.** A `[BUG]` issue whose
 text says the server crashes, in words or in a pasted crash report line, has

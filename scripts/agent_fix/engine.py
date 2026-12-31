@@ -2555,9 +2555,9 @@ def _runs_before(
 def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
     """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
 
-    A crash is the failure a crash report's test shows. Anywhere else, one on
-    the unchanged code has stopped the run before this is asked
-    (:func:`scripts.agent_fix.change._runners`), and one with the change in the tree is the change's.
+    A crash is the failure a crash report's test shows. Anywhere else, one
+    that may be the unchanged code's has stopped the run before this is asked
+    (:func:`scripts.agent_fix.change._runners`), and any other is the change's.
     """
     return not run.passed and (plan.failed(run) or run.crashed)
 
@@ -3568,7 +3568,7 @@ def run_test_command(
         else:
             result = _run_in_own_group(argv, repo_dir, env, timeout)
     except subprocess.TimeoutExpired as stopped:
-        logger.info("Test command timed out after %ds: %s", timeout, command)
+        logger.info("Test command timed out after %ds%s", timeout, "" if quiet else f": {command}")
         # What it had printed by then: a looped run shows the loops it finished.
         printed = strip_ansi(((stopped.output or b"") + (stopped.stderr or b"")).decode("utf-8", errors="replace"))
         return TestRun(

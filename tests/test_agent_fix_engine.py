@@ -4977,6 +4977,13 @@ def test_a_command_can_be_kept_off_the_network_and_out_of_the_log(tmp_path, monk
     assert seen == {"network": False}
     assert result.crashed and not result.passed
     assert "BUG REPORT" not in caplog.text
+    # Nor is the command, whether it ends or the clock stops it: it can name the test that crashed the server.
+    monkeypatch.setattr(
+        engine_mod, "_run_in_own_group", MagicMock(side_effect=subprocess.TimeoutExpired("sh", 30, output=b"", stderr=b"")),
+    )
+    with caplog.at_level("INFO"):
+        assert engine_mod.run_test_command(str(tmp_path), "make test", timeout=30, offline=True, quiet=True).timed_out
+    assert "timed out after 30s" in caplog.text and "make test" not in caplog.text
     # Without the separate account nothing keeps a command off the network: it is not run at all.
     monkeypatch.setattr(engine_mod, "isolated_user", lambda: "")
     with pytest.raises(RuntimeError, match="off the network"):

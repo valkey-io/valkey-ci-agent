@@ -150,7 +150,7 @@ CHANGE_MIN_LOOPS = 10
 
 
 class UnexpectedCrash(Exception):
-    """A server crashed on unchanged code, in a run for an issue that says nothing of a crash.
+    """A server crashed on code that is unchanged, or may be, in a run for an issue that says nothing of a crash.
 
     It may be a vulnerability, which is reported in private: the attempt
     ends, and nothing about it is published or logged. The request is
@@ -320,7 +320,7 @@ def prepare_review(
                 every=failing is not None,
             ) or _change_checks(
                 candidate, repo_dir, now, test_files, found,
-                run_test=run_test, deadline=deadline, job=None, sanitized=sanitized,
+                run_test=run_test, stopping_at_crash=stopping_at_crash, deadline=deadline, job=None, sanitized=sanitized,
             )
 
         return revise(
@@ -447,7 +447,7 @@ def _make_change(
     def checks(candidate: FixCandidate, found: list[str]) -> str:
         return _fails_as_it_was(candidate, repo_dir, plan, run, deadline) or _change_checks(
             candidate, repo_dir, evidence.tests, evidence.paths, found,
-            run_test=run, deadline=deadline, job=job, sanitized=sanitized,
+            run_test=run, stopping_at_crash=stopping_at_crash, deadline=deadline, job=job, sanitized=sanitized,
         )
 
     made = _fix_loop(
@@ -464,12 +464,14 @@ def _make_change(
 def _runners(task: FixTask, test_func: TestFunc | None, *, reported: bool = False) -> tuple[TestFunc, TestFunc]:
     """How a labelled issue's commands run, both off the network: (run a check of the change, run and stop at a crash).
 
-    The second is for a run on the unchanged code: the test's first runs,
-    unless the issue says the server crashes (:func:`prepare_change`), and a
-    reviewer's test run once more without the change to see whose crash it
+    The second is for a run whose crash may be the unchanged code's: the
+    test's first runs, unless the issue says the server crashes
+    (:func:`prepare_change`), the one in a build with AddressSanitizer
+    (:func:`_change_checks`), and a reviewer's test, run once more without
+    the change to see whose crash it
     is (:func:`_reviewers_run`). A server that crashes there, where the issue
     reports no crash, may be a vulnerability, and the attempt ends before
-    anything about the run is logged. A crash in the change's own checks is
+    anything about the run is logged. A crash in the change's other checks is
     that change failing them, and goes back to its author. With
     ``reported``, for the test's first runs on an issue whose text says the
     server crashes, a crash in a function the issue names, or any crash when
@@ -906,6 +908,7 @@ def _change_checks(
     checks: list[str],
     *,
     run_test: TestFunc,
+    stopping_at_crash: TestFunc,
     deadline: float,
     job: JobCommands | None,
     sanitized: JobCommands,
@@ -914,7 +917,10 @@ def _change_checks(
 
     Every Tcl test file it touches, in full: a change that fixes one test can
     break its neighbours. Then the test once in a build with
-    AddressSanitizer, last, because the build stays as it leaves it.
+    AddressSanitizer, last, because the build stays as it leaves it. The
+    unchanged code was in no such build, and a run of it would not tell: the
+    test fails there, and may do so before it reaches an error the server
+    had all along. So a crash in this one ends the attempt.
     """
     files = tuple(dict.fromkeys(
         path for path in (*test_paths, *candidate.changed_paths)
@@ -936,7 +942,7 @@ def _change_checks(
     # Valkey's src/Makefile reads its saved settings after SANITIZER sets CFLAGS and MALLOC, so a tree
     # built without it is rebuilt as it was. Without them, make cleans and builds with the sanitizer.
     Path(repo_dir, "src", ".make-settings").unlink(missing_ok=True)
-    failed = _verify_with_plan(replace(under, single_run=True), repo_dir, run_test, deadline, checks)
+    failed = _verify_with_plan(replace(under, single_run=True), repo_dir, stopping_at_crash, deadline, checks)
     return f"In a build with AddressSanitizer: {failed}" if failed else ""
 
 
@@ -1161,8 +1167,9 @@ def _reviewers_run(
     the change, which is put back and run again, logged this time, so that
     its output goes back to the change's author. A first run that is stopped
     before it shows a failure says nothing of the change, whose own tests have
-    passed. A crash that there is no time to run without the change is the
-    attempt failing.
+    passed. A crash that there is no time to run without the change, or
+    whose test gives no result there, may be the unchanged code's: it ends
+    the attempt too.
     """
     command = plan.command(1)
     try:
@@ -1175,7 +1182,11 @@ def _reviewers_run(
     _reset_to(repo_dir, "")
     _write_contents(repo_dir, kept)
     try:
-        _run(stopping_at_crash, repo_dir, command, deadline)
+        without = _run(stopping_at_crash, repo_dir, command, deadline)
+        if not (plan.failed(without) or plan.ran(without)):
+            raise UnexpectedCrash
+    except _OutOfTime:
+        raise UnexpectedCrash from None
     finally:
         _reset_to(repo_dir, checked)
         _write_contents(repo_dir, kept)
