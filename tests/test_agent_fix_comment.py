@@ -617,16 +617,6 @@ def test_an_opened_draft_pr_is_linked_from_its_issue() -> None:
     )
 
 
-def test_a_push_to_the_bots_own_pull_request_says_why() -> None:
-    rebased = render_result(_change(ResultKind.PUSHED, candidate=_candidate(), pr_number=44))
-    refused = render_result(_change(
-        ResultKind.REFUSED, candidate=FixCandidate(action=CandidateAction.REFUSE), pr_number=44,
-    ))
-
-    assert rebased.startswith("This pull request conflicted with `unstable`, so the change was made again on")
-    assert refused.startswith("No change was pushed.")
-
-
 def test_a_fix_there_was_no_time_to_loop_says_that_nothing_was_compared() -> None:
     checks = f"With the fix, `make && ./runtest --loops 1` passed 1 loop(s).\n{engine_mod._NOT_LOOPED}"
     line = f"**Not compared:** {engine_mod._NOT_LOOPED}"

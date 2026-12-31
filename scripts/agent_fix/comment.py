@@ -11,6 +11,7 @@ from scripts.agent_fix.models import (
     FailureType,
     FixCandidate,
     FixResult,
+    FixTask,
     ResultKind,
 )
 from scripts.agent_fix.verification import without_crash_lines
@@ -115,6 +116,14 @@ def read_not_run(result: FixResult) -> bool:
     return result.candidate is not None and bool(result.candidate.backport_commit)
 
 
+def addressed(task: FixTask, count: int) -> str:
+    """What a revision of ``count`` review comments is for, as its reports name it."""
+    asked = [f"the conflict with `{task.failure.base_branch}`"] if task.target.conflicting_head else []
+    if count:
+        asked.append(f"{count} review {'comment' if count == 1 else 'comments'}")
+    return " and ".join(asked) or "what was added to the command"
+
+
 def render_revision(result: FixResult, count: int, *, waiting: int = 0) -> str:
     """The pull request's report of one attempt to address ``count`` review comments.
 
@@ -122,11 +131,14 @@ def render_revision(result: FixResult, count: int, *, waiting: int = 0) -> str:
     what was pushed and what the bot checked. Not that each has its answer
     when ``waiting`` of them were left without one, which the caller says.
     """
-    comments = f"{count} review {'comment' if count == 1 else 'comments'}" if count else "what was added to the command"
+    comments = addressed(result.task, count)
     candidate = result.candidate
     if result.kind is ResultKind.PUSHED:
         answered = " Each thread has its answer." if count and not waiting else ""
         body = [f"Pushed {result.commit_sha} to this branch for {comments}.{answered}", ""]
+        if result.task.target.conflicting_head and candidate is not None and candidate.reasoning:
+            # No thread has an answer that says how it was resolved.
+            body += [sentence(prose(candidate.reasoning, 1_500)), ""]
         if result.described:
             body += [result.described, ""]
         checks = check_items(candidate.verification) if candidate is not None else []
@@ -189,7 +201,7 @@ def render_ci_sweep_fix(result: FixResult) -> str:
 
 
 def render_change(result: FixResult) -> str:
-    """The report of a labelled issue's change: on the issue, or on the bot's pull request for it."""
+    """The report of a labelled issue's change, on the issue."""
     task, candidate = result.task, result.candidate
     request = task.request
     if request is None:
@@ -208,27 +220,8 @@ def render_change(result: FixResult) -> str:
             # The PR shows them too; here they are for whoever looks at the issue.
             body += ["", "<details><summary>What the bot checked</summary>", "", *checks, "", "</details>"]
         return "\n".join(body)
-    if result.kind is ResultKind.PUSHED:
-        body = [
-            f"This pull request conflicted with `{base}`, so the change was made again on "
-            f"`{task.target.expected_sha[:12]}` and pushed as {result.commit_sha}.",
-            "",
-        ]
-        if candidate is not None:
-            body += candidate_context(candidate, include_reasoning=True)
-        body += [_footer("This PR's own CI decides whether the change holds, and the bot never merges.")]
-        return "\n".join(body)
     if result.kind is ResultKind.SUGGESTED:
         body = [
-            # A change made again for a conflicting pull request that could not be run here is posted on that pull
-            # request, as a pushed one is; a change for the issue, on the issue.
-            f"This pull request conflicted with `{base}`, so the change was made again on "
-            f"`{task.target.expected_sha[:12]}`. "
-            + (f"It passed its tests and was not pushed. {sentence(prose(candidate.draft_why, 600))} A committer "
-               "applies it on this branch, or not."
-               if candidate is not None and candidate.draft_why else
-               "It could not be run here, so nothing was pushed: a committer applies it on this branch, or not.")
-            if task.target.replaces else
             f"A change for this issue, prepared and checked on `{base}` at `{task.target.expected_sha[:12]}`. "
             "Nothing was pushed and no PR was opened: a committer applies it, or not.",
             "",
@@ -240,7 +233,7 @@ def render_change(result: FixResult) -> str:
     if candidate is None or candidate.action is not CandidateAction.REFUSE:
         # A change was prepared and not published: the summary says why.
         return sentence(result.summary)
-    body = refusal_lines(f"No change was {'pushed' if request.pr_number else 'prepared'}.", result.summary, _found(candidate))
+    body = refusal_lines("No change was prepared.", result.summary, _found(candidate))
     if candidate.questions:
         body += ["A committer has to answer these first:", "", *(f"- {prose(q, 500)}" for q in candidate.questions), ""]
     body += candidate_criteria(candidate) + candidate_context(candidate, include_reasoning=False)

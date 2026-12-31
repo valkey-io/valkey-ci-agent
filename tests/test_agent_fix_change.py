@@ -165,7 +165,7 @@ def test_the_count_of_a_change_over_the_cap_is_not_taken_for_what_a_run_showed(t
     """The session that asked for a run and then answered over the cap is told the count, not the run again."""
     source, head_sha = _source_repo(tmp_path)
     monkeypatch.setattr(change_mod, "_tidy", lambda *_args: None)
-    monkeypatch.setattr(change_mod, "_too_large", lambda _patch: "The change adds and removes 400 lines.")
+    monkeypatch.setattr(change_mod, "_too_large", lambda _patch, _limit: "The change adds and removes 400 lines.")
     told = []
 
     def agent(task, repo_dir, job_log, **options):  # noqa: ARG001
@@ -2097,7 +2097,7 @@ def _review_task(head: str, base: str) -> FixTask:
         comments=(ThreadComment("reviewer", "say right, loudly"),),
     )
     return replace(
-        _issue_task(head, pr_number=9),
+        _issue_task(head),
         revision=Revision(title="Say right", body="", base_sha=base, threads=(thread,)),
     )
 
@@ -2785,3 +2785,188 @@ def test_a_crash_there_is_no_time_to_run_without_the_change_ends_the_attempt(tmp
 
     assert "review rejected the patch" in caplog.text and ended.value.__suppress_context__
     assert "did not finish in the time left" not in caplog.text and "AddressSanitizer" not in caplog.text
+
+
+def _conflicting_change(tmp_path, monkeypatch, *, tests=(_TEST_NAME,), files=(), **request):
+    """The task of a labelled issue's pull request that wrote value.txt, ``tests`` and ``files``, and conflicts."""
+    source, base = _source_repo(tmp_path)
+    (source / _TEST_FILE).parent.mkdir(parents=True)
+    (source / _TEST_FILE).write_text("".join(f'test "{name}" {{\n}}\n' for name in tests), encoding="utf-8")
+    (source / "value.txt").write_text("right\n", encoding="utf-8")
+    for path, text in dict(files).items():
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text(text, encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "the pull request")
+    head = git(source, "rev-parse", "HEAD")
+    git(source, "checkout", "-q", "-b", "upstream", base)
+    (source / "value.txt").write_text("landed since\n", encoding="utf-8")
+    git(source, "commit", "-am", "a base commit")
+    tip = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    task = _review_task(tip, tip)
+    return replace(
+        task, target=replace(task.target, conflicting_head=head), revision=replace(task.revision, threads=()),
+        request=replace(task.request, **request),
+    )
+
+
+def test_a_labelled_change_that_conflicts_is_resolved_and_held_to_its_test_again(tmp_path, monkeypatch):
+    """The working commit is the base branch's tip: the product change, a new file included, is in the tree alone."""
+    task = _conflicting_change(tmp_path, monkeypatch, files={"new.txt": "a new file of the change\n"})
+    without: list[bool] = []
+    value = _value_test()
+
+    def test(repo_dir, command, timeout):
+        text = (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        assert "<<<<<<<" not in text
+        if text == "landed since\n":
+            without.append((Path(repo_dir) / "new.txt").exists())
+        return value(repo_dir, command, timeout)
+
+    candidate = change_mod.prepare_review(
+        task, agent_func=_value_agent("right, landed since"), review_func=lambda *a, **k: (True, "fine"), test_func=test,
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    assert candidate.changed_paths == ("new.txt", _TEST_FILE, "value.txt")
+    assert "-landed since\n+right, landed since" in candidate.patch
+    # The tests were seen to fail on the base branch as it is, without any part of the change.
+    assert without and not any(without)
+    assert "Without the product change, `true && true` failed 3 of 3 runs." in candidate.verification
+
+
+def test_the_reviewer_is_told_which_tests_of_a_conflicting_change_pass_without_it(tmp_path, monkeypatch):
+    """One may be of a use the change keeps working, which an earlier review took, and code cannot tell."""
+    other = "value is still right"
+    task = _conflicting_change(tmp_path, monkeypatch, tests=(_TEST_NAME, other))
+    told = []
+
+    def test(repo_dir, command, _timeout):
+        if command == "true":
+            return TestRun(True, "built")
+        right = "right" in (Path(repo_dir) / "value.txt").read_text(encoding="utf-8")
+        report = "\n".join((
+            f"[ok]: {_TEST_NAME} (1 ms)" if right else f"[err]: {_TEST_NAME} in {_TEST_FILE}", f"[ok]: {other} (1 ms)",
+        ))
+        return TestRun(right, report, report)
+
+    candidate = change_mod.prepare_review(
+        task, agent_func=_value_agent("right, landed since"), test_func=test,
+        review_func=lambda candidate, *_args, **_kwargs: told.append(candidate.verification) or (True, "fine"),
+    )
+
+    assert candidate.action is CandidateAction.PATCH
+    assert f"`{other}` did not fail in every run there: check that this is a use the change keeps working." in told[0]
+
+
+def test_what_a_conflicting_change_had_is_not_held_against_it(tmp_path, monkeypatch):
+    """Its patch is the whole change: one a review let grow, a binary file, one under deps/ and a command."""
+    grown = "".join(f"line {n};\n" for n in range(change_mod.MAX_PRODUCT_LINES + 1))
+    files = {"grown.c": grown, "deps/a.c": "x\n", "src/commands/new.json": "{}\n", "tests/assets/x.rdb": "REDIS\0\n"}
+    task = _conflicting_change(tmp_path, monkeypatch, files=files)
+
+    def resolved(agent):
+        return change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=_value_test())
+
+    candidate = resolved(_value_agent("right, landed since"))
+    assert candidate.action is CandidateAction.PATCH and set(files) < set(candidate.changed_paths)
+
+    # What the resolution adds to it is.
+    author = _value_agent(*["right, landed since"] * 8)
+
+    def vendoring(task, repo_dir, job_log, **kwargs):
+        (Path(repo_dir) / "deps" / "b.c").write_text("y\n", encoding="utf-8")
+        return author(task, repo_dir, job_log, **kwargs)
+
+    assert resolved(vendoring).action is CandidateAction.REFUSE
+    assert "The change touches vendored code (`deps/b.c`)" in author.feedback[1]
+
+
+@pytest.mark.parametrize("reports_crash", [True, False])
+def test_a_revision_for_a_reported_crash_takes_it_for_its_tests_failing_without_the_change(
+    tmp_path, monkeypatch, caplog, reports_crash,
+):
+    """Its tests crash the server without the product change: each revision of such a pull request ended there. The
+    bot's own build may not name the function the issue names, so nothing of the crash is logged or shown."""
+    crash = "=== VALKEY BUG REPORT START\n------ STACK TRACE ------\n#3 0x55d0c3a1f2b2 streamTrim at src/t_stream.c:821"
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+    task = replace(task, request=replace(
+        task.request, reports_crash=reports_crash, body="XTRIM crashes the server in anotherFunction().",
+    ))
+    value = _value_test()
+
+    def test(repo_dir, command, timeout):
+        result = value(repo_dir, command, timeout)
+        return result if result.passed else replace(result, output=crash, crashed=True)
+
+    def revise():
+        return change_mod.prepare_review(
+            task, agent_func=_value_agent("right, loudly"), review_func=_approves, test_func=test,
+        )
+
+    with caplog.at_level("INFO"):
+        if reports_crash:
+            candidate = revise()
+            assert candidate.action is CandidateAction.PATCH
+            assert "Without the product change, `true && true` failed 3 of 3 runs." in candidate.verification
+            assert "BUG REPORT" not in str(candidate) and "streamTrim" not in str(candidate)
+        else:
+            # A crash the issue says nothing of is nobody's.
+            with pytest.raises(change_mod.UnexpectedCrash):
+                revise()
+
+    assert "BUG REPORT" not in caplog.text and "streamTrim" not in caplog.text
+
+
+@pytest.mark.parametrize("reported", [{}, {"reports_crash": True, "body": "It crashes the server in anotherFunction()."}])
+def test_a_crash_of_the_base_branchs_own_server_ends_a_conflicts_revision(tmp_path, monkeypatch, caplog, reported):
+    """Resolved to the base branch's side, the tree has its server as it is, and a crash there is nobody's."""
+    task = _conflicting_change(tmp_path, monkeypatch, **reported)
+    value = _value_test()
+
+    def test(repo_dir, command, timeout):
+        result = value(repo_dir, command, timeout)
+        return result if result.passed else replace(result, output="=== VALKEY BUG REPORT START", crashed=True)
+
+    with caplog.at_level("INFO"), pytest.raises(change_mod.UnexpectedCrash):
+        change_mod.prepare_review(
+            task, agent_func=_value_agent("landed since"), review_func=_approves, test_func=test,
+        )
+
+    assert "BUG REPORT" not in caplog.text
+
+
+def test_a_review_round_may_take_the_whole_product_change_out(tmp_path, monkeypatch):
+    """A committer finds the server right and the test wrong: no product change is left for the test to fail without."""
+    task = _reviewed_pull_request(tmp_path, monkeypatch)
+
+    def agent(task, repo_dir, job_log, **_kwargs):
+        (Path(repo_dir) / "value.txt").write_text("before\n", encoding="utf-8")
+        test_file = Path(repo_dir) / _TEST_FILE
+        test_file.write_text(test_file.read_text().replace("{\n", "{\n    # The server is right.\n"), encoding="utf-8")
+        return FixCandidate(
+            action=CandidateAction.PATCH, changed_paths=(_TEST_FILE, "value.txt"),
+            replies=(ThreadReply("T1", True, "Took the change out."),),
+        )
+
+    def test(_repo_dir, command, _timeout):
+        return TestRun(True, "", "" if command == "true" else f"[ok]: {_TEST_NAME} (1 ms)")
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=test)
+
+    assert candidate.action is CandidateAction.PATCH and "-right\n+before" in candidate.patch
+
+
+def test_a_conflicts_resolution_puts_nothing_unreadable_into_a_file_the_change_had(tmp_path, monkeypatch):
+    task = _conflicting_change(tmp_path, monkeypatch, files={"src/server.c": "int a;\n"})
+    author = _value_agent(*["right, landed since"] * 8)
+
+    def agent(task, repo_dir, job_log, **kwargs):
+        (Path(repo_dir) / "src/server.c").write_bytes(b"int a;\n\0" + b"int b;\n" * 5_000)
+        return author(task, repo_dir, job_log, **kwargs)
+
+    candidate = change_mod.prepare_review(task, agent_func=agent, review_func=_approves, test_func=_value_test())
+
+    assert candidate.action is CandidateAction.REFUSE
+    assert author.feedback[1].startswith("The change adds or changes a binary file")

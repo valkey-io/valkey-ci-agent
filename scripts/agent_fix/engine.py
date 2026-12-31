@@ -80,7 +80,6 @@ from scripts.agent_fix.models import (
     FixPolicy,
     FixTarget,
     FixTask,
-    Revision,
     TargetKind,
     UpstreamRun,
 )
@@ -491,6 +490,11 @@ def revise(
     was not run is never pushed. ``reject`` and ``also`` are the caller's own
     rules for the revision (:func:`_fix_loop`).
 
+    A pull request that conflicts with its base branch is revised on that
+    branch's tip, with its change merged into the working tree
+    (:func:`checkout`): the agent resolves what git could not merge, and the
+    patch is then the pull request's whole change.
+
     When the review shows that the pull request is not needed, or that its
     approach is wrong, the agent gives it up (``FixCandidate.withdrawn``):
     nothing is changed, and the report says what should happen in its place.
@@ -502,10 +506,17 @@ def revise(
     revision = task.revision
     if revision is None:
         raise ValueError("only a task with review comments is a revision")
-    # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
     base = branch_point(repo_dir)
-    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
+    diff = own_change(task, repo_dir)
+    conflicting = task.target.conflicting_head
+    conflicts = _merged(repo_dir, conflicting)[1] if conflicting else None
     own = _pull_request_tests(repo_dir, base)
+    if conflicting:
+        # A marker that stands inside a Tcl test of the base branch's makes it look changed.
+        own = tuple(
+            test for test in own
+            if not test.file.endswith(".tcl") or test.name in _file_at(repo_dir, conflicting, test.file)
+        ) or own  # the base branch may have renamed the test, or its file
     tests = own[:MAX_TESTS]
     plan = plan_for(repo_dir, tests, scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
@@ -540,6 +551,8 @@ def revise(
     context = FixContext(
         revision_diff=_capped_diff(diff),
         revision_threads=review_threads_json(revision),
+        conflicts=conflicts,
+        base_changes=_since_branching(repo_dir, own_range(task, repo_dir)[0], conflicts) if conflicts else "",
         verification=checked,
         verified_by_code=plan is not None,
         guide=full_guide(task, repo_dir),
@@ -567,14 +580,50 @@ _UNCHECKED_REVISION = (
 )
 
 
+def own_range(task: FixTask, repo_dir: str) -> tuple[str, str]:
+    """The two commits between which the pull request made its change, as its head has it.
+
+    From the branch point, not the base branch's tip: its commits since are not the pull request's change.
+    """
+    head = task.target.conflicting_head or "HEAD"
+    return git_output(repo_dir, "merge-base", branch_point(repo_dir), head).strip(), head
+
+
+def own_change(task: FixTask, repo_dir: str) -> str:
+    """The diff of the pull request's change, as its head has it."""
+    return git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", *own_range(task, repo_dir))
+
+
+def _since_branching(repo_dir: str, start: str, paths: tuple[str, ...]) -> str:
+    """The working commit's commits to ``paths`` since ``start``, each with its diff, also from before a file was moved."""
+    return _capped_diff("".join(
+        git_output(
+            repo_dir, "log", "--follow", "--no-merges", "--patch", "--no-ext-diff", "--no-textconv", "--format=%h %s",
+            f"{start}..HEAD", "--", path,
+        ) for path in paths
+    ))
+
+
+def _file_at(repo_dir: str, commit: str, path: str) -> str:
+    """``path`` as ``commit`` has it, or "" when it has no such file."""
+    try:
+        return git_output(repo_dir, "show", f"{commit}:{path}")
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def pull_request_paths(repo_dir: str, base: str) -> tuple[str, ...]:
+    """The files in which the working tree differs from ``base``: not one that a revision put back."""
+    return (
+        *git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base),
+        *git_paths(repo_dir, "ls-files", "--others", "--exclude-standard", "-z"),
+    )
+
+
 def pull_request_change(repo_dir: str, base: str) -> str:
     """The pull request's whole change from ``base`` as the tree holds it, a revision's patch on it included."""
-    paths = (
-        *git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base, "HEAD"),
-        *worktree_changed_paths(repo_dir, strict=True),
-    )
     try:
-        return build_approved_patch(repo_dir, tuple(dict.fromkeys(paths)), strict=True, base=base)
+        return build_approved_patch(repo_dir, pull_request_paths(repo_dir, base), strict=True, base=base)
     except EmptyPatch:
         return ""
 
@@ -832,7 +881,8 @@ def checkout(task: FixTask, repo_dir: str = "") -> Iterator[tuple[str, str]]:
     """The checkout at the commit the candidate is prepared on: (path, HEAD).
 
     ``repo_dir`` is an existing one (the failed CI job's); otherwise a
-    disposable clone is made.
+    disposable clone is made. For a pull request that conflicts, the commit
+    is its base branch's tip and the working tree holds its change merged in.
     """
     failure = task.failure
     checkout_sha = task.target.expected_sha or failure.head_sha
@@ -853,7 +903,34 @@ def checkout(task: FixTask, repo_dir: str = "") -> Iterator[tuple[str, str]]:
         original_head = git_output(str(clone), "rev-parse", "HEAD").strip()
         if original_head.lower() != checkout_sha.lower():
             raise RuntimeError(f"clone resolved {original_head[:12]} instead of {checkout_sha[:12]}")
+        if task.target.conflicting_head:
+            _merge_in(str(clone), task.target.conflicting_head)
         yield str(clone), original_head
+
+
+def _merged(repo_dir: str, head: str) -> tuple[str, tuple[str, ...]]:
+    """The tree of ``head`` merged into the working commit, its conflicts marked in the files, and those files."""
+    args = ("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", head)
+    try:
+        listed = git_output(repo_dir, *args)
+    except subprocess.CalledProcessError as exc:
+        # 1 says there are conflicts; anything else, that there is no merge.
+        if exc.returncode != 1:
+            raise
+        listed = str(exc.stdout)
+    tree, *paths = (part for part in listed.split("\0") if part)
+    return tree, tuple(paths)
+
+
+def _merge_in(repo_dir: str, head: str) -> None:
+    """Put the change of ``head`` into the working tree. The working commit and the index stay as they are."""
+    tree, _conflicts = _merged(repo_dir, head)
+    run_git(repo_dir, "restore", f"--source={tree}", "--worktree", "--", ".")
+    merged = git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", "HEAD", tree)
+    ignored = sorted(set(merged) - set(worktree_changed_paths(repo_dir, strict=True)))
+    if ignored:
+        # The patch is read from the tree without what the repository ignores: pushed, it would delete them.
+        raise RuntimeError(f"the pull request adds files that the repository ignores: {', '.join(ignored)}")
 
 
 # What a job's checkout held before the agent started: its ignored files
@@ -1322,7 +1399,7 @@ def _fix_loop(
                 continue
             if candidate.action is CandidateAction.REFUSE:
                 if patched and task.revision is not None and candidate.agent_refused and not candidate.withdrawn:
-                    candidate = _keep_pr_text(task.revision, candidate)
+                    candidate = _keep_pr_text(task, candidate)
                 # What the review found is why the agent looked again, and part of what it then concluded.
                 return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
                     [*established, *([f"An earlier attempt: {rejected}"] if rejected else [])],
@@ -3142,8 +3219,10 @@ def _checked_candidate(
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
-        if changed_paths and task.revision is not None and not candidate.withdrawn:
-            candidate = _keep_pr_text(task.revision, candidate)
+        # With a conflict, also where the author cleaned the tree first: the report has to say that it is still there.
+        edited = bool(changed_paths or task.target.conflicting_head)
+        if edited and task.revision is not None and not candidate.withdrawn:
+            candidate = _keep_pr_text(task, candidate)
         return replace(
             candidate, patch="", changed_paths=(), port_commit="", adapts="", validation="",
             open_fix=candidate.open_fix if candidate.open_fix in shown else 0, agent_refused=True,
@@ -3192,7 +3271,10 @@ def _checked_candidate(
     # back together, so that one answer can put all of it right.
     opens = task.target.kind is TargetKind.DRAFT_PR
     if task.revision is not None:
-        sleep = _fixed_sleep(patch) and _fixed_sleep(patch, _removed_from_base(repo_dir))
+        left_marked = sorted({path for path, line in _hunk_lines(patch) if _MARKER_RE.match(line)})
+        if task.target.conflicting_head and left_marked:
+            raise _Rejected(_STILL_MARKED.format(paths=", ".join(f"`{path}`" for path in left_marked)))
+        sleep = _fixed_sleep(patch) and _fixed_sleep(patch, _held_before(task, repo_dir))
         found: tuple[str, ...] = (sleep, linked)
     elif adapts:
         found = (_linked(candidate, "summary", opens),)
@@ -3364,6 +3446,10 @@ def _long_comment(patch: str) -> str:
     return ""
 
 
+_MARKER_RE = re.compile(r"\+(?:<{7}|>{7}) ")
+_STILL_MARKED = "Your patch leaves conflict markers in {paths}. Resolve each of those places."
+
+
 def _fixed_sleep(patch: str, restored: Iterable[tuple[str, str]] = ()) -> str:
     """Where ``patch`` adds a fixed sleep to a Tcl test, for its author; "" when it adds none.
 
@@ -3379,10 +3465,14 @@ def _fixed_sleep(patch: str, restored: Iterable[tuple[str, str]] = ()) -> str:
     return ""
 
 
-def _removed_from_base(repo_dir: str) -> set[tuple[str, str]]:
-    """The lines that the checked-out pull request's own change takes out of its base branch's files, each with its file."""
-    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", branch_point(repo_dir), "HEAD")
-    return {(path, line[1:].strip()) for path, line in _hunk_lines(diff) if line.startswith("-")}
+def _held_before(task: FixTask, repo_dir: str) -> set[tuple[str, str]]:
+    """The lines a revision's patch may add without their being new, each with its file.
+
+    They are the ones the pull request took out of its base branch, and, where
+    the patch is its whole change (``FixTarget.conflicting_head``), the ones it added.
+    """
+    signs = ("-", "+") if task.target.conflicting_head else ("-",)
+    return {(path, line[1:].strip()) for path, line in _hunk_lines(own_change(task, repo_dir)) if line.startswith(signs)}
 
 
 # What reviewers asked of the bot's fixes more often than anything else: the same fix in the tests beside the
@@ -3637,10 +3727,17 @@ def _excerpt(output: str) -> str:
     return f"{head}\n[... output trimmed ...]\n{tail}"
 
 
-def _keep_pr_text(revision: Revision, candidate: FixCandidate) -> FixCandidate:
-    """A refusal after unpublished edits can only describe the existing pull request."""
+def _keep_pr_text(task: FixTask, candidate: FixCandidate) -> FixCandidate:
+    """A refusal after unpublished edits can only describe the existing pull request.
+
+    With a conflict the author's summary stays: it says why the conflict does, which no thread's reply does.
+    """
+    assert task.revision is not None
     message = "The pull request's title and description were kept because no patch was published."
-    return replace(candidate.with_pr_edit_result(message), title=revision.title, opening="", summary=message)
+    return replace(
+        candidate.with_pr_edit_result(message), title=task.revision.title, opening="",
+        summary=candidate.summary if task.target.conflicting_head and candidate.summary else message,
+    )
 
 
 def _refusal(summary: str, verification: str = "", root_cause: str = "") -> FixCandidate:

@@ -382,6 +382,17 @@ def _published_by_bot(issue: Any, applied: Labelling, bot_login: str) -> bool:
     return applied.actor == bot_login == author and PROMOTED_MARKER in str(getattr(issue, "body", "") or "")
 
 
+def vouched_for(repo: Any, pull: Any) -> bool:
+    """Whether the issue the bot's ``pull`` answers is open, and reads as it did when a committer labelled it."""
+    number, label_event = issue_of(pull)
+    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
+    if str(getattr(issue, "state", "") or "") != "open":
+        return False
+    events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{number} events")
+    applied = next((event for event in events if int(event.id) == label_event), None)
+    return applied is not None and not edited_since(repo, issue, applied.created_at)
+
+
 def edited_since(repo: Any, issue: Any, moment: datetime) -> bool:
     """Whether the issue's title or text changed after ``moment``."""
     events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{issue.number} events")
@@ -450,7 +461,7 @@ def change_task(repo_full_name: str, branch: str, sha: str, request: IssueReques
         failure=Failure(
             repo_full_name=repo_full_name, run_id=0, head_sha=sha, job_id=0, job_name=_HOST_JOB, base_branch=branch,
             description=f"Issue #{request.number}: {compact_text(request.title, 300)}",
-            issue_number=request.number, pr_number=request.pr_number, workflow=_HOST_WORKFLOW,
+            issue_number=request.number, workflow=_HOST_WORKFLOW,
         ),
         target=target,
         policy=FixPolicy.GENERAL,

@@ -84,8 +84,11 @@ from scripts.agent_fix.engine import (
     full_guide,
     is_test_path,
     locate_unit_tests,
+    own_change,
+    own_range,
     prepare_fix,
     pull_request_change,
+    pull_request_paths,
     restore,
     revise,
     round_tests,
@@ -279,13 +282,26 @@ def prepare_review(
     taken out (:func:`_fails_without`): a test a round adds of a use that has
     to keep working passes either way.
     """
-    _request(task)  # a labelled issue's pull request, or an error
+    request = _request(task)
     revision = task.revision
     if revision is None:
         raise ValueError("only a task with review comments is a revision")
     with checkout(task, repo_dir) as (repo_dir, head), _ending_at_a_crash():
         deadline = time.monotonic() + PREPARE_BUDGET_S
-        run_test, stopping_at_crash = _runners(task, test_func)
+        with_change, stopping_at_crash = _runners(task, test_func)
+        on_the_base = without_change = stopping_at_crash
+        if request.reports_crash:
+            on_the_base = _runners(task, test_func, reported=True)[1]
+            # The pull request's tests crash the server without its product change. Here the crash cannot be told from
+            # another by its trace: the bot's own build names fewer functions than the job the change was made in.
+            without_change = _runners(task, test_func, unseen=True)[1]
+
+        def run_test(repo_dir: str, command: str, timeout: int) -> TestRun:
+            # As when the change was made (:func:`_make_change`): a tree that differs from the base branch in tests
+            # alone has its server, whose crash may be nobody's.
+            changed = any(not is_test_path(path) for path in pull_request_paths(repo_dir, start))
+            return (with_change if changed else on_the_base)(repo_dir, command, timeout)
+
         start = git_output(repo_dir, "merge-base", revision.base_sha, "HEAD").strip()
         own = locate_unit_tests(repo_dir, added_tests(pull_request_change(repo_dir, start), limit=None))
         tests = own[:MAX_TESTS]
@@ -298,7 +314,15 @@ def prepare_review(
         sanitized = _with_sanitizer(None)
 
         def reject(candidate: FixCandidate, repo_dir: str, changed_paths: tuple[str, ...], patch: str) -> str:
-            return change_rejection(repo_dir, changed_paths, patch)
+            # A conflicting pull request's patch is its whole change: only what goes beyond the one it had is new.
+            had = git_paths(
+                repo_dir, "diff", "--no-renames", "--name-only", "-z", *own_range(task, repo_dir),
+            ) if task.target.conflicting_head else ()
+            paths = tuple(path for path in changed_paths if path not in had)
+            new = patch if paths == changed_paths else build_approved_patch(repo_dir, paths, strict=True) if paths else ""
+            # A committer may have pushed a binary file to it: that one is part of the patch, and not the author's.
+            unreadable = "" if _unreadable(own_change(task, repo_dir)) else _unreadable(patch)
+            return change_rejection(repo_dir, paths, new) or unreadable or _too_large(patch, _line_limit(task, repo_dir))
 
         def checks(candidate: FixCandidate, found: list[str]) -> str:
             # A review may rename, replace or take out a test: the round is held to the ones the pull request
@@ -316,8 +340,9 @@ def prepare_review(
             # The pull request's test files are run in full too, as the test a labelled issue's change was made from is.
             test_files = tuple(dict.fromkeys(test.file for test in now))
             return _fails_without(
-                repo_dir, failing or round_plan, stopping_at_crash, deadline, found, run_with=run_test,
-                every=failing is not None,
+                repo_dir, failing or round_plan, without_change, deadline, found, run_with=run_test,
+                # On another base branch than the review saw, a test of a kept use cannot be told by its last run.
+                every=failing is not None and not task.target.conflicting_head,
             ) or _change_checks(
                 candidate, repo_dir, now, test_files, found,
                 run_test=run_test, stopping_at_crash=stopping_at_crash, deadline=deadline, job=None, sanitized=sanitized,
@@ -461,7 +486,9 @@ def _make_change(
     )
 
 
-def _runners(task: FixTask, test_func: TestFunc | None, *, reported: bool = False) -> tuple[TestFunc, TestFunc]:
+def _runners(
+    task: FixTask, test_func: TestFunc | None, *, reported: bool = False, unseen: bool = False,
+) -> tuple[TestFunc, TestFunc]:
     """How a labelled issue's commands run, both off the network: (run a check of the change, run and stop at a crash).
 
     The second is for a run whose crash may be the unchanged code's: the
@@ -475,7 +502,8 @@ def _runners(task: FixTask, test_func: TestFunc | None, *, reported: bool = Fals
     ``reported``, for the test's first runs on an issue whose text says the
     server crashes, a crash in a function the issue names, or any crash when
     the issue names none, is the reported one (``crash_named``), and the run
-    goes on.
+    goes on. With ``unseen``, for a caller that only counts failures, the run
+    goes on after any crash, and nothing of the crash is logged.
     """
     request = _request(task)
     text = f"{request.title}\n{request.body}"
@@ -488,6 +516,8 @@ def _runners(task: FixTask, test_func: TestFunc | None, *, reported: bool = Fals
 
     def stopping_at_crash(repo_dir: str, command: str, timeout: int) -> TestRun:
         result = run(repo_dir, command, timeout)
+        if unseen and result.crashed:
+            return result
         if reported and result.crashed and result.timed_out:
             # Stopped before it had said which function crashed: the attempt is made again, with nothing said of it.
             result = TestRun(False, result.output, timed_out=True)
@@ -853,16 +883,14 @@ def _fails_without(
     the default branch to the working tree, is taken out for the runs and put
     back after them. ``run_test`` runs the code without it, ``run_with`` the
     code with it, where the command the tests failed by has to pass too.
-    Each of ``plan``'s tests has to fail, or with ``every`` false one of them.
+    Each of ``plan``'s tests has to fail, or with ``every`` false one of them,
+    and the reviewer is told which did not.
     One that passed without the change before the round too, while another
     failed, is a test of a kept use that an earlier review took: the round
     is not sent back for it (:func:`_passed_before`).
     """
     base = branch_point(repo_dir)
-    paths = tuple(
-        path for path in git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base)
-        if not is_test_path(path)
-    )
+    paths = tuple(path for path in pull_request_paths(repo_dir, base) if not is_test_path(path))
     if not paths:
         return ""
     product = build_approved_patch(repo_dir, paths, strict=True, base=base)
@@ -877,6 +905,7 @@ def _fails_without(
             f"`{plan.quoted(1)}`. A test has to fail every run without the change it comes with."
         )
     passing = [test for test in plan.tests if test not in failing]
+    named = ", ".join(f"`{test.name}`" for test in passing)
     if passing and len(passing) < len(plan.tests):
         before = _passed_before(repo_dir, plan, product, run_test, deadline, runs) if every else passing
         passing = [test for test in passing if test not in before]
@@ -896,6 +925,8 @@ def _fails_without(
             f"the change and pass with it by the same command.\n\nIts output with the change:\n{with_change.output}"
         )
     checks.append(f"Without the product change, `{plan.quoted(1)}` failed {EVIDENCE_RUNS} of {EVIDENCE_RUNS} runs.")
+    if named and not every:
+        checks.append(f"{named} did not fail in every run there: check that this is a use the change keeps working.")
     return ""
 
 
@@ -993,7 +1024,7 @@ def _tidied(agent_func: AgentFunc, run_test: TestFunc, deadline: float) -> Agent
         if candidate.action is CandidateAction.PATCH:
             _tidy(repo_dir, run_test)
             checked = tree_patch(repo_dir)
-            too_large = _too_large(checked)
+            too_large = _too_large(checked, _line_limit(task, repo_dir))
             if too_large:
                 # The author is not left to count (one tallied by hand, and lost two rounds to the
                 # cap): code tells it the number once, in the same round, before change_rejection costs it the round.
@@ -1299,8 +1330,9 @@ def change_rejection(
             f"The change touches {named(attributes)}, which decides whether git shows a file's lines. A labelled "
             "issue's change never does."
         )
-    if any(line == "GIT binary patch" or line.startswith("Binary files ") for line in patch.splitlines()):
-        return "The change adds or changes a binary file, which nobody can read in a diff. Make the change in text."
+    unreadable = _unreadable(patch)
+    if unreadable:
+        return unreadable
     lines = _changes(patch)
     # A lone brace or blank is in every test: only a line that says something identifies the frozen one.
     frozen = {(path, line.strip()) for path, sign, line in _changes(frozen_patch) if sign == "+" and len(line.strip()) > 3}
@@ -1349,14 +1381,31 @@ def _unasked_documentation(
     )
 
 
-def _too_large(patch: str) -> str:
+def _unreadable(patch: str) -> str:
+    if any(line == "GIT binary patch" or line.startswith("Binary files ") for line in patch.splitlines()):
+        return "The change adds or changes a binary file, which nobody can read in a diff. Make the change in text."
+    return ""
+
+
+def _product_lines(patch: str) -> int:
+    return sum(1 for path, _sign, _line in _changes(patch) if not is_test_path(path))
+
+
+def _line_limit(task: FixTask, repo_dir: str) -> int:
+    """How much product source ``task``'s patch may change: beyond the change it had, for a conflicting pull request."""
+    if not task.target.conflicting_head:
+        return MAX_PRODUCT_LINES
+    return MAX_PRODUCT_LINES + _product_lines(own_change(task, repo_dir))
+
+
+def _too_large(patch: str, limit: int = MAX_PRODUCT_LINES) -> str:
     """Why ``patch`` changes more product source than one sitting reviews, with code's count of it, or ""."""
-    product = sum(1 for path, _sign, _line in _changes(patch) if not is_test_path(path))
-    if product <= MAX_PRODUCT_LINES:
+    product = _product_lines(patch)
+    if product <= limit:
         return ""
     return (
         f"The change adds and removes {product} lines of product source, by code's count of its diff, and more than "
-        f"{MAX_PRODUCT_LINES} is more than a reviewer reads in one sitting. Make the smallest change that makes the "
+        f"{limit} is more than a reviewer reads in one sitting. Make the smallest change that makes the "
         "test pass, or refuse and say what a person should do."
     )
 

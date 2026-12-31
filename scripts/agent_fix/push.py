@@ -65,9 +65,8 @@ def push_candidate(
     """Commit ``candidate`` on ``target.expected_sha`` and push it.
 
     ``UPDATE_PR`` requires the remote branch to still point at
-    ``expected_sha``, or at ``target.replaces`` when the commit replaces the
-    branch (the change made again on its base branch's tip, on a merge
-    conflict). ``DRAFT_PR`` creates a new branch and requires that the
+    ``expected_sha``, or at ``target.conflicting_head`` when the commit
+    merges the two. ``DRAFT_PR`` creates a new branch and requires that the
     remote ref not exist. With ``target.fix_branch``, a patch goes to that
     branch instead: on top of its fixes, rebuilt on ``expected_sha``, when it
     is at ``onto``, or as its first commit when ``onto`` is empty, and
@@ -136,6 +135,8 @@ def _push_patch(
                 )
             message = commit_message(candidate).rstrip("\n") + "\n\n" + "\n".join((*trailers, assisted_by()))
             run_git(str(repo_dir), "commit", "-m", message)
+            if target.conflicting_head:
+                _join(str(repo_dir), target)
             _push(
                 repo_dir,
                 target,
@@ -148,6 +149,17 @@ def _push_patch(
             return git_output(str(repo_dir), "rev-parse", "HEAD").strip()
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             raise PushFailed(f"Agent-fix Git operation failed: {exc}") from exc
+
+
+def _join(repo_dir: str, target: FixTarget) -> None:
+    """Make the commit at HEAD a merge of the base branch into the conflicting pull request's head."""
+    # The head may be on a fork's branch, which the clone does not have.
+    run_git(repo_dir, "fetch", "--quiet", "origin", target.conflicting_head)
+    message = git_output(repo_dir, "log", "-1", "--format=%B")
+    merge = run_git(
+        repo_dir, "commit-tree", "HEAD^{tree}", "-p", target.conflicting_head, "-p", target.expected_sha, "-m", message,
+    ).stdout.strip()
+    run_git(repo_dir, "checkout", "--quiet", "--detach", merge)
 
 
 def _push_port(
@@ -201,8 +213,8 @@ def _validate_target(target: FixTarget) -> None:
         )
     if not is_full_sha(target.expected_sha):
         raise PushRefused(f"Refusing to push from malformed SHA {target.expected_sha!r}.")
-    if target.replaces and not is_full_sha(target.replaces):
-        raise PushRefused(f"Refusing to replace malformed SHA {target.replaces!r}.")
+    if target.conflicting_head and not is_full_sha(target.conflicting_head):
+        raise PushRefused(f"Refusing to merge into malformed SHA {target.conflicting_head!r}.")
     for branch in filter(None, (target.branch, target.fix_branch)):
         if not is_writable_branch(branch):
             raise PushRefused(
@@ -297,7 +309,7 @@ def _push(
         "origin",
         github_https_url(target.repo_full_name),
     )
-    branch, expected_remote = target.branch, ("" if create else target.replaces or target.expected_sha)
+    branch, expected_remote = target.branch, ("" if create else target.conflicting_head or target.expected_sha)
     if target.fix_branch:
         # The fix stays off the branch it was made on: it goes on top of the
         # fixes of the pull request that collects them, rebuilt on that branch.

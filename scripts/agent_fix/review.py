@@ -17,13 +17,19 @@ one who does so while the revision runs is left unanswered by it. A
 failed attempt answers nothing, and is tried again. The bot resolves no
 thread: the reviewer decides whether the answer settles it.
 
+A conflict with the base branch is one more thing to answer, on every pull
+request the bot opened, and by itself when nobody comments
+(:func:`conflict_waits`). The revision is then made on the base branch's tip
+with the pull request's change merged in, and pushed as a merge of the two:
+what was pushed and reviewed before stays in the branch.
+
 A review's summary has no thread. The bot answers it in its own comment on
 the pull request, which records the review it answered, and until then it
 waits, whatever commit it was left on (:func:`unanswered_summaries`).
 
 The bot's pull request for a labelled issue is revised the same way, with
 one difference in when: once a committer has reviewed it the bot acts there
-only when asked, so its revision starts with ``@valkeyrie-ops address``
+only when asked, so its threads are taken up on ``@valkeyrie-ops address``
 (:mod:`scripts.agent_fix.main`) and not from the poller.
 
 The dispatch carries only the pull request: the threads and their authors
@@ -35,14 +41,16 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from scripts.agent_fix import issues, labelled
-from scripts.agent_fix.comment import render_revision, sentence
+from scripts.agent_fix.comment import addressed, render_revision, sentence
 from scripts.agent_fix.gate import is_authorized
 from scripts.agent_fix.issue_state import PROMOTED_MARKER, utc
 from scripts.agent_fix.models import (
+    MAX_FAILED_ATTEMPTS,
     MAX_REVIEW_THREADS,
     Failure,
     FixPlan,
@@ -91,6 +99,12 @@ _ASKING = frozenset({"COMMENTED", "CHANGES_REQUESTED"})
 # Ends the bot's comment that answered reviews' summaries, with their numbers: they wait no longer.
 _ANSWERED = "<!-- valkey-ci-agent:review-summary answered={reviews} -->"
 _ANSWERED_RE = re.compile(r"<!-- valkey-ci-agent:review-summary answered=(?P<reviews>\d+(?:,\d+)*) -->")
+# In the bot's comment on an attempt at a conflict, with the head that has it and what became of it: ``tried`` from
+# the start, ``answered`` once there is a result.
+_CONFLICT = "<!-- valkey-ci-agent:conflict head={head} {state} -->"
+# How long GitHub is given to say whether a pull request conflicts, which it works out when it is asked.
+_MERGEABLE_READS = 5
+_MERGEABLE_PAUSE_S = 3
 # What the agent is shown of the commits pushed since a review: the newest of them, and this much of a subject.
 _MAX_PUSHED = 20
 _SUBJECT_CHARS = 100
@@ -214,6 +228,47 @@ def unanswered_summaries(
     return tuple(summaries)
 
 
+def conflict_waits(repo: Any, pr: Any) -> bool:
+    """Whether ``pr`` conflicts with its base branch, and nothing has come of it yet.
+
+    One the bot could not resolve is answered once for a head: a person
+    settles it, or asks again. So is one whose attempts failed,
+    ``MAX_FAILED_ATTEMPTS`` of them. A labelled issue's change is not taken
+    up unasked once its issue is closed or was edited since a committer
+    labelled it.
+    """
+    if pr.mergeable is not False:
+        return False
+    comments = retry_github_call(lambda: list(pr.get_issue_comments()), description=f"read PR #{pr.number} comments")
+    said = [str(comment.body or "") for comment in comments if is_bot_author(_login(comment))]
+    tried, answered = (_CONFLICT.format(head=str(pr.head.sha), state=state) for state in ("tried", "answered"))
+    if any(answered in body for body in said) or sum(tried in body for body in said) >= MAX_FAILED_ATTEMPTS:
+        return False
+    return not labelled.issue_of(pr)[0] or labelled.vouched_for(repo, pr)
+
+
+def unvouched_since(gh: Any, plan: FixPlan) -> str:
+    """Why what the bot made unasked for a labelled issue's pull request is not pushed now, or "".
+
+    The run took a while, and read the issue's text.
+    """
+    failure = plan.task.failure
+    repo = retry_github_call(lambda: gh.get_repo(failure.repo_full_name), description="get the repository")
+    pull = retry_github_call(lambda: repo.get_pull(failure.pr_number), description=f"get #{failure.pr_number}")
+    return "" if labelled.vouched_for(repo, pull) else "Its issue was closed or edited since."
+
+
+def _with_mergeable(repo: Any, pr: Any) -> Any:
+    """``pr`` as GitHub has it once it has said whether it conflicts, or as it is when that takes too long."""
+    for _read in range(_MERGEABLE_READS):
+        if pr.mergeable is not None:
+            break
+        time.sleep(_MERGEABLE_PAUSE_S)
+        number = int(pr.number)
+        pr = retry_github_call(lambda: repo.get_pull(number), description=f"get PR #{number}")
+    return pr
+
+
 def _said_inline(
     review: Any, body: str, reviews: list[Any],
     inline: dict[int, list[tuple[release_review.ReviewThread, release_review.ReviewComment]]],
@@ -257,8 +312,8 @@ def _login(written: Any) -> str:
 def _pushed_since(commits: list[Any], reviewed: str) -> tuple[str, ...]:
     """The pull request's ``commits`` after the one a review was of, oldest first, each as its short SHA and subject.
 
-    All of them when the branch no longer has that commit: a change made
-    again on the base branch replaces it. At most the newest ``_MAX_PUSHED``.
+    All of them when the branch no longer has that commit, as after a
+    rebase. At most the newest ``_MAX_PUSHED``.
     """
     shas = [str(commit.sha) for commit in commits]
     later = commits[shas.index(reviewed) + 1:] if reviewed in shas else commits
@@ -316,43 +371,57 @@ def revision_task(
     authorize: Callable[[str], bool] | None = None,
     asked: ThreadComment | None = None,
 ) -> tuple[FixTask | None, str]:
-    """The task of revising ``pr`` for its unanswered threads, or why there is none.
+    """The task of revising ``pr`` for its unanswered threads and its conflict, or why there is none.
 
     ``asked`` is what a maintainer added to the command that asked for the
     revision: one more request to answer, and enough to start one by itself.
+    With nothing added, the command still asks for a conflict to be resolved
+    that the bot gave up before. Without a command (``asked`` is None), a
+    labelled issue's pull request is revised for a conflict alone.
     """
     reason = not_revisable(pr, repo)
     if reason:
         return None, reason
+    commanded = asked is not None
+    conflict_alone = not commanded and bool(labelled.issue_of(pr)[0])
     if asked is not None and not asked.body.strip():
         asked = None
     # The command's request takes one of the places, or with the cap's worth of threads waiting it is the one
     # request that is never answered.
-    threads = unanswered_threads(
+    threads = () if conflict_alone else unanswered_threads(
         gql or GitHubGraphQLClient(os.environ["TARGET_TOKEN"]), str(repo.full_name), pr,
         authorize or authorizer(gh, repo, pr), limit=MAX_REVIEW_THREADS - 1 if asked is not None else MAX_REVIEW_THREADS,
     )
     if asked is not None:
         threads += (ReviewThread(node_id=COMMAND_THREAD, comment_id=0, path="", line=0, diff_hunk="", comments=(asked,)),)
-    if not threads:
-        return None, "no review thread waits for an answer"
-    head_sha = str(pr.head.sha)
+    pr = _with_mergeable(repo, pr)
+    head_sha, base = str(pr.head.sha), str(pr.base.ref)
+    # Something new to answer is reason enough to try a conflict again.
+    conflicts = pr.mergeable is False and (commanded or bool(threads) or conflict_waits(repo, pr))
+    if not threads and not conflicts:
+        return None, "no review thread waits for an answer" + (
+            f", and GitHub has not yet said whether it conflicts with {base}" if pr.mergeable is None else ""
+        )
+    tip = head_sha
+    if conflicts:
+        tip = str(retry_github_call(lambda: repo.get_branch(base), description=f"get {base}").commit.sha)
     return FixTask(
         failure=Failure(
-            repo_full_name=str(repo.full_name), run_id=0, head_sha=head_sha, job_id=0, job_name="",
-            base_branch=str(pr.base.ref), pr_number=int(pr.number),
+            repo_full_name=str(repo.full_name), run_id=0, head_sha=tip, job_id=0, job_name="",
+            base_branch=base, pr_number=int(pr.number),
             # A CI-issue fix changes no test: the revision runs the test it was made for.
             failed_tests=issues.fixed_tests(repo, str(pr.head.ref)),
         ),
         target=FixTarget(
             kind=TargetKind.UPDATE_PR, repo_full_name=str(pr.head.repo.full_name),
-            base_repo_full_name=str(repo.full_name), branch=str(pr.head.ref), expected_sha=head_sha,
+            base_repo_full_name=str(repo.full_name), branch=str(pr.head.ref), expected_sha=tip,
+            conflicting_head=head_sha if conflicts else "",
         ),
         policy=FixPolicy.GENERAL,
         request=_issue_request(repo, pr),
         revision=Revision(
-            title=str(pr.title or ""), body=str(pr.body or "")[:_BODY_CHARS], base_sha=str(pr.base.sha),
-            threads=threads,
+            title=str(pr.title or ""), body=str(pr.body or "")[:_BODY_CHARS],
+            base_sha=tip if conflicts else str(pr.base.sha), threads=threads,
         ),
     ), ""
 
@@ -398,9 +467,12 @@ def plan_request(
     task, reason = revision_task(gh, repo, pr, gql=gql, authorize=authorize)
     if task is None or task.revision is None:
         return {"repo": repo_full_name, "pr": pr_number, "action": "skipped", "reason": reason}
-    count = comment_count(task.revision.threads)
+    started = f"Addressing {addressed(task, comment_count(task.revision.threads))}."
+    if task.target.conflicting_head:
+        # Counted from here: an attempt that dies says nothing more.
+        started = f"{started}\n\n{_CONFLICT.format(head=task.target.conflicting_head, state='tried')}"
     status = retry_github_call(
-        lambda: repo.get_issue(pr_number).create_comment(_addressing(count)), description=f"comment on PR #{pr_number}",
+        lambda: repo.get_issue(pr_number).create_comment(started), description=f"comment on PR #{pr_number}",
     )
     return FixPlan(front_door=FrontDoor.REVIEW, task=task, comment_id=int(status.id))
 
@@ -505,8 +577,14 @@ def report_body(task: FixTask, result: FixResult, *, again: frozenset[str] = fro
             if len(again) == 1 else
             f"{len(again)} threads got new comments while this ran and have no answer yet. {nxt} takes them up."
         ))
+    failed = result.kind is ResultKind.FAILED
+    if task.target.conflicting_head:
+        state = "tried" if failed else "answered"
+        body = f"{body}\n\n{_CONFLICT.format(head=task.target.conflicting_head, state=state)}"
+    if failed:
+        return body
     asked = [thread for thread in revision.threads if not thread.comment_id]
-    if not asked or result.kind is ResultKind.FAILED:
+    if not asked:
         return body
     # They have no thread to be answered in: they are answered here, on any result.
     answer = "\n\n".join(f"On {_named(thread)}: {thread_reply(thread, result)}" for thread in asked)
@@ -594,9 +672,3 @@ def thread_reply(thread: ReviewThread, result: FixResult) -> str:
         return "No change was made for it."
     # Why is said once, in the pull request's own comment (``comment.render_revision``).
     return "No change was made for this comment. The bot's comment on this pull request says why."
-
-
-def _addressing(count: int) -> str:
-    if count == 0:
-        return "Addressing what was added to the command."
-    return f"Addressing {count} review {'comment' if count == 1 else 'comments'}."

@@ -2,11 +2,10 @@
 
 Until a committer reviews it or pushes to it, a pull request the bot opened
 (:mod:`scripts.agent_fix.labelled`) is the bot's to look after. Each run looks
-at every open one, oldest first, and plans a change for the first that needs one:
+at every open one, oldest first, and plans a change for the first that needs one.
+One that conflicts with its base branch is not touched here: the comment
+poller starts its revision (:mod:`scripts.agent_fix.review_poll`).
 
-- Its change conflicts with the base branch: the change is made again on the
-  branch's tip, test first, and replaces the pull request's head. That is the
-  only time it is rebased, because every push runs CI again.
 - A job of its CI failed, and the base branch's own CI does not fail it: one
   failure is fixed the way a backport PR's is
   (:mod:`scripts.backport.ci_followup`). A failure the base branch has
@@ -29,13 +28,11 @@ and acts only when asked (``@valkeyrie-ops fix``, ``@valkeyrie-ops address``).
 from __future__ import annotations
 
 import logging
-import re
-from dataclasses import replace
 from itertools import islice
 from typing import Any
 
 from scripts.agent_fix import issues, labelled
-from scripts.agent_fix.comment import UNFINISHED_RE, render_change
+from scripts.agent_fix.comment import UNFINISHED_RE
 from scripts.agent_fix.github_runs import (
     FAILED_RUN_CONCLUSIONS,
     failed_jobs_for_run,
@@ -44,16 +41,12 @@ from scripts.agent_fix.github_runs import (
     workflow_file,
 )
 from scripts.agent_fix.models import (
-    MAX_FAILED_ATTEMPTS,
     Failure,
     FixPlan,
     FixPolicy,
-    FixResult,
     FixTarget,
     FixTask,
     FrontDoor,
-    IssueRequest,
-    ResultKind,
     TargetKind,
 )
 from scripts.agent_fix.policy import push_repo
@@ -66,8 +59,6 @@ from scripts.common.workflow_jobs import job_is_ignored
 
 logger = logging.getLogger(__name__)
 
-_REBASE_MARKER = "<!-- valkey-ci-agent:agent-fix-rebase head={head} outcome={outcome} -->"
-_REBASE_MARKER_RE = re.compile(r"<!-- valkey-ci-agent:agent-fix-rebase head=(?P<head>[0-9a-f]{40}) outcome=[a-z]+ -->")
 _GREEN = frozenset({"success", "skipped", "neutral"})
 # The runs that are the base branch's own CI: not a pull request's, which a
 # fork's branch of the same name would list under it.
@@ -150,9 +141,7 @@ def plan_request(
             continue
         try:
             if pull.mergeable is False:
-                plan, reasons[name] = _made_again(repo, pull, bot_login, prior_plans)
-                if plan is not None:
-                    return plan
+                reasons[name] = "it conflicts with its base branch: the comment poller starts its revision"
                 continue
             target, reasons[name] = ci_followup.followup_for_pr(
                 gh, pull, repo_entry=entry, target_branch=branch, bot_login=bot_login,
@@ -289,94 +278,15 @@ def _ci_fix(repo_full_name: str, branch: str, pull: Any, target: ci_followup.Fol
     return FixPlan(front_door=FrontDoor.UPKEEP, task=task, markers=tuple(ci_followup.markers(failure, target.run, (job,))))
 
 
-def _made_again(repo: Any, pull: Any, bot_login: str, prior_plans: tuple[FixPlan, ...]) -> tuple[FixPlan | None, str]:
-    """The plan to make a conflicting pull request's change again on its base branch's tip, or why not."""
-    head = str(pull.head.sha)
-    comments = retry_github_call(lambda: list(pull.get_issue_comments()), description=f"read #{pull.number}'s comments")
-    if any(match.group("head") == head for match in labelled.bot_markers(comments, bot_login, _REBASE_MARKER_RE)):
-        return None, "it conflicts, and the bot already answered for this head"
-    attempts = [plan for plan in prior_plans if plan.task.target.replaces == head]
-    if sum(not plan.never_started for plan in attempts) >= MAX_FAILED_ATTEMPTS:
-        return None, f"it conflicts, and {MAX_FAILED_ATTEMPTS} attempts to make the change again failed"
-    if sum(plan.never_started for plan in attempts) >= ci_followup.MAX_UNSTARTED_PER_HEAD:
-        return None, (
-            f"it conflicts, and {ci_followup.MAX_UNSTARTED_PER_HEAD} attempts to make the change again never started"
-        )
-    request = request_again(repo, pull, bot_login)
-    if request is None:
-        return None, "it conflicts, and its issue is closed or was edited since it was labelled"
-    branch = str(pull.base.ref)
-    sha = str(retry_github_call(lambda: repo.get_branch(branch), description=f"get {branch}").commit.sha)
-    target = FixTarget(
-        kind=TargetKind.UPDATE_PR, repo_full_name=str(pull.head.repo.full_name),
-        base_repo_full_name=str(repo.full_name), branch=str(pull.head.ref), expected_sha=sha, replaces=head,
-    )
-    task = labelled.change_task(str(repo.full_name), branch, sha, request, target)
-    return FixPlan(front_door=FrontDoor.UPKEEP, task=task), "it conflicts with its base branch"
-
-
-def request_again(repo: Any, pull: Any, bot_login: str) -> IssueRequest | None:
-    """The request the bot's pull request ``pull`` was made for, with its diff as the change to make again, or None.
-
-    None when its issue is closed, or was edited after the labelling the pull
-    request answers: the text is then not the one a committer vouched for.
-    """
-    issue = _vouched_issue(repo, pull)
-    if issue is None:
-        return None
-    files = retry_github_call(lambda: list(pull.get_files()), description=f"read #{pull.number}'s diff")
-    return replace(
-        labelled.issue_request(repo, issue, labelled.issue_of(pull)[1], bot_login),
-        pr_number=int(pull.number),
-        earlier="".join(f"--- a/{file.filename}\n+++ b/{file.filename}\n{file.patch or ''}\n" for file in files),
-    )
-
-
-def _vouched_issue(repo: Any, pull: Any) -> Any | None:
-    """The issue ``pull`` was opened for, or None when it is closed or was edited after its labelling."""
-    number, label_event = labelled.issue_of(pull)
-    issue = retry_github_call(lambda: repo.get_issue(number), description=f"get issue #{number}")
-    if str(getattr(issue, "state", "") or "") != "open":
-        return None
-    events = retry_github_call(lambda: list(issue.get_events()), description=f"read issue #{number} events")
-    applied = next((event for event in events if int(event.id) == label_event), None)
-    if applied is None or labelled.edited_since(repo, issue, applied.created_at):
-        return None
-    return issue
-
-
 def taken_over_since(gh: Any, plan: FixPlan) -> str:
     """Why the push ``plan`` prepared is no longer the bot's to make, or "".
 
     The run took hours. A committer who reviewed the pull request or pushed
-    to it meanwhile has taken it over, and the bot acts only when asked. A
-    change made again was made from its issue's text, which is checked as it
-    was when the run was planned (:func:`request_again`).
+    to it meanwhile has taken it over, and the bot acts only when asked.
     """
     failure = plan.task.failure
     repo = retry_github_call(lambda: gh.get_repo(failure.repo_full_name), description="get the repository")
     pull = retry_github_call(lambda: repo.get_pull(failure.pr_number), description=f"get #{failure.pr_number}")
     if taken_over(repo, pull):
         return "A committer has reviewed this pull request or pushed to it since."
-    if plan.task.target.replaces and _vouched_issue(repo, pull) is None:
-        return "Its issue was closed or edited since."
     return ""
-
-
-def report_result(gh: Any, plan: FixPlan, result: FixResult) -> dict[str, Any]:
-    """Report a CI fix as the follow-up does, and a change made again in a comment of its own."""
-    task = plan.task
-    if task.request is None:
-        return ci_followup.report_result(gh, plan, result)
-    failure = task.failure
-    if result.kind is not ResultKind.FAILED:
-        marker = _REBASE_MARKER.format(head=task.target.replaces, outcome=result.kind.value)
-        retry_github_call(
-            lambda: gh.get_repo(failure.repo_full_name).get_pull(failure.pr_number)
-            .create_issue_comment(f"{render_change(result)}\n\n{marker}"),
-            description=f"report on #{failure.pr_number}",
-        )
-    return {
-        "repo": failure.repo_full_name, "pr": failure.pr_number, "action": result.kind.value,
-        "summary": result.summary, "commit": result.commit_sha,
-    }

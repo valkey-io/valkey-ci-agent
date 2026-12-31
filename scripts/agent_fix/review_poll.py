@@ -2,15 +2,18 @@
 
 Run from the comment poller (:mod:`scripts.agent_fix.comment_poll`), on its
 schedule. For each open pull request the bot opened into the default branch,
-a thread or a review's summary that is unanswered (:mod:`scripts.agent_fix.review`)
-dispatches ``agent-fix-review.yml``, which does the work. The poller is only the trigger.
+a thread or a review's summary that is unanswered, or a conflict with that
+branch (:mod:`scripts.agent_fix.review`), dispatches ``agent-fix-review.yml``,
+which does the work. The poller is only the trigger.
 
 There is no state of its own. A revision in flight is a queued or running
 run of that workflow for the pull request, found by its title. A run that
 fails leaves the threads unanswered, so the next pass starts another,
 ``MAX_FAILED_ATTEMPTS`` times in all for one request: failed runs are
 counted from the newest unanswered comment, so a maintainer who replies
-again is heard again. A run that ended well answered what it took up, and
+again is heard again. A conflict alone counts its own attempts
+(:func:`scripts.agent_fix.review.conflict_waits`), and here those of the last
+day, which bounds the runs that ended before they could say anything. A run that ended well answered what it took up, and
 counts for nothing against what it left for the next: the threads past the
 cap, and those written in again while it ran. The runs are every pull
 request's together, read once a pass from before the oldest comment that
@@ -30,7 +33,7 @@ from typing import Any, Callable
 from scripts.agent_fix import review, upstream
 from scripts.agent_fix.ci_job import JOB_MINUTES
 from scripts.agent_fix.github_runs import FAILED_RUN_CONCLUSIONS, timestamp
-from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS, ReviewThread
+from scripts.agent_fix.models import MAX_FAILED_ATTEMPTS
 from scripts.agent_fix.policy import CHANGE_BRANCH_PREFIX
 from scripts.backport.sweep_graphql import GitHubGraphQLClient
 from scripts.common.github_client import retry_github_call
@@ -71,59 +74,64 @@ def poll_once(
     review workflow's runs in the agent repository.
     """
     repo = retry_github_call(lambda: gh.get_repo(target_repo), description=f"get {target_repo}")
-    # Not its pull requests for labelled issues: those are revised when a committer asks (``@valkeyrie-ops address``).
-    # The first page of the search is enough here: a review comment updates its pull request, which puts it first.
-    numbers = [
-        int(pull["number"]) for pull in upstream.bot_pulls(repo, upstream.BOT_LOGIN, str(repo.default_branch))
-        if not str(pull["headRefName"]).startswith(CHANGE_BRANCH_PREFIX)
-    ]
-    # None of these is for a labelled issue, so one check of the team's members serves them all.
+    # Every page: a comment puts its pull request first in the search, and a conflict does not.
+    listed = upstream.bot_pulls(repo, upstream.BOT_LOGIN, str(repo.default_branch), enough=lambda _pulls: False)
+    # Asked for none of the pull requests for labelled issues, so one check of the team's members serves them all.
     authorized = authorize or review.team_member(gh)
-    asking: list[tuple[int, tuple[ReviewThread, ...]]] = []
-    for number in numbers:
+    # Each pull request that waits, and since when: for its threads, for its conflict, or for both.
+    asking: list[tuple[int, list[str]]] = []
+    for number, head in ((int(pull["number"]), str(pull["headRefName"])) for pull in listed):
         try:
             pr = retry_github_call(lambda: repo.get_pull(number), description=f"get PR #{number}")
             if review.not_revisable(pr, repo):
                 continue
-            threads = review.unanswered_threads(gql, target_repo, pr, authorized)
-            if threads:
-                asking.append((number, threads))
+            # A labelled issue's is revised for its threads when a committer asks (``@valkeyrie-ops address``).
+            threads = () if head.startswith(CHANGE_BRANCH_PREFIX) else review.unanswered_threads(
+                gql, target_repo, pr, authorized,
+            )
+            asked = [max((thread.asked_at for thread in threads), key=timestamp)] if threads else []
+            if review.conflict_waits(repo, pr):
+                asked.append((datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            if asked:
+                asking.append((number, asked))
         except Exception as exc:  # noqa: BLE001 - one pull request must not stop the others
             logger.warning("Skipping the review of %s#%d after error: %s", target_repo, number, exc)
     if not asking:
         return 0
-    # The runs are every pull request's: read once, from before the oldest of the comments that wait.
-    oldest = min((max(thread.asked_at for thread in threads) for _number, threads in asking), key=timestamp)
+    # The runs are every pull request's: read once, from before the oldest of what waits.
+    oldest = min((since for _number, asked in asking for since in asked), key=timestamp)
     runs, read_after = _recent_runs(agent_gh, agent_repo, since=oldest)
     dispatched = 0
-    for number, threads in asking:
+    for number, asked in asking:
         try:
-            asked = max(thread.asked_at for thread in threads)
-            if _window_start(asked) <= read_after:
+            since = max(asked, key=timestamp)
+            if _window_start(since) <= read_after:
                 # Not an info line like the others: nothing answers the comment until a newer one moves the window.
                 logger.warning(
                     "Not starting a revision of %s#%d: the review workflow has more than %d runs since before "
                     "its newest comment (%s), too many to find its own; it waits for a newer comment",
-                    target_repo, number, _MAX_RUNS, asked,
+                    target_repo, number, _MAX_RUNS, since,
                 )
                 continue
-            waiting = why_not_started(threads, [run for run in runs if _title(run) == run_title(target_repo, number)])
-            if waiting:
-                logger.info("Not starting a revision of %s#%d: %s", target_repo, number, waiting)
+            own = [run for run in runs if _title(run) == run_title(target_repo, number)]
+            # One whose threads have had their attempts is still started for its conflict.
+            waiting = [why_not_started(since, own) for since in asked]
+            if all(waiting):
+                logger.info("Not starting a revision of %s#%d: %s", target_repo, number, waiting[-1])
                 continue
             dispatch(target_repo, number)
-            logger.info("Started a revision of %s#%d for %d review thread(s)", target_repo, number, len(threads))
+            logger.info("Started a revision of %s#%d", target_repo, number)
             dispatched += 1
         except Exception as exc:  # noqa: BLE001 - one pull request must not stop the others
             logger.warning("Skipping the review of %s#%d after error: %s", target_repo, number, exc)
     return dispatched
 
 
-def why_not_started(threads: tuple[ReviewThread, ...], runs: list[Any]) -> str:
-    """Why no revision is started for ``threads`` given the pull request's own ``runs``; "" when one is."""
+def why_not_started(asked_at: str, runs: list[Any]) -> str:
+    """Why no revision is started for what waits since ``asked_at``, given the pull request's own ``runs``; "" when one is."""
     if any(str(getattr(run, "status", "") or "") != "completed" for run in runs):
         return "one is queued or running"
-    asked = max(timestamp(thread.asked_at) for thread in threads)
+    asked = timestamp(asked_at)
     # A run that failed after the request left it unanswered. One that ended well answered what it took up, and
     # what it left (the threads past the cap, and those written in again while it ran) is the next run's.
     attempts = sum(
@@ -132,7 +140,7 @@ def why_not_started(threads: tuple[ReviewThread, ...], runs: list[Any]) -> str:
         and str(getattr(run, "conclusion", "") or "") in FAILED_RUN_CONCLUSIONS
     )
     if attempts >= MAX_FAILED_ATTEMPTS:
-        return f"{attempts} attempts since the last comment ended without an answer"
+        return f"{attempts} attempts since then ended without an answer"
     return ""
 
 

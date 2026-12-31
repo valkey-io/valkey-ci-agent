@@ -703,25 +703,44 @@ def test_a_ci_sweep_branch_that_moved_is_not_overwritten(
     assert _git(remote, "rev-parse", "agent/backport/ci-sweep/9.0").strip() == moved
 
 
-def test_a_change_made_again_replaces_the_branch_it_conflicted_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The commit is made on the base branch's tip, and replaces the pull request's old head, which it leases."""
+@pytest.mark.parametrize("on_a_fork", [False, True])
+def test_a_resolved_conflict_is_pushed_as_a_merge_onto_the_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_a_fork: bool,
+) -> None:
+    """The patch is the whole change on the base branch's tip; the commit keeps what was pushed before."""
     branch = "agent/fix/issue-7-1"
     remote, base_sha, _port_sha = _remote(tmp_path, branch)
     old_head = _advance(tmp_path, remote, branch, "old.txt", "the change on the old base\n")
+    base_sha = _git(remote, "rev-parse", "unstable").strip()
     patch = _patch_for(tmp_path, base_sha, remote)
-    monkeypatch.setattr(push_mod, "github_https_url", lambda _repo: str(remote))
-    target = replace(_target(base_sha, branch=branch), replaces=old_head)
+    fork = tmp_path / "fork.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(remote), str(fork))
+    if on_a_fork:
+        # GitHub lists a pull request's head in the target repository, on no branch of it.
+        _git(remote, "update-ref", "refs/pull/7/head", old_head)
+        _git(remote, "branch", "-D", branch)
+        remote, base = fork, remote
+    else:
+        base = remote
+    monkeypatch.setattr(push_mod, "github_https_url", lambda repo: str(base if repo == "valkey-io/valkey" else remote))
+    target = replace(
+        _target(base_sha, branch=branch), conflicting_head=old_head,
+        repo_full_name="bot/valkey" if on_a_fork else "valkey-io/valkey", base_repo_full_name="valkey-io/valkey",
+    )
 
-    pushed = push_candidate(_candidate(patch), target, git_env={})
+    pushed = push_candidate(replace(_candidate(patch), title="Merge branch 'unstable'"), target, git_env={})
 
     assert _git(remote, "rev-parse", branch).strip() == pushed
-    assert _git(remote, "rev-parse", f"{pushed}^").strip() == base_sha
-    # The lease is the head it replaces: once someone has pushed to the branch, nothing is pushed.
+    assert _git(remote, "log", "-1", "--format=%P", pushed).split() == [old_head, base_sha]
+    assert _git(remote, "log", "-1", "--format=%s%n%an", pushed).split("\n")[:2] == ["Merge branch 'unstable'", COMMIT_NAME]
+    # The tree is the base branch's with the patch, and nothing of the old head that the patch leaves out.
+    assert _git(remote, "ls-tree", "--name-only", pushed).split() == ["fix.txt", "seed.txt", "upstream.txt"]
+    # The lease is the head it merges: once someone has pushed to the branch, nothing is pushed.
     _advance(tmp_path, remote, branch, "theirs.txt", "a committer's commit\n")
     with pytest.raises(PushStale):
         push_candidate(_candidate(patch), target, git_env={})
     with pytest.raises(PushRefused, match="malformed SHA"):
-        push_candidate(_candidate(patch), replace(target, replaces="not-a-sha"), git_env={})
+        push_candidate(_candidate(patch), replace(target, conflicting_head="not-a-sha"), git_env={})
 
 
 def test_a_commit_message_cannot_close_an_issue_or_mention_anyone() -> None:

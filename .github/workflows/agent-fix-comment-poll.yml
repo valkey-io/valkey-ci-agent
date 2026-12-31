@@ -6,8 +6,8 @@ name: Agent Fix Comment Poll
 # comment, so overlapping or replayed ticks never double-dispatch.
 #
 # Each pass also dispatches agent-fix-review.yml for the bot's own pull requests
-# into the default branch whose review comments wait for an answer
-# (scripts/agent_fix/review_poll.py).
+# into the default branch whose review comments wait for an answer, or that
+# conflict with that branch (scripts/agent_fix/review_poll.py).
 
 on:
   schedule:
@@ -80,6 +80,8 @@ jobs:
           AGENT_FIX_POLL_TOKEN: ${{ steps.token.outputs.token }}
           AGENT_FIX_POLL_DISPATCH_TOKEN: ${{ steps.dispatch-token.outputs.token }}
           AGENT_FIX_POLL_APP_SLUG: ${{ steps.token.outputs.app-slug }}
+          # The bot's own fork, if its pull requests come from one (scripts/agent_fix/review.py not_revisable).
+          AGENT_FIX_PUSH_REPO: ${{ vars.AGENT_FIX_PUSH_REPO }}
           AGENT_FIX_POLL_LOOKBACK_MINUTES: ${{ inputs.lookback_minutes || '180' }}
           AGENT_FIX_POLL_INTERVAL_SECONDS: ${{ github.event_name == 'schedule' && '1800' || '0' }}
           AGENT_FIX_POLL_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '3300' || '0' }}

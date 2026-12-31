@@ -929,19 +929,11 @@ def test_the_plan_names_the_fork_its_push_goes_to_whatever_the_front_door():
     assert run.pushed_to_fork(_pr_plan().task) == ""
 
 
-def test_the_head_of_the_bots_own_change_pr_is_never_built_by_a_jobs_setup(workflows, monkeypatch):
+def test_the_head_of_the_bots_own_change_pr_is_never_built_by_a_jobs_setup(workflows):
     """A job's setup and build run as the workflow user; that head is a change nobody has reviewed."""
     head = replace(_label_plan(kind=TargetKind.UPDATE_PR).task, request=None)
-    made_again = _label_plan(kind=TargetKind.UPDATE_PR, replaces="c" * 40).task
 
     assert run.job_for(MagicMock(), head) is None
-    # The change made again is made on the base branch's tip, which is trusted: the job checks out that branch,
-    # not the pull request's merge commit, which a conflicting pull request does not have.
-    made_again = replace(made_again, failure=replace(made_again.failure, pr_number=77))
-    refs, resolve = [], run.resolve
-    monkeypatch.setattr(run, "resolve", lambda *args, ref, **kwargs: refs.append(ref) or resolve(*args, ref=ref, **kwargs))
-    assert run.job_for(MagicMock(), made_again).name == "test-ubuntu-latest"
-    assert refs == ["refs/heads/unstable"]
     assert run.job_for(MagicMock(), _label_plan().task).name == "test-ubuntu-latest"
     # A detector issue's fix shares the prefix, not the rule: its failed job is replayed as before.
     detector = replace(head, target=replace(head.target, branch="agent/fix/ci-issue-7-100"))
@@ -1107,7 +1099,7 @@ def test_a_revision_has_no_failed_job_and_is_made_on_the_bots_runner(monkeypatch
 
     outputs = run.plan(MagicMock(), artifacts, FrontDoor.REVIEW, {}, bot_login=_BOT, out=tmp_path)
 
-    assert outputs == {"mode": "local"}
+    assert outputs == {"mode": "local", "push_repo": ""}
     assert workflows == []
     # The threads survive the handoff to the fix and publish jobs.
     assert load(tmp_path / run.PLAN_FILE, FixPlan) == planned
@@ -1197,3 +1189,35 @@ def test_a_push_to_the_bots_fork_uses_the_forks_token(monkeypatch, tmp_path, pus
 
     assert run.main(["publish", "--plan", str(tmp_path), "--outcome", str(tmp_path)]) == 0
     assert used == [token]
+
+
+def test_a_revision_of_a_pull_request_from_the_bots_fork_names_the_fork_it_is_pushed_to(monkeypatch, workflows, tmp_path):
+    """Publish mints the fork's token by this, and by nothing else."""
+    planned = _review_plan()
+    target = replace(planned.task.target, repo_full_name="bot/valkey", base_repo_full_name="valkey-io/valkey")
+    planned = replace(planned, task=replace(planned.task, target=target))
+    monkeypatch.setitem(run._FRONT_DOORS, FrontDoor.REVIEW, (lambda *_a, **_k: planned, MagicMock()))
+
+    outputs = run.plan(MagicMock(), MagicMock(), FrontDoor.REVIEW, {}, bot_login=_BOT, out=tmp_path)
+
+    assert outputs == {"mode": "local", "push_repo": "bot/valkey"}
+
+
+@pytest.mark.parametrize(("front_door", "request_", "rechecked"), [
+    (FrontDoor.REVIEW, IssueRequest(number=7, title="t", body="b"), True),
+    # A CI fix has no issue, and a committer's command vouches for the one it is for.
+    (FrontDoor.REVIEW, None, False),
+    (FrontDoor.PR, IssueRequest(number=7, title="t", body="b"), False),
+])
+def test_what_the_bot_revises_unasked_is_rechecked_against_its_issue_before_the_push(
+    monkeypatch, front_door, request_, rechecked,
+):
+    planned = _review_plan()
+    planned = replace(planned, front_door=front_door, task=replace(planned.task, request=request_))
+    checks = []
+    monkeypatch.setattr(run.review, "unvouched_since", lambda _gh, plan: f"changed since {plan.front_door.value}")
+    monkeypatch.setattr(run, "publish_candidate", lambda *_args, pre_push_check, **_kwargs: checks.append(pre_push_check))
+
+    run._published(MagicMock(), planned, FixCandidate(action=CandidateAction.PATCH), git_env={})
+
+    assert (checks[0] is not None and checks[0]()) == (f"changed since {front_door.value}" if rechecked else False)

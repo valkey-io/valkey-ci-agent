@@ -1520,11 +1520,11 @@ def test_a_published_reports_pull_request_body_links_no_private_report_the_revie
     assert "#12" not in body and "Fixes #9" in body
 
 
-def test_a_change_made_again_is_checked_against_the_head_it_replaces(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_resolved_conflict_is_checked_against_the_head_that_had_it(monkeypatch: pytest.MonkeyPatch) -> None:
     task = _task(TargetKind.UPDATE_PR)
     task = replace(
-        task, request=IssueRequest(number=9, title="t", body="b", pr_number=7),
-        target=replace(task.target, branch="agent/fix/issue-9-5", expected_sha=_NEW, replaces=_HEAD),
+        task, request=IssueRequest(number=9, title="t", body="b"),
+        target=replace(task.target, branch="agent/fix/issue-9-5", expected_sha=_NEW, conflicting_head=_HEAD),
     )
     pr = _pr()
     pr.head.ref = "agent/fix/issue-9-5"
@@ -1533,6 +1533,7 @@ def test_a_change_made_again_is_checked_against_the_head_it_replaces(monkeypatch
 
     def push(candidate, target, *, git_env, pre_push_check, allow_ci_changes):
         checks.append(pre_push_check())
+        assert candidate.title == "Merge branch '9.0'"
         return "d" * 40
 
     monkeypatch.setattr(publish_mod, "push_candidate", push)
@@ -1540,7 +1541,7 @@ def test_a_change_made_again_is_checked_against_the_head_it_replaces(monkeypatch
     result = publish_candidate(gh, task, _candidate(), git_env={})
 
     assert checks == [""]
-    assert (result.kind, result.summary) == (ResultKind.PUSHED, "Made the change again on 9.0.")
+    assert (result.kind, result.summary) == (ResultKind.PUSHED, "Merged 9.0 and resolved the conflict.")
     pr.head.sha = "e" * 40
     publish_candidate(gh, task, _candidate(), git_env={})
     assert "the PR head moved from " + _HEAD[:12] in checks[1]

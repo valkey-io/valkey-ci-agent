@@ -5901,3 +5901,229 @@ def test_the_tests_a_checkout_names_are_its_tcl_files_and_tests_and_its_c_unit_t
         # A log names a C unit test's file by its base name, the checkout by its path: a branch may be named for either.
         FailedTest("ValueTest.is_right", "src/unit/test_value.cpp"), FailedTest("ValueTest.is_right", "test_value.cpp"),
     ]
+
+
+# --- a pull request that conflicts with its base branch -----------------------------------------
+
+
+def _conflicting_pr(tmp_path: Path, monkeypatch, *, threads=(), ours="", theirs="") -> FixTask:
+    """A pull request and its base branch that both rewrote the wait of the test "child is killed".
+
+    The pull request also adds a file, and the base branch changed another test since. ``ours`` and ``theirs``
+    are what the base branch and the pull request add at the end of the file.
+    """
+    from scripts.agent_fix.models import Revision
+
+    source, _stale = _source_repo(tmp_path)
+    test, extra = source / _REVISED_TEST, source / "wait.txt"
+    test.parent.mkdir(parents=True)
+    text = 'test "server starts" {\n    assert 1\n}\n\ntest "child is killed" {\n    after 100\n}\n'
+    test.write_text(text, encoding="utf-8")
+    git(source, "add", "tests")
+    git(source, "commit", "-m", "add the tests")
+    branched = git(source, "rev-parse", "HEAD")
+    test.write_text(text.replace("after 100", "wait_for_child\n    after 5") + theirs, encoding="utf-8")
+    extra.write_text("a file of the change\n", encoding="utf-8")
+    git(source, "add", "-A")
+    git(source, "commit", "-m", "Wait for the child")
+    head = git(source, "rev-parse", "HEAD")
+    git(source, "checkout", "-q", "-b", "upstream", branched)
+    test.write_text(text.replace("after 100", "after 300").replace("assert 1", "assert 2") + ours, encoding="utf-8")
+    git(source, "commit", "-am", "Wait longer")
+    tip = git(source, "rev-parse", "HEAD")
+    _install_clone(monkeypatch, source)
+    task = _task(tip)
+    return replace(
+        task, target=replace(task.target, conflicting_head=head),
+        revision=Revision(title="Wait for the child", body="", base_sha=tip, threads=threads),
+    )
+
+
+def _resolving_agent(seen: list, *resolutions: str):
+    """An agent that puts each of ``resolutions`` in turn in the place of what git marked."""
+    def agent(task, repo_dir, job_log, *, context, feedback="", **_kwargs):
+        path = Path(repo_dir) / _REVISED_TEST
+        seen.append((path.read_text(encoding="utf-8"), context, feedback))
+        resolved = resolutions[len(seen) - 1]
+        if resolved:
+            path.write_text(re.sub(r"<{7}.*>{7}[^\n]*\n", resolved, seen[0][0], flags=re.S), encoding="utf-8")
+        return FixCandidate(
+            action=CandidateAction.PATCH, title="Wait for the child", reasoning="keeps the wait on the child",
+            changed_paths=(_REVISED_TEST,),
+        )
+
+    return agent
+
+
+def test_a_conflict_is_resolved_on_the_base_branchs_tip_with_the_change_merged_in(tmp_path, monkeypatch):
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        planned.append(tests) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: list = []
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_resolving_agent(seen, "    wait_for_child\n    after 5\n"), test_func=_ran,
+        review_func=lambda *_args, **_kwargs: (True, "fine"),
+    )
+
+    marked, context, _feedback = seen[0]
+    # The base branch's side first, and what git merged by itself already in place.
+    assert re.search(r"<{7} [^\n]*\n    after 300\n={7}\n    wait_for_child\n    after 5\n>{7} ", marked)
+    assert "assert 2" in marked
+    assert context.conflicts == (_REVISED_TEST,)
+    # What the base branch did to it, which a session without a shell could not look up.
+    assert "Wait longer\n" in context.base_changes and "-    after 100\n+    after 300" in context.base_changes
+    # The change it had, from where it branched.
+    assert "-    after 100\n+    wait_for_child\n+    after 5" in context.revision_diff
+    assert planned[0] == (FailedTest("child is killed", _REVISED_TEST),)
+    # The patch is the whole change on the tip: the resolved test, and the file that did not conflict. A sleep
+    # that the pull request had is not a new one.
+    assert candidate.action is CandidateAction.PATCH
+    assert candidate.changed_paths == (_REVISED_TEST, "wait.txt")
+    assert "-    after 300\n+    wait_for_child\n+    after 5" in candidate.patch
+    assert "assert 1" not in candidate.patch
+
+
+def test_a_patch_that_leaves_a_conflict_marker_goes_back(tmp_path, monkeypatch):
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: list = []
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_resolving_agent(seen, "", "    wait_for_child\n"), test_func=_ran,
+        review_func=lambda *_args, **_kwargs: (True, "fine"),
+    )
+
+    assert seen[1][2].startswith(f"Your patch leaves conflict markers in `{_REVISED_TEST}`.")
+    # What the first round left is still in the tree, the merge included.
+    assert "<<<<<<<" in seen[1][0]
+    assert candidate.action is CandidateAction.PATCH and "<<<<<<<" not in candidate.patch
+
+
+def test_a_conflict_the_agent_does_not_resolve_is_refused_in_its_own_words(tmp_path, monkeypatch):
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        VerifyPlan(build="true", test="true", tests=tests)
+    ))
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=lambda *_args, **_kwargs: FixCandidate(
+            action=CandidateAction.REFUSE, summary="The base branch dropped the test.", title="Wait for the child",
+        ), test_func=_ran,
+    )
+
+    assert (candidate.action, candidate.summary, candidate.patch) == (
+        CandidateAction.REFUSE, "The base branch dropped the test.", "",
+    )
+
+
+@pytest.mark.parametrize("cleaned", [False, True])
+def test_a_conflict_given_up_still_says_why(tmp_path, monkeypatch, cleaned):
+    """Nothing else on the pull request would: a conflict has no thread, and it is not tried again unasked."""
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    resolving = _resolving_agent([], "    wait_for_child\n")
+    rounds: list[str] = []
+
+    def agent(task, repo_dir, job_log, *, feedback="", **kwargs):
+        rounds.append(feedback)
+        if len(rounds) == 1 and not cleaned:
+            return resolving(task, repo_dir, job_log, feedback=feedback, **kwargs)
+        if cleaned:
+            engine_mod.restore(repo_dir)
+        return FixCandidate(
+            action=CandidateAction.REFUSE, summary="Both sides rewrote the wait.", title="Another title", opening="New.",
+        )
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=agent, test_func=_ran, review_func=lambda *_args, **_kwargs: (False, "the wait is gone"),
+    )
+
+    assert len(rounds) == (1 if cleaned else 2)
+    # And describes no change that was not pushed.
+    assert (candidate.action, candidate.summary, candidate.title, candidate.opening) == (
+        CandidateAction.REFUSE, "Both sides rewrote the wait.", "Wait for the child", "",
+    )
+
+
+def test_a_test_the_base_branch_added_is_not_taken_for_the_pull_requests(tmp_path, monkeypatch):
+    """Both added one at the end of the file, and git takes the brace they share out of the conflict."""
+    task = _conflicting_pr(
+        tmp_path, monkeypatch, ours='\ntest "base new" {\n    assert 3\n}\n', theirs='\ntest "pr new" {\n    assert 4\n}\n',
+    )
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        planned.append([test.name for test in tests]) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+
+    engine_mod.prepare_revision(
+        task, agent_func=lambda *_args, **_kwargs: FixCandidate(action=CandidateAction.REFUSE, summary="s"), test_func=_ran,
+    )
+
+    assert planned == [["child is killed", "pr new"]]
+
+
+def test_a_conflict_that_is_gone_when_the_fix_starts_is_merged_all_the_same(tmp_path, monkeypatch):
+    """The base branch moved on meanwhile. The review comments of the run wait on it either way."""
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    source = tmp_path / "source"
+    git(source, "checkout", "-q", "upstream")
+    git(source, "revert", "--no-edit", "HEAD")
+    task = replace(task, target=replace(task.target, expected_sha=git(source, "rev-parse", "HEAD")))
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    seen: list = []
+
+    candidate = engine_mod.prepare_revision(
+        task, agent_func=_resolving_agent(seen, ""), test_func=_ran, review_func=lambda *_args, **_kwargs: (True, "fine"),
+    )
+
+    assert seen[0][1].conflicts == () and "<<<<<<<" not in seen[0][0]
+    assert candidate.action is CandidateAction.PATCH and "+    wait_for_child" in candidate.patch
+
+
+def test_a_file_the_repository_ignores_is_not_lost_from_a_conflicting_pull_request(tmp_path, monkeypatch):
+    """A patch is read from the tree without it, and the merge that was pushed would delete it."""
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    source = tmp_path / "source"
+    git(source, "checkout", "-q", "--detach", task.target.conflicting_head)
+    (source / ".gitignore").write_text("*.out\n", encoding="utf-8")
+    (source / "kept.out").write_text("added by hand\n", encoding="utf-8")
+    git(source, "add", "-f", ".gitignore", "kept.out")
+    git(source, "commit", "-m", "a person's commit")
+    task = replace(task, target=replace(task.target, conflicting_head=git(source, "rev-parse", "HEAD")))
+    git(source, "branch", "theirs")
+
+    with pytest.raises(RuntimeError, match="adds files that the repository ignores: kept.out"):
+        engine_mod.prepare_revision(task, agent_func=_resolving_agent([]), test_func=_ran)
+
+
+def test_a_pull_requests_only_test_is_kept_when_the_base_branch_moved_it(tmp_path, monkeypatch):
+    """The pull request's head has no such file, and without the test there was none to run."""
+    task = _conflicting_pr(tmp_path, monkeypatch)
+    source = tmp_path / "source"
+    git(source, "checkout", "-q", "upstream")
+    git(source, "mv", _REVISED_TEST, "tests/unit/moved.tcl")
+    git(source, "commit", "-m", "Move the test")
+    task = replace(task, target=replace(task.target, expected_sha=git(source, "rev-parse", "HEAD")))
+    planned: list = []
+    monkeypatch.setattr(engine_mod, "plan_for", lambda repo_dir, tests, **_kwargs: (
+        planned.append([(test.name, test.file) for test in tests]) or VerifyPlan(build="true", test="true", tests=tests)
+    ))
+    shown: list = []
+
+    engine_mod.prepare_revision(task, test_func=_ran, agent_func=lambda *_args, context, **_kwargs: (
+        shown.append(context.base_changes) or FixCandidate(action=CandidateAction.REFUSE, summary="s")
+    ))
+
+    # What was done to the file before it was moved is shown with the move.
+    assert "Move the test\n" in shown[0] and "+    after 300\n" in shown[0]
+
+    assert planned and ("child is killed", "tests/unit/moved.tcl") in planned[0]

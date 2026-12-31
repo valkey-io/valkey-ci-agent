@@ -170,10 +170,10 @@ class FixTarget:
     # there too, and when it applies there it is a pull request into it, not
     # a CI-sweep fix (:mod:`scripts.agent_fix.upstream`).
     upstream_branch: str = ""
-    # Set when the bot's pull request for a labelled issue conflicts with its
-    # base branch: the head of ``branch``, which the push replaces with the
-    # change made again on ``expected_sha``, the base branch's tip.
-    replaces: str = ""
+    # Set when the pull request conflicts with its base branch: the head of
+    # ``branch``. Its change is then merged into ``expected_sha``, the base
+    # branch's tip, and pushed as a commit with both as parents.
+    conflicting_head: str = ""
 
 
 @dataclass(frozen=True)
@@ -264,10 +264,6 @@ class IssueRequest:
     # test shows. Anywhere else a crash stops the run, and nothing is
     # published about it, unless the issue's text says the server crashes.
     crash_report: bool = False
-    # The bot's pull request for the issue, when it conflicts with its base
-    # branch: its number, and its diff, which is the change to make again.
-    pr_number: int = 0
-    earlier: str = ""
     # The issue's text says the server crashes (``labelled.reports_crash``):
     # the reporter disclosed it, so a test that crashes the unchanged code
     # shows what they reported, and the run goes on as a crash report's from
@@ -540,6 +536,8 @@ class FixCandidate:
         """
         def told(reply: ThreadReply) -> ThreadReply:
             said = reply.reply.rstrip()
+            if said.startswith(f"{message} {WRITTEN_BEFORE}"):
+                return reply
             if complete:
                 return replace(reply, reply=f"{said}{'' if said.endswith(('.', '!', '?')) else '.'} {message}")
             return replace(reply, addressed=False, reply=f"{message} {WRITTEN_BEFORE} {said}")
@@ -593,6 +591,11 @@ class FixContext:
     # (``engine.prepare_revision``).
     revision_diff: str = ""
     revision_threads: str = ""
+    # Set when that change is merged into the base branch's tip, which is then the working commit
+    # (``FixTarget.conflicting_head``): the files in which the two conflict.
+    conflicts: Optional[tuple[str, ...]] = None
+    # And what the base branch did to those files since the pull request branched off: its commits, with their diffs.
+    base_changes: str = ""
     # How code verifies a candidate, and whether it does.
     verification: str = ""
     verified_by_code: bool = False

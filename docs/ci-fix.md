@@ -610,6 +610,44 @@ There are a few limits:
   Release PRs have a flow of their own
   ([Release notes](release-notes.md#applying-review-comments)).
 
+## Conflicts
+
+When one of the bot's pull requests into `unstable` conflicts with it, the bot
+resolves the conflict by itself, whether or not anyone has reviewed the PR. The
+half-hourly check that finds review comments finds conflicts too. To have it
+done now, or tried again after the bot gave up, comment on the PR:
+
+```text
+@valkeyrie-ops address
+```
+
+Anything you add after `address` is taken as a request, so you can say how the
+conflict should be resolved. Review comments that wait on the PR are addressed
+in the same run.
+
+The work starts from the tip of `unstable` with the PR's change merged in.
+Claude resolves what git could not merge, the PR's own tests run on the result,
+and a second Claude session compares the change with the one the PR had. The bot
+then pushes a merge commit onto the PR's branch, so no commit that was pushed
+or reviewed before is rewritten.
+
+A conflict the bot could not resolve gets one comment that says why, and is not
+tried again until the PR's branch moves or someone asks. An attempt that failed
+because the bot crashed or ran out of time is tried once more.
+
+The backport and CI-fix sweep PRs do not need this: each sweep rebuilds them on
+their branch.
+
+`git rebase --signoff`, which the bot's PRs ask for before merging, leaves the
+merge commit out and meets the conflict again. On such a PR, sign one commit
+that holds the whole change instead:
+
+```bash
+git merge origin/unstable
+git reset --soft origin/unstable
+git commit --signoff
+```
+
 ## How the failed job is recreated
 
 To run the fix in the environment that failed, the bot reads the workflow
@@ -707,7 +745,8 @@ gh workflow run agent-fix-comment-poll.yml --repo valkey-io/valkey-ci-agent \
   --field lookback_minutes=180
 ```
 
-To address the review comments on one of the bot's fix PRs now:
+To address the review comments on one of the bot's fix PRs, or resolve its
+conflict, now:
 
 ```bash
 gh workflow run agent-fix-review.yml --repo valkey-io/valkey-ci-agent \
@@ -793,7 +832,8 @@ turns it into the same `FixTask`: `main.py` for PR requests,
 `issue_dispatch.py` for detector issues, `scripts/backport/ci_followup.py`
 for backport PRs, `labelled.py` and `upkeep.py` for
 [labelled issues](labelled-issues.md) and the PRs opened for them, and
-`review.py` and `review_poll.py` for review comments on the bot's own PRs. `gate.py`
+`review.py` and `review_poll.py` for review comments and conflicts on the bot's
+own PRs. `gate.py`
 parses commands and checks that the requester is allowed. `github_runs.py` and `issue_state.py` read the state of runs and
 issues.
 

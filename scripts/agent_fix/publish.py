@@ -331,9 +331,10 @@ def _publish_update(
         # The target's own recheck first; then the front door's, right before the push like it.
         return _validate_pr_target(gh, task, require_bot=True) or (pre_push_check() if pre_push_check else "")
 
+    merge = f"Merge branch '{task.failure.base_branch}'" if task.target.conflicting_head else ""
     try:
         commit_sha = push_candidate(
-            candidate,
+            replace(candidate, title=merge) if merge else candidate,
             task.target,
             git_env=git_env,
             pre_push_check=check,
@@ -351,7 +352,7 @@ def _publish_update(
         summary=(
             f"Ported an upstream fix for {candidate.failing_check or task.failure.job_name}."
             if candidate.action is CandidateAction.PORT
-            else f"Made the change again on {task.failure.base_branch}." if task.target.replaces
+            else f"Merged {task.failure.base_branch} and resolved the conflict." if merge
             else f"Pushed a fix for {candidate.failing_check or task.failure.job_name}."
         ),
         task=task,
@@ -1001,8 +1002,8 @@ def _validate_pr_target(gh: Any, task: FixTask, *, require_bot: bool) -> str:
     if str(getattr(head, "ref", "") or "") != target.branch:
         return f"PR #{task.failure.pr_number} no longer has head branch {target.branch}"
     current_sha = str(getattr(head, "sha", "") or "")
-    # A commit that replaces the branch was made on the base branch, not on the head.
-    expected_sha = target.replaces or target.expected_sha
+    # A conflicting pull request's change was merged into the base branch's tip, not made on the head.
+    expected_sha = target.conflicting_head or target.expected_sha
     if current_sha != expected_sha:
         return (
             f"the PR head moved from {expected_sha[:12]} to "
