@@ -43,6 +43,8 @@ class CandidatePolicy:
     kept_label: str = "ai-triage:still-relevant"
     # The label the job adds while it waits for the author to answer its comment.
     waiting_label: str = "to-be-closed"
+    # The label for a PR that waits on a vote of the core team.
+    decision_pending_label: str = "major-decision-pending"
     max_per_run: int = 10
 
 

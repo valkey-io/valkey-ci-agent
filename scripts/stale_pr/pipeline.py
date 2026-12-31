@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import subprocess
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -19,7 +19,7 @@ from scripts.common.github_client import retry_github_call
 from scripts.common.proc import NETWORK_ENV, PROCESS_BASICS, filter_env, git_output, run_git
 from scripts.stale_pr.analyze import AgentRunner, analysis_workspace, analyze
 from scripts.stale_pr.candidates import decide, pick_candidates
-from scripts.stale_pr.comment import DECISION_LABEL, WAITING_LABEL, render_comment
+from scripts.stale_pr.comment import CORE_TEAM, DECISION_LABEL, WAITING_LABEL, render_comment, waits_on_major_decision
 from scripts.stale_pr.conflicts import conflict_evidence
 from scripts.stale_pr.github_facts import fetch_facts
 from scripts.stale_pr.landing import drop_pr_head, fetch_pr_head, landing_evidence
@@ -142,13 +142,18 @@ def triage(
             )
         finally:
             drop_pr_head(repo_dir, number)
+        major_decision = waits_on_major_decision(facts, checked)
+        if major_decision:
+            checked = replace(checked, action="needs-decision",
+                              notes=(*checked.notes, "waiting on a major decision, so the core team decides"))
         result.verdict = checked
         result.comment = render_comment(facts, checked)
-        result.would_do = (
-            f"would comment, add '{WAITING_LABEL}' and close if no reply"
-            if checked.action == "ask-author"
-            else f"would add '{DECISION_LABEL}' for a maintainer to decide"
-        )
+        if checked.action == "ask-author":
+            result.would_do = f"would comment, add '{WAITING_LABEL}' and close if no reply"
+        elif major_decision:
+            result.would_do = f"would ask @{CORE_TEAM} to decide"
+        else:
+            result.would_do = f"would add '{DECISION_LABEL}' for a maintainer to decide"
     except Exception as exc:
         logger.exception("Triage of #%d failed", number)
         result.error = f"{type(exc).__name__}: {exc}"[:500]

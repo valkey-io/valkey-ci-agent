@@ -106,8 +106,9 @@ def test_pr_the_job_kept_open_is_skipped() -> None:
     assert decision.reason == "the job already reviewed it and kept it open"
 
 
-def test_pr_already_waiting_for_a_reply_is_skipped() -> None:
-    decision = _decide(_activity(code=900, author=900), labels=["to-be-closed"], job_commented=True)
+@pytest.mark.parametrize("label", ["to-be-closed", "major-decision-pending"])
+def test_pr_already_waiting_for_a_reply_is_skipped(label: str) -> None:
+    decision = _decide(_activity(code=900, author=900), labels=[label], job_commented=True)
     assert not decision.due
     assert decision.reason == "already waiting for a reply"
 

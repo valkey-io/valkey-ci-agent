@@ -49,7 +49,7 @@ def decide(
         return result(False, f"has skip label {', '.join(matched)}")
     if _has_label(labels, policy.kept_label):
         return result(False, "the job already reviewed it and kept it open")
-    if job_commented and _has_label(labels, policy.waiting_label):
+    if job_commented and (_has_label(labels, policy.waiting_label) or _has_label(labels, policy.decision_pending_label)):
         return result(False, "already waiting for a reply")
 
     code_days = (now - last_code).days
