@@ -290,7 +290,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      # For the model's role alone.
       id-token: write
     steps:
       - name: Check out agent repository
@@ -387,10 +386,8 @@ jobs:
           permission-issues: write
           permission-metadata: read
 
-      # An open pull request that rewrites the lines the fix rewrites is read
-      # beside it by a session with no tools (scripts/agent_fix/upstream.py
-      # same_fault). When one of these two steps fails, the fix is published
-      # all the same, and such a pull request counts as the fix already.
+      # For the session that compares the fix with open pull requests. Without
+      # it, a fix that shares lines with one is held, and any other is published.
       - name: Install Claude Code
         continue-on-error: true
         timeout-minutes: 5

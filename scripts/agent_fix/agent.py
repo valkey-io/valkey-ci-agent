@@ -1102,7 +1102,7 @@ def _session_result(
         if unavailable:
             raise ModelUnavailable(f"the fix agent's session ended on a model API error ({unavailable})")
         error = AgentTimeout if result.stderr.startswith("timeout") else RuntimeError
-        # What its result lists as errors can quote the session: a ``quiet`` one is kept out of the log, and of this.
+        # The errors its result lists can quote the session.
         said = result.stderr.strip() or ("" if quiet else _result_errors(result.stdout))
         raise error(f"The fix agent failed with exit code {result.returncode}: {said[:300]}")
     payload = extract_json_object(result.stdout, required_key="action", strict=True)
@@ -1334,7 +1334,6 @@ def _candidate_from_payload(payload: dict[str, Any], *, quiet: bool = False) -> 
     try:
         action = CandidateAction(_text(payload.get("action"), 32).lower())
     except ValueError:
-        # In the session's own words, which are not repeated for a ``quiet`` one.
         raise ValueError("unknown agent-fix action" + ("" if quiet else f": {payload.get('action')!r}")) from None
 
     # A change's summary is a whole paragraph, its pull request's first: the limit is a bound, as the root cause's is.

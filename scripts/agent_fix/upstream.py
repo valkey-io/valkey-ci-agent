@@ -537,7 +537,7 @@ SAME_LINES = (
     "#{number}, open into `{branch}`, already rewrites lines of `{path}` that this change rewrites, so no second "
     "pull request was opened. If that one does not fix this, it is the place to say so."
 )
-# What makes two faults one, for a session asked whether a fault is somebody's already (:func:`same_fault`).
+# Shared by the prompts that ask :func:`same_fault`.
 SAME_FAULT = """\
 The same fault is the same defect: the same wrong behaviour from the same cause in the code. Two faults in one
 function, or one symptom from two causes, are two faults. Where you cannot tell, they are not the same.
@@ -565,7 +565,7 @@ Answer with one JSON object and nothing else:
 {{"same_fault": <the number of the pull request that fixes the same fault, or 0>}}
 """
 _JUDGE_SECONDS = 300
-# What the session is shown of a pull request: of what its author wrote, and of its diff to the files in common.
+# How much of a pull request's description and diff the session is shown.
 _SAID_CHARS = 4_000
 _COMPARED_DIFF_CHARS = 30_000
 
@@ -576,9 +576,8 @@ def same_fault(
 ) -> int | None:
     """Which of ``numbers``, pull requests or issues ``prompt`` shows, a session says is for the same fault; 0 for none.
 
-    None when it gave no answer. The session has no tools, and its answer
-    counts only as 0 or one of ``numbers``: the text of one, which anyone
-    can write, can change no more than that.
+    None when it gave no answer. It reads text anyone can write, so it has
+    no tools, and only 0 or one of ``numbers`` counts as an answer.
     """
     stdout, _stderr, _code = run_fn(
         prompt, task=task, effort="high", timeout=_JUDGE_SECONDS, quiet=quiet,
@@ -636,12 +635,9 @@ def open_pull_rewriting(
     test's name does not say which: two tests that fail on one check each
     get a fix to that check, and a person's pull request for it does not
     name the test that failed here. So it is looked for by the lines both
-    rewrite. A line may be rewritten for something else too: a session
-    reads the two and says whether they are for one fault
-    (:func:`same_fault`), and the second is not opened when they are
-    (``SAME_LINES``), whoever wrote the first. Without an answer the
-    earliest one that rewrites a line counts as the fix. The ones that are
-    not come third, for the description.
+    rewrite, and a session says which one is for the same fault
+    (:func:`same_fault`). Without an answer the earliest one counts. The
+    others come third, for the description.
     The bot's own counts whatever its state: it is the bot's pull request
     for the fix. A person's counts when it could merge as it is: nothing
     waits for a draft or for one with conflicts. Not the pull request from
@@ -699,7 +695,7 @@ def open_pull_rewriting(
 
 
 def beside(numbers: tuple[int, ...]) -> list[str]:
-    """The line of a description that names the open pull requests ``numbers``, which rewrite its lines for something else."""
+    """The line of a description that names open pull requests that rewrite its lines for something else."""
     if not numbers:
         return []
     named = ", ".join(f"#{number}" for number in numbers)

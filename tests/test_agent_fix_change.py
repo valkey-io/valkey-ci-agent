@@ -1341,7 +1341,6 @@ def test_a_file_the_change_creates_is_in_the_published_patch(tmp_path, monkeypat
 
 
 def _planned_with_the_sanitizer(monkeypatch):
-    """Each plan's build is its job's, so that a command says whether it runs in the build with AddressSanitizer."""
     def plan_for(_repo, tests, *, job=None, **_kwargs):
         return VerifyPlan(build=job.build if job is not None else "true", test="true", tests=tests)
 
@@ -1356,8 +1355,7 @@ _OVERFLOW = TestRun(
 
 
 def _overflows(where, trees):
-    """A runner: in the build with AddressSanitizer the issue's test stops the server ``where`` value.txt has a text of
-    these. ``trees`` get what each such run found there."""
+    """A runner whose server overflows under AddressSanitizer when value.txt is one of ``where``; ``trees`` records each."""
     value = _value_test()
 
     def test(repo_dir, command, timeout):
@@ -1374,8 +1372,7 @@ def _overflows(where, trees):
 
 @pytest.mark.parametrize("asked_by", ["the issue", "a review of the pull request"])
 def test_a_crash_in_the_sanitizer_build_ends_the_attempt(tmp_path, monkeypatch, caplog, asked_by):
-    """The unchanged code was first built with AddressSanitizer with the change in it: an overflow the server had all
-    along was logged, sent back as the change's and pointed to on the issue."""
+    """It may be an overflow the server had all along."""
     _planned_with_the_sanitizer(monkeypatch)
     trees = []
     test = _overflows({"right", "right, loudly"}, trees)
@@ -2723,7 +2720,6 @@ def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(
         "shows its failure": [replace(out_of_time, report="[err]: a case in tests/unit/more.tcl")],
         "without the change": [change_mod.UnexpectedCrash(), out_of_time],
         "cannot be built without it": [change_mod.UnexpectedCrash(), TestRun(False, "make: *** No rule to make target")],
-        # It starts the server with an option the change adds.
         "cannot start without it": [change_mod.UnexpectedCrash(), TestRun(False, "", "[err]: Can't start src/valkey-server")],
         "for its output": [change_mod.UnexpectedCrash(), TestRun(True, "", "[ok]: a case (1 ms)"), out_of_time],
     }[stopped]
@@ -2740,7 +2736,6 @@ def test_what_the_reviewers_test_showed_before_a_run_was_stopped_is_not_dropped(
         return change_mod._reviewers_run(plan, str(tmp_path), "", [], run, run, time.monotonic() + 600)
 
     if "without" in stopped:
-        # Whose crash it is was not seen: it may be the unchanged code's, and nothing is said of it.
         with pytest.raises(change_mod.UnexpectedCrash):
             reviewers_run()
     else:
@@ -2763,8 +2758,7 @@ def test_a_reported_crash_whose_run_the_clock_stopped_is_run_again_and_not_given
 
 
 def test_a_crash_there_is_no_time_to_run_without_the_change_ends_the_attempt(tmp_path, monkeypatch, caplog):
-    """It counted as a run the clock had stopped: the draft an earlier round left was opened, with the command
-    logged and the sessions kept."""
+    """The draft of an earlier round was opened, with the command logged."""
     _planned_with_the_sanitizer(monkeypatch)
     now, agent = _on_a_clock(monkeypatch, ["right", "right one"])
     symptom = _counterexample("reject", grounds="symptom_not_cause")

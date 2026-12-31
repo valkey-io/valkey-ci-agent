@@ -977,14 +977,12 @@ def test_a_crash_reports_test_may_crash_and_a_refusal_carries_its_questions(tmp_
 def test_an_error_says_nothing_in_the_words_of_a_session_kept_out_of_the_log(
     tmp_path, monkeypatch, answer, crash_report,
 ) -> None:
-    """The error is logged and is the attempt's result: it quoted what the log had been kept from."""
     monkeypatch.setattr(agent_mod, "run_agent", lambda *_args, **_kwargs: answer)
 
     with pytest.raises((RuntimeError, ValueError), match="failed with exit code 1|unknown agent-fix action") as error:
         agent_mod.write_failing_test(_issue_task(crash_report=crash_report), str(tmp_path))
 
     assert ("crashes" in str(error.value)) == crash_report
-    # A traceback is logged with what the error came from.
     assert error.value.__cause__ is None and (error.value.__context__ is None or error.value.__suppress_context__)
 
 

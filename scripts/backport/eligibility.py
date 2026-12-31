@@ -300,7 +300,7 @@ class MergedSourcePR:
     linked_issues: tuple[str, ...] = ()
     # Labels on the PR and on the issues it closes.
     labels: tuple[str, ...] = ()
-    # Who wrote each comment and review on the PR, bots aside, and what, oldest first, bounded.
+    # Each comment and review on the PR as (login, text), oldest first.
     comments: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -1268,7 +1268,7 @@ def run(
                 }
                 continue
             try:
-                # Whether GitHub names someone a member depends on who asks: a committer is one who can push.
+                # By who can push: whether GitHub calls someone a member depends on who asks.
                 source = replace(source, comments=tuple(said for said in source.comments if is_committer(said[0])))
                 assessed = assess(
                     repo_dir, source, remaining_branches, base=early, history=history, git_env=git_env,

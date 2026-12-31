@@ -1683,7 +1683,6 @@ def test_reads_labels_of_the_pr_and_its_linked_issues():
 
 
 def test_the_model_reads_what_committers_wrote_on_the_pr(wired):
-    """One was suggested for two branches a day before its maintainer wrote that it could not go there as it was."""
     def said(at: str, who: str, text: str, kind: str = "User") -> dict[str, Any]:
         return {"createdAt": f"2026-01-0{at}T00:00:00Z", "body": text, "author": {"__typename": kind, "login": who}}
 
@@ -1716,9 +1715,7 @@ def test_the_model_reads_what_committers_wrote_on_the_pr(wired):
     assert payload[0]["committer_comments"] == [
         "another: " + "x" * eligibility._MAX_COMMENT_CHARS, "a-committer: I don't think we can take it as is.",
     ]
-    # Each is asked about once, by what they can do here: what GitHub calls them depends on who asks.
     assert sorted(looked_up) == ["a-committer", "a-contributor", "another"]
-    # Left to the maintainers, and listed with the reason.
     assert result["prs"]["101"]["action"] == "not-queued" and wired.queued == []
 
 

@@ -1170,9 +1170,8 @@ def test_a_candidate_whose_loops_fail_after_its_approval_goes_back(tmp_path, mon
 
 
 def _runs_wider(alone, block, whole=True, tests=(FailedTest("value is right", "tests/unit/value.tcl"),)):
-    """A plan that runs its test alone, then in its block, then in its file, and a runner: each of the three gives its
-    results in turn, the last one again and again. None is a run that is stopped with no result, "" one that the
-    harness failed before the test ran, and "crash" one that the server's crash ended with no word of the test."""
+    """A plan that runs its test alone, then in its block, then in its file, and a runner that gives each its results in
+    turn: None is a run the clock stopped, "" one the harness failed, and "crash" one the server's crash ended."""
     plans = [
         VerifyPlan(build="make", test=f"{name} --fastfail loops={LOOPS}", tests=tests) for name in ("alone", "block", "whole")
     ]
@@ -1205,8 +1204,6 @@ def _runs_wider(alone, block, whole=True, tests=(FailedTest("value is right", "t
     (False, [True, False, True], ["alone", "block"]),
 ])
 def test_an_approved_fix_whose_test_then_fails_goes_back_whatever_a_wider_run_shows(tmp_path, monkeypatch, alone, block, ran):
-    """The test passed alone, was approved, and then failed alone: the fix was returned as approved because the
-    test's block passed, or because there was no time for it. So was one that passed in its block, by its file."""
     source, head_sha = _source_repo(tmp_path)
     _install_clone(monkeypatch, source)
     plan, run = _runs_wider(alone, block)
@@ -1257,7 +1254,6 @@ def test_a_test_gets_no_wider_run_after_the_review_than_the_one_it_passed_by_bef
         )
         return failed, list(run.names)
 
-    # A test that cannot run alone and passed in its block has its block after the review, and not its whole file.
     for alone, block, names in (([True, False], True, ["alone"]), (False, [True, False], ["alone", "block"])):
         plan, run = _runs_wider(alone, block, tests=new)
         passed: list[VerifyPlan] = []
@@ -1265,7 +1261,7 @@ def test_a_test_gets_no_wider_run_after_the_review_than_the_one_it_passed_by_bef
         failed, again = ran(plan, run, reviewed=True, passed=passed)
         assert failed.startswith("Your patch adds `New one` in `tests/unit/a.tcl`, which does not pass.") and again == names
 
-    # One that passed only in its file has its file again: what it cannot do alone is no news.
+    # One that passed only in its file has its file again.
     plan, run = _runs_wider(False, False, tests=new)
     passed = []
     assert ran(plan, run, once=True, passed=passed) == ("", ["alone", "block", "whole"])
@@ -2432,8 +2428,7 @@ def test_a_session_that_died_on_a_model_api_error_is_run_once_more_on_a_clean_tr
 
 
 def test_a_session_sent_back_that_died_on_a_model_api_error_is_run_once_more_on_the_tree_it_was_told_of(tmp_path, monkeypatch):
-    """The tree was reset to the working commit: a reviewer's failing test, which the session was told to make pass,
-    was gone, and a change without the case that test showed was approved."""
+    """The reviewer's failing test was deleted, and a change that did not pass it was approved."""
     from scripts.agent_fix.agent import ModelUnavailable
 
     monkeypatch.setattr(engine_mod, "API_ERROR_PAUSE_S", 0)
@@ -4381,8 +4376,7 @@ def test_loops_that_the_clock_ends_count_as_far_as_they_got(tmp_path, monkeypatc
     assert "[err]: t in tests/unit/a.tcl" in feedback
 
 
-# Loops of the test, then the server's log with its crash report, as runtest's --dump-logs prints it, and the
-# test's other servers being shut down when the clock stops the run: no line has said yet that the test failed.
+# What runtest --dump-logs prints when the server crashes in a loop, stopped before it says that the test failed.
 _CRASHED_IN_A_LOOP = "[ok]: {name} (12 ms)\n" * 6 + """
 ===== Start of server log (pid 4242) =====
 
@@ -4396,7 +4390,6 @@ Waiting for process 4243 to exit...
 
 @pytest.mark.parametrize("loops_of", ["the failing test", "a test the patch adds"])
 def test_a_server_that_crashed_in_the_loops_did_not_pass_them(tmp_path, monkeypatch, loops_of):
-    """The report said that the loops before the crash had passed, or that they show nothing of the test."""
     repo, candidate, run, _seen, now = _fix_on_a_clock(tmp_path, monkeypatch, loop_s=79.0)
     name = "New one" if loops_of == "a test the patch adds" else "t"
 
@@ -4977,7 +4970,7 @@ def test_a_command_can_be_kept_off_the_network_and_out_of_the_log(tmp_path, monk
     assert seen == {"network": False}
     assert result.crashed and not result.passed
     assert "BUG REPORT" not in caplog.text
-    # Nor is the command, whether it ends or the clock stops it: it can name the test that crashed the server.
+    # Nor is the command, which can name the test that crashed the server.
     monkeypatch.setattr(
         engine_mod, "_run_in_own_group", MagicMock(side_effect=subprocess.TimeoutExpired("sh", 30, output=b"", stderr=b"")),
     )

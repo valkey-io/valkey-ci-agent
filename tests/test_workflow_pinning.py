@@ -494,8 +494,7 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
                             ("publish", "python -m scripts.agent_fix.run publish")):
         steps = jobs[job_id]["steps"]
         tokens = [step for step in steps if "actions/create-github-app-token@" in step.get("uses", "")]
-        # The one session beside a token that writes has no tools (``upstream.same_fault``), and the fix is
-        # published, or answered with, whether or not it can be had.
+        # The one session beside a token that writes has no tools (``upstream.same_fault``).
         model = [step for step in steps if "configure-aws-credentials@" in step.get("uses", "")
                  or (step.get("with") or {}).get("install-claude")]
         assert [step["name"] for step in model] == (
@@ -568,7 +567,6 @@ def test_only_the_plan_and_publish_jobs_hold_a_github_token():
             assert publish_step["env"]["PUSH_TOKEN"] == "${{ steps.push-token.outputs.token }}"
         assert jobs[job_id]["permissions"] == {
             **({"actions": "read"} if job_id == "plan" else {}), "contents": "read",
-            # The model's role alone.
             **({"id-token": "write"} if job_id == "publish" else {}),
         }, job_id
     assert _RUN.read_text(encoding="utf-8").count("actions/create-github-app-token@") == 5

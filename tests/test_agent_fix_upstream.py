@@ -746,7 +746,6 @@ _BOUND = {_CHECK: _hunk(230, "validate_latency 5", "validate_latency 30")}
 
 
 def _fix_of_the_check(monkeypatch):
-    # The session says of the ones it is shown that the earliest fixes the same fault.
     monkeypatch.setattr(upstream, "same_fault", lambda _prompt, numbers, *, task: min(numbers))
     pushed = MagicMock(return_value="d" * 40)
     monkeypatch.setattr(upstream, "push_candidate", pushed)
@@ -778,7 +777,6 @@ def test_a_fix_for_lines_an_open_pull_request_rewrites_opens_no_second_one(monke
 
 
 def test_a_fix_is_opened_beside_a_pull_request_that_rewrites_its_lines_for_something_else(monkeypatch) -> None:
-    """A new command and a bound on a counter rewrote one line, and a line that is in a file many times is another's."""
     candidate, pushed = _fix_of_the_check(monkeypatch)
     pulls = ((71, "a-feature", _BOUND), (72, "another-defect", _BOUND))
     asked: list[tuple[str, list[int]]] = []
@@ -792,20 +790,17 @@ def test_a_fix_is_opened_beside_a_pull_request_that_rewrites_its_lines_for_somet
         return publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
 
     assert says(0).kind is ResultKind.OPENED and pushed.called
-    # The description names them: whichever merges second meets the other's lines.
     body = upstream.create_pull_from_push_repo.call_args.kwargs["body"]
     assert "**Open pull requests that rewrite some of the same lines:** #71, #72, by the bot's reading" in body
-    # The session reads the fix, what it is for, and what each of them says and changes.
     [(prompt, numbers)] = asked
     assert numbers == [71, 72] and candidate.upstream.patch in prompt and candidate.upstream.root_cause in prompt
     assert "### Pull request #72: Pull request 72\n\nWhat 72 is for." in prompt and "validate_latency 30" in prompt
 
-    # It is held for the one that is the same fix, whichever that is.
     held = says(72)
     assert held.kind is ResultKind.SUGGESTED and held.pr_number == 72 and not pushed.called
-    # Without an answer the earliest counts as the fix, as when nothing could be asked.
+    # Without an answer the earliest counts as the fix.
     assert says(None).pr_number == 71 and not pushed.called
-    # One that is found before the others cannot be read is compared all the same.
+    # One found before the others could not be read is still compared.
     gh, repo = _overlapping(*pulls)
     repo.get_pull.side_effect = {71: repo.get_pull.side_effect(71)}.__getitem__
     asked.clear()
@@ -825,7 +820,7 @@ def test_a_session_can_name_only_what_it_was_shown_as_the_same_fault(answer, num
         return json.dumps({"type": "result", "result": answer}), "", 0
 
     assert upstream.same_fault("Which?", {12}, task="agent_fix_same_fault", run_fn=session) == number
-    # It has no tools: the job it runs in holds a token that can write.
+    # The job it runs in holds a token that can write.
     assert asked["prompt"] == "Which?" and "Bash" in asked["disallowed_tools"] and "Read" in asked["disallowed_tools"]
 
 

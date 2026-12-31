@@ -1399,7 +1399,7 @@ def _fix_loop(
                     failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
                 elif run_test is not None and round_plan is not None:
                     started = time.monotonic()
-                    # The plans this round's tests pass by before its review (``_verify_with_plan``).
+                    # The plans that passed before the review.
                     passed: list[VerifyPlan] = []
                     failed = _passes(
                         task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
@@ -1578,8 +1578,7 @@ def _passes(
     the candidate, which are evidence and send nothing back, have what the
     loops with it leave before that time. The added tests come last, each
     built, run once and looped: they passed once before the review, so
-    running out of time for them costs the candidate nothing. ``passed``
-    holds the plans they passed by before it (:func:`_verify_with_plan`).
+    running out of time for them costs the candidate nothing.
     """
     kept = 0.0
     if reviewed and set(added_tests(candidate.patch, limit=None)) - set(plan.tests):
@@ -2756,9 +2755,8 @@ def _verify_with_plan(
     goes back. Where its output counts none, the first run is the one it
     passed. Only a fix that requires more loops than those is out of time.
 
-    A test that fails, or crashes the server, by a plan in ``passed``
-    already gets no fallback: it passed by it before the review, so it can
-    run by it, and a wider command does not pass it.
+    A test that fails by a plan already in ``passed`` gets no fallback: it
+    can run that way, since it did before the review.
 
     A run that hangs is stopped where it has shown it, when that is before
     ``deadline``, so that the author may have a round left to answer it:
@@ -2771,7 +2769,7 @@ def _verify_with_plan(
     if plan.build_only:
         checks.append(f"With the fix, `{plan.build}` passes.")
         return ""
-    # ``planned`` is ``current`` as it was planned, which is how ``passed`` has it.
+    # ``passed`` holds plans as they were before ``to_the_end``.
     current, planned = to_the_end(plan, repo_dir) if unfixed is not None else plan, plan
     # The first plan whose run showed the test itself failing, with that run.
     own: tuple[VerifyPlan, TestRun] | None = None
@@ -3000,7 +2998,6 @@ def _not_passing(plan: VerifyPlan, command: str, loops: int, result: TestRun) ->
             f"Its output:\n{result.report if result.timed_out else result.output}"
         )
     if result.timed_out:
-        # The clock stopped it after the server had crashed (``_shows_failure``), before a line said that a test failed.
         return (
             f"With your change, the server crashed within {loops} loop(s) of `{command}`, which was then stopped.\n\n"
             f"Its output:\n{result.report}"
