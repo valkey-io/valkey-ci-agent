@@ -282,8 +282,9 @@ own top-level block, then its whole file once. Whichever passed is then run
 in a loop: 40 times, or 4 under valgrind, or as many as fit in 45 minutes
 when one loop is slow. The test has to run and pass every loop. When the time
 for them is up first, the ones it finished count, and the report says how many
-they were, unless they had more than three times the time that those and one
-more should take: that is a loop that hangs, and the fix goes back to Claude.
+they were. The fix goes back to Claude instead when the server crashed in
+one, or when they had more than three times the time that those and one more
+should take: that is a loop that hangs.
 When the review leaves no time to loop a fix it approved, the report says that
 instead. A whole-file run is not looped.
 
@@ -301,7 +302,8 @@ below, and not at all for a fix it turned down. Most fixes that do not get
 through are turned down by the review, for what it reads in the patch and
 the log, and their loops had shown it nothing. So each test is first run
 once, the review reads the fix, and the loops follow. A fix that then fails
-a loop goes back to Claude like any other.
+a loop goes back to Claude like any other, and so does one whose test now
+fails the way it passed before the review: no wider run stands in for it.
 
 A test that fails once in hundreds of runs passes 40 loops with no fix at
 all, so the loops the fix passed are then run without it. The fix is taken
@@ -402,8 +404,8 @@ pull request that is already in review, a CI-sweep's or a contributor's, it
 is posted there as a patch with the same line and not pushed. When the last
 round ended on a rejected diagnosis, the report says that the cause was not
 established, not that no fix passed. A Claude session
-that ends on a model API error judged nothing, so it is run once more, on a
-clean tree. When the bot runs out of time and an earlier round left a draft,
+that ends on a model API error judged nothing, so it is run once more, on the
+tree it was given. When the bot runs out of time and an earlier round left a draft,
 the draft is what it opens. If it runs out with none,
 or crashes, that isn't treated as declining: the CI follow-up and
 detector issues get one more attempt at the same failure, and nothing is
@@ -463,15 +465,19 @@ names them, saying which Claude was shown.
 A failing test's name does not always say which fix is which: two tests that
 fail on one check of a helper they share each get a fix to that check. So
 before the bot opens a pull request for a fix, it reads the open pull
-requests into the same branch, whoever wrote them, and opens none when one
-of them already rewrites a line this fix rewrites: the two are one change or
-they conflict. A line is known by its text and the lines around it, so two
-changes made on different commits are still seen to share one, and a line
-whose text is in the file many times is seldom taken for another copy of
-itself. A person's pull request that cannot merge as it is, a draft or one
-with conflicts, is not waited for; the bot's own always counts. The bot
-names the earliest one that matches, where it reports the fix, and a sweep
-then leaves that failure to it for as long as the sweep is open.
+requests into the same branch, whoever wrote them, for one that rewrites a
+line this fix rewrites. A line is known by its text and the lines around it,
+so two changes made on different commits are still seen to share one. A line
+may be rewritten for something else too, a feature or another defect, so
+Claude, with no tools, reads the fix beside each such pull request and says
+whether one of them fixes the same fault. If one does, the bot opens none: it
+names that one where it reports the fix, and a sweep leaves the failure to it
+for as long as the sweep is open. If none
+does, the fix is opened, and its description names them, since whichever
+merges second may have to be rebased. Without an answer from Claude the
+earliest one counts as the fix. A person's pull request that cannot merge as
+it is, a draft or one with conflicts, is not waited for; the bot's own always
+counts.
 
 The bot pushes a branch named `agent/fix/ci-issue-<issue>-<run>` and opens a
 PR, titled by what the change does. Its description opens with two short
@@ -479,9 +485,9 @@ paragraphs, what is wrong and what the change does, then says
 `Fixes #<issue>`. Under "AI generated details" come the failed job and one
 line of what the checks showed: **Verified** when the test failed without the
 fix and passes with it, **Not proven** when it passed either way, **Not
-compared** when the run without the fix gave nothing to compare, and **Not
-run** when nothing here could run the check. The root cause and the checks
-are folded below that line.
+compared** when the run without the fix gave nothing to compare or there was
+no time for one, and **Not run** when nothing here could run the check. The
+root cause and the checks are folded below that line.
 The issue isn't tried again until the test fails again. If the test fails
 again while a fix is being prepared, the fix is still published, and it covers
 that newer failure too. A patch the bot could not run here is never pushed: it
@@ -604,6 +610,44 @@ There are a few limits:
   Release PRs have a flow of their own
   ([Release notes](release-notes.md#applying-review-comments)).
 
+## Conflicts
+
+When one of the bot's pull requests into `unstable` conflicts with it, the bot
+resolves the conflict by itself, whether or not anyone has reviewed the PR. The
+half-hourly check that finds review comments finds conflicts too. To have it
+done now, or tried again after the bot gave up, comment on the PR:
+
+```text
+@valkeyrie-ops address
+```
+
+Anything you add after `address` is taken as a request, so you can say how the
+conflict should be resolved. Review comments that wait on the PR are addressed
+in the same run.
+
+The work starts from the tip of `unstable` with the PR's change merged in.
+Claude resolves what git could not merge, the PR's own tests run on the result,
+and a second Claude session compares the change with the one the PR had. The bot
+then pushes a merge commit onto the PR's branch, so no commit that was pushed
+or reviewed before is rewritten.
+
+A conflict the bot could not resolve gets one comment that says why, and is not
+tried again until the PR's branch moves or someone asks. An attempt that failed
+because the bot crashed or ran out of time is tried once more.
+
+The backport and CI-fix sweep PRs do not need this: each sweep rebuilds them on
+their branch.
+
+`git rebase --signoff`, which the bot's PRs ask for before merging, leaves the
+merge commit out and meets the conflict again. On such a PR, sign one commit
+that holds the whole change instead:
+
+```bash
+git merge origin/unstable
+git reset --soft origin/unstable
+git commit --signoff
+```
+
 ## How the failed job is recreated
 
 To run the fix in the environment that failed, the bot reads the workflow
@@ -701,7 +745,8 @@ gh workflow run agent-fix-comment-poll.yml --repo valkey-io/valkey-ci-agent \
   --field lookback_minutes=180
 ```
 
-To address the review comments on one of the bot's fix PRs now:
+To address the review comments on one of the bot's fix PRs, or resolve its
+conflict, now:
 
 ```bash
 gh workflow run agent-fix-review.yml --repo valkey-io/valkey-ci-agent \
@@ -787,7 +832,8 @@ turns it into the same `FixTask`: `main.py` for PR requests,
 `issue_dispatch.py` for detector issues, `scripts/backport/ci_followup.py`
 for backport PRs, `labelled.py` and `upkeep.py` for
 [labelled issues](labelled-issues.md) and the PRs opened for them, and
-`review.py` and `review_poll.py` for review comments on the bot's own PRs. `gate.py`
+`review.py` and `review_poll.py` for review comments and conflicts on the bot's
+own PRs. `gate.py`
 parses commands and checks that the requester is allowed. `github_runs.py` and `issue_state.py` read the state of runs and
 issues.
 

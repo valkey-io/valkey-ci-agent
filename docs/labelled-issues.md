@@ -285,7 +285,8 @@ crash log in the text does not make it one, or text hidden in an issue could
 switch this rule off. For any other issue, a server that crashes on code the
 bot has not changed may be a vulnerability: while the test is first run, in
 a run Claude asks for while the server's code is as it was, or when a
-reviewer's counterexample crashes with the change taken out as well.
+reviewer's counterexample crashes with the change taken out as well, or
+cannot be run without it.
 The attempt ends there. The sessions it kept are deleted, and the command and
 its output are not logged. The issue gets one comment in fixed words, that
 the attempt ended without a result and a maintainer should look, and loses
@@ -295,7 +296,10 @@ issue that is not a crash report, the log of that session and of the
 reviewer's shows which tools they used and nothing they wrote. A crash with
 the bot's own change in the tree is that change failing its check, and goes
 back to Claude like any other: a reviewer's test that crashes the server is
-run once more without the change to tell the two apart.
+run once more without the change to tell the two apart. The build with
+AddressSanitizer is the exception. The unchanged code was in no such build,
+and the issue's test fails on it by design, perhaps before it reaches a
+memory error the server had all along. So a crash there ends the attempt too.
 
 **A crash the issue itself reports is the issue.** A `[BUG]` issue whose
 text says the server crashes, in words or in a pasted crash report line, has
@@ -317,6 +321,10 @@ for a crash report. Only the test's first runs can turn a run into a crash
 report's. An issue that says nothing of a crash, whose test found one, ends
 as above, with nothing said; so does a reviewer's counterexample that crashes
 the unchanged code when the issue's own test did not.
+When the pull request is revised later, its tests crash the server again with
+the product change taken out. For an issue that reports a crash that counts as
+the tests failing, whichever function it is in, and nothing of it is logged or
+posted: the bot's own build names too few functions to tell.
 
 ## What you get back
 
@@ -333,7 +341,8 @@ the same file where git names none. The bot looks for them, among everyone's,
 right before it pushes. A file in common is not enough, and test files are not
 compared. They are named by number and place, never by a title somebody else
 wrote. One kind stops the change: an open pull request that rewrites the same
-lines may be the fix of what the issue reports, so the bot's is not opened
+lines and that Claude reads as a fix of the same fault ([how it is
+found](ci-fix.md)). The bot's is not opened
 beside it, as a CI fix is not. The issue is told which one, and the label
 comes off. A committer who wants the bot's change as well puts the label on
 again, and for that labelling it is opened with the open ones named. Beside
@@ -354,8 +363,8 @@ that attempt was sent back with, and the last 40 lines of its output, are folded
 it; every word of them is in the artifact of the run the comment links, whose
 name starts with `agent-fix-result`.
 
-Every labelled issue gets its pull request, unless an open one rewrites the
-same lines: a committer's label is what asks for one, and one labelling is
+Every labelled issue gets its pull request, unless an open one fixes the same
+fault in the same lines: a committer's label is what asks for one, and one labelling is
 answered once, with at most `MAX_FAILED_ATTEMPTS` runs. There is no cap on
 how many are open at once and no pause after closed ones. If the bot's changes are not wanted, turn the
 label off with `AGENT_FIX_DISPATCH` while that is looked into.
@@ -381,13 +390,6 @@ reported is not a failure: it is answered at once, as above, and not retried.
 Until a committer reviews the pull request or pushes to it, the bot looks
 after it, one thing an hour:
 
-- If it conflicts with `unstable`, the change is made again on the tip of
-  `unstable`, test first, and replaces the pull request's head. That is the
-  only time the bot rebases it, because every push runs CI again. It is made
-  again rather than rebased with the conflicts resolved, so that what is
-  pushed has been seen to fail and pass on the code it will merge into.
-  Right before the push its issue is read again: closed or edited since the
-  run started, the change is not pushed.
 - If a job of its CI failed and `unstable`'s own CI does not fail the same
   job, the bot fixes that failure the way it fixes a backport PR's. A failure
   `unstable` has without the change is not this pull request's to fix, and
@@ -410,9 +412,15 @@ to it since the run started.
 
 A CI fix runs on the bot's own runner with a plain `make`, not in the replayed
 CI job: the pull request's head is a change nobody has reviewed, and a
-replayed job's setup runs with the runner's privileges. The change made again
-after a conflict starts from the tip of `unstable`, so it runs in the replayed
-job as it did the first time.
+replayed job's setup runs with the runner's privileges.
+
+A conflict with `unstable` is resolved whether or not a committer has reviewed
+the pull request, as on every pull request the bot opens
+([Conflicts](ci-fix.md#conflicts)). Two things differ here. The tests the pull
+request adds have to fail again on `unstable` as it is now, without the product
+change; where only some of them do, the reviewer is told which do not. And once
+the issue is closed, or was edited after a committer labelled it, the bot
+resolves the conflict only when a committer asks.
 
 Once a committer has reviewed it or pushed to it, the bot leaves the pull
 request alone and acts only when asked:
@@ -434,8 +442,9 @@ an answer, plus anything you add after `address`, makes the changes in one
 commit, and replies in each thread. Three things differ on these pull
 requests:
 
-- It starts only with this command, never by itself: once a committer has
-  reviewed the pull request, the bot acts there only when asked.
+- Comments are taken up only with this command, never by themselves: once a
+  committer has reviewed the pull request, the bot changes its content only when
+  asked.
 - A committer's comments are the ones that count, and `address` is a
   committer's command: the bot checks for write access.
 - The revision has more to pass. Its commands run without network access, the
@@ -444,8 +453,8 @@ requests:
   test, the tests the pull request adds have to fail again with the product
   change taken out.
 
-The issue's text is not read again, so an issue edited since it was labelled
-does not stop a review.
+An issue edited since it was labelled does not stop a review: the committer who
+asks for it vouches for the text as it is then.
 
 ## Keeping the bot contained
 
@@ -577,7 +586,7 @@ conventions, and another repository would need its own.
 the change and reports the result on the issue. `issue_dispatch.py` starts
 the runs, for this queue and for the detector's. `promote.py` publishes the
 private repository's bug-class reports with the label on. `upkeep.py` looks after the
-bot's pull requests, and plans the change made again on a conflict. The
+bot's pull requests. The
 `address` command is parsed in `gate.py`, and planned and answered by
 `review.py`, which revises every kind of pull request the bot opens;
 `prepare_review` in `change.py` adds what a labelled issue's has to pass.

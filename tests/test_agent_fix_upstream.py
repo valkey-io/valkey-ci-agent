@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -745,6 +746,7 @@ _BOUND = {_CHECK: _hunk(230, "validate_latency 5", "validate_latency 30")}
 
 
 def _fix_of_the_check(monkeypatch):
+    monkeypatch.setattr(upstream, "same_fault", lambda _prompt, numbers, *, task: min(numbers))
     pushed = MagicMock(return_value="d" * 40)
     monkeypatch.setattr(upstream, "push_candidate", pushed)
     monkeypatch.setattr(upstream, "create_pull_from_push_repo", MagicMock(return_value=SimpleNamespace(number=9, html_url="")))
@@ -763,7 +765,7 @@ def test_a_fix_for_lines_an_open_pull_request_rewrites_opens_no_second_one(monke
     result = publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
 
     # The sweep leaves the failure to that pull request, and is not told that it fixes the job or is to be
-    # backported: nobody compared the two.
+    # backported: nothing ran the two.
     assert result.kind is ResultKind.SUGGESTED and result.pr_number == 4179 and result.open_upstream
     assert not pushed.called and result.same_lines == _CHECK
     assert result.summary.startswith(f"#4179, open into `unstable`, already rewrites lines of `{_CHECK}`")
@@ -772,6 +774,54 @@ def test_a_fix_for_lines_an_open_pull_request_rewrites_opens_no_second_one(monke
         "`test-ubuntu-jemalloc` ([run](https://github.com/valkey-io/valkey/actions/runs/100)) rewrites, so no second "
         "one was opened."
     )
+
+
+def test_a_fix_is_opened_beside_a_pull_request_that_rewrites_its_lines_for_something_else(monkeypatch) -> None:
+    candidate, pushed = _fix_of_the_check(monkeypatch)
+    pulls = ((71, "a-feature", _BOUND), (72, "another-defect", _BOUND))
+    asked: list[tuple[str, list[int]]] = []
+
+    def says(answer):
+        monkeypatch.setattr(upstream, "same_fault", lambda prompt, numbers, *, task: (
+            asked.append((prompt, sorted(numbers))) or answer
+        ))
+        gh, _repo = _overlapping(*pulls)
+        pushed.reset_mock()
+        return publish_mod.publish_candidate(gh, _task(), candidate, git_env={})
+
+    assert says(0).kind is ResultKind.OPENED and pushed.called
+    body = upstream.create_pull_from_push_repo.call_args.kwargs["body"]
+    assert "**Open pull requests that rewrite some of the same lines:** #71, #72, by the bot's reading" in body
+    [(prompt, numbers)] = asked
+    assert numbers == [71, 72] and candidate.upstream.patch in prompt and candidate.upstream.root_cause in prompt
+    assert "### Pull request #72: Pull request 72\n\nWhat 72 is for." in prompt and "validate_latency 30" in prompt
+
+    held = says(72)
+    assert held.kind is ResultKind.SUGGESTED and held.pr_number == 72 and not pushed.called
+    # Without an answer the earliest counts as the fix.
+    assert says(None).pr_number == 71 and not pushed.called
+    # One found before the others could not be read is still compared.
+    gh, repo = _overlapping(*pulls)
+    repo.get_pull.side_effect = {71: repo.get_pull.side_effect(71)}.__getitem__
+    asked.clear()
+    monkeypatch.setattr(upstream, "same_fault", lambda _prompt, numbers, *, task: asked.append(("", sorted(numbers))) or 71)
+    assert publish_mod.publish_candidate(gh, _task(), candidate, git_env={}).pr_number == 71 and asked == [("", [71])]
+
+
+@pytest.mark.parametrize(("answer", "number"), [
+    ('{"same_fault": 12}', 12), ('{"same_fault": 0}', 0), ('{"same_fault": 13}', None), ('{"same_fault": true}', None),
+    ('{"same_fault": "12"}', None), ("#12, I think.", None),
+])
+def test_a_session_can_name_only_what_it_was_shown_as_the_same_fault(answer, number) -> None:
+    asked = {}
+
+    def session(prompt, **options):
+        asked.update(options, prompt=prompt)
+        return json.dumps({"type": "result", "result": answer}), "", 0
+
+    assert upstream.same_fault("Which?", {12}, task="agent_fix_same_fault", run_fn=session) == number
+    # The job it runs in holds a token that can write.
+    assert asked["prompt"] == "Which?" and "Bash" in asked["disallowed_tools"] and "Read" in asked["disallowed_tools"]
 
 
 def test_a_fix_is_opened_beside_a_pull_request_that_rewrites_other_lines_or_cannot_merge(monkeypatch) -> None:
@@ -1266,7 +1316,7 @@ def _open_pulls(*pulls, authors=None):
         "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None},
     }}}})
     by_number = {
-        number: SimpleNamespace(get_files=lambda files=files: [
+        number: SimpleNamespace(title=f"Pull request {number}", body=f"What {number} is for.", get_files=lambda files=files: [
             SimpleNamespace(filename=path, patch=patch) for path, patch in files.items()
         ])
         for number, _head, files in pulls

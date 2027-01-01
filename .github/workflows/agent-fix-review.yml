@@ -4,7 +4,7 @@ run-name: "Address review comments on ${{ inputs.repo }}#${{ inputs.pr }}"
 # Maintainers review a pull request the bot opened into Valkey's default
 # branch with inline comments, as they review any other. The comment poller
 # dispatches this workflow for a pull request whose threads wait for an
-# answer; it may also be run manually. The dispatch names only the pull
+# answer, or that conflicts with that branch; it may also be run manually. The dispatch names only the pull
 # request: the plan reads the threads again and takes up only those that end
 # on a comment from a member of valkey-io/contributors.
 #

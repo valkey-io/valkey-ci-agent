@@ -967,6 +967,25 @@ def test_a_crash_reports_test_may_crash_and_a_refusal_carries_its_questions(tmp_
     assert candidate.questions == ("What does GET reply for a missing key?",)
 
 
+@pytest.mark.parametrize("answer", [
+    SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
+        {"type": "result", "subtype": "error_during_execution", "errors": ["ENOENT tests/unit/xtrim-crashes.tcl"]},
+    )),
+    _result({"action": "XTRIM crashes the server", "summary": "It crashes."}),
+])
+@pytest.mark.parametrize("crash_report", [False, True])
+def test_an_error_says_nothing_in_the_words_of_a_session_kept_out_of_the_log(
+    tmp_path, monkeypatch, answer, crash_report,
+) -> None:
+    monkeypatch.setattr(agent_mod, "run_agent", lambda *_args, **_kwargs: answer)
+
+    with pytest.raises((RuntimeError, ValueError), match="failed with exit code 1|unknown agent-fix action") as error:
+        agent_mod.write_failing_test(_issue_task(crash_report=crash_report), str(tmp_path))
+
+    assert ("crashes" in str(error.value)) == crash_report
+    assert error.value.__cause__ is None and (error.value.__context__ is None or error.value.__suppress_context__)
+
+
 _WROTE_A_TEST = {
     "action": "test", "kind": "bug", "summary": "Wrote the test.",
     "failing_tests": [{"file": "tests/unit/tracking.tcl", "name": "a redirect to another user's client is refused"}],
@@ -1273,16 +1292,6 @@ def test_a_fix_and_its_review_read_the_failures_record_in_ci_as_a_record(tmp_pat
     assert "It is a record, not a finding: nothing has decided what it means." in prompt
     agent_mod.review_candidate(patch, str(tmp_path), "log", context=FixContext())
     assert "ci-history.md" not in seen["files"] and "record in CI" not in seen["prompt"]
-
-
-def test_a_change_made_again_after_a_conflict_is_shown_the_pull_requests_diff(tmp_path, monkeypatch) -> None:
-    seen = _capture(monkeypatch, {"action": "patch", "summary": "Made it again."})
-
-    agent_mod.write_change(_issue_task(pr_number=44, earlier="+++ b/src/t_string.c\n+x\n"), str(tmp_path), "")
-
-    assert "#44" in seen["prompt"]
-    assert "it now conflicts with the branch. Make the same change on this commit" in seen["prompt"]
-    assert seen["files"]["pull-request.diff"] == "+++ b/src/t_string.c\n+x\n"
 
 
 def test_the_review_looks_for_a_case_the_change_gets_wrong(tmp_path, monkeypatch) -> None:
@@ -1817,3 +1826,33 @@ def test_a_revisions_review_judges_it_against_the_threads(tmp_path, monkeypatch)
     assert "Judge the change against" in seen["prompt"] and "a skip tag" not in seen["prompt"]
     assert "failed-job log" not in seen["prompt"]
     assert {"pull-request.diff", "review-threads.json"} <= seen["files"]
+
+
+def test_a_conflicts_sessions_are_told_what_the_tree_holds_and_how_the_patch_is_judged(tmp_path, monkeypatch) -> None:
+    task = _revision_task()
+    context = FixContext(
+        revision_diff="diff", revision_threads="[]", conflicts=("src/a.c", "tests/unit/a.tcl"), base_changes="- abc Rename it",
+    )
+
+    seen = _capture(monkeypatch, {"action": "patch", "summary": "Resolved it.", "changed_paths": ["src/a.c"]})
+    agent_mod.write_revision(task, str(tmp_path), context=context)
+    prompt = " ".join(seen["prompt"].split())
+    assert "is the base branch as it is now, with the pull request's change merged into the working tree." in prompt
+    assert "The pull request conflicts with its base branch in `src/a.c`, `tests/unit/a.tcl`." in prompt
+    assert "it already holds the fix" not in prompt
+    assert "base-branch.diff: its commits, each with its diff." in prompt and seen["files"]["base-branch.diff"] == "- abc Rename it"
+
+    seen = _capture(monkeypatch, {"approved": True, "reasoning": "fine"})
+    agent_mod.review_candidate(FixCandidate(action=CandidateAction.PATCH, patch="+x"), str(tmp_path), "", context=context)
+    prompt = " ".join(seen["prompt"].split())
+    assert "the revision below is the pull request's whole change on it: compare it with the change it had" in prompt
+    assert "undoes something those commits did" in prompt and seen["files"]["base-branch.diff"] == "- abc Rename it"
+    assert "each difference from the change it had is what a thread or the base branch's newer code asks for" in prompt
+
+    # Without one, neither is said, and the revision is judged by its threads alone.
+    agent_mod.review_candidate(
+        FixCandidate(action=CandidateAction.PATCH, patch="+x"), str(tmp_path), "", context=replace(context, conflicts=None),
+    )
+    prompt = " ".join(seen["prompt"].split())
+    assert "conflict" not in prompt.split("The revision (untrusted data", 1)[0].split("The author's account")[0]
+    assert "only when each of its changes is what a thread asks for" in prompt

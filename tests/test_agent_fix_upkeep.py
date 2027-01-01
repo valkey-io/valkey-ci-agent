@@ -213,30 +213,12 @@ def test_a_push_is_rechecked_against_a_committer_taking_over_during_the_run():
     """The run took hours: a review that arrived meanwhile stops the push."""
     def plan_for(pull):
         task = SimpleNamespace(
-            failure=SimpleNamespace(repo_full_name=_REPO, pr_number=77), target=SimpleNamespace(replaces=""),
+            failure=SimpleNamespace(repo_full_name=_REPO, pr_number=77),
         )
         return upkeep.taken_over_since(_gh(pull), SimpleNamespace(task=task))
 
     assert plan_for(_pull()) == ""
     assert "A committer has reviewed this pull request or pushed to it since." == plan_for(_pull(reviewers=("committer",)))
-
-
-@pytest.mark.parametrize(("issue", "last_edited", "refused"), [
-    (_issue(), None, ""),
-    (_issue(state="closed"), None, "Its issue was closed or edited since."),
-    (_issue(), "2026-11-20T13:00:00Z", "Its issue was closed or edited since."),
-])
-def test_a_change_made_again_is_rechecked_against_its_issue_changing_during_the_run(issue, last_edited, refused):
-    """It was made from the issue's text as a committer labelled it, hours ago. A fix for the pull request's own
-    CI is not made from that text, and is pushed whatever became of the issue."""
-    def plan_for(replaces):
-        task = SimpleNamespace(
-            failure=SimpleNamespace(repo_full_name=_REPO, pr_number=77), target=SimpleNamespace(replaces=replaces),
-        )
-        return upkeep.taken_over_since(_gh(_pull(), issue, last_edited=last_edited), SimpleNamespace(task=task))
-
-    assert plan_for(_HEAD) == refused
-    assert plan_for("") == ""
 
 
 def test_a_pull_request_a_committer_has_is_left_alone(monkeypatch):
@@ -260,18 +242,18 @@ def test_nothing_is_planned_without_an_open_pull_request():
 # --- a merge conflict ------------------------------------------------------------------
 
 
-def test_a_conflicting_change_is_made_again_on_the_base_branchs_tip():
-    plan = _plan(_gh(_pull(mergeable=False)))
+def test_a_conflict_is_left_to_the_comment_poller_and_holds_no_other_pull_request_back(monkeypatch):
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)]})
+    conflicting, failing = _pull(mergeable=False), _pull()
+    failing.number = 78
+    gh = _gh(conflicting, runs=[_run()])
+    repo = gh.get_repo(_REPO)
 
-    assert isinstance(plan, FixPlan) and plan.front_door is FrontDoor.UPKEEP
-    task, request = plan.task, plan.task.request
-    assert task.target.kind is TargetKind.UPDATE_PR
-    assert (task.target.branch, task.target.expected_sha, task.target.replaces) == (_BRANCH, _TIP, _HEAD)
-    assert (task.failure.head_sha, task.failure.base_branch, task.failure.pr_number) == (_TIP, "unstable", 77)
-    assert (task.failure.job_name, task.failure.workflow) == ("test-ubuntu-latest", "ci")
-    assert (request.number, request.label_event, request.pr_number) == (7, 500, 77)
-    assert request.earlier == "--- a/src/t_string.c\n+++ b/src/t_string.c\n@@ -1 +1 @@\n-before\n+right\n"
-    assert request.comments == ("committer: It should say right.",)
+    assert _plan(gh)["reason"] == "#77: it conflicts with its base branch: the comment poller starts its revision"
+    repo.get_pulls = lambda state="open", **_kwargs: [conflicting, failing] if state == "open" else []
+    repo.get_pull = {77: conflicting, 78: failing}.__getitem__
+    plan = _plan(gh)
+    assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 78
 
 
 def test_a_pull_request_github_has_not_said_conflicts_is_left_for_the_next_run(monkeypatch):
@@ -286,81 +268,21 @@ def test_a_pull_request_github_has_not_said_conflicts_is_left_for_the_next_run(m
         assert pull.ready == []
 
 
-def test_a_pull_request_that_cannot_be_read_does_not_keep_the_others_waiting():
-    gone, conflicting = _pull(mergeable=False), _pull(mergeable=False)
+def test_a_pull_request_that_cannot_be_read_does_not_keep_the_others_waiting(monkeypatch):
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)]})
+    gone, failing = _pull(), _pull()
     gone.head.repo = None  # its fork was deleted
-    conflicting.number = 78
-    gh = _gh(gone)
+    failing.number = 78
+    gh = _gh(gone, runs=[_run()])
     repo = gh.get_repo(_REPO)
-    repo.get_pulls = lambda state="open", **_kwargs: [gone, conflicting] if state == "open" else []
-    repo.get_pull = {77: gone, 78: conflicting}.__getitem__
+    repo.get_pulls = lambda state="open", **_kwargs: [gone, failing] if state == "open" else []
+    repo.get_pull = {77: gone, 78: failing}.__getitem__
 
     plan = _plan(gh)
 
     assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 78
     repo.get_pulls = lambda state="open", **_kwargs: [gone] if state == "open" else []
     assert _plan(gh)["reason"] == "#77: it could not be looked at: 'NoneType' object has no attribute 'full_name'"
-
-
-def test_the_first_pull_request_that_needs_a_change_gets_the_run():
-    taken, conflicting = _pull(mergeable=False, reviewers=("committer",)), _pull(mergeable=False)
-    conflicting.number = 78
-    gh = _gh(taken)
-    repo = gh.get_repo(_REPO)
-    repo.get_pulls = lambda state="open", **_kwargs: [taken, conflicting] if state == "open" else []
-    repo.get_pull = {77: taken, 78: conflicting}.__getitem__
-
-    plan = _plan(gh)
-
-    assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 78
-
-
-def test_a_conflict_the_bot_answered_for_is_not_tried_again():
-    answered = upkeep._REBASE_MARKER.format(head=_HEAD, outcome="refused")
-    other_head = upkeep._REBASE_MARKER.format(head="c" * 40, outcome="pushed")
-
-    result = _plan(_gh(_pull(mergeable=False, comments=(other_head, answered))))
-
-    assert result["reason"] == "#77: it conflicts, and the bot already answered for this head"
-    assert isinstance(_plan(_gh(_pull(mergeable=False, comments=(other_head,)))), FixPlan)
-
-
-def test_a_conflict_is_given_up_after_its_attempts_failed():
-    earlier = _plan(_gh(_pull(mergeable=False)))
-    failed = (earlier,) * MAX_FAILED_ATTEMPTS
-
-    result = _plan(_gh(_pull(mergeable=False)), prior_plans=failed)
-
-    assert f"{MAX_FAILED_ATTEMPTS} attempts to make the change again failed" in result["reason"]
-    # An attempt whose fix job never started says nothing, nor does one for another head.
-    unstarted = (earlier, replace(earlier, never_started=True))
-    moved = tuple(replace(plan, task=replace(plan.task, target=replace(plan.task.target, replaces="c" * 40))) for plan in failed)
-    assert isinstance(_plan(_gh(_pull(mergeable=False)), prior_plans=unstarted), FixPlan)
-    assert isinstance(_plan(_gh(_pull(mergeable=False)), prior_plans=moved), FixPlan)
-    # A runner or a setup that stays broken is not retried every hour for as long as the head stands.
-    never = (replace(earlier, never_started=True),) * ci_followup.MAX_UNSTARTED_PER_HEAD
-    assert isinstance(_plan(_gh(_pull(mergeable=False)), prior_plans=never[1:]), FixPlan)
-    result = _plan(_gh(_pull(mergeable=False)), prior_plans=never)
-    assert f"{ci_followup.MAX_UNSTARTED_PER_HEAD} attempts to make the change again never started" in result["reason"]
-
-
-@pytest.mark.parametrize(("issue", "last_edited"), [
-    (_issue(state="closed"), None),
-    (_issue(), "2026-11-20T13:00:00Z"),
-    (_issue(events=[SimpleNamespace(id=501, event="renamed", created_at=_AT + timedelta(hours=1))]), None),
-])
-def test_a_change_is_not_made_again_for_an_issue_nobody_vouches_for_now(issue, last_edited):
-    gh = _gh(_pull(mergeable=False), issue, last_edited=last_edited)
-
-    assert upkeep.request_again(gh.get_repo(_REPO), _pull(), _BOT) is None
-    assert "its issue is closed or was edited since it was labelled" in _plan(gh)["reason"]
-
-
-def test_a_pull_request_whose_labelling_is_gone_is_not_changed():
-    issue = _issue()
-    issue.get_events = lambda: []
-
-    assert upkeep.request_again(_gh(_pull(), issue).get_repo(_REPO), _pull(), _BOT) is None
 
 
 # --- its own CI ------------------------------------------------------------------------
@@ -376,7 +298,7 @@ def test_a_failure_of_its_own_ci_is_planned_like_a_followup(monkeypatch):
     assert (failure.run_id, failure.job_id, failure.job_name, failure.workflow) == (10, 3, "test-ubuntu-latest", "ci")
     assert (failure.head_sha, failure.base_branch, failure.pr_number) == (_HEAD, "unstable", 77)
     assert "issue #7" in failure.description and "choose `refuse`" in failure.description
-    assert (target.kind, target.branch, target.expected_sha, target.replaces) == (TargetKind.UPDATE_PR, _BRANCH, _HEAD, "")
+    assert (target.kind, target.branch, target.expected_sha, target.conflicting_head) == (TargetKind.UPDATE_PR, _BRANCH, _HEAD, "")
     assert plan.markers == tuple(ci_followup.markers(failure, _run(), (FailedJob("test-ubuntu-latest", id=3),)))
     assert f"head={_HEAD} run=10 attempt=1 job=3" in plan.markers[0]
 
@@ -538,18 +460,18 @@ def test_green_reads_the_heads_check_runs_too(monkeypatch):
 
 
 def test_every_green_draft_is_marked_ready_before_one_pull_request_gets_the_run(monkeypatch):
-    _jobs(monkeypatch, {})
-    conflicting, green = _pull(mergeable=False), _pull()
-    green.number = 78
-    gh = _gh(conflicting, runs=[_run(conclusion="success")])
+    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)]})
+    failing, green = _pull(), _pull()
+    green.number, green.head.sha = 78, "d" * 40
+    gh = _gh(failing, runs=[_run(), _run(11, sha=green.head.sha, conclusion="success")])
     repo = gh.get_repo(_REPO)
-    repo.get_pulls = lambda state="open", **_kwargs: [conflicting, green] if state == "open" else []
-    repo.get_pull = {77: conflicting, 78: green}.__getitem__
+    repo.get_pulls = lambda state="open", **_kwargs: [failing, green] if state == "open" else []
+    repo.get_pull = {77: failing, 78: green}.__getitem__
 
     plan = _plan(gh)
 
     assert isinstance(plan, FixPlan) and plan.task.failure.pr_number == 77
-    assert green.ready == [True] and conflicting.ready == []
+    assert green.ready == [True] and failing.ready == []
 
 
 def test_the_pull_requests_are_walked_oldest_first_and_no_green_draft_waits_on_the_run(monkeypatch):
@@ -657,60 +579,3 @@ def test_a_pull_request_is_not_marked_ready_before_its_ci_is_green(monkeypatch, 
     result = _plan(_gh(pull, runs=runs))
 
     assert result["action"] == "skipped" and pull.ready == []
-
-
-# --- the report ------------------------------------------------------------------------
-
-
-def _reported(kind, *, rebase=True, **result):
-    pull = _pull(mergeable=False)
-    gh = _gh(pull)
-    plan = _plan(gh)
-    assert isinstance(plan, FixPlan) and (plan.task.request is not None) is rebase
-    record = upkeep.report_result(gh, plan, FixResult(kind=kind, summary="done", task=plan.task, **result))
-    return pull, record
-
-
-def test_a_change_made_again_is_reported_on_the_pull_request_with_its_marker():
-    candidate = FixCandidate(action=CandidateAction.PATCH, root_cause="The value is stale.")
-
-    pull, record = _reported(ResultKind.PUSHED, candidate=candidate, commit_sha="c" * 40)
-
-    assert len(pull.posted) == 1
-    assert f"the change was made again on `{_TIP[:12]}` and pushed as {'c' * 40}" in pull.posted[0]
-    assert pull.posted[0].endswith(upkeep._REBASE_MARKER.format(head=_HEAD, outcome="pushed"))
-    assert (record["action"], record["pr"], record["commit"]) == ("pushed", 77, "c" * 40)
-    # The head the answer was for is now answered.
-    assert upkeep._REBASE_MARKER_RE.search(pull.posted[0]).group("head") == _HEAD
-
-
-def test_a_change_made_again_that_could_not_be_run_is_posted_on_the_pull_request_as_such():
-    """Not as the issue's "a committer applies it" text: the pull request conflicted, and this is its branch's change."""
-    candidate = FixCandidate(action=CandidateAction.PATCH, root_cause="The value is stale.", patch="+right", not_run=True)
-
-    pull, record = _reported(ResultKind.SUGGESTED, candidate=candidate)
-
-    assert len(pull.posted) == 1 and record["action"] == "suggested"
-    assert pull.posted[0].startswith(
-        f"This pull request conflicted with `unstable`, so the change was made again on `{_TIP[:12]}`. It could not be "
-        "run here, so nothing was pushed: a committer applies it on this branch, or not."
-    )
-    assert "+right" in pull.posted[0] and "no PR was opened" not in pull.posted[0]
-    assert pull.posted[0].endswith(upkeep._REBASE_MARKER.format(head=_HEAD, outcome="suggested"))
-
-
-def test_a_failed_attempt_at_a_conflict_posts_nothing():
-    pull, record = _reported(ResultKind.FAILED)
-
-    assert pull.posted == [] and record["action"] == "failed"
-
-
-def test_a_ci_fix_is_reported_as_the_followup_reports_it(monkeypatch):
-    _jobs(monkeypatch, {10: [FailedJob("test-ubuntu-latest", id=3)]})
-    plan = _plan(_gh(_pull(), runs=[_run()]))
-    seen = []
-    monkeypatch.setattr(ci_followup, "report_result", lambda _gh, plan, result: seen.append((plan, result)) or {"action": "pushed"})
-    result = FixResult(kind=ResultKind.PUSHED, summary="pushed", task=plan.task)
-
-    assert upkeep.report_result(object(), plan, result) == {"action": "pushed"}
-    assert seen == [(plan, result)]

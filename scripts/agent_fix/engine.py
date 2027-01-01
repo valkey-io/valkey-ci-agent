@@ -80,7 +80,6 @@ from scripts.agent_fix.models import (
     FixPolicy,
     FixTarget,
     FixTask,
-    Revision,
     TargetKind,
     UpstreamRun,
 )
@@ -491,6 +490,11 @@ def revise(
     was not run is never pushed. ``reject`` and ``also`` are the caller's own
     rules for the revision (:func:`_fix_loop`).
 
+    A pull request that conflicts with its base branch is revised on that
+    branch's tip, with its change merged into the working tree
+    (:func:`checkout`): the agent resolves what git could not merge, and the
+    patch is then the pull request's whole change.
+
     When the review shows that the pull request is not needed, or that its
     approach is wrong, the agent gives it up (``FixCandidate.withdrawn``):
     nothing is changed, and the report says what should happen in its place.
@@ -502,10 +506,17 @@ def revise(
     revision = task.revision
     if revision is None:
         raise ValueError("only a task with review comments is a revision")
-    # From the branch point, not the base branch's tip: its commits since are not the pull request's change.
     base = branch_point(repo_dir)
-    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD")
+    diff = own_change(task, repo_dir)
+    conflicting = task.target.conflicting_head
+    conflicts = _merged(repo_dir, conflicting)[1] if conflicting else None
     own = _pull_request_tests(repo_dir, base)
+    if conflicting:
+        # A marker that stands inside a Tcl test of the base branch's makes it look changed.
+        own = tuple(
+            test for test in own
+            if not test.file.endswith(".tcl") or test.name in _file_at(repo_dir, conflicting, test.file)
+        ) or own  # the base branch may have renamed the test, or its file
     tests = own[:MAX_TESTS]
     plan = plan_for(repo_dir, tests, scheduled=False, job=_REVISION_JOB) if tests else None
     what = "changes"
@@ -540,6 +551,8 @@ def revise(
     context = FixContext(
         revision_diff=_capped_diff(diff),
         revision_threads=review_threads_json(revision),
+        conflicts=conflicts,
+        base_changes=_since_branching(repo_dir, own_range(task, repo_dir)[0], conflicts) if conflicts else "",
         verification=checked,
         verified_by_code=plan is not None,
         guide=full_guide(task, repo_dir),
@@ -567,14 +580,50 @@ _UNCHECKED_REVISION = (
 )
 
 
+def own_range(task: FixTask, repo_dir: str) -> tuple[str, str]:
+    """The two commits between which the pull request made its change, as its head has it.
+
+    From the branch point, not the base branch's tip: its commits since are not the pull request's change.
+    """
+    head = task.target.conflicting_head or "HEAD"
+    return git_output(repo_dir, "merge-base", branch_point(repo_dir), head).strip(), head
+
+
+def own_change(task: FixTask, repo_dir: str) -> str:
+    """The diff of the pull request's change, as its head has it."""
+    return git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", *own_range(task, repo_dir))
+
+
+def _since_branching(repo_dir: str, start: str, paths: tuple[str, ...]) -> str:
+    """The working commit's commits to ``paths`` since ``start``, each with its diff, also from before a file was moved."""
+    return _capped_diff("".join(
+        git_output(
+            repo_dir, "log", "--follow", "--no-merges", "--patch", "--no-ext-diff", "--no-textconv", "--format=%h %s",
+            f"{start}..HEAD", "--", path,
+        ) for path in paths
+    ))
+
+
+def _file_at(repo_dir: str, commit: str, path: str) -> str:
+    """``path`` as ``commit`` has it, or "" when it has no such file."""
+    try:
+        return git_output(repo_dir, "show", f"{commit}:{path}")
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def pull_request_paths(repo_dir: str, base: str) -> tuple[str, ...]:
+    """The files in which the working tree differs from ``base``: not one that a revision put back."""
+    return (
+        *git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base),
+        *git_paths(repo_dir, "ls-files", "--others", "--exclude-standard", "-z"),
+    )
+
+
 def pull_request_change(repo_dir: str, base: str) -> str:
     """The pull request's whole change from ``base`` as the tree holds it, a revision's patch on it included."""
-    paths = (
-        *git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", base, "HEAD"),
-        *worktree_changed_paths(repo_dir, strict=True),
-    )
     try:
-        return build_approved_patch(repo_dir, tuple(dict.fromkeys(paths)), strict=True, base=base)
+        return build_approved_patch(repo_dir, pull_request_paths(repo_dir, base), strict=True, base=base)
     except EmptyPatch:
         return ""
 
@@ -790,18 +839,19 @@ def _retried(
     """Run ``session`` with ``feedback``; when it ends on a model API error, once more.
 
     The session judged nothing, and may have died mid-edit: the second one
-    runs on the tree as the working commit has it, ``afresh`` when a
-    conversation was being kept for it.
+    runs on the tree the first was given, which ``feedback`` tells it of,
+    ``afresh`` when a conversation was being kept for it.
     """
+    given = tree_patch(repo_dir)
     try:
         return session(feedback, timeout())
     except ModelUnavailable as exc:
         logger.warning("%s: %s; running the session once more", label, exc)
-        restore(repo_dir)
+        _hold(repo_dir, given)
         if afresh is not None:
             afresh()
         time.sleep(API_ERROR_PAUSE_S)
-        return session(feedback.replace(_KEPT_TREE, _RESET_TREE), timeout())
+        return session(feedback, timeout())
 
 
 _COMMITTED = "The agent created a commit. Fix agents may edit files but may not commit or push."
@@ -831,7 +881,8 @@ def checkout(task: FixTask, repo_dir: str = "") -> Iterator[tuple[str, str]]:
     """The checkout at the commit the candidate is prepared on: (path, HEAD).
 
     ``repo_dir`` is an existing one (the failed CI job's); otherwise a
-    disposable clone is made.
+    disposable clone is made. For a pull request that conflicts, the commit
+    is its base branch's tip and the working tree holds its change merged in.
     """
     failure = task.failure
     checkout_sha = task.target.expected_sha or failure.head_sha
@@ -852,7 +903,34 @@ def checkout(task: FixTask, repo_dir: str = "") -> Iterator[tuple[str, str]]:
         original_head = git_output(str(clone), "rev-parse", "HEAD").strip()
         if original_head.lower() != checkout_sha.lower():
             raise RuntimeError(f"clone resolved {original_head[:12]} instead of {checkout_sha[:12]}")
+        if task.target.conflicting_head:
+            _merge_in(str(clone), task.target.conflicting_head)
         yield str(clone), original_head
+
+
+def _merged(repo_dir: str, head: str) -> tuple[str, tuple[str, ...]]:
+    """The tree of ``head`` merged into the working commit, its conflicts marked in the files, and those files."""
+    args = ("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", head)
+    try:
+        listed = git_output(repo_dir, *args)
+    except subprocess.CalledProcessError as exc:
+        # 1 says there are conflicts; anything else, that there is no merge.
+        if exc.returncode != 1:
+            raise
+        listed = str(exc.stdout)
+    tree, *paths = (part for part in listed.split("\0") if part)
+    return tree, tuple(paths)
+
+
+def _merge_in(repo_dir: str, head: str) -> None:
+    """Put the change of ``head`` into the working tree. The working commit and the index stay as they are."""
+    tree, _conflicts = _merged(repo_dir, head)
+    run_git(repo_dir, "restore", f"--source={tree}", "--worktree", "--", ".")
+    merged = git_paths(repo_dir, "diff", "--no-renames", "--name-only", "-z", "HEAD", tree)
+    ignored = sorted(set(merged) - set(worktree_changed_paths(repo_dir, strict=True)))
+    if ignored:
+        # The patch is read from the tree without what the repository ignores: pushed, it would delete them.
+        raise RuntimeError(f"the pull request adds files that the repository ignores: {', '.join(ignored)}")
 
 
 # What a job's checkout held before the agent started: its ignored files
@@ -1321,7 +1399,7 @@ def _fix_loop(
                 continue
             if candidate.action is CandidateAction.REFUSE:
                 if patched and task.revision is not None and candidate.agent_refused and not candidate.withdrawn:
-                    candidate = _keep_pr_text(task.revision, candidate)
+                    candidate = _keep_pr_text(task, candidate)
                 # What the review found is why the agent looked again, and part of what it then concluded.
                 return replace(candidate, undiagnosed=bool(rejected), verification="\n".join(
                     [*established, *([f"An earlier attempt: {rejected}"] if rejected else [])],
@@ -1398,9 +1476,11 @@ def _fix_loop(
                     failed = _without_its_tests(task, reviewed, repo_dir, run_test, deadline, checks)
                 elif run_test is not None and round_plan is not None:
                     started = time.monotonic()
+                    # The plans that passed before the review.
+                    passed: list[VerifyPlan] = []
                     failed = _passes(
                         task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
-                        job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow,
+                        job=job, min_loops=min_loops, unfixed=unfixed, once=loops_follow, passed=passed,
                     )
                     took = time.monotonic() - started
                     held = len(checks)
@@ -1447,7 +1527,7 @@ def _fix_loop(
                             failed = _passes(
                                 task, reviewed, repo_dir, round_plan, run_test, deadline, checks,
                                 # A draft is held to no number of loops: one the review turned down has none.
-                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True, took=took,
+                                job=job, min_loops=loops_needed, unfixed=unfixed, reviewed=True, took=took, passed=passed,
                             )
                         except _OutOfTime as stopped:
                             if loops_needed > 1:
@@ -1558,6 +1638,7 @@ def _passes(
     once: bool = False,
     reviewed: bool = False,
     took: float = 0.0,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """The failing test and each test the candidate adds passing with it; feedback for the agent when not.
 
@@ -1583,10 +1664,11 @@ def _passes(
         kept = min(2 * _ADDED_LOOPS_S, max(0.0, deadline - time.monotonic()) / 2)
     failed = _verify(
         candidate, repo_dir, plan, run_test, deadline, checks, min_loops=min_loops, unfixed=unfixed, once=once,
-        kept=kept, took=took,
+        kept=kept, took=took, passed=passed,
     )
     return failed or _verify_added_tests(
         task, candidate, repo_dir, run_test, deadline, checks, job, plan.tests, once=once, reviewed=reviewed, took=took,
+        passed=passed,
     )
 
 
@@ -2356,6 +2438,7 @@ def _verify_added_tests(
     once: bool = False,
     reviewed: bool = False,
     took: float = 0.0,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """Run each test the patch adds, and loop it in the little time set aside for that; "" when they pass, else
     feedback for the agent. With ``once``, each is run once and not looped.
@@ -2388,6 +2471,7 @@ def _verify_added_tests(
         try:
             failed = _verify_with_plan(
                 plan, repo_dir, run_test, deadline, checks, loop_until=None if once else loop_until, once=once, took=took,
+                passed=passed,
             )
         except _Hung as hung:
             failed = f"With your change, {hung}"
@@ -2547,9 +2631,9 @@ def _runs_before(
 def _shows_failure(plan: VerifyPlan, run: TestRun) -> bool:
     """Whether ``run`` failed on the planned tests themselves, or by the server crashing.
 
-    A crash is the failure a crash report's test shows. Anywhere else, one on
-    the unchanged code has stopped the run before this is asked
-    (:func:`scripts.agent_fix.change._runners`), and one with the change in the tree is the change's.
+    A crash is the failure a crash report's test shows. Anywhere else, one
+    that may be the unchanged code's has stopped the run before this is asked
+    (:func:`scripts.agent_fix.change._runners`), and any other is the change's.
     """
     return not run.passed and (plan.failed(run) or run.crashed)
 
@@ -2669,6 +2753,7 @@ def _verify(
     once: bool = False,
     kept: float = 0.0,
     took: float = 0.0,
+    passed: list[VerifyPlan] | None = None,
 ) -> str:
     """Run the candidate's tests; "" when they hold, else feedback for the agent.
 
@@ -2685,7 +2770,7 @@ def _verify(
     _from_source(repo_dir, candidate.patch)
     return _verify_with_plan(
         plan, repo_dir, run_test, deadline, checks, min_loops=min(min_loops, plan.loops),
-        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept, took=took,
+        patch=candidate.patch, unfixed=None if once else unfixed, once=once, kept=kept, took=took, passed=passed,
     )
 
 
@@ -2735,17 +2820,20 @@ def _verify_with_plan(
     loops are then run without ``patch``, the change in the tree. With
     ``passed``, the plan that passed is added to it. With ``loop_until``, for
     a test the patch adds, the loops are those that fit before it, and only
-    the test's own failure in them sends the patch back: a run of them that
-    the harness or the clock ended says nothing of the test. With ``once``,
-    that first run is all: for the session still writing the change, and
-    for a reviewer that reads a candidate before it is looped. The loops,
-    with ``patch`` and without it, end ``kept`` seconds before ``deadline``,
-    for what follows them, unless the fix requires more loops than fit
-    before that. A looped run that is stopped by then has passed the loops
-    it finished, unless it had several times what those and one more take: one
-    hangs then, and the patch goes back. Where its output counts none,
-    the first run is the one it passed. Only a fix that requires more loops
-    than those is out of time.
+    the test's own failure in them, or a crash of the server, sends the patch
+    back: a run of them that the harness or the clock ended says nothing of
+    the test. With ``once``, that first run is all: for the session still
+    writing the change, and for a reviewer that reads a candidate before it
+    is looped. The loops, with ``patch`` and without it, end ``kept`` seconds
+    before ``deadline``, for what follows them, unless the fix requires more
+    loops than fit before that. A looped run that is stopped by then has
+    passed the loops it finished, unless the server crashed in it, or it had
+    several times what those and one more take: one hangs then, and the patch
+    goes back. Where its output counts none, the first run is the one it
+    passed. Only a fix that requires more loops than those is out of time.
+
+    A test that fails by a plan already in ``passed`` gets no fallback: it
+    can run that way, since it did before the review.
 
     A run that hangs is stopped where it has shown it, when that is before
     ``deadline``, so that the author may have a round left to answer it:
@@ -2758,7 +2846,8 @@ def _verify_with_plan(
     if plan.build_only:
         checks.append(f"With the fix, `{plan.build}` passes.")
         return ""
-    current = to_the_end(plan, repo_dir) if unfixed is not None else plan
+    # ``passed`` holds plans as they were before ``to_the_end``.
+    current, planned = to_the_end(plan, repo_dir) if unfixed is not None else plan, plan
     # The first plan whose run showed the test itself failing, with that run.
     own: tuple[VerifyPlan, TestRun] | None = None
     while True:
@@ -2767,9 +2856,10 @@ def _verify_with_plan(
             break
         if own is None and current.failed(first):
             own = (current, first)
-        if current.fallback is None or first.timed_out:
+        passed_before = planned in (passed or ())
+        if current.fallback is None or first.timed_out or (passed_before and _shows_failure(current, first)):
             return _not_passing(current, current.quoted(1), 1, first)
-        current = current.fallback
+        current, planned = current.fallback, planned.fallback or planned
     if once:
         if own is not None and own[0] is not current:
             checks.append(
@@ -2777,6 +2867,8 @@ def _verify_with_plan(
                 "Check that it cannot run without the rest."
             )
         checks.append(f"With the fix, `{current.quoted(1)}` passed 1 loop(s).")
+        if passed is not None:
+            passed.append(current)
         return ""
     if own is not None and current.single_run:
         # A test that needs what the tests before it set up fails alone and passes in its file, and so does a
@@ -2809,10 +2901,10 @@ def _verify_with_plan(
             until = min(deadline, loop_until + _ADDED_LOOPS_S)
         given = min(_timeout(until), _shows_a_hang(loops * first.seconds))
         looped = run_test(repo_dir, current.command(loops), given)
-        if loop_until is not None and not looped.passed and not current.failed(looped):
+        if loop_until is not None and not looped.passed and not _shows_failure(current, looped):
             checks.append(unfinished)
             return ""
-        stopped = looped.timed_out and not current.failed(looped)
+        stopped = looped.timed_out and not _shows_failure(current, looped)
         if not stopped and not (looped.passed and current.ran(looped)):
             return _not_passing(current, current.quoted(loops), loops, looped)
         seen = _loops_seen(current, looped, loops)
@@ -2982,6 +3074,11 @@ def _not_passing(plan: VerifyPlan, command: str, loops: int, result: TestRun) ->
             f"With your change, the failing test still fails within {loops} loop(s): `{command}`.\n\n"
             f"Its output:\n{result.report if result.timed_out else result.output}"
         )
+    if result.timed_out:
+        return (
+            f"With your change, the server crashed within {loops} loop(s) of `{command}`, which was then stopped.\n\n"
+            f"Its output:\n{result.report}"
+        )
     return (
         f"With your change, `{command}` could not run the tests (a server or test client "
         "failing outside the test).\n\n"
@@ -3122,8 +3219,10 @@ def _checked_candidate(
     if candidate.action is CandidateAction.REFUSE:
         # Only a pull request the agent was shown can be the one that fixes it.
         shown = {fix.number for fix in task.open_fixes}
-        if changed_paths and task.revision is not None and not candidate.withdrawn:
-            candidate = _keep_pr_text(task.revision, candidate)
+        # With a conflict, also where the author cleaned the tree first: the report has to say that it is still there.
+        edited = bool(changed_paths or task.target.conflicting_head)
+        if edited and task.revision is not None and not candidate.withdrawn:
+            candidate = _keep_pr_text(task, candidate)
         return replace(
             candidate, patch="", changed_paths=(), port_commit="", adapts="", validation="",
             open_fix=candidate.open_fix if candidate.open_fix in shown else 0, agent_refused=True,
@@ -3172,7 +3271,10 @@ def _checked_candidate(
     # back together, so that one answer can put all of it right.
     opens = task.target.kind is TargetKind.DRAFT_PR
     if task.revision is not None:
-        sleep = _fixed_sleep(patch) and _fixed_sleep(patch, _removed_from_base(repo_dir))
+        left_marked = sorted({path for path, line in _hunk_lines(patch) if _MARKER_RE.match(line)})
+        if task.target.conflicting_head and left_marked:
+            raise _Rejected(_STILL_MARKED.format(paths=", ".join(f"`{path}`" for path in left_marked)))
+        sleep = _fixed_sleep(patch) and _fixed_sleep(patch, _held_before(task, repo_dir))
         found: tuple[str, ...] = (sleep, linked)
     elif adapts:
         found = (_linked(candidate, "summary", opens),)
@@ -3344,6 +3446,10 @@ def _long_comment(patch: str) -> str:
     return ""
 
 
+_MARKER_RE = re.compile(r"\+(?:<{7}|>{7}) ")
+_STILL_MARKED = "Your patch leaves conflict markers in {paths}. Resolve each of those places."
+
+
 def _fixed_sleep(patch: str, restored: Iterable[tuple[str, str]] = ()) -> str:
     """Where ``patch`` adds a fixed sleep to a Tcl test, for its author; "" when it adds none.
 
@@ -3359,10 +3465,14 @@ def _fixed_sleep(patch: str, restored: Iterable[tuple[str, str]] = ()) -> str:
     return ""
 
 
-def _removed_from_base(repo_dir: str) -> set[tuple[str, str]]:
-    """The lines that the checked-out pull request's own change takes out of its base branch's files, each with its file."""
-    diff = git_output(repo_dir, "diff", "--no-ext-diff", "--no-textconv", branch_point(repo_dir), "HEAD")
-    return {(path, line[1:].strip()) for path, line in _hunk_lines(diff) if line.startswith("-")}
+def _held_before(task: FixTask, repo_dir: str) -> set[tuple[str, str]]:
+    """The lines a revision's patch may add without their being new, each with its file.
+
+    They are the ones the pull request took out of its base branch, and, where
+    the patch is its whole change (``FixTarget.conflicting_head``), the ones it added.
+    """
+    signs = ("-", "+") if task.target.conflicting_head else ("-",)
+    return {(path, line[1:].strip()) for path, line in _hunk_lines(own_change(task, repo_dir)) if line.startswith(signs)}
 
 
 # What reviewers asked of the bot's fixes more often than anything else: the same fix in the tests beside the
@@ -3545,7 +3655,7 @@ def run_test_command(
         else:
             result = _run_in_own_group(argv, repo_dir, env, timeout)
     except subprocess.TimeoutExpired as stopped:
-        logger.info("Test command timed out after %ds: %s", timeout, command)
+        logger.info("Test command timed out after %ds%s", timeout, "" if quiet else f": {command}")
         # What it had printed by then: a looped run shows the loops it finished.
         printed = strip_ansi(((stopped.output or b"") + (stopped.stderr or b"")).decode("utf-8", errors="replace"))
         return TestRun(
@@ -3617,10 +3727,17 @@ def _excerpt(output: str) -> str:
     return f"{head}\n[... output trimmed ...]\n{tail}"
 
 
-def _keep_pr_text(revision: Revision, candidate: FixCandidate) -> FixCandidate:
-    """A refusal after unpublished edits can only describe the existing pull request."""
+def _keep_pr_text(task: FixTask, candidate: FixCandidate) -> FixCandidate:
+    """A refusal after unpublished edits can only describe the existing pull request.
+
+    With a conflict the author's summary stays: it says why the conflict does, which no thread's reply does.
+    """
+    assert task.revision is not None
     message = "The pull request's title and description were kept because no patch was published."
-    return replace(candidate.with_pr_edit_result(message), title=revision.title, opening="", summary=message)
+    return replace(
+        candidate.with_pr_edit_result(message), title=task.revision.title, opening="",
+        summary=candidate.summary if task.target.conflicting_head and candidate.summary else message,
+    )
 
 
 def _refusal(summary: str, verification: str = "", root_cause: str = "") -> FixCandidate:

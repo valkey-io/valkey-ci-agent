@@ -508,7 +508,7 @@ def _suggest_backport(pull: Any, result: FixResult, body: str, markers: str) -> 
         return
     job = result.task.failure.job_name
     if result.same_lines:
-        # Nobody compared the two: it is not said to fix this job.
+        # Nothing ran the two: it is not said to fix this job.
         also = (
             f"A fix for `{job}` rewrites lines of `{result.same_lines}` that it rewrites too, so no second pull "
             "request was opened."

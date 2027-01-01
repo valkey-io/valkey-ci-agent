@@ -45,6 +45,7 @@ import os
 import re
 import shutil
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -105,7 +106,7 @@ _FRONT_DOORS: dict[FrontDoor, tuple[Planner, Reporter]] = {
     FrontDoor.PR: (pr_command.plan_request, pr_command.report_result),
     FrontDoor.FOLLOW_UP: (ci_followup.plan_request, ci_followup.report_result),
     FrontDoor.LABEL: (labelled.plan_request, labelled.report_result),
-    FrontDoor.UPKEEP: (upkeep.plan_request, upkeep.report_result),
+    FrontDoor.UPKEEP: (upkeep.plan_request, ci_followup.report_result),
     FrontDoor.REVIEW: (review.plan_request, review.report_result),
 }
 # The front doors that count their failed attempts from earlier runs' plans.
@@ -167,7 +168,7 @@ def _plan_job(gh: Any, artifact_client: Any, planned: FixPlan, out: Path) -> dic
     """Save ``planned`` with its job log, and how its fix runs: in the failed job, or not."""
     if planned.task.revision is not None:
         # No job failed: the pull request's fix is revised on the bot's runner.
-        return {"mode": "local"}
+        return {"mode": "local", "push_repo": pushed_to_fork(planned.task)}
     failure = planned.task.failure
     # A labelled issue has no failed job: its evidence is made in the fix job.
     job_log = "" if planned.task.request is not None else str(
@@ -325,14 +326,9 @@ def job_for(gh: Any, task: FixTask) -> JobSpec | None:
     workflow = failure.source.value if failure.source else failure.workflow
     if task.target.kind is TargetKind.SUGGEST or not workflow:
         return None
-    if (
-        task.target.kind is TargetKind.UPDATE_PR and labelled.is_change_branch(task.target.branch)
-        and not task.target.replaces
-    ):
+    if task.target.kind is TargetKind.UPDATE_PR and labelled.is_change_branch(task.target.branch):
         return None
-    # A change made again for a conflicting pull request is made on the base branch's tip: that pull request has
-    # no merge commit for the job to check out.
-    if failure.scheduled or not failure.pr_number or task.target.replaces:
+    if failure.scheduled or not failure.pr_number:
         ref = f"refs/heads/{failure.base_branch}"
     else:
         ref = f"refs/pull/{failure.pr_number}/merge"
@@ -457,9 +453,14 @@ def publish_and_report(
 def _published(gh: Any, fix_plan: FixPlan, candidate: FixCandidate, *, git_env: dict[str, str]) -> FixResult:
     """Publish ``candidate`` as its target says, after what only its front door can recheck."""
     # A pull request the bot looks after is rechecked for a committer taking it over right before the push, with
-    # the clone, the apply and the commit done: a review that lands during those is seen too.
-    taken_over = (lambda: upkeep.taken_over_since(gh, fix_plan)) if fix_plan.front_door is FrontDoor.UPKEEP else None
-    return publish_candidate(gh, fix_plan.task, candidate, git_env=git_env, pre_push_check=taken_over)
+    # the clone, the apply and the commit done: a review that lands during those is seen too. So is the issue of
+    # one the bot revises unasked.
+    recheck: Callable[[], str] | None = None
+    if fix_plan.front_door is FrontDoor.UPKEEP:
+        recheck = partial(upkeep.taken_over_since, gh, fix_plan)
+    elif fix_plan.front_door is FrontDoor.REVIEW and fix_plan.task.request is not None:
+        recheck = partial(review.unvouched_since, gh, fix_plan)
+    return publish_candidate(gh, fix_plan.task, candidate, git_env=git_env, pre_push_check=recheck)
 
 
 def load_prior_plans(

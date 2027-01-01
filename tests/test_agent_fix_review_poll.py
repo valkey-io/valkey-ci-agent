@@ -8,7 +8,7 @@ attempts are used up all start nothing.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -39,15 +39,19 @@ def _run(number: int, *, status: str = "completed", created: str = "2026-11-18T0
 
 def _pulls(*numbers, head="agent/fix/upstream/8cc858e40f9bce3d"):
     """The bot's open pull requests as its search lists them (``upstream.bot_pulls``)."""
-    return lambda _repo, _bot, _branch: [{"number": number, "headRefName": head} for number in numbers]
+    return lambda _repo, _bot, _branch, enough: [{"number": number, "headRefName": head} for number in numbers]
 
 
-def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="", runs=(), pulls=None, listed=None):
+def _poll(
+    monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="", runs=(), pulls=None, listed=None,
+    conflicts=(),
+):
     """One pass over the bot's pull requests ``numbers``; the pull requests a revision was started for.
 
     ``threads`` wait on each of them, or on each by its number. ``runs`` are the runs read in the pass;
     ``listed``, when given, is what the workflow lists instead, newest first, for the poller to read itself, or
-    a callable taking ``get_runs``'s keywords that lists them.
+    a callable taking ``get_runs``'s keywords that lists them. ``conflicts`` are the pull requests whose conflict
+    waits (``review.conflict_waits``).
     """
     monkeypatch.setattr(review_poll.upstream, "bot_pulls", pulls or _pulls(*numbers))
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
@@ -57,6 +61,7 @@ def _poll(monkeypatch, *, numbers=(5440,), threads=(_thread(),), not_revisable="
         review_poll.review, "unanswered_threads",
         lambda _gql, _repo, pr, _authorized: threads[pr.number] if isinstance(threads, dict) else threads,
     )
+    monkeypatch.setattr(review_poll.review, "conflict_waits", lambda _repo, pr: pr.number in conflicts)
     agent = MagicMock()
     if listed is None:
         monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: (list(runs), 0.0))
@@ -201,6 +206,7 @@ def test_one_pull_request_that_cannot_be_read_does_not_stop_the_others(monkeypat
     monkeypatch.setattr(review_poll.review, "team_member", lambda _gh: lambda _login: True)
     monkeypatch.setattr(review_poll.review, "not_revisable", lambda _pr, _repo: "")
     monkeypatch.setattr(review_poll.review, "unanswered_threads", unanswered)
+    monkeypatch.setattr(review_poll.review, "conflict_waits", lambda _repo, _pr: False)
     monkeypatch.setattr(review_poll, "_recent_runs", lambda _gh, _repo, since: ([], 0.0))
     started: list[int] = []
     target = MagicMock()
@@ -229,7 +235,7 @@ def test_the_dispatch_names_only_the_pull_request() -> None:
 def test_a_timestamp_that_cannot_be_read_counts_every_run() -> None:
     naive = SimpleNamespace(display_title="", status="completed", conclusion="failure", created_at=datetime(2026, 11, 18, 6))
 
-    assert review_poll.why_not_started((_thread("not a time"),), [naive] * MAX_FAILED_ATTEMPTS)
+    assert review_poll.why_not_started("not a time", [naive] * MAX_FAILED_ATTEMPTS)
 
 
 def test_the_review_workflow_is_found_by_its_run_name_and_runs_the_review_front_door() -> None:
@@ -245,3 +251,39 @@ def test_the_review_workflow_is_found_by_its_run_name_and_runs_the_review_front_
     requested = yaml.load(Path(".github/workflows/agent-fix.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert job["concurrency"] == requested["jobs"]["agent-fix"]["concurrency"]
     assert workflow["permissions"] == {}
+
+
+def test_a_conflict_starts_a_revision_on_every_kind_of_the_bots_pull_requests(monkeypatch) -> None:
+    assert _poll(monkeypatch, threads=(), conflicts=(5440,)) == [(_REPO, 5440)]
+    labelled = _pulls(5440, head="agent/fix/issue-7-500")
+    assert _poll(monkeypatch, pulls=labelled, conflicts=(5440,)) == [(_REPO, 5440)]
+    assert _poll(monkeypatch, threads=(), conflicts=(5440,), runs=(_run(5440, status="queued"),)) == []
+
+
+def test_runs_that_keep_failing_start_no_more_than_a_bounded_number_a_day(monkeypatch) -> None:
+    """One that ends before it can say anything on the pull request is counted nowhere else."""
+    def failed(hours):
+        return (_run(5440, created=(datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()),) * MAX_FAILED_ATTEMPTS
+
+    assert _poll(monkeypatch, threads=(), conflicts=(5440,), runs=failed(2)) == []
+    assert _poll(monkeypatch, threads=(), conflicts=(5440,), runs=failed(30)) == [(_REPO, 5440)]
+
+
+def test_every_page_of_the_bots_pull_requests_is_read(monkeypatch) -> None:
+    """A conflict does not update its pull request, which may be far down the search."""
+    asked = []
+
+    def listed(_repo, _bot, _branch, enough):
+        asked.append(enough([]))
+        return []
+
+    assert _poll(monkeypatch, pulls=listed) == [] and asked == [False]
+
+
+def test_a_conflict_is_tried_though_the_threads_beside_it_have_had_their_attempts(monkeypatch) -> None:
+    """Their failures were before there was a conflict, and would have kept it waiting for a comment."""
+    failed = (_run(5440),) * MAX_FAILED_ATTEMPTS
+
+    assert _poll(monkeypatch, runs=failed) == []
+    assert _poll(monkeypatch, runs=failed, conflicts=(5440,)) == [(_REPO, 5440)]
+    assert _poll(monkeypatch, runs=(*failed, _run(5440, status="queued")), conflicts=(5440,)) == []

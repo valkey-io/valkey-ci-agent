@@ -43,7 +43,7 @@ on:
         type: string
         default: ""
       command:
-        description: "fix a failed job, or address the review comments on the bot's own PR for a labelled issue"
+        description: "fix a failed job, or address the review comments and the conflict of one of the bot's own PRs"
         required: false
         type: choice
         options:

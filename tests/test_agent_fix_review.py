@@ -13,6 +13,7 @@ from scripts.agent_fix import review as review_mod
 from scripts.agent_fix import state
 from scripts.agent_fix.issue_state import DECISION_LABEL, PROMOTED_MARKER
 from scripts.agent_fix.models import (
+    MAX_FAILED_ATTEMPTS,
     MAX_REVIEW_THREADS,
     CandidateAction,
     FailedTest,
@@ -30,6 +31,7 @@ from scripts.release_notes.review import ReviewComment, ReviewThread
 
 _SHA = "a" * 40
 _BASE = "b" * 40
+_TIP = "d" * 40
 _BOT = "valkeyrie-ops[bot]"
 _REQUEST = {"repo": "valkey-io/valkey", "pr": 5440}
 _BRANCH = "agent/fix/upstream/8cc858e40f9bce3d"
@@ -62,12 +64,12 @@ def _review(review_id, login, body, *, state="COMMENTED", commit=_SHA, at=(2026,
 
 def _pr(
     *, state="open", branch=_BRANCH, author=_BOT, base="unstable", head_repo="valkey-io/valkey", reviews=(),
-    comments=(), commits=(),
+    comments=(), commits=(), mergeable=True,
 ):
     """A pull request with ``reviews`` on it, ``comments`` as (login, body) pairs and ``commits`` as (sha, message)
     pairs, the head last."""
     return SimpleNamespace(
-        number=5440, state=state, title="Wait for the fork child", body="The test raced the fork.",
+        number=5440, state=state, title="Wait for the fork child", body="The test raced the fork.", mergeable=mergeable,
         user=SimpleNamespace(login=author),
         head=SimpleNamespace(ref=branch, sha=_SHA, repo=SimpleNamespace(full_name=head_repo)),
         base=SimpleNamespace(ref=base, sha=_BASE),
@@ -90,6 +92,7 @@ def _client(pr):
     repo = SimpleNamespace(
         full_name="valkey-io/valkey", default_branch="unstable",
         get_pull=lambda _number: pr, get_issue=lambda _number: issue,
+        get_branch=lambda _name: SimpleNamespace(commit=SimpleNamespace(sha=_TIP)),
     )
     client = MagicMock()
     client.get_repo.return_value = repo
@@ -748,7 +751,7 @@ def test_a_pull_request_from_the_bots_own_fork_is_revised_there(monkeypatch) -> 
     ))
     client, _issue, _status = _client(forked)
     task, reason = review_mod.revision_task(
-        client, client.get_repo(), forked, gql=MagicMock(), authorize=_members("alice"),
+        client, client.get_repo(), forked, gql=MagicMock(), authorize=_members("alice"), asked=ThreadComment("alice", ""),
     )
 
     assert reason == "" and review_mod.not_revisable(forked, repo) == ""
@@ -967,7 +970,7 @@ def test_only_a_later_comment_from_someone_the_run_answered_holds_a_thread_back(
         _thread("T2", _comment(2, "alice", "Is ten seconds enough?")),
         _thread("T3", _comment(3, "alice", "Say why."), _comment(13, "alice", "In the test's comment.", at=asked)),
     )
-    labelled, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), threads=threads, asked=None)
+    labelled, _reason = _asked_for(monkeypatch, pr=_pr(branch=_CHANGE_BRANCH), threads=threads, asked=ThreadComment("alice", ""))
     plan, _issue = _plan(monkeypatch, _pr(), threads)
     result = FixResult(kind=ResultKind.PUSHED, summary="Pushed.", task=plan.task, commit_sha=_SHA,
                        candidate=FixCandidate(action=CandidateAction.PATCH, replies=_REPLIES))
@@ -1006,3 +1009,164 @@ def test_every_thread_is_read_again_however_many_the_pull_request_has(monkeypatc
     assert review_mod.asked_again(plan.task, result) == {"T2"}
     # A failed attempt answers no thread, and reads none again.
     assert review_mod.asked_again(plan.task, replace(result, kind=ResultKind.FAILED)) == frozenset()
+
+
+# --- a conflict with the base branch -----------------------------------------
+
+
+def _marker(state="answered", head=_SHA):
+    return review_mod._CONFLICT.format(head=head, state=state)
+
+
+def _answered(head=_SHA):
+    return (_BOT, f"No change was made.\n\n{_marker(head=head)}")
+
+
+def test_a_conflict_alone_is_planned_on_the_base_branchs_tip(monkeypatch) -> None:
+    plan, issue = _plan(monkeypatch, _pr(mergeable=False), ())
+
+    target, task = plan.task.target, plan.task
+    assert (target.expected_sha, target.conflicting_head, target.branch) == (_TIP, _SHA, _BRANCH)
+    assert (task.failure.head_sha, task.failure.base_branch, task.revision.base_sha) == (_TIP, "unstable", _TIP)
+    assert task.revision.threads == ()
+    # Counted from here: an attempt that dies says nothing more.
+    issue.create_comment.assert_called_once_with(f"Addressing the conflict with `unstable`.\n\n{_marker('tried')}")
+
+
+def test_a_conflict_and_the_threads_that_wait_are_one_revision(monkeypatch) -> None:
+    threads = (_thread("T1", _comment(1, "alice", "Say why.")),)
+
+    # A new request is reason to try a conflict again that the bot gave up for this head.
+    plan, issue = _plan(monkeypatch, _pr(mergeable=False, comments=(_answered(),)), threads)
+
+    assert plan.task.target.conflicting_head == _SHA
+    assert [thread.node_id for thread in plan.task.revision.threads] == ["T1"]
+    assert issue.create_comment.call_args.args[0].startswith("Addressing the conflict with `unstable` and 1 review comment.")
+
+
+def test_a_conflict_is_answered_once_for_a_head_until_someone_asks(monkeypatch) -> None:
+    """A poll finds the pull request again every half hour: a conflict it gave up must not be tried on each."""
+    given_up = _pr(mergeable=False, comments=(_answered(),))
+
+    planned, issue = _plan(monkeypatch, given_up, ())
+
+    assert planned["reason"] == "no review thread waits for an answer"
+    issue.create_comment.assert_not_called()
+    # Another head's answer, and anyone's comment that reads like one, are none.
+    for comments in ((_answered("c" * 40),), (("mallory", _answered()[1]),)):
+        assert isinstance(_plan(monkeypatch, _pr(mergeable=False, comments=comments), ())[0], FixPlan)
+    # The command asks again, with nothing added to it.
+    task, _reason = _asked_for(monkeypatch, pr=given_up, asked=ThreadComment("alice", ""))
+    assert task.target.conflicting_head == _SHA and task.revision.threads == ()
+
+
+def test_a_command_waits_for_github_to_say_whether_the_pull_request_conflicts(monkeypatch) -> None:
+    monkeypatch.setattr(review_mod.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(review_mod.release_review, "list_review_threads", lambda *_args: ())
+    reads = iter((None, False))
+    client, _issue, _status = _client(_pr(mergeable=None))
+    client.get_repo().get_pull = lambda _number: _pr(mergeable=next(reads))
+
+    def ask():
+        return review_mod.revision_task(
+            client, client.get_repo(), _pr(mergeable=None), gql=MagicMock(), authorize=_members("alice"),
+            asked=ThreadComment("alice", ""),
+        )
+
+    assert ask()[0].target.conflicting_head == _SHA
+    client.get_repo().get_pull = lambda _number: _pr(mergeable=None)
+    assert ask() == (
+        None, "no review thread waits for an answer, and GitHub has not yet said whether it conflicts with unstable",
+    )
+
+
+def _labelled_client(monkeypatch, pr, *, state="open", last_edited=None):
+    """A client whose issue 7 a committer labelled, event 500, and that a thread on ``pr`` waits for."""
+    monkeypatch.setattr(
+        review_mod.release_review, "list_review_threads",
+        lambda *_args: (_thread("T1", _comment(1, "alice", "Say why.")),),
+    )
+    client, issue, _status = _client(pr)
+    issue.title, issue.body, issue.state, issue.labels, issue.number = "[BUG] wrong reply", "", state, [], 7
+    issue.get_events.return_value = [SimpleNamespace(
+        id=500, event="labeled", label=SimpleNamespace(name="needs-agent-fix"), actor=SimpleNamespace(login="alice"),
+        created_at=datetime(2026, 11, 18, tzinfo=timezone.utc),
+    )]
+    client.get_repo().requester = SimpleNamespace(graphql_query=lambda *_args: (
+        {}, {"data": {"repository": {"issue": {"lastEditedAt": last_edited}}}},
+    ))
+    return client
+
+
+def test_a_labelled_issues_conflict_is_resolved_unasked_and_its_threads_are_not_taken_up(monkeypatch) -> None:
+    pr = _pr(branch=_CHANGE_BRANCH, mergeable=False)
+    client = _labelled_client(monkeypatch, pr)
+
+    task, _reason = review_mod.revision_task(client, client.get_repo(), pr, gql=MagicMock(), authorize=_members("alice"))
+
+    assert task.target.conflicting_head == _SHA and task.revision.threads == ()
+    assert task.request.number == 7
+    # Without a conflict nothing starts there unasked.
+    calm = _pr(branch=_CHANGE_BRANCH)
+    assert review_mod.revision_task(client, client.get_repo(), calm, gql=MagicMock(), authorize=_members("alice"))[0] is None
+
+
+@pytest.mark.parametrize("changed", [{"state": "closed"}, {"last_edited": "2026-11-20T13:00:00Z"}])
+def test_a_labelled_issues_conflict_waits_for_a_committer_once_nobody_vouches_for_its_issue(monkeypatch, changed) -> None:
+    """Anyone can edit their issue after a committer labelled it, and the revision reads its text."""
+    pr = _pr(branch=_CHANGE_BRANCH, mergeable=False)
+    client = _labelled_client(monkeypatch, pr, **changed)
+    repo = client.get_repo()
+
+    assert review_mod.conflict_waits(repo, pr) is False
+    assert review_mod.revision_task(client, repo, pr, gql=MagicMock(), authorize=_members("alice"))[0] is None
+    asked = review_mod.revision_task(
+        client, repo, pr, gql=MagicMock(), authorize=_members("alice"), asked=ThreadComment("alice", ""),
+    )
+    assert asked[0].target.conflicting_head == _SHA
+
+
+def test_what_came_of_a_conflict_is_reported_and_recorded_for_the_head_that_had_it(monkeypatch) -> None:
+    plan, _issue = _plan(monkeypatch, _pr(mergeable=False), ())
+    patch = FixCandidate(action=CandidateAction.PATCH, reasoning="Keeps the new wait and drops the kill.")
+    refusal = FixCandidate(action=CandidateAction.REFUSE, summary="Both sides rewrote the parser.", agent_refused=True)
+
+    _summary, _replies, pushed = _report(plan, FixResult(
+        kind=ResultKind.PUSHED, summary="Merged.", task=plan.task, candidate=patch, commit_sha=_TIP,
+    ))
+    _summary, _replies, refused = _report(plan, FixResult(
+        kind=ResultKind.REFUSED, summary=refusal.summary, task=plan.task, candidate=refusal,
+    ))
+    _summary, _replies, failed = _report(plan, FixResult(kind=ResultKind.FAILED, summary="API error", task=plan.task))
+
+    assert pushed.startswith(
+        f"Pushed {_TIP} to this branch for the conflict with `unstable`.\n\nKeeps the new wait and drops the kill."
+    )
+    assert refused.startswith("No change was made for the conflict with `unstable`. Both sides rewrote the parser.")
+    assert _marker() in pushed and _marker() in refused
+    # A failed attempt answered nothing: it counts as one, and the conflict is tried again.
+    assert _marker() not in failed and _marker("tried") in failed
+
+
+def test_a_conflict_is_given_up_after_its_own_attempts_failed(monkeypatch) -> None:
+    """Runs that failed for something else before the conflict are none of them."""
+    tried = (_BOT, f"Addressing the conflict with `unstable`.\n\n{_marker('tried')}")
+    other = (_BOT, f"Addressing the conflict with `unstable`.\n\n{_marker('tried', 'c' * 40)}")
+
+    def waits(*comments):
+        return review_mod.conflict_waits(SimpleNamespace(), _pr(mergeable=False, comments=comments))
+
+    assert waits(*(tried,) * (MAX_FAILED_ATTEMPTS - 1), other, other)
+    assert not waits(*(tried,) * MAX_FAILED_ATTEMPTS)
+
+
+@pytest.mark.parametrize(("changed", "why"), [
+    ({}, ""), ({"state": "closed"}, "Its issue was closed or edited since."),
+    ({"last_edited": "2026-11-20T13:00:00Z"}, "Its issue was closed or edited since."),
+])
+def test_what_was_made_unasked_is_not_pushed_once_its_issue_changed(monkeypatch, changed, why) -> None:
+    pr = _pr(branch=_CHANGE_BRANCH, mergeable=False)
+    client = _labelled_client(monkeypatch, pr, **changed)
+    plan = SimpleNamespace(task=SimpleNamespace(failure=SimpleNamespace(repo_full_name="valkey-io/valkey", pr_number=5440)))
+
+    assert review_mod.unvouched_since(client, plan) == why
